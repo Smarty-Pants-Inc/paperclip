@@ -147,13 +147,15 @@ export function createStorageService(provider: StorageProvider): StorageService 
     async getObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
       return provider.getObject({ objectKey, range: options?.range, signal: options?.signal,
+        ...(options?.singleAttempt && { singleAttempt: true }),
         ...(options?.versionId !== undefined ? { versionId: options.versionId } : {}) });
     },
 
     async headObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
       return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal,
-        ...(options?.versionId !== undefined ? { versionId: options.versionId } : {}), ...(options?.storeSum ? { storeSum: true } : {}) }));
+        ...(options?.versionId !== undefined ? { versionId: options.versionId } : {}), ...(options?.storeSum ? { storeSum: true } : {}),
+        ...(options?.singleAttempt ? { singleAttempt: true } : {}) }));
     },
 
     async deleteObject(companyId: string, objectKey: string, options) {

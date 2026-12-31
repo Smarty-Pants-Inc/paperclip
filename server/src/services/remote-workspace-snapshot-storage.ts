@@ -9,11 +9,13 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
-import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
+import { createLocalEncryptedCipher, localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
+import { reserveSavedCopyRead } from "./remote-workspace-saved-copy-limit.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -66,17 +68,85 @@ function validateReference(ref: WorkspaceSnapshotRef) {
 async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
   const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
   if (!head.exists || head.contentLength !== ref.byteSize) failure("object_size_mismatch");
+  return head.etag;
 }
-async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal) {
-  const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
+
+/** Names the exact stored object for later existence checks. It never replaces the SHA-256. */
+const storedEtagMetadata = (etag: string) =>
+  sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ storedEtag: etag })}::jsonb`;
+const STORED_OBJECT_CHECK_MS = 30_000;
+const STORED_OBJECT_READ_MS = 10 * 60_000;
+const SECOND_HEAD_AFTER_MS = 3_000;
+
+/** Race only the HEADs. A slow first reply can still win, and a changed tag needs only one full read. */
+async function savedObjectHead(db: Db, storage: StorageService, ref: WorkspaceSnapshotRef, deadline: AbortSignal, firstStartCheck: boolean) {
+  const ask = (signal: AbortSignal) => storage.headObject(ref.companyId, ref.objectKey, { signal, singleAttempt: true });
+  if (!firstStartCheck) return ask(deadline);
+  const done = new AbortController();
+  const signal = AbortSignal.any([deadline, done.signal]);
+  try {
+    const first = ask(signal);
+    const answer = await Promise.race([first, delay(SECOND_HEAD_AFTER_MS, undefined, { signal })]);
+    if (answer) return answer;
+    const second = reserveSavedCopyRead(db, ref.companyId).then(() => ask(signal));
+    // Only the second can have hit the allowance. Preserve that decision if neither answered.
+    return await Promise.any([first, second]).catch((error: AggregateError) => { throw error.errors[1]; });
+  } finally { done.abort(); }
+}
+
+/**
+ * Whether a save's own stored object is still exactly the one that was recorded, and its key opens. Every byte was
+ * checked when the save was received, so the store's own tag and the size are enough. An object with another tag, for
+ * example after a move to another bucket, is read in full once, and then its new tag is recorded. Throws when the store
+ * can't answer in time. A start or close supplies a shared deadline.
+ */
+export async function storedWorkspaceSnapshotReadable(db: Db, storage: StorageService, row: SnapshotRow,
+  deadline?: AbortSignal, firstStartCheck = false): Promise<boolean> {
+  const within = (ms: number) => deadline ? AbortSignal.any([AbortSignal.timeout(ms), deadline]) : AbortSignal.timeout(ms);
+  let ref: WorkspaceSnapshotRef;
+  try { ref = reference(row); } catch { return false; }
+  // A failure loading the server key says nothing about this save. Only an
+  // actual attempt to open the recorded material can establish damage.
+  createLocalEncryptedCipher("read");
+  try {
+    if (ref.byteSize !== GCM_HEADER_BYTES + (await snapshotKey(ref)).plaintextBytes + GCM_TAG_BYTES) return false;
+  } catch { return false; }
+
+  deadline?.throwIfAborted();
+  await reserveSavedCopyRead(db, ref.companyId);
+  const head = await savedObjectHead(db, storage, ref, within(STORED_OBJECT_CHECK_MS), firstStartCheck);
+  if (!head.exists || head.contentLength !== ref.byteSize) return false;
+  // Saves from before the tag was recorded are compared by size alone.
+  const recorded = row.metadata?.storedEtag;
+  if (typeof recorded !== "string" || head.etag === recorded) return true;
+  let etag: string | undefined;
+  deadline?.throwIfAborted();
+  await reserveSavedCopyRead(db, ref.companyId, ref.byteSize);
+  try { etag = await verifyObject(storage, ref, within(STORED_OBJECT_READ_MS), true); }
+  catch (error) {
+    if (error instanceof WorkspaceSnapshotObjectMismatch) return false;
+    throw error;
+  }
+  if (etag) await db.update(executionWorkspaceSnapshots).set({ metadata: storedEtagMetadata(etag) }).where(and(
+    scope({ companyId: ref.companyId, workspaceId: ref.workspaceId, snapshotId: ref.id }), eq(executionWorkspaceSnapshots.objectKey, ref.objectKey)));
+  return true;
+}
+class WorkspaceSnapshotObjectMismatch extends Error {}
+async function verifyObject(storage: StorageService, ref: WorkspaceSnapshotRef, signal?: AbortSignal, budgeted = false) {
+  const mismatch = (what: "size" | "hash"): never => { throw new WorkspaceSnapshotObjectMismatch(`remote_workspace_snapshot_object_${what}_mismatch`); };
+  const object = await storage.getObject(ref.companyId, ref.objectKey, budgeted
+    ? { signal, singleAttempt: true, range: { start: 0, end: ref.byteSize - 1 } } : { signal });
   const digest = createHash("sha256"); let size = 0;
   try {
+    // The range bounds the charge; a matching prefix of a larger replacement isn't a whole save.
+    if (budgeted && object.objectSize !== ref.byteSize) mismatch("size");
     for await (const chunk of object.stream) {
       signal?.throwIfAborted(); size += chunk.length;
-      if (size > ref.byteSize) failure("object_size_mismatch");
+      if (size > ref.byteSize) mismatch("size");
       digest.update(chunk);
     }
-    if (size !== ref.byteSize || digest.digest("hex") !== ref.sha256) failure("object_hash_mismatch");
+    if (size !== ref.byteSize || digest.digest("hex") !== ref.sha256) mismatch("hash");
+    return object.etag;
   } finally { object.stream.destroy(); }
 }
 
@@ -99,6 +169,12 @@ export async function beginWorkspaceSnapshot(db: Db, input: {
   if (!row || row.generation !== input.generation || row.epoch !== input.epoch || row.parentSnapshotId !== (input.parentSnapshotId ?? null)
     || row.sourceRunId !== (input.runId ?? null)) failure("operation_binding_changed");
   return row!;
+}
+
+/** The row of a committed save, or null. One that is `onlyHere`, in a sandbox, counts also when a later save superseded it. */
+export async function committedWorkspaceSnapshot(db: Pick<Db, "select">, input: { companyId: string; workspaceId: string; snapshotId: string; onlyHere?: true }) {
+  const [save] = await db.select().from(executionWorkspaceSnapshots).where(scope(input));
+  return save?.status === "committed" || (input.onlyHere && save?.status === "superseded") ? save : null;
 }
 
 export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string }) {
@@ -319,12 +395,12 @@ async function uploadWorkspaceSnapshotTimed(input: WorkspaceSnapshotUpload): Pro
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, verify: (ref: WorkspaceSnapshotRef) => Promise<void>,
+async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, verify: (ref: WorkspaceSnapshotRef) => Promise<string | void>,
   options: { acceptServerVerifiedUpload: boolean }): Promise<WorkspaceSnapshotRef> {
   // Reusing an earlier upload still reads it back: time that too.
   const verifyTimed = async (ref: WorkspaceSnapshotRef) => {
     if (input.timing) input.timing.bytes = ref.byteSize;
-    await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () => verify(ref));
+    return timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () => verify(ref));
   };
   const [row] = await input.db.select().from(executionWorkspaceSnapshots).where(scope(input));
   if (!row) failure("missing");
@@ -343,10 +419,11 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   };
   if (recapture) requireUnpublished(row!);
   const identity = { id: row!.id, companyId: row!.companyId, workspaceId: row!.executionWorkspaceId, generation: row!.generation };
-  const publish = async (attempt: UploadAttempt) => {
+  const publish = async ({ attempt, etag }: { attempt: UploadAttempt; etag?: string | void }) => {
     const updated = await input.db.transaction(async tx => {
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
-      return (await tx.update(executionWorkspaceSnapshots).set({ ...attempt, status: "uploaded", updatedAt: new Date() })
+      return (await tx.update(executionWorkspaceSnapshots).set({ ...attempt, status: "uploaded", updatedAt: new Date(),
+        ...(etag ? { metadata: storedEtagMetadata(etag) } : {}) })
         .where(and(scope(input), eq(executionWorkspaceSnapshots.status, "pending"))).returning())[0];
     });
     const winning = updated ?? (await input.db.select().from(executionWorkspaceSnapshots).where(scope(input)))[0];
@@ -366,7 +443,7 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
       const ref = { schema: SCHEMA, ...identity, ...attempt } as WorkspaceSnapshotRef;
       validateReference(ref);
       if ((await input.storage.headObject(ref.companyId, ref.objectKey, { signal: input.signal })).exists) {
-        await verifyTimed(ref); return attempt;
+        return { attempt, etag: await verifyTimed(ref) };
       }
     }
     return null;
@@ -443,14 +520,14 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     // The backend checked every part of this upload against digests of these
     // exact bytes, so only its size needs confirming. Any other provider, and
     // a caller that needs the bytes back, still reads the object back.
-    await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () =>
+    const etag = await timedStep(input.timing, "verifyMs", "storage.snapshot.verify", () =>
       options.acceptServerVerifiedUpload && stored.integrity === "server_verified_md5"
         ? verifyStoredSize(input.storage, uploaded, input.signal) : verify(uploaded));
     if (recapture) {
       const recovered = await availableAttempt(attempts);
       if (recovered) return publish(recovered);
     }
-    return await publish(attempt);
+    return await publish({ attempt, etag });
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 

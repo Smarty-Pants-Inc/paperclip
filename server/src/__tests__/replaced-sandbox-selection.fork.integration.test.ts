@@ -4,7 +4,8 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect } from "vitest";
-import { createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
+import { committedWorkspaceSave } from "./helpers/committed-workspace-save.js";
+import { createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns,
   issues, plugins } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
@@ -60,7 +61,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     const svc = environmentService(db);
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
     const heartbeat = heartbeatService(db, { environmentRuntime: runtime, pluginWorkerManager: manager });
-    const issueId = randomUUID(), workspaceId = randomUUID(), snapshotId = randomUUID(), normalizedSessionId = randomUUID();
+    const issueId = randomUUID(), workspaceId = randomUUID(), normalizedSessionId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Check April", status: "in_progress", assigneeAgentId: agentId });
     const [environment] = await db.insert(environments).values({ name: issueId, driver: "sandbox", status: "active",
       config: { provider: driverKey, reuseLease: true } }).returning();
@@ -112,8 +113,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     }
     let thread: Awaited<ReturnType<typeof start>>;
     let old = await next();
-    await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
-      sourceOperationId: randomUUID(), sourceRunId: old.heartbeatRunId, generation: 1, epoch: 1, status: "committed" });
+    const snapshotId = await committedWorkspaceSave(db, { companyId, workspaceId, runId: old.heartbeatRunId! });
     let living = old;
     /** The provider's state of the old box after its own failure took it down, without any replacement. */
     const takenDown = async () => {

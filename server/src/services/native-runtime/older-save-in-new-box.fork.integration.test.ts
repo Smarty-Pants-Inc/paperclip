@@ -9,6 +9,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import type { RunStartupStage } from "@paperclipai/shared";
 import { serverWorksUntil } from "../../__tests__/helpers/server-background-work.fork.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
 import { withSaveWaitStage } from "../heartbeat/save-wait-stage.fork.js";
 import { subscribeCompanyLiveEvents } from "../live-events.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
@@ -302,6 +303,45 @@ describeEmbeddedPostgres("a message after an answered turn that was never saved"
       expect((await t.model()).at(-1)!.text).not.toContain(FORGOTTEN);
       expect(await events(last.id)).toEqual([]);
       expect(await told()).toEqual([]);
+    } finally { await t.close(); }
+  }, 240_000);
+
+  // The same start, only that the new sandbox can't save its own turn. The save of the turn before is younger than that start, and its note
+  // goes along to the new sandbox. It says nothing about the turn that only the new one has.
+  boxIt("never destroys the sandbox that took over from one that didn't wake, when only it has the newest turn", async () => {
+    const { t, box, turn, first, refusals } = await twoTurns();
+    try {
+      const refuse = t.provider.refuse, before = refusals();
+      let own = 0;
+      t.provider.refuse = transfer => transfer.providerLeaseId === box ? refusals() <= before && refuse(transfer)
+        : transfer.direction === "out" && transfer.to.includes("/failover-backups/") && ++own > 0;
+      t.provider.resume = () => "expired";
+      t.provider.inspect = () => "active";
+      const last = await turn("Please go on."), next = [...t.boxes.keys()].find(id => id !== box)!;
+      expect(next, "in a box of its own").toBeDefined();
+      await expect.poll(() => own, { timeout: 15_000 }).toBeGreaterThan(0);
+      const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, next)))[0]!;
+      const note = (await lease()).metadata!.nativeHarnessBackup as { sourceProviderLeaseId: string; completedAt: string };
+      expect(note.sourceProviderLeaseId, "its note is about the old box").toBe(box);
+      expect(Date.parse(note.completedAt), "and younger than the start").toBeGreaterThanOrEqual(last.startedAt!.getTime());
+      t.provider.resume = undefined; t.provider.inspect = undefined;
+      // Nobody writes for a while: the sandbox is stopped, and the server lets the session go that it could not save.
+      await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, next));
+      await expect.poll(async () => { await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 }); return t.running.has(next); }, { timeout: 60_000, interval: 1_000 }).toBe(false);
+      await expect.poll(async () => {
+        const { closed, busy, failed } = await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+        return closed + busy + failed;
+      }, { timeout: 60_000, interval: 1_000 }).toBe(0);
+      t.provider.refuse = () => false;
+      // Then the task ends.
+      await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
+        .destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId, failureReason: "issue_terminal_done" });
+      for (let pass = 0; pass < 2; pass++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      expect(t.boxes.has(next), "the sandbox with the only copy is there").toBe(true);
+      expect(await lease()).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      // The person writes again: every turn is known.
+      expect((await turn("And May?")).nativeSessionId).toBe(first.nativeSessionId);
+      expect((await t.model()).at(-1)).toMatchObject({ event: "turn", before: 3 });
     } finally { await t.close(); }
   }, 240_000);
 

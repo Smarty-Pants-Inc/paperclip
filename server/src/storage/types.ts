@@ -35,6 +35,8 @@ export interface PutObjectReceipt {
 
 export interface GetObjectInput {
   objectKey: string;
+  /** One reserved request: no automatic retry or range resume. */
+  singleAttempt?: boolean;
   // S3 reads cancel pending requests and their response streams.
   signal?: AbortSignal;
   range?: {
@@ -63,6 +65,8 @@ export interface DeleteObjectInput {
 
 export interface GetObjectResult {
   stream: Readable;
+  /** Entire object size for a bounded single-attempt read, not just the returned range. */
+  objectSize?: number;
   contentType?: string;
   contentLength?: number;
   etag?: string;
@@ -148,8 +152,8 @@ export interface StorageService {
   provider: StorageProviderId;
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
-  getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
-  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "versionId" | "storeSum">): Promise<HeadObjectResult>;
+  getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId" | "singleAttempt">): Promise<GetObjectResult>;
+  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "versionId" | "storeSum" | "singleAttempt">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

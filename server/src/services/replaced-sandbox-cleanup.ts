@@ -133,7 +133,9 @@ export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environm
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
   // A save that is written down here can be damaged or gone: the start that gave the sandbox up had tried to open it.
   if ((lease.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { onlyCopy?: unknown }).onlyCopy === true) return true;
-  const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
+  // Only a save out of this very sandbox counts, as in warmSessionBackupOwed. A new one gets the note of the save that its conversation was opened from.
+  const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
+  const savedAt = stamp?.sourceProviderLeaseId === lease.providerLeaseId ? Date.parse(stamp.completedAt) : Number.NaN;
   const runs = await runsThatHeldSandbox(db, lease);
   for (const run of runs) {
     if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;

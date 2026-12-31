@@ -8,20 +8,28 @@ import { createServer, request, type IncomingMessage, type ServerResponse } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { asc, desc, eq, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request_ from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
-import { activityLog, agents, companyMemberships, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { activityLog, agents, companyMemberships, environmentLeases, environments, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { logger } from "../../middleware/logger.js";
+import { environmentRoutes } from "../../routes/environments.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
-import { environmentRuntimeService } from "../environment-runtime.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { deploymentNotifications } from "../deployment-notifications.js";
+import { environmentRuntimeService, waitForSettlingReusableLease } from "../environment-runtime.js";
+import { executionWorkspaceService } from "../execution-workspaces.js";
+import { registerDbPluginWorkerManager, unregisterDbPluginWorkerManager } from "../plugin-worker-registry.js";
+import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
+import { OWNABLE_KINDS } from "../recovery/ownership-registry.js";
 import { getStorageService } from "../../storage/index.js";
 import { remoteWorkspaceSnapshotRetentionService } from "../remote-workspace-snapshot-retention.js";
 import { configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "../remote-workspace-snapshot-storage.js";
@@ -47,6 +55,9 @@ describeEmbeddedPostgres("a task whose saved folder is missing in the store", ()
   const between = createServer((req, res) => {
     store.asked.push(`${req.method} ${req.url}`);
     if (store.answer?.(req, res)) return;
+    forward(req, res);
+  });
+  function forward(req: IncomingMessage, res: ServerResponse) {
     const { pathname, searchParams } = new URL(req.url!, store.endpoint);
     if (searchParams.has("versions") || searchParams.has("uploads")) return void listing(searchParams, res);
     const onward = request(`${store.endpoint}${searchParams.has("versionId") ? pathname : req.url}`, { method: req.method, headers: req.headers }, answer => {
@@ -54,7 +65,7 @@ describeEmbeddedPostgres("a task whose saved folder is missing in the store", ()
     });
     onward.on("error", () => res.destroy());
     req.pipe(onward);
-  });
+  }
   /** What the clean-up of saves asks a store before it deletes: the versions of one object, and uploads that never ended. */
   async function listing(query: URLSearchParams, res: ServerResponse) {
     const key = query.get("prefix")!, there = query.has("versions") && (await fetch(objectUrl(key), { method: "HEAD" })).ok;
@@ -159,20 +170,25 @@ exec $own "$@"
     expect(t.boxes.size).toBe(0);
   };
 
-  /** Two finished turns: the second one's save has a draft that is nowhere else. Then the box is gone. */
-  async function savedAndBoxGone(earlier = 0) {
-    await t.say("Check March."); await t.drain();
+  /** Two finished turns: only the box and its newest save have the draft. */
+  async function savedWithDraft(earlier = 0, wakeup?: Parameters<typeof t.say>[2]) {
+    await t.say("Check March.", {}, wakeup); await t.drain();
     await writeFile(join(await folder(), "draft.txt"), "never committed\n");
-    await t.say("Check May."); await t.drain();
+    await t.say("Check May.", {}, wakeup); await t.drain();
     const runs = await t.runs();
     expect(runs.map(run => run.status), JSON.stringify(runs.map(run => run.error))).toEqual(Array(2 + earlier).fill("succeeded"));
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
       .some(row => row.status === "current" && row.runId === runs.at(-1)!.id), { timeout: 15_000 }).toBe(true);
     await t.heartbeat.drainActiveRunExecutions();
+    if (wakeup) await expect.poll(async () => (await authority()).dirty, { timeout: 15_000 }).toBe(false);
     const current = await authority(), saved = (await snapshots()).find(row => row.id === current.snapshotId)!;
     expect(saved.status).toBe("committed"); expect(current.dirty).toBe(false);
-    await removeBox();
     return { saved, folder: (await workspace()).providerRef! };
+  }
+  async function savedAndBoxGone(earlier = 0) {
+    const before = await savedWithDraft(earlier);
+    await removeBox();
+    return before;
   }
   const objectUrl = (key: string) => `${store.endpoint}/maintenance-test/${key.split("/").map(encodeURIComponent).join("/")}`;
   const kept = new Map<string, Buffer<ArrayBuffer>>();
@@ -203,6 +219,844 @@ exec $own "$@"
       objectKey, createdAt: new Date(saved.createdAt.getTime() - 60_000) });
     expect((await fetch(objectUrl(objectKey), { method: "PUT", body: "of another folder" })).status).toBe(200);
   }
+
+  const lastLease = async (box: string) => (await t.db.select().from(environmentLeases)
+    .where(eq(environmentLeases.providerLeaseId, box)).orderBy(desc(environmentLeases.acquiredAt)).limit(1))[0]!;
+  const sweep = () => t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+  async function finish(task: typeof t, failureReason = "issue_done") {
+    await task.db.update(issues).set({ status: "done" }).where(eq(issues.id, task.issueId));
+    await environmentRuntimeService(task.db, { pluginWorkerManager: task.pluginWorkerManager })
+      .destroyReusableSandboxLeases({ companyId: task.companyId, issueId: task.issueId, failureReason });
+    await task.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    await task.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+  }
+  async function lose(save: Saved) {
+    await takeAway(save.objectKey!);
+    await configureWorkspaceSnapshotArchiveCacheForTests(getStorageService(), { clear: true });
+  }
+  async function turn(words: string) {
+    await t.say(words);
+    const run = (await t.drain()).at(-1)!;
+    expect(run.status, run.error ?? words).toBe("succeeded");
+    await t.heartbeat.drainActiveRunExecutions();
+  }
+
+  boxIt.each(["confirmed", "late"])("replaces a box after a lost save and changed settings: stop %s", async when => {
+    const { saved } = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    const thread = (await t.opens())[0]!.thread, session = (await t.runs())[0]!.nativeSessionId;
+    await lose(saved);
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` })
+      .where(eq(environments.id, t.environmentId));
+    // No cleanup sweep before the answer. A stuck provider does not confirm until the start has gone on without it.
+    let answer!: () => void;
+    const late = new Promise<void>(resolve => { answer = resolve; });
+    t.provider.before = async (method, id) => {
+      if (when === "late" && method === "environmentStopLease" && id === old) await late;
+    };
+    try {
+      await turn(WORDS);
+      if (when === "late") {
+        await expectStopOwed(old!);
+        // The late answer belongs to an attempt that is over. The cleanup asks again.
+        answer();
+        await sweep();
+      }
+    } finally { answer(); }
+    expect(await lastLease(old!)).toMatchObject({ status: "released",
+      metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    expect(t.boxes.size).toBe(2);
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: session });
+    expect((await t.opens()).at(-1)).toEqual({ event: "resume", thread });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 280_000);
+
+  const settings = (from: string) => t.db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify({ from })}::jsonb` })
+    .where(eq(environments.id, t.environmentId));
+  const expectStopOwed = async (box: string, state: "gone" | "unknown" = "gone") => expect(await lastLease(box)).toMatchObject({ status: "pending_cleanup",
+    metadata: { sandboxStopAndRetain: { workspaceSaveUnreadable: true }, pendingCleanupInFlight: false, savedCopyHold: { state } } });
+  /** Every order that ends this box is refused. The answer says how to end that, and what the server had asked for. */
+  function neverEnds(box: string) {
+    const asked: string[] = [];
+    t.provider.before = async (method, id) => {
+      if (id !== box || !["environmentStopLease", "environmentReleaseLease", "environmentDestroyLease"].includes(method)) return;
+      asked.push(method);
+      throw new Error("The provider does not confirm it");
+    };
+    return { asked, untilNow: () => { t.provider.before = undefined; } };
+  }
+  /** The next check of the save is due, and the next try of the stop. */
+  async function dayPasses(box: string) {
+    await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || jsonb_strip_nulls(jsonb_build_object('pendingCleanupRetryAfterMs', 0,
+      'savedCopyHold', ${environmentLeases.metadata}->'savedCopyHold' || '{"nextCheckAt":"2020-01-01T00:00:00.000Z"}'::jsonb))` })
+      .where(eq(environmentLeases.id, (await lastLease(box)).id));
+    await settleOwnableKind(t.db, "environment_retained_orphan_sandbox");
+    await sweep(); await sweep();
+  }
+  /** Each message has its answer, all of them in the one conversation that began in the first box. */
+  async function expectOneConversation(answers: number) {
+    const runs = await t.runs(), [first, ...later] = await t.opens();
+    expect(runs.map(run => run.status)).toEqual(Array(answers).fill("succeeded"));
+    expect(new Set(runs.map(run => run.nativeSessionId)).size).toBe(1);
+    expect(later).toEqual(later.map(() => ({ event: "resume", thread: first!.thread })));
+    expect((await t.turns()).map(turn => turn.before)).toEqual(Array.from({ length: answers }, (_, n) => n));
+  }
+
+  boxIt("answers every message while the old box never confirms its stop", async () => {
+    const before = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    await lose(before.saved);
+    await settings("box:second");
+    const provider = neverEnds(old!);
+    for (const words of [WORDS, "And June?", "And July?"]) {
+      await turn(words);
+      await dayPasses(old!);
+      await expectStopOwed(old!);
+    }
+    await expectOneConversation(5);
+    expect(new Set(provider.asked)).toEqual(new Set(["environmentStopLease"]));
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    const [, own] = t.boxes.keys();
+    expect(t.boxes.size).toBe(2);
+    provider.untilNow();
+    await dayPasses(old!);
+    expect(await lastLease(old!)).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
+    await putBack(before);
+    await dayPasses(old!);
+    expect([...t.boxes.keys()]).toEqual([own]);
+  }, 280_000);
+
+  boxIt("answers every message when the provider says that the old box no longer exists", async () => {
+    const { saved } = await savedWithDraft(), [old] = t.boxes.keys();
+    await lose(saved);
+    await settings("box:second");
+    await t.boxes.get(old!)!.stop(); t.boxes.delete(old!);
+    for (const words of [WORDS, "And June?", "And July?", "And August?"]) {
+      await turn(words);
+      await dayPasses(old!);
+    }
+    await expectOneConversation(6);
+    expect(await lastLease(old!)).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: "destroyed" } } });
+    await finish(t);
+    expect(t.boxes.size).toBe(0);
+  }, 280_000);
+
+  /** The question whether the folder's save is there gets no answer, until the start has decided about the old box and asks for a new one. */
+  async function folderCheckFails(how: "fails" | "gets no answer" | "finds the hour's requests used up") {
+    const silent: ServerResponse[] = [], limited = how.startsWith("finds");
+    let asked = 0;
+    if (limited) await t.db.execute(sql`insert into tool_gateway_rate_limit_counters (company_id, counter_key, window_start_at, window_ms, "limit", count, reset_at)
+      select ${t.companyId}, 'workspace_save:requests', hour, 3600000, 12000, 12000, hour + interval '1 hour'
+      from (select date_trunc('hour', now(), 'UTC') + n * interval '1 hour' as hour from generate_series(0, 1) n) hours
+      on conflict (company_id, counter_key, window_start_at) do update set count = 12000`);
+    store.answer = (req, res) => {
+      if (req.method !== "HEAD" || !req.url!.includes("/workspace-snapshots/")) return false;
+      asked++;
+      if (limited) return false;
+      if (how === "fails") res.writeHead(500).end(); else silent.push(res);
+      return true;
+    };
+    const over = async () => {
+      store.answer = null;
+      for (const res of silent.splice(0)) res.destroy();
+      if (limited) await t.db.execute(sql`delete from tool_gateway_rate_limit_counters where company_id = ${t.companyId}`);
+    };
+    const before = t.provider.before;
+    t.provider.before = async (method, id) => {
+      if (method === "environmentAcquireLease") { t.provider.before = before; await over(); }
+      await before?.(method, id);
+    };
+    return { asked: () => asked, over };
+  }
+
+  boxIt.each([
+    ["fails", "stops"], ["gets no answer", "stops"], ["finds the hour's requests used up", "stops"], ["gets no answer", "never confirms its stop"],
+    ["fails", "had stopped long before"],
+  ] as const)("keeps the conversation when the check of the folder's save %s and the old box %s", async (check, stop) => {
+    await savedWithDraft();
+    const [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt"), stuck = stop.startsWith("never");
+    if (stop.startsWith("had")) {
+      await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, old!));
+      await expect.poll(async () => { await sweep(); return (await lastLease(old!)).status; }, { timeout: 60_000, interval: 1_000 }).toBe("released");
+    }
+    const provider = stuck ? neverEnds(old!) : null, orders = t.cleanup.length;
+    await settings("box:second");
+    const outage = await folderCheckFails(check);
+    try {
+      await turn(WORDS);
+      expect(outage.asked() > 0, "the store was asked").toBe(!check.startsWith("finds"));
+      // The box may have the only copy as far as the server knows: it is to stop, and stays until the save has been read.
+      if (stuck) await expectStopOwed(old!, "unknown");
+      else expect(await lastLease(old!)).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "unknown" }, remoteExecutionTermination: { state: "stopped" } } });
+      expect(provider?.asked ?? t.cleanup.slice(orders).map(order => order.method)).not.toContain("environmentDestroyLease");
+      expect(await readFile(draft, "utf8")).toBe("never committed\n");
+      // No later start waits for that stop.
+      const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, old!));
+      expect(await waitForSettlingReusableLease(t.db, { companyId: t.companyId, environmentId: t.environmentId, agentId: t.agentId, issueId: t.issueId,
+        executionWorkspaceId: lease!.executionWorkspaceId, heartbeatRunId: randomUUID() })).toEqual({ waited: false });
+      await turn("And June?");
+      await expectOneConversation(4);
+      expect(await t.heard(WORDS)).toBe(1);
+      provider?.untilNow();
+      const [, own] = t.boxes.keys();
+      await dayPasses(old!);
+      expect([...t.boxes.keys()]).toEqual([own]);
+    } finally { await outage.over(); }
+  }, 280_000);
+
+  // The provider's destroy only stops a box and says so, as Boat's does. The row that is left has to say that the box was given up.
+  boxIt.each(["the task ended", "a person stopped the start"])("keeps the conversation when %s without an answer about the folder's save, and the box ended once there was one", async when => {
+    await savedWithDraft();
+    const [old] = t.boxes.keys();
+    t.provider.destroyOnlyStops = true;
+    const outage = await folderCheckFails("fails");
+    registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
+    try {
+      if (when === "the task ended") await finish(t, "issue_terminal_done");
+      else {
+        await settings("box:second");
+        t.provider.create = async () => {
+          t.provider.create = undefined;
+          void t.heartbeat.cancelRun((await t.runs()).at(-1)!.id);
+          await expect.poll(async () => (await t.runs()).at(-1)!.status, { timeout: 60_000 }).toBe("cancelled");
+          return true;
+        };
+        await t.say("Check June."); await t.drain();
+      }
+      expect(outage.asked()).toBeGreaterThan(0);
+      expect(await lastLease(old!)).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "unknown" }, remoteExecutionTermination: { state: "stopped" } } });
+      await outage.over();
+      await dayPasses(old!);
+      expect(await lastLease(old!)).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      await turn(WORDS);
+      const runs = await t.runs(), [first, ...later] = await t.opens();
+      expect(runs.at(-1)!.nativeSessionId).toBe(runs[0]!.nativeSessionId);
+      expect(later).toEqual([{ event: "resume", thread: first!.thread }]);
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+      expect(await t.heard(WORDS)).toBe(1);
+    } finally { unregisterDbPluginWorkerManager(t.db); await outage.over(); }
+  }, 280_000);
+
+  boxIt.each(["the task ended", "the check of a kept one came due"])("stops an old box whose destroy the provider refuses, when %s and its save is there", async when => {
+    await savedWithDraft();
+    const [old] = t.boxes.keys(), asked: string[] = [];
+    let stops = false;
+    t.provider.before = async (method, id) => {
+      if (id !== old || !["environmentStopLease", "environmentReleaseLease", "environmentDestroyLease"].includes(method)) return;
+      asked.push(method);
+      if (method !== "environmentStopLease" || !stops) throw new Error("The provider does not do it");
+    };
+    if (when === "the task ended") {
+      // It was idle for too long, so it owes a stop. Then nobody needs it any more.
+      await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.providerLeaseId, old!));
+      await expect.poll(async () => { await sweep(); return (await lastLease(old!)).metadata; }, { timeout: 60_000, interval: 1_000 }).toHaveProperty("sandboxStopAndRetain");
+      await finish(t, "issue_terminal_done");
+    } else {
+      await settings("box:second");
+      const outage = await folderCheckFails("fails");
+      try { await turn(WORDS); } finally { await outage.over(); }
+      await dayPasses(old!);
+    }
+    expect(asked).toContain("environmentDestroyLease");
+    asked.length = 0; stops = true;
+    for (let pass = 0; pass < 3; pass++) {
+      await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` }).where(eq(environmentLeases.id, (await lastLease(old!)).id));
+      await sweep();
+    }
+    expect(asked).toEqual(["environmentStopLease"]);
+    expect(await lastLease(old!)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+  }, 280_000);
+
+  /** A person deletes the environment on the board, and says whether its boxes may go too. */
+  async function deleteEnvironment(withItsBoxes: boolean) {
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { Object.assign(req, { actor: { type: "board", userId: t.owner, source: "local_implicit" } }); next(); });
+    app.use("/api", environmentRoutes(t.db, { pluginWorkerManager: t.pluginWorkerManager,
+      retryPendingEnvironmentCleanup: input => t.heartbeat.sweepPendingCleanupLeases({ environmentRetry: input }) }));
+    app.use(errorHandler);
+    return (await request_(app).delete(`/api/environments/${t.environmentId}${withItsBoxes ? "?destroyReusableSandboxLeases=true" : ""}`)).status;
+  }
+
+  boxIt.each(["is gone", "can't be checked"])("lets a person delete the environment with a box that never confirmed its stop and whose save %s", async how => {
+    const { saved } = await savedWithDraft(), [old] = t.boxes.keys(), gone = how === "is gone";
+    if (gone) await lose(saved);
+    await settings("box:second");
+    t.provider.before = async (method, id) => { if (method === "environmentStopLease" && id === old) throw new Error("The provider does not confirm it"); };
+    const outage = gone ? null : await folderCheckFails("fails");
+    try { await turn(WORDS); } finally { await outage?.over(); }
+    await finish(t);
+    await expectStopOwed(old!, gone ? "gone" : "unknown");
+    // Nobody has said that the boxes may go.
+    expect(await deleteEnvironment(false)).toBe(409);
+    expect([...t.boxes.keys()]).toEqual([old]);
+    await expectStopOwed(old!, gone ? "gone" : "unknown");
+    expect(await deleteEnvironment(true)).toBe(200);
+    expect(t.boxes.size).toBe(0);
+    expect(await lastLease(old!)).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: "destroyed" },
+      savedCopyHoldReleasedByEnvironmentDelete: { consentedBy: t.owner } } });
+  }, 280_000);
+
+  boxIt.each(["unknown", "gone"] as const)("goes on in the same conversation, and still owes the box its stop, after the provider refused to destroy it for a delete of the environment, its save marked %s", async state => {
+    const before = await savedWithDraft();
+    if (state === "gone") await lose(before.saved);
+    const [old] = t.boxes.keys(), provider = neverEnds(old!), outage = state === "unknown" ? await folderCheckFails("fails") : null;
+    try {
+      await finish(t, "issue_terminal_done");
+      await expectStopOwed(old!, state);
+      provider.asked.length = 0;
+      expect(await deleteEnvironment(true)).toBe(409);
+      expect(provider.asked).toEqual(["environmentDestroyLease"]);
+      await expectStopOwed(old!, state);
+      expect((await lastLease(old!)).metadata).not.toHaveProperty("savedCopyHoldReleasedByEnvironmentDelete");
+      await turn(WORDS);
+    } finally { await outage?.over(); }
+    await expectOneConversation(3);
+    expect(await t.heard(WORDS)).toBe(1);
+    provider.asked.length = 0;
+    await sweep();
+    expect(provider.asked).toEqual(["environmentStopLease"]);
+    provider.untilNow();
+    if (state === "gone") await putBack(before);
+    await dayPasses(old!);
+    expect(t.boxes.has(old!)).toBe(false);
+  }, 280_000);
+
+  /** Servers that overlap hear each other as in a deployment. */
+  async function serversHearEachOther() {
+    const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
+    const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
+    await signals.ready();
+    return async () => { await signals.stop(); await coordinator.stop(); };
+  }
+  /** Whose saves of the conversation are there, by the number of the turn. Only a published one was ever the current one. */
+  const conversationSaves = async () => {
+    const runs = (await t.runs()).map(run => run.id);
+    return (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)).orderBy(asc(nativeHarnessBackups.createdAt)))
+      .map(row => ({ turn: runs.indexOf(row.runId) + 1, status: row.status }));
+  };
+
+  boxIt("lets nothing from the old box in while its Runner lives on without its server", async () => {
+    await t.close();
+    t = await refusingSandboxTask(fixture, { ownProcesses: true });
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    const quiet = await serversHearEachOther();
+    try {
+      const other = await t.otherServer();
+      const { saved, folder: root } = await savedWithDraft(0, other.wakeup), [old] = t.boxes.keys(), was = t.boxes.get(old!)!;
+      await lose(saved);
+      await settings("box:second");
+      neverEnds(old!);
+      // A program that the agent left behind goes on writing in the task's folder.
+      await t.pluginWorkerManager.call("", "environmentExecute", { providerLeaseId: old, command: "sh",
+        args: ["-c", `nohup sh -c 'while :; do echo late >> ${root}/late.txt; sleep 0.1; done' >/dev/null 2>&1 &`] } as never);
+      const gone = new Promise(resolve => other.child.once("exit", resolve));
+      other.child.kill("SIGKILL"); await gone;
+      await t.hold("answer");
+      await t.say(WORDS);
+      const answering = t.drain();
+      await expect.poll(() => t.heard(WORDS), { timeout: 90_000 }).toBe(1);
+      const own = [...t.boxes.keys()].at(-1)!;
+      expect([was.runners(), t.boxes.get(own)!.runners()], "both Runners live while the new one works").toEqual([1, 1]);
+      await t.release("answer"); await answering;
+      await turn("And June?");
+      await expect.poll(async () => (await conversationSaves()).at(-1), { timeout: 15_000 }).toEqual({ turn: 4, status: "current" });
+      expect(was.runners()).toBe(1);
+      expect(existsSync(was.outside(`${root}/late.txt`))).toBe(true);
+      expect((await conversationSaves()).map(save => save.turn)).toEqual([1, 2, 3, 4]);
+      // What the task has now, also in a third box: every turn, and no file of the old one.
+      await settings("box:third");
+      await turn("And July?");
+      await expectOneConversation(5);
+      expect(existsSync(join(await folder(), "late.txt"))).toBe(false);
+      await expectStopOwed(old!);
+    } finally { await quiet(); }
+  }, 280_000);
+
+  /** The next run that gets a new box was made before `other`, and has waited while that one worked. No route makes a later-made run
+   * go first on demand, so the time at which it was made is written by hand. */
+  function nextInNewBoxMadeBefore(other: { createdAt: Date }) {
+    const { before } = t.provider;
+    t.provider.before = async (method, id) => {
+      if (method === "environmentAcquireLease") {
+        t.provider.before = before;
+        await t.db.update(heartbeatRuns).set({ createdAt: new Date(other.createdAt.getTime() - 5) })
+          .where(and(eq(heartbeatRuns.agentId, t.agentId), eq(heartbeatRuns.status, "running")));
+      }
+      await before?.(method, id);
+    };
+  }
+
+  boxIt.each(["the settings change once more", "the task ends"])(
+    "keeps the save of a run that was made before the last one in the old box, and works after it in a new one, when %s", async then => {
+    await savedWithDraft();
+    nextInNewBoxMadeBefore((await t.runs())[1]!);
+    await settings("box:second");
+    await turn(WORDS);
+    if (then === "the task ends") {
+      await finish(t, "issue_terminal_done");
+      expect(t.boxes.size, "every turn is saved, so no box is kept").toBe(0);
+      // The next message reaches a server that has the store and no copy of its own.
+      await rm(t.controller, { recursive: true, force: true });
+    } else await settings("box:third");
+    await turn("And June?");
+    await expectOneConversation(4);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 280_000);
+
+  boxIt.each([["on its way", "after"], ["still owed", "after"], ["on its way", "before"]] as const)(
+    "goes on, also on the server whose last save from the old box is %s, when the run in the new box was made %s the one that owes it", async (how, made) => {
+    const idle = (ms: number) => t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || ${JSON.stringify({ idleTimeoutMs: ms })}::jsonb` })
+      .where(eq(agents.id, t.agentId));
+    const quiet = await serversHearEachOther();
+    let arrive = () => {};
+    try {
+      await idle(4_000);
+      const other = await t.otherServer(), { saved } = await savedWithDraft(0, other.wakeup), [old] = t.boxes.keys();
+      // The other server closes its idle session. The conversation takes its time to come out of the box, or can't at all.
+      const arrived = new Promise<void>(resolve => { arrive = resolve; });
+      let tries = 0, newBoxSaves = false;
+      t.provider.refuse = async ({ providerLeaseId, direction, to }) => {
+        if (direction !== "out" || !to.includes("/failover-backups/")) return false;
+        if (providerLeaseId !== old) return !newBoxSaves;
+        tries++;
+        if (how === "on its way") await arrived;
+        return how === "still owed";
+      };
+      // After the fourth try it waits a minute.
+      await expect.poll(() => tries, { timeout: 90_000 }).toBeGreaterThanOrEqual(how === "still owed" ? 4 : 1);
+      await idle(600_000);
+      await t.db.update(heartbeatRuns).set({ finishedAt: sql`${heartbeatRuns.finishedAt} - interval '10 minutes'` }).where(eq(heartbeatRuns.agentId, t.agentId));
+      await lose(saved);
+      await settings("box:second");
+      neverEnds(old!);
+      if (made === "before") nextInNewBoxMadeBefore((await t.runs())[1]!);
+      await turn(WORDS);
+      // By the order in which the runs were made.
+      const owing = made === "before" ? 3 : 2;
+      const known = await conversationSaves();
+      expect(known.at(-1), "the new box has not saved its turn yet").toEqual({ turn: owing, status: "current" });
+      if (how === "on its way") {
+        arrive();
+        await expect.poll(async () => (await conversationSaves()).length, { timeout: 30_000 }).toBeGreaterThan(known.length);
+      }
+      newBoxSaves = true;
+      for (const [words, wakeup] of [["And June?", other.wakeup], ["And July?", undefined]] as const) {
+        await t.say(words, {}, wakeup); await t.drain();
+        // It waits until the server that had the last turn hands the session over.
+        await serverWorks(12, async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(words) > 0);
+      }
+      await expectOneConversation(5);
+      // Had it ever been the current one, a later save would have superseded it.
+      if (how === "on its way") expect((await conversationSaves())[known.length]).toEqual({ turn: owing, status: "pending" });
+      await expectStopOwed(old!);
+    } finally { arrive(); await quiet(); }
+  }, 280_000);
+
+  boxIt.each([
+    ["is in no save", "fails"], ["is in no save", "gets no answer"], ["is in no save", "says that the folder is saved"],
+    ["has a save that can't be opened", "fails"], ["has a save that can't be opened", "says that the folder is saved"],
+  ])("never destroys a box whose conversation's last turn %s, when the check before it %s", async (last, check) => {
+    const quiet = await serversHearEachOther(), silent: ServerResponse[] = [], unsaved = last === "is in no save";
+    try {
+      const other = await t.otherServer();
+      await t.say("Check March.", {}, other.wakeup); await t.drain();
+      await expect.poll(async () => (await conversationSaves()).at(-1), { timeout: 15_000 }).toEqual({ turn: 1, status: "current" });
+      // Either its save is refused, and then the server that would try again dies. Or it is saved, and that save is damaged in the store.
+      let refused = 0;
+      if (unsaved) t.provider.refuse = ({ direction, to }) => direction === "out" && to.includes("/failover-backups/") && ++refused > 0;
+      await t.say("Check May.", {}, other.wakeup); await t.drain();
+      if (unsaved) await expect.poll(() => refused, { timeout: 15_000 }).toBeGreaterThan(0);
+      else await expect.poll(async () => (await conversationSaves()).at(-1), { timeout: 15_000 }).toEqual({ turn: 2, status: "current" });
+      await expect.poll(async () => (await authority()).dirty, { timeout: 15_000 }).toBe(false);
+      expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "succeeded"]);
+      if (unsaved) expect(await conversationSaves()).toEqual([{ turn: 1, status: "current" }]);
+      const gone = new Promise(resolve => other.child.once("exit", resolve));
+      other.child.kill("SIGKILL"); await gone;
+      t.provider.refuse = () => false;
+      if (!unsaved) for (const { reference } of await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))) {
+        const path = store.asked.map(line => line.split(/[ ?]/)[1]!).find(path => path.endsWith(String(reference.objectKey)))!;
+        expect((await fetch(`${store.endpoint}${path}`, { method: "PUT", body: "damaged" })).status).toBe(200);
+      }
+      const [old] = t.boxes.keys(), asked: string[] = [];
+      const outage = (on: boolean) => {
+        store.answer = on && !check.startsWith("says") ? (req, res) => {
+          if (req.method !== "HEAD" || !req.url!.includes("/workspace-snapshots/")) return false;
+          if (check === "fails") res.writeHead(500).end(); else silent.push(res);
+          return true;
+        } : null;
+        if (!on) for (const res of silent.splice(0)) res.destroy();
+      };
+      t.provider.before = async (method, id) => {
+        if (id === old) asked.push(method);
+        // The start has decided about the old box. Now it needs the store itself.
+        if (method === "environmentAcquireLease") outage(false);
+      };
+      const expectKept = async () => {
+        expect(asked).not.toContain("environmentDestroyLease");
+        expect(t.boxes.has(old!)).toBe(true);
+        expect((await t.histories())[0]).toContain("Check May.");
+      };
+      // Each road on which a box is given up: a start after a change of settings, the cleanup, and the end of the task.
+      await settings("box:second");
+      outage(true);
+      await t.say(WORDS); await t.drain();
+      await expectKept();
+      outage(true);
+      await sweep();
+      await finish(t);
+      await expectKept();
+      // Nor later, with the store back. The task goes on without it.
+      outage(false);
+      await dayPasses(old!);
+      await t.say("And June?"); await t.drain();
+      await serverWorks(12, async () => await t.heard("And June?") > 0);
+      expect(await t.heard("And June?")).toBe(1);
+      await finish(t);
+      await dayPasses(old!);
+      await expectKept();
+      expect(await lastLease(old!)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+    } finally { store.answer = null; for (const res of silent) res.destroy(); await quiet(); }
+  }, 280_000);
+
+  boxIt("keeps a box restored from a lost save until that save returns", async () => {
+    const before = await savedWithDraft(), [original] = t.boxes.keys();
+    const change = (image: string) => t.db.update(environments)
+      .set({ config: sql`${environments.config} || ${JSON.stringify({ image })}::jsonb` }).where(eq(environments.id, t.environmentId));
+    await change("second");
+    await turn("Check June.");
+    const [restored] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    expect(t.boxes.has(original!)).toBe(false);
+    expect((await authority()).snapshotId).toBe(before.saved.id);
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    await lose(before.saved);
+    await change("third");
+    await turn(WORDS);
+    await sweep(); await sweep();
+    expect(existsSync(join(await folder(), "draft.txt"))).toBe(false);
+    await finish(t);
+    await recheckHold(restored!);
+    expect([...t.boxes.keys()]).toEqual([restored]);
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    await putBack(before);
+    await recheckHold(restored!);
+    expect(t.boxes.size).toBe(0);
+  }, 280_000);
+
+  async function recheckHold(box: string) {
+    const held = await lastLease(box);
+    expect(held).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
+    await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{savedCopyHold,nextCheckAt}', '"2020-01-01T00:00:00.000Z"'::jsonb)` })
+      .where(eq(environmentLeases.id, held.id));
+    await settleOwnableKind(t.db, "environment_retained_orphan_sandbox");
+    // Without a registered worker the first sweep checks the save and
+    // can convert the destroy back to a stop. The next collects its receipt.
+    await sweep(); await sweep();
+  }
+
+  /** A second task of the project, in the same folder, with an agent, an environment and boxes of its own. `on`: whose turn it is. */
+  async function inOneFolder(work: (first: typeof t, second: typeof t, on: (task: typeof t) => void) => Promise<void>) {
+    const first = t, second = await refusingSandboxTask(fixture);
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify(Object.fromEntries(
+      [first, second].map(({ environmentId, controller }) => [environmentId, join(controller, "../pack")]))));
+    try {
+      const [task] = await t.db.select().from(issues).where(eq(issues.id, first.issueId));
+      await t.db.update(issues).set({ projectId, projectWorkspaceId: task!.projectWorkspaceId }).where(eq(issues.id, second.issueId));
+      await work(first, second, next => { t = next; vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", next.controller); });
+    } finally { t = first; await second.close(); vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", undefined); }
+  }
+
+  boxIt.each(["there as well", "never present"])("closes a shared folder when the lost save was %s in the first box", async how => {
+    await withRepositories("main.git");
+    const { saved } = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    await inOneFolder(async (first, second, on) => {
+      on(second);
+      await turn("Check June.");
+      const id = (await workspace()).id;
+      expect(id).toBe(saved.executionWorkspaceId);
+      const otherDraft = join(await folder(), "draft.txt");
+      if (how === "never present") {
+        await writeFile(otherDraft, "of the second task\n");
+        await turn("Check July.");
+      }
+      const newest = (await authority()).snapshotId;
+      expect(newest === saved.id).toBe(how === "there as well");
+      await lose((await snapshots()).find(row => row.id === newest)!);
+      on(first);
+      await answeredByItself(WORDS);
+      expect((await workspace()).metadata!.remoteWorkspaceMissingSaves).toMatchObject([{ snapshotId: newest }]);
+      // With the lost save in it, the first box stays as it is, and the task goes on in another one.
+      expect(join(await folder(), "draft.txt") === draft).toBe(how === "never present");
+      expect(await readFile(draft, "utf8")).toBe("never committed\n");
+      await finish(second);
+      await finish(first);
+      expect.soft([...first.boxes.keys()]).toEqual(how === "never present" ? [] : [old]);
+      const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+      const service = executionWorkspaceService(t.db, { pluginWorkerManager: t.pluginWorkerManager,
+        destroyRemoteWorkspaceLease: input => runtime.destroyRemoteWorkspaceLease(input) });
+      const closed = await service.archiveWorkspaceUnderLifecycleLock({ id, patch: {}, closedAt: new Date() });
+      if (closed?.outcome !== "archived") throw new Error("Shared workspace was not archived");
+      expect(await service.fenceClosedWorkspaceDestruction({ workspaceId: id, capturedGeneration: closed.capturedGeneration,
+        destroy: () => service.cleanupRemoteStorage(closed.workspace) })).toMatchObject({ skippedReopened: false, result: { cleaned: true } });
+      expect(await readFile(otherDraft, "utf8")).toBe(how === "there as well" ? "never committed\n" : "of the second task\n");
+    });
+  }, 280_000);
+
+  boxIt("keeps the conversation when the first HEAD answers only after the second fails", async () => {
+    const { saved } = await savedWithDraft(), thread = (await t.opens())[0]!.thread;
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"from":"box:second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+    let release: (() => void) | undefined, firstStillOpen = false;
+    store.answer = (req, res) => {
+      if (req.method !== "HEAD" || !req.url!.includes(saved.objectKey!)) return false;
+      if (!release) release = () => { firstStillOpen = !res.destroyed; forward(req, res); };
+      else { store.answer = null; res.writeHead(503).end(); release(); }
+      return true;
+    };
+    await t.say(WORDS); await t.drain();
+    expect(firstStillOpen).toBe(true);
+    expect((await t.opens()).at(-1)).toEqual({ event: "resume", thread });
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 280_000);
+
+  boxIt.each([true, false])("keeps only the box with the missing draft until its save returns (older save: %s)", async older => {
+    const before = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    if (older) await takeAway(before.saved.objectKey!);
+    else await loseFolder(before.saved);
+    // A different image starts a fresh conversation: only the folder carries over here.
+    await t.db.update(environments).set({ config: sql`${environments.config} || '{"image":"second"}'::jsonb` }).where(eq(environments.id, t.environmentId));
+    await t.say(WORDS); await t.drain();
+    const last = (await t.runs()).at(-1)!;
+    expect(last.status, last.error ?? "replacement").toBe("succeeded");
+    const missing = (await workspace()).metadata!.remoteWorkspaceMissingSaves as { snapshotId: string; older?: unknown }[];
+    expect(missing).toMatchObject([{ snapshotId: before.saved.id }]);
+    expect(Boolean(missing[0]!.older)).toBe(older);
+    expect(existsSync(join(await folder(), "draft.txt"))).toBe(false);
+    await sweep(); await sweep();
+    const held = await lastLease(old!);
+    expect(held).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    // The replacement did not start from the lost save. It need not wait for that object.
+    await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
+      .destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    await sweep();
+    expect([...t.boxes.keys()]).toEqual([old]);
+    await putBack(before);
+    await recheckHold(old!);
+    expect(t.boxes.size).toBe(0);
+  }, 280_000);
+
+  const image = (name: string | null) => t.db.update(environments).set({ config: name ? sql`${environments.config} || ${JSON.stringify({ image: name })}::jsonb`
+    : sql`${environments.config} - 'image'` }).where(eq(environments.id, t.environmentId));
+  // Another image starts a new conversation, so nothing takes the old box out of reuse but the save that is missing.
+  boxIt.each([["an older save", "gone"], ["a new folder", "gone"], ["an older save", "unknown"]] as const)(
+    "keeps the only copy of a file when the image is changed back after the task went on from %s, its save marked %s", async (from, state) => {
+    const before = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    if (from === "a new folder") {
+      await loseFolder(before.saved);
+      await configureWorkspaceSnapshotArchiveCacheForTests(getStorageService(), { clear: true });
+    } else await lose(before.saved);
+    const outage = state === "unknown" ? await folderCheckFails("fails") : null;
+    await image("second");
+    try { await turn(WORDS); } finally { await outage?.over(); }
+    const held = await lastLease(old!), [, second] = t.boxes.keys();
+    expect(held).toMatchObject({ status: "released", metadata: { savedCopyHold: { state }, remoteExecutionTermination: { state: "stopped" } } });
+    expect(await said()).toContainEqual(expect.stringMatching(/(newest save of|saved files of) this task('s files)? (is|are) missing/));
+    await writeFile(join(await folder(), "june.txt"), "made in the second box\n");
+    await turn("And June?");
+
+    await image(null);
+    await turn("And July?");
+    expect(await readFile(draft, "utf8"), "the only copy").toBe("never committed\n");
+    expect(await lastLease(old!)).toEqual(held);
+    const [, third] = t.boxes.keys();
+    expect([...t.boxes.keys()]).toEqual([old, third]);
+    expect(third).not.toBe(second);
+    expect(await readFile(join(await folder(), "june.txt"), "utf8")).toBe("made in the second box\n");
+
+    // The box ends as every other one that was kept for its save.
+    await finish(t);
+    expect([...t.boxes.keys()]).toEqual([old]);
+    await putBack(before);
+    await dayPasses(old!);
+    expect(t.boxes.size).toBe(0);
+  }, 280_000);
+
+  /** One message, answered once, also when its first start ends before the agent has read it. Nobody presses anything. */
+  async function answeredByItself(words: string) {
+    await t.say(words); await t.drain();
+    await serverWorks(6, async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(words) > 0);
+    expect((await t.runs()).at(-1), words).toMatchObject({ status: "succeeded" });
+    expect(await t.heard(words)).toBe(1);
+  }
+  /** All of the task's turns are in the one conversation that began in its first box. */
+  async function expectSameConversation() {
+    const [first, ...later] = await t.opens(), turns = await t.turns();
+    expect(later).toEqual(later.map(() => ({ event: "resume", thread: first!.thread })));
+    expect(turns.map(turn => turn.before)).toEqual(turns.map((_, n) => n));
+  }
+  /** The box is stopped, with its file and its hold, and the server's report lists it. */
+  async function expectLeftWithItsFile(box: string, draft: string) {
+    expect(await readFile(draft, "utf8"), "the only copy").toBe("never committed\n");
+    const lease = await lastLease(box);
+    expect(lease).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
+    expect((await OWNABLE_KINDS.find(kind => kind.id === "environment_saved_copy_hold")!.listInProgress!(t.db, 100, 0)).records.map(record => record.recordId)).toContain(lease.id);
+  }
+  const toldOfMissing = async () => (await said()).filter(text => /(newest save of this task's files is|saved files of this task are) missing/.test(text)).length;
+
+  boxIt.each(["nobody has noticed that the save is gone", "the box is marked gone already", "the message reaches another server", "no older save is there either"])(
+    "puts no older save over the only copy of a file when the image is changed back and %s", async when => {
+    const quiet = when.endsWith("another server") ? await serversHearEachOther() : null;
+    try {
+      const other = quiet && await t.otherServer(), before = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+      // The check has no answer at the change, so the box is kept. The new one starts from the save, and that is lost only later.
+      const outage = await folderCheckFails("fails");
+      await image("second");
+      try { await turn(WORDS); } finally { await outage.over(); }
+      await finish(t);
+      expect([...t.boxes.keys()]).toEqual([old]);
+      if (when.startsWith("no older")) await loseFolder(before.saved); else await takeAway(before.saved.objectKey!);
+      // This server's cache still has it when the other one gets the message.
+      if (!other) await configureWorkspaceSnapshotArchiveCacheForTests(getStorageService(), { clear: true });
+      if (when.endsWith("already")) await dayPasses(old!);
+      await image(null);
+      if (other) {
+        await t.say("And June?", {}, other.wakeup); await t.drain();
+        await serverWorks(6, async () => await t.heard("And June?") > 0);
+        expect(await t.heard("And June?")).toBe(1);
+      } else await answeredByItself("And June?");
+      await expectLeftWithItsFile(old!, draft);
+      // Each image begins a conversation of its own, as at every change. The start that gave the box up is no turn of any.
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 0, 0]);
+      expect(await toldOfMissing()).toBe(1);
+      expect(t.boxes.size).toBe(2);
+      await answeredByItself("And July?");
+      expect(await toldOfMissing()).toBe(1);
+      await finish(t);
+      await putBack(before);
+      await dayPasses(old!);
+      expect(t.boxes.size).toBe(0);
+    } finally { await quiet?.(); }
+  }, 280_000);
+
+  boxIt("puts no older save over the only copy of a file after another task worked in the folder last, and nobody has noticed that the save is gone", async () => {
+    await withRepositories("main.git");
+    const before = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    await inOneFolder(async (first, second, on) => {
+      on(second);
+      await turn("Check June.");
+      await finish(second, "issue_terminal_done");
+      expect(second.boxes.size).toBe(0);
+      await lose(before.saved);
+      on(first);
+      await answeredByItself(WORDS);
+      await expectLeftWithItsFile(old!, draft);
+      await expectSameConversation();
+      expect(await toldOfMissing()).toBe(1);
+    });
+  }, 280_000);
+
+  boxIt.each([["is gone", "gets a message"], ["is damaged", "ends"]])("keeps the box with a save that %s as well as the newest one, when its task %s", async (how, then) => {
+    await withRepositories("main.git");
+    const before = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    await inOneFolder(async (first, second, on) => {
+      on(second);
+      await turn("Check June.");
+      await writeFile(join(await folder(), "june.txt"), "of the second task\n");
+      await turn("Check July.");
+      const newest = (await snapshots()).find(row => row.id !== before.saved.id && row.status === "committed" && row.executionWorkspaceId === before.saved.executionWorkspaceId)!;
+      await takeAway(before.saved.objectKey!);
+      if (how === "is damaged") expect((await fetch(objectUrl(before.saved.objectKey!), { method: "PUT", body: "damaged" })).status).toBe(200);
+      await finish(second, "issue_terminal_done");
+      expect(second.boxes.size).toBe(0);
+      await lose(newest);
+      await turn("Once more, please.");
+      const { snapshotId, objectKey } = { snapshotId: before.saved.id, objectKey: before.saved.objectKey };
+      expect.soft((await workspace()).metadata!.remoteWorkspaceMissingSaves).toMatchObject([{ snapshotId: newest.id, passedOver: [{ snapshotId, objectKey }] }]);
+      expect(await toldOfMissing()).toBe(1);
+      on(first);
+      if (then === "ends") { await finish(first, "issue_terminal_done"); await sweep(); }
+      else { await answeredByItself(WORDS); await expectSameConversation(); expect(await toldOfMissing()).toBe(1); }
+      await expectLeftWithItsFile(old!, draft);
+      // It ends once its own save is back, though that one was not the newest.
+      await putBack(before);
+      await dayPasses(old!);
+      expect(first.boxes.has(old!)).toBe(false);
+    });
+  }, 280_000);
+
+  boxIt("goes on in the same conversation when the save of a box that was left behind is back and the provider never answers a destroy", async () => {
+    await withRepositories("main.git");
+    const before = await savedWithDraft(), [old] = t.boxes.keys();
+    await inOneFolder(async (first, second, on) => {
+      on(second);
+      await turn("Check June.");
+      await finish(second, "issue_terminal_done");
+      await lose(before.saved);
+      await turn("Once more, please.");
+      await putBack(before);
+      on(first);
+      const asked: string[] = [];
+      t.provider.before = async (method, id) => {
+        if (id !== old || method !== "environmentDestroyLease") return;
+        asked.push(method);
+        throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: `RPC call "${method}" timed out after 30000ms` });
+      };
+      await turn(WORDS);
+      await expectOneConversation(3);
+      expect(await t.heard(WORDS)).toBe(1);
+      expect(asked).toEqual([]);
+      expect(await lastLease(old!)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      t.provider.before = undefined;
+      await dayPasses(old!);
+      expect(first.boxes.has(old!), "its save reads back, so the cleanup ends it").toBe(false);
+    });
+  }, 280_000);
+
+  boxIt("keeps the only copy of a file after a run in its box that did nothing there", async () => {
+    const { saved } = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    const cancelAll = () => t.db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.agentId, t.agentId), sql`${heartbeatRuns.status} in ('queued', 'scheduled_retry')`));
+    const location = async () => ((await workspace()).metadata!.remoteWorkspace as { dirty: boolean; location: { providerLeaseId: string } | null });
+    await lose(saved);
+    // A start puts the save aside. Then nothing gets into its new box, and it ends.
+    await image("second");
+    t.provider.before = async (method, id) => {
+      if (method === "environmentExecute" && id !== old && (await workspace()).metadata!.remoteWorkspaceMissingSaves) throw new Error("the new box does not answer");
+    };
+    await t.say(WORDS); await t.drain(); await cancelAll();
+    // The image is back, so the next one takes the old box, with its files. One command gets no answer, before the agent has read anything.
+    await image(null);
+    let silent = 0;
+    t.provider.before = async (method, id) => {
+      if (silent || id !== old || method !== "environmentExecute" || !(await location()).dirty) return;
+      silent++; throw new Error("no answer");
+    };
+    await t.say("And June?"); await t.drain(); await cancelAll();
+    expect(silent).toBe(1);
+    expect((await location()).location?.providerLeaseId).toBe(old);
+    t.provider.before = undefined;
+    await image("third");
+    await t.say("And July?"); await t.drain();
+    await serverWorks(6, async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard("And July?") > 0);
+    expect(await t.heard("And July?")).toBe(1);
+    await expectLeftWithItsFile(old!, draft);
+  }, 280_000);
+
+  boxIt("gives a task that ended with its save gone the same box again, with its file and its conversation", async () => {
+    const { saved } = await savedWithDraft(), [old] = t.boxes.keys(), draft = join(await folder(), "draft.txt");
+    await lose(saved);
+    await finish(t, "issue_terminal_done");
+    expect(await lastLease(old!)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+    await turn(WORDS);
+    expect([...t.boxes.keys()]).toEqual([old]);
+    expect(await readFile(draft, "utf8")).toBe("never committed\n");
+    await expectOneConversation(3);
+    // The file is in a save again.
+    await finish(t);
+    expect(t.boxes.size).toBe(0);
+    await turn("And June?");
+    expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
+    await expectOneConversation(4);
+  }, 280_000);
 
   /** The server's own periodic work, once for every five minutes that pass. */
   async function serverWorks(passes: number, done: () => Promise<boolean> = async () => false) {

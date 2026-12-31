@@ -20,7 +20,7 @@ const WORDS = "Check April too.";
 
 describeEmbeddedPostgres("a start that takes a new box", () => {
   const fixture = nativeRestartFixture();
-  objectStorage(fixture);
+  const store = objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>);
   beforeEach(async () => {
@@ -113,6 +113,55 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect(lease).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
   }, 280_000);
 
+  /** After a change of settings another server works one turn in a new box, and is gone. The start has first saved the turn before out of
+   * the old box: that save is younger than the start, and its note goes along to the new box. */
+  async function turnInNewBox(ownSave: "arrives" | "is refused") {
+    const other = await t.otherServer(), first = await firstTurn(other.wakeup), [old] = t.boxes.keys();
+    let refused = 0;
+    if (ownSave === "is refused") t.provider.refuse = transfer => isSave(transfer) && transfer.providerLeaseId !== old && ++refused > 0;
+    await changeEnvironment();
+    await t.say(WORDS, {}, other.wakeup);
+    const run = (await t.drain()).at(-1)!, box = [...t.boxes.keys()].at(-1)!;
+    expect(run, run.error ?? "in the new box").toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, box)).orderBy(desc(environmentLeases.createdAt)).limit(1))[0]!;
+    const note = async () => (await lease()).metadata!.nativeHarnessBackup as { sourceProviderLeaseId: string; completedAt: string };
+    if (ownSave === "arrives") await expect.poll(async () => (await note()).sourceProviderLeaseId, { timeout: 15_000 }).toBe(box);
+    else {
+      await expect.poll(() => refused, { timeout: 15_000 }).toBeGreaterThan(0);
+      expect((await note()).sourceProviderLeaseId, "its note is about the old box").toBe(old);
+      expect(Date.parse((await note()).completedAt), "and younger than the start").toBeGreaterThanOrEqual(run.startedAt!.getTime());
+    }
+    const gone = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await gone;
+    t.provider.refuse = () => false;
+    // The task ends on this server, and the cleanup comes by.
+    await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
+      .destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId, failureReason: "issue_terminal_done" });
+    for (let pass = 0; pass < 2; pass++) await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    return { first, box, lease };
+  }
+  /** The person writes again, and the agent knows both turns before. */
+  async function expectBothTurnsKnown(first: Awaited<ReturnType<typeof firstTurn>>) {
+    await t.say("Check May.");
+    expect((await t.drain()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
+  }
+
+  boxIt("never destroys a new box with the only copy of its turn when the note it has is of the old box", async () => {
+    const { first, box, lease } = await turnInNewBox("is refused");
+    expect(t.boxes.has(box), "the box with the only copy is there").toBe(true);
+    expect(await lease()).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+    await expectBothTurnsKnown(first);
+  }, 280_000);
+
+  boxIt("still puts a new box away at the task's end when its own save is good", async () => {
+    const { first, box, lease } = await turnInNewBox("arrives");
+    expect(t.boxes.has(box)).toBe(false);
+    expect(await lease()).toMatchObject({ status: "expired", metadata: { remoteExecutionTermination: { state: "destroyed" } } });
+    await expectBothTurnsKnown(first);
+  }, 280_000);
+
   boxIt("goes on from the newest save when the box of a session another server holds is gone", async () => {
     const other = await t.otherServer(), first = await firstTurn(other.wakeup);
     // As when the task is closed on this server: its boxes go, whichever server holds a session in them.
@@ -122,11 +171,13 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     await expectSameConversation(first);
   }, 280_000);
 
-  boxIt("keeps this server's own newest turn when its box no longer fits and only that box holds it", async () => {
+  boxIt.each(["normally", "after one 503"])("keeps this server's own newest turn when its box no longer fits and only that box holds it: %s", async mode => {
     const first = await firstTurn();
     await unsavedTurn(first);
     await changeEnvironment();
+    if (mode === "after one 503") store.failNextHead();
     await expectSameConversation(first);
+    if (mode === "after one 503") store.assertFaultDelivered();
   }, 280_000);
 
   // Every save was refused until the idle time was over. The box was stopped then, and its server let the session go: only its disk has

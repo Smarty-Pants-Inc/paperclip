@@ -50,12 +50,13 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "boxes", version: "1.0.0", apiVersion: 1,
       categories: manifest.categories, status: "ready", manifestJson: manifest });
     const methods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease", "environmentStopLease"];
-    const calls: string[] = [];
-    let sleeps = true;
+    const calls: string[] = [], refused = new Set<string>();
+    let sleeps = true, away = false;
     const workerManager = {
-      isRunning: () => true, getWorker: () => ({ supportedMethods: methods }),
+      isRunning: () => !away, getWorker: () => away ? undefined : { supportedMethods: methods },
       call: async (_plugin: string, method: string, params: { providerLeaseId?: string; config: { reuseLease?: boolean } }) => {
         calls.push(method);
+        if (refused.has(method)) throw new Error("the provider does not do it now");
         if (method === "environmentAcquireLease") return { providerLeaseId: randomUUID(), metadata: { provider, image: "b", reuseLease: true, remoteCwd: "/workspace" } };
         if (method === "environmentResumeLease") return { providerLeaseId: params.providerLeaseId, metadata: {} };
         if (method === "environmentReleaseLease" && !sleeps) throw new Error("the provider could not stop it");
@@ -106,8 +107,10 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
     const heartbeat = heartbeatService(db, { environmentRuntime: runtime, pluginWorkerManager: workerManager });
     const lease = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)))[0]!;
-    return { db, store, runtime, companyId, agentId, issueId, workspaceId, runId, sandbox, leaseId, lease, environmentId: environment!.id, calls, save,
+    return { db, store, runtime, companyId, agentId, issueId, workspaceId, runId, sandbox, leaseId, lease, environmentId: environment!.id, calls, refused, save,
       neverSleeps: () => { sleeps = false; },
+      /** The provider's add-on is starting again: nobody can be asked anything. */
+      addOnAway: (now: boolean) => { away = now; },
       /** The cleanup that runs every few minutes, as if its waiting time was over. */
       clean: async () => {
         await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` }).where(eq(environmentLeases.id, leaseId));
@@ -193,6 +196,28 @@ describeEmbeddedPostgres("a sandbox goes only after somebody opened the saved co
     t.store.objects.set(key, object);
     await t.clean();
     expect(t.store.sent()).toEqual(["HEAD sum", REMOVED]);
+  }, 60_000);
+
+  // A removal need not wait for a stop that the provider has not confirmed yet. When it is refused, that stop is still owed.
+  it.each(["is there", "is gone"])("goes back to the stop that a removal had put off when the save can't be opened and the environment %s", async environment => {
+    const t = await conversation(), object = [...t.store.objects.values()][0]!, good = object.bytes;
+    for (const method of ["environmentStopLease", "environmentDestroyLease"]) t.refused.add(method);
+    await t.runtime.releaseRunLeases(t.runId, "released", undefined, "stop_and_retain").catch(() => undefined);
+    const stop = (await t.lease()).metadata!.sandboxStopAndRetain;
+    expect(stop).toBeDefined();
+    // The removal waits for the provider's add-on, and puts the stop off.
+    t.addOnAway(true);
+    await t.runtime.destroyReusableSandboxLeases({ companyId: t.companyId, issueId: t.issueId });
+    t.addOnAway(false);
+    expect(await t.lease()).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_destroy_pending", metadata: { sandboxStopAndRetain: stop } });
+    if (environment === "is gone") await t.db.delete(environments).where(eq(environments.id, t.environmentId));
+    await t.db.update(nativeHarnessBackups).set({ reference: sql`${nativeHarnessBackups.reference} - 'fullRead'` }).where(eq(nativeHarnessBackups.issueId, t.issueId));
+    object.bytes = flipped(good);
+    t.refused.clear(); t.calls.length = 0;
+    for (let pass = 0; pass < 2; pass++) await t.clean();
+    expect(t.calls).toEqual(["environmentStopLease"]);
+    expect(t.store.sent()).not.toContain(REMOVED);
+    expect(await t.lease()).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" } } });
   }, 60_000);
 
   it.each(roads)("fetches nothing for a save that was fetched when it was made, when %s", async (_road, remove, options) => {

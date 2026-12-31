@@ -3,7 +3,11 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void> }) {
+export function createMaintenanceS3Boundary(options?: {
+  workspaceSnapshots?: boolean;
+  beforeGet?: (key: string) => Promise<void>;
+  beforeHead?: () => Promise<number | void>;
+}) {
   const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
@@ -60,6 +64,10 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       }
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
+      if (req.method === 'HEAD' && options?.beforeHead) {
+        const status = await options.beforeHead();
+        if (status) { reply(status); return; }
+      }
       if (req.method === 'GET') await options?.beforeGet?.(key);
       const object = objects.get(key);
       if (!object) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
