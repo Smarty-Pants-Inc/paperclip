@@ -11563,11 +11563,12 @@ export function matchesRemoteWarmExecution(
     ? { ...optionsOrToolRefresh, executionTargetKind: "remote" }
     : { executionTargetKind: "remote", toolRefreshOnResume: optionsOrToolRefresh, codeModeEnabled: false, allowPiConnectionNotice };
   if (matchesNativeSessionContinuation(previous, current, options)) return true;
-  // A Pi session whose environment only changed its Runner lifecycle (warm or per turn,
-  // idle window) keeps its session: recover it from the settled warm Runner, then
-  // retire that Runner. canReuseProcess still compares the exact digest, so the
-  // recovery closes the old process and resumes the session cold under the new policy.
-  return previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc" &&
+  // An idle-only edit can re-attach the same warm conversation on another turn.
+  // Only Pi can also cross modes. The full scope and remaining digest must
+  // match below; canReuseProcess still compares the exact, unmodified policies.
+  const warmFollowUp = previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
+    previous.session.lifecyclePolicy.mode === "warm" && current.session.lifecyclePolicy.mode === "warm";
+  return (warmFollowUp || (previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc")) &&
     canonicalJson(previous.session.lifecyclePolicy) !== canonicalJson(current.session.lifecyclePolicy) &&
     matchesNativeSessionContinuation({ ...previous, session: { ...previous.session, lifecyclePolicy: current.session.lifecyclePolicy } } as NativeExecutionInput,
       current, options);

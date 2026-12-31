@@ -1,4 +1,4 @@
-import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
+import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS, resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import type { Environment } from "@paperclipai/shared";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "./native-runtime/native-runner-recovery-contract.js";
 import {
@@ -134,6 +134,14 @@ export function resolveRunnerEnvironmentForRun<T extends Pick<Environment, "driv
   };
 }
 
+/** An opt-in run setting, never a change to the saved environment or lease identity.
+ * Legacy idleTimeoutMs remains a fallback, not an override. */
+export function runnerIdleTimeoutOverrideMs(adapterConfig: Record<string, unknown> | undefined): number | undefined {
+  const ms = adapterConfig?.runnerIdleTimeoutOverrideMs;
+  return typeof ms === "number" && Number.isSafeInteger(ms) && ms > 0 && ms <= PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS
+    ? ms : undefined;
+}
+
 /**
  * The warm runner idle window (ms) a sandbox-provider lease must outlive for
  * this run, or undefined when the run keeps no warm runner on the sandbox. The
@@ -151,7 +159,7 @@ export function resolveWarmRunnerIdleTimeoutMsForRun(
   if (adapterType !== "paperclip_runner" || environment.driver !== "sandbox") return undefined;
   const config = environment.config ?? {};
   if (resolveRunnerLifecycleModeForRun(environment, adapterConfig, admittedLifecycleMode, defaultContext) !== "warm") return undefined;
-  return resolvePaperclipRunnerIdleTimeoutMs(
+  return runnerIdleTimeoutOverrideMs(adapterConfig) ?? resolvePaperclipRunnerIdleTimeoutMs(
     config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs,
     resolveDefaultPaperclipRunnerIdleTimeoutMs(),
   );
