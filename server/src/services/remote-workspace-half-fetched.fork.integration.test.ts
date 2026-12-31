@@ -246,10 +246,11 @@ describe.skipIf(process.platform === "win32")("saving a task's folder with a rep
   it.each<[string, Make, string]>([
     ["a complete clone that lost an object", cloned([], ownWork, ownObjectLost), "git_object_missing"],
     ["a partial clone without its source that lost an object of its own", cloned(BLOBLESS, ownWork, sourceRemoved, ownObjectLost), "git_object_missing"],
-    ["a complete clone that lost another branch's commit", cloned([], otherBranchLost), "git_object_missing"],
+    // Which of the two words it is depends on Git's version.
+    ["a complete clone that lost another branch's commit", cloned([], otherBranchLost), "git_(?:repository_unreadable|object_missing)"],
     ["a clone of only the newest commit that lost another branch's commit", cloned(["--depth=1"], otherBranchLost), "git_object_missing"],
     ["a partial clone with its source that lost another branch's commit", cloned(BLOBLESS, otherBranchLost), "git_object_missing"],
-    ["a partial clone without its source that lost another branch's commit", cloned(BLOBLESS, otherBranchLost, sourceRemoved), "git_object_missing"],
+    ["a partial clone without its source that lost another branch's commit", cloned(BLOBLESS, otherBranchLost, sourceRemoved), "git_(?:repository_unreadable|object_missing)"],
     ["a clone with a damaged pack", cloned([], packDamaged), "git_repository_unreadable"],
     ["a clone whose pack has a wrong checksum", cloned([], async repository => {
       const packs = path.join(repository, ".git/objects/pack"), name = (await fs.readdir(packs)).find(name => name.endsWith(".pack"))!;
