@@ -664,7 +664,7 @@
     "packages/shared/src/slack-app-manifest.test.ts": "780a0306deb2a67d7ed89060dac9449934453478",
     "packages/shared/src/slack-app-manifest.ts": "3716ce38ce05554658f703420a30cfa5c2c49ccf",
     "packages/shared/src/slack-tools.ts": "c53a75cd3099c6d8dcd1475e755aae589d4c88f6",
-    "packages/shared/src/smart-documents.ts": "1440dc8433f750698cd84add54e8cb045d2276fe",
+    "packages/shared/src/smart-documents.ts": "15bd4032cf6ff558af725251039442032c2d3e2b",
     "packages/shared/src/standing-checks.ts": "7ab71e4b6984e41e1c1dfd1bddf0116041d5abf1",
     "packages/shared/src/subscriptions.ts": "ef70e63395ca967bbc30776b71560e96eb354a75",
     "packages/shared/src/summary-slot.test.ts": "5f8e222dea425f0d5bff0adb5c683087bd7cf7fb",

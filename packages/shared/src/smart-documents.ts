@@ -2,7 +2,8 @@ import { z } from "zod";
 
 /** One Smart, a living document, as its editor sees it: what its addresses take and answer. */
 
-export const newSmartOnTaskSchema = z.object({ title: z.string().trim().max(200).default("") });
+/** `picturesFrom`: a Smart of the same task whose pictures the new one may show too. */
+export const newSmartOnTaskSchema = z.object({ title: z.string().trim().max(200).default(""), picturesFrom: z.guid().optional() });
 export type NewSmartOnTask = z.input<typeof newSmartOnTaskSchema>;
 
 /** Ties the editor's name for a picture to an attachment of the Smart's task. */

@@ -6,6 +6,7 @@ import { Comments } from "./comments";
 import { Connection } from "./connection";
 import { editorManagers, makeEditor, scheme$ } from "./editor";
 import { KeptWords } from "./kept-words";
+import { lengthOf, LONG, middleOf, type Place, split } from "./long";
 import { onlyOneDocument } from "./not-here";
 import { hue } from "./people";
 import { keepLineInView, preparePhone } from "./phone";
@@ -17,6 +18,10 @@ import { LiveDocs, LivePeople, Pictures } from "./sources";
 /** The document's page; the root part holds its comments. */
 const PAGE = "page";
 const RETRY_MOST_MS = 4_000;
+/** The new document has to have its part within this long, or nothing is taken from the old one. */
+const SPLIT_MS = 60_000;
+/** Where "Not now" was said, and how long the document was then. It is asked again once it has grown by a quarter. */
+const notNow = new Map<string, number>();
 
 export type OpenSmart = { setView: (view: View) => void; close: () => void };
 
@@ -158,6 +163,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       const ended = conn.ended$.value;
       if (!ended) return;
       ws.forceStop();
+      if (ended.how === "crowded") return shell.stop("This document isn’t open", ended.say, retry);
       shell.stop(ended.how === "gone" ? "This document is closed to you now" : ended.how === "deleted" ? "This document is gone" : "Smarts are off", ended.say);
     }));
     ws.start();
@@ -254,11 +260,64 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       source.called.set(PAGE, "restore");
     };
 
+    const long$ = signal<Place | null>(null);
+    let measuring: ReturnType<typeof setTimeout> | undefined;
+    const measure = () => {
+      measuring = undefined;
+      const length = lengthOf(doc.spaceDoc);
+      long$.value = length >= LONG && length > (notNow.get(smart.id) ?? 0) * 1.25 ? middleOf(doc.spaceDoc) : null;
+    };
+    const grown = () => { measuring ??= setTimeout(measure, 1_000); };
+    doc.spaceDoc.on("update", grown);
+    offs.push(() => { doc.spaceDoc.off("update", grown); clearTimeout(measuring); });
+    measure();
+
+    /** Another document on this task, opened behind this page only to be written. */
+    const make = async (title: string) => {
+      const made = await smartsApi.makeBeside(smart, title);
+      const its = new Connection(liveAddress(made.id), user.id);
+      const behind = new TestWorkspace({ id: made.id, idGenerator: nanoid, docSources: { main: new LiveDocs(its) } });
+      behind.storeExtensions = managers.store.get("store");
+      const close = () => { behind.forceStop(); its.close(); behind.dispose(); behind.doc.destroy(); };
+      const soon = async (work: Promise<unknown>) => {
+        let late: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([work, new Promise((_, no) => { late = setTimeout(() => no(new Error("The second part couldn’t be saved. Nothing has changed here. Try again.")), SPLIT_MS); })]);
+        } finally { clearTimeout(late); }
+      };
+      behind.start();
+      try {
+        await soon(behind.docSync.waitForLoadedRootDoc().then(() => seedOnce(behind, its, made)));
+      } catch (err) { close(); throw err; }
+      const second = behind.getDoc(PAGE)!;
+      second.getStore({ id: PAGE }).dispose(); // no editor shows it: it needn't follow each line
+      return { smart: made, page: second.spaceDoc, close, saved: () => soon(behind.docSync.waitForSynced().then(() => until(() => its.unsaved$.peek() === 0, look => its.unsaved$.subscribe(() => queueMicrotask(look))))) };
+    };
+    const splitHere = async (place: Place) => {
+      const name = await split(place, {
+        page: doc.spaceDoc, smart, title: title$.peek(), make,
+        apply: edit => {
+          store.captureSync();
+          Y.applyUpdate(doc.spaceDoc, edit, doc.spaceDoc.clientID); // as in restore
+          words.keep(doc.spaceDoc.guid, edit);
+          store.captureSync();
+        },
+      });
+      measure();
+      return name;
+    };
+    const splitLater = () => { notNow.set(smart.id, lengthOf(doc.spaceDoc)); long$.value = null; };
+
     shell = new Shell(root, around, now);
-    const live = await shell.open({ user, editor, comments, people$, save$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore });
+    const live = await shell.open({ user, editor, comments, people$, save$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore, long$, split: splitHere, splitLater });
     if (closed) return;
     offs.push(effect(() => { if (conn.full$.value) shell.say(conn.full$.value, 60_000); }));
     if (mustWait && !conn.may$.peek().write) shell.say("What you typed here last time isn’t saved yet. This browser keeps it for 30 days. It goes in as soon as you may write here again.", 60_000);
+    let waits = "";
+    offs.push(effect(() => {
+      if (conn.waits$.value) shell.say(waits = conn.waits$.value, 60_000);
+      else shell.unsay(waits);
+    }));
     if (IS_MOBILE) offs.push(keepLineInView(live));
     // The editor picks a cursor colour of its own as it starts; ours comes after.
     setTimeout(() => awareness.setLocalStateField("color", hue(user.id)), 150);

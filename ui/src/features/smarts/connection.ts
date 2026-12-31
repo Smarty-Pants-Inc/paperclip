@@ -11,8 +11,8 @@ import type { May, Why } from "./smarts-api";
 type Msg = Record<string, unknown> & { t: string; id?: number };
 
 /** The service closes with these when the document is over for this person. */
-const ENDS: Record<number, "gone" | "deleted" | "off"> = { 4403: "gone", 4404: "deleted", 4409: "off" };
-export type Ended = { how: "gone" | "deleted" | "off"; say: string };
+const ENDS: Record<number, "gone" | "deleted" | "off" | "crowded"> = { 4403: "gone", 4404: "deleted", 4409: "off", 4429: "crowded" };
+export type Ended = { how: "gone" | "deleted" | "off" | "crowded"; say: string };
 
 const HEARTBEAT_MS = 5_000;
 const HEARTBEAT_TIMEOUT_MS = 4_000;
@@ -51,6 +51,8 @@ export class Connection {
   readonly may$ = signal<May>({ read: true, write: true });
   /** False while the service has no room to open this document for editing. It says so itself when it has. */
   readonly room$ = signal(true);
+  /** Why this person's edits wait although there is room, in the service's words: they have sent more than their share. */
+  readonly waits$ = signal<string | null>(null);
   /** The words of an edit that was refused because the document is full. */
   readonly full$ = signal<string | null>(null);
 
@@ -102,7 +104,10 @@ export class Connection {
       let welcomed = false;
       const receive = (msg: Msg) => {
         if (msg.t === "packet") return (msg.m as Msg[]).forEach(receive);
-        if (msg.t === "editing") return void (this.room$.value = msg.on === true);
+        if (msg.t === "editing") {
+          this.waits$.value = msg.on !== true && msg.say ? String(msg.say) : null;
+          return void (this.room$.value = msg.on === true);
+        }
         if (msg.t === "may") return void (this.may$.value = { read: true, write: msg.write === true, why: msg.why as Why | undefined });
         if (msg.t === "welcome") {
           if (!this.isStill((msg.user as { id?: string } | undefined)?.id)) {

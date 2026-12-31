@@ -771,6 +771,103 @@ test("an older version opens from the history and comes back", async ({ world, s
   await saved(ada);
 });
 
+test("a long document says so and splits, while somebody writes in its second part: every line is there once, with its picture", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben), vera = await open(world.vera);
+  await openSmart(ada, smart);
+  const WEEKS = 42, DAYS = 24;
+  // As if they had written it: line by line, through the editor.
+  await ada.locator(".smarts .live editor-host").evaluate((host, [weeks, days]) => {
+    const { store } = host as unknown as { store: { addBlock: (kind: string, props: object, parent: string) => void; getBlocksByFlavour: (kind: string) => { id: string }[] } };
+    const note = store.getBlocksByFlavour("affine:note")[0]!.id;
+    const Text = (store as unknown as { root: { props: { title: { constructor: new (words: string) => object } } } }).root.props.title.constructor;
+    for (let week = 1; week <= weeks!; week += 1) {
+      store.addBlock("affine:paragraph", { type: "h2", text: new Text(`Week ${week}`) }, note);
+      for (let day = 1; day <= days!; day += 1) store.addBlock("affine:paragraph", { text: new Text(`Week ${week}, line ${day}`) }, note);
+    }
+  }, [WEEKS, DAYS]);
+  await saved(ada);
+  const notice = (tab: Page) => tab.getByTestId("smart-long");
+  /** Its lines with words in them, from the top to the end. */
+  const read = (tab: Page) => tab.locator(".smarts .live editor-host").evaluate(host =>
+    (host as unknown as { store: { root: { children: { children: { text?: object }[] }[] } } }).store.root.children.flatMap(note => note.children.map(line => String(line.text ?? ""))).filter(Boolean));
+  await expect(notice(ada)).toContainText("This document is getting long, and long ones are slow. Split it at Week 22?");
+  await openSmart(ben, smart);
+  await openSmart(vera, smart);
+  await expect(notice(ben)).toBeVisible();
+  await expect(notice(vera), "she can't change it, so she isn't asked").toHaveCount(0);
+  await notice(ben).getByRole("button", { name: "Not now" }).click();
+  await expect(notice(ben)).toHaveCount(0);
+
+  await toEndOf(ben, lines(ben).last());
+  await newLine(ben);
+  await ben.evaluate(async () => {
+    const canvas = new OffscreenCanvas(240, 120);
+    canvas.getContext("2d")!.fillRect(0, 0, 240, 120);
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([await canvas.convertToBlob()], "sea.png", { type: "image/png" }));
+    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  });
+  await expect.poll(() => ada.locator(".smarts .live affine-image").count(), { timeout: 20_000 }).toBe(1);
+  await saved(ben);
+  const all = await read(ada);
+  expect(all).toHaveLength(WEEKS * (DAYS + 1));
+
+  const last = lines(ben).filter({ hasText: `Week ${WEEKS}, line ${DAYS}` });
+  await toEndOf(ben, last);
+  const typing = ben.keyboard.type(" and Ben", { delay: 60 });
+  await ada.getByTestId("smart-split").click();
+  await typing;
+  await expect(ada.locator(".smarts .toast")).toContainText("The second part is in “Launch week, part 2” now.", { timeout: 60_000 });
+  await expect(notice(ada)).toHaveCount(0);
+  await saved(ada);
+  const first = await read(ada);
+  expect(first.at(-1)).toBe("Continues in Launch week, part 2");
+  await expect.poll(() => read(ben), "the others see it too").toEqual(first);
+
+  const address = await ada.locator(".smarts .live affine-link a").last().getAttribute("href");
+  const second = await open(world.ben);
+  await second.goto(address!);
+  await ready(second);
+  await expect(smartIn(second).locator("doc-title")).toContainText("Launch week, part 2");
+  await second.locator(".smarts .live affine-image").scrollIntoViewIfNeeded();
+  await expect.poll(() => second.locator(".smarts .live affine-image img").evaluateAll(imgs => imgs.map(one => (one as HTMLImageElement).naturalWidth)), { timeout: 20_000 }).toEqual([240]);
+  const rest = await read(second);
+  expect(rest[0]).toBe("Continues from Launch week");
+  expect(rest[1]).toBe("Week 22");
+  const together = [...first.slice(0, -1), ...rest.slice(1)];
+  expect(together.slice(0, -1), "every line once, in its order").toEqual(all.slice(0, -1));
+  expect(together.at(-1), "and what Ben wrote until it moved").toMatch(new RegExp(`^${all.at(-1)}( a?n?d? ?B?e?n?)?$`));
+  await expect(notice(second)).toHaveCount(0);
+
+  await ada.reload();
+  await ready(ada);
+  await expect.poll(() => read(ada)).toEqual(first);
+});
+
+test("somebody with forty documents open is told why the next one doesn't open, and it opens once they have closed one", async ({ world, smart, open }) => {
+  const many = await open(world.ben), ben = await open(world.ben), ada = await open(world.ada);
+  await many.goto(smart.url);
+  await many.evaluate(async id => {
+    const live = `${location.origin.replace("http", "ws")}/api/smarts/${id}/live`;
+    const all = Array.from({ length: 40 }, () => new WebSocket(live));
+    await Promise.all(all.map(one => new Promise(go => { one.onmessage = go; })));
+    Object.assign(window, { all });
+  }, smart.id);
+  await ben.goto(smart.url);
+  await ben.getByRole("link", { name: `Open ${smart.key}.md` }).first().click();
+  await expect(smartIn(ben)).toContainText("You have too many documents open. Close some of them, then open this one again.", { timeout: 20_000 });
+  await openSmart(ada, smart);
+  await many.evaluate(() => (window as unknown as { all: WebSocket[] }).all[0]!.close());
+  await expect(async () => {
+    await smartIn(ben).getByRole("button", { name: "Try again" }).click();
+    await expect(ben.locator(".smarts[data-ready]")).toBeVisible({ timeout: 5_000 });
+  }).toPass({ timeout: 30_000 });
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type("Here I am.");
+  await saved(ben);
+  await expect.poll(() => written(ada)).toEqual(["Here I am."]);
+});
+
 test("with the switch off, documents open as before and nothing of the editor is loaded", async ({ world, smart, open }) => {
   await ask(world.api, world.origin, "PUT", `issues/${smart.task.id}/documents/notes`, { title: "Notes", format: "markdown", body: "# Notes\n\nAn ordinary document." });
   const ada = await open(world.ada);
