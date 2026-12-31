@@ -158,6 +158,9 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
  * was written. With nobody waiting the hold is in no list: its files stay for a Retry. Neither is one whose task already went on. */
 function spentSaveAwaitedSql() {
   const evidence = issueRecoveryActions.evidence;
+  // Probe the source-run index for the decision on this hold. Older holds
+  // can lack runId; the nested decision must still name this exact run.
+  const runId = heldRunIdSql();
   return sql`coalesce(${issueRecoveryActions.cause} = 'native_workspace_sync_out_retry_exhausted'
     and ${evidence}#>>'{systemRecovery,state}' = 'exhausted'
     and ${evidence}#>>'{systemRecovery,failure,retryClass}' = 'retry_transient'
@@ -171,7 +174,8 @@ function spentSaveAwaitedSql() {
       and writer.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared')
     and not exists (select 1 from ${issueRecoveryActions} gone_on where gone_on.company_id = ${issueRecoveryActions.companyId}
       and gone_on.source_issue_id = ${issueRecoveryActions.sourceIssueId}
-      and gone_on.evidence#>>'{freshContinuation,sourceRunId}' = ${heldRunIdSql()}), false)`;
+      and (gone_on.evidence->>'runId' = ${runId} or gone_on.evidence->>'runId' is null)
+      and gone_on.evidence#>>'{freshContinuation,sourceRunId}' = ${runId}), false)`;
 }
 
 /** The backlog pass's eligibility: the one predicate its listing and its deadline query share. */
