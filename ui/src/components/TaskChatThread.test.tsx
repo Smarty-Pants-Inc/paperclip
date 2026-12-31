@@ -4,7 +4,7 @@ import type { ComponentProps, ReactElement } from "react";
 import { act, forwardRef, useImperativeHandle, type ForwardedRef } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
@@ -649,10 +649,11 @@ it("shows activity during admission and clears it when the saved follow-up enter
     agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])} />);
   show(false);
   expect(container.textContent).toContain("Confirm the existing result.");
-  expect(container.textContent).toContain("Working");
-  expect(container.textContent).toContain("Getting ready");
+  expect(container.textContent).toContain("Sending…");
+  expect(taskStatusLine()).toBeNull();
   expect(container.textContent).not.toContain("Queued");
   show(true);
+  expect(container.textContent).not.toContain("Sending…");
   expect(container.textContent).not.toContain("Thinking");
   expect(container.textContent).not.toContain("Getting ready");
   expect(container.textContent).not.toContain("Working");
@@ -679,6 +680,23 @@ it.each([["task", TaskChatThread], ["classic", IssueChatThread]] as const)(
   },
 );
 
+// The task dock names the recipient; classic chat shows only progress until there is content.
+function startupIndicator(surface: string) {
+  return surface === "task" ? taskStatusAvatar() : container.querySelector('[data-testid="task-chat-turn-status-header"]');
+}
+
+function taskStatusAvatar() {
+  return container.querySelector('[data-testid="task-chat-status-avatar"] [role="img"]');
+}
+
+function taskStatusLine() {
+  return container.querySelector('[data-testid="task-chat-status-line"]');
+}
+
+function taskActivity() {
+  return taskStatusLine()?.querySelector('[role="status"]');
+}
+
 it.each((["task", "legacy"] as const).flatMap(surface =>
   ([null, "failed", "resolved"] as const).map(previousState => ({ surface, previousState })),
 ))("keeps $surface admission identity through an old $previousState projection and comment acknowledgement", async ({ surface, previousState }) => {
@@ -703,24 +721,30 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
   try {
     await act(async () => { send!.click(); });
     expect(onAdd).toHaveBeenCalledTimes(1);
-    expect(container.textContent).toContain("Working");
+    if (surface === "task") expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
+    else expect(container.textContent).toContain("Working");
     expect(container.textContent).toContain("Getting ready");
     expect(container.textContent).not.toContain("Queued");
-    const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
+    const responder = () => startupIndicator(surface);
+    const identity = responder();
+    expect(identity).not.toBeNull();
+    if (surface === "task") expect(identity?.getAttribute("aria-label")).toBe("Worker");
     render(<Component {...props} composerDisabledReason="Could not load task pause state." />);
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+    expect(responder()).toBe(identity);
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
+    if (surface === "task") expect(taskActivity()?.textContent).toBe("Getting ready");
+    else expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     expect(refresh).toHaveBeenCalledTimes(1);
     await act(async () => { acknowledge(); });
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
+    expect(responder()).toBe(identity);
+    if (surface === "task") expect(taskActivity()?.textContent).toBe("Getting ready");
+    else expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toBe("Taking longer than usual…");
     expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
     render(<Component {...props} interruption={{ intentId: "new-intent", responsibility: "system", state: "retry_scheduled",
       nextRetryAt: new Date(Date.now() + 30_000).toISOString(), canRetry: true, userAction: null,
       sourceRunIds: [], observedRunId: null }} />);
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
+    expect(responder()).toBeNull();
   } finally {
     vi.useRealTimers();
   }
@@ -737,7 +761,7 @@ it("marks a message the server recorded as a /swarm request, and no other", () =
   expect(markers[0]!.closest("[data-conversation-message]")?.textContent).toContain("Create u1.txt and u2.txt");
 });
 
-it("explains a refused send under the composer until dismissed, and clears the optimistic Working row", async () => {
+it("explains a refused send under the composer until dismissed, and clears the optimistic status line", async () => {
   let refuse!: (error: unknown) => void;
   const onAdd = vi.fn<ComponentProps<typeof TaskChatThread>["onAdd"]>(() => new Promise<void>((_, reject) => { refuse = reject; }));
   const message = "Swarm is not available while the task is in Plan mode: helpers change files. Approve the plan first, then send /swarm.";
@@ -745,10 +769,10 @@ it("explains a refused send under the composer until dismissed, and clears the o
     agentMap={new Map([["agent", { id: "agent", name: "Worker", adapterType: "paperclip_runner" } as Agent]])} />);
   await act(async () => { editorCallbacks.change("do something"); });
   await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click(); });
-  // Sends stay instant: the Working row appears before the server answers.
-  expect(container.textContent).toContain("Working");
+  // Sends stay instant: the status line appears before the server answers.
+  expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
   await act(async () => { refuse(new ApiError(message, 422, { error: message })); });
-  expect(container.textContent).not.toContain("Working");
+  expect(taskStatusLine()).toBeNull();
   const error = () => container.querySelector('[data-testid="task-chat-goal-error"]');
   expect(error()?.textContent).toBe(message);
   await act(async () => { container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-error-dismiss"]')!.click(); });
@@ -772,20 +796,25 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
   await act(async () => { send!.click(); });
   expect(onAdd).toHaveBeenCalledTimes(1);
-  const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
-  expect(identity?.textContent).toBe("Worker");
+  const responder = () => startupIndicator(surface);
+  const identity = responder();
+  if (surface === "task") expect(identity?.getAttribute("aria-label")).toBe("Worker");
+  else {
+    expect(identity?.textContent).toBe("Working");
+    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBeNull();
+  }
   const saved = { id: "saved-message", companyId: "company", issueId: "issue", authorType: "user" as const,
     authorUserId: "board", authorAgentId: null, body: "Please check again.", presentation: null, metadata: null,
     clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(), updatedAt: new Date() };
   render(<Component {...props} comments={[saved]}
     interruption={previous === "old-intent" ? { ...interruption, state: "resolved" } : null} />);
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+  expect(responder()).toBe(identity);
   render(<Component {...props} comments={[saved]} issueStatus="in_progress" interruption={null} />);
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+  expect(responder()).toBe(identity);
   if (surface === "task") {
     const run = { ...nativeRunningRun(), agentId: "agent", agentName: "Worker" };
     render(<Component {...props} comments={[saved]} issueStatus="in_progress" interruption={null} activeRun={run} />);
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+    expect(responder()).toBe(identity);
   }
 });
 
@@ -808,11 +837,15 @@ it.each((["task", "legacy"] as const).flatMap(surface =>
     : [...container.querySelectorAll<HTMLButtonElement>('[data-testid="issue-chat-composer"] button')].find(button => button.textContent === "Send");
   await act(async () => { send!.click(); });
   expect(onAdd).toHaveBeenCalledTimes(1);
-  const identity = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
-  const responder = identity[identity.length - 1];
+  const responder = startupIndicator(surface)!;
   const avatar = responder?.querySelector("img");
-  expect(responder?.textContent).toBe("Worker");
-  expect(avatar).not.toBeNull();
+  if (surface === "task") {
+    expect(responder?.getAttribute("aria-label")).toBe("Worker");
+    expect(avatar).not.toBeNull();
+  } else {
+    expect(responder?.textContent).toBe("Working");
+    expect(container.textContent).toContain(prior.body);
+  }
   const saved = { ...prior, id: "saved-message", authorType: "user" as const, authorAgentId: null, authorUserId: "board",
     body: "Please check again.", clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(serverTime), updatedAt: new Date(serverTime) };
   render(<Component {...props} comments={[prior, saved]} />);
@@ -870,24 +903,24 @@ it.each([null, "previous-agent"].flatMap(previousAgentId => ["paperclip_runner",
   await act(async () => editorCallbacks.change("Please check this."));
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click());
   expect(onAdd.mock.calls[0]?.[2]).toEqual({ assigneeAgentId: "next-agent", assigneeUserId: null });
-  const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
-  expect(identity?.textContent).toBe("Next worker");
+  const identity = taskStatusAvatar();
+  expect(identity?.getAttribute("aria-label")).toBe("Next worker");
   const saved = { id: "saved-message", companyId: "company", issueId: "issue", authorType: "user" as const,
     authorAgentId: null, authorUserId: "board", body: "Please check this.", presentation: null, metadata: null,
     clientRequestId: onAdd.mock.calls[0]?.[4], createdAt: new Date(), updatedAt: new Date() };
   render(<TaskChatThread {...props} comments={[saved]} issueAssigneeAgentId="next-agent" currentAssigneeValue="agent:next-agent" />);
   await act(async () => acknowledge());
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-  expect(container.textContent).toContain("Working");
+  expect(taskStatusAvatar()).toBe(identity);
+  expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
   expect(container.textContent).toContain("Getting ready");
   expect(container.textContent).not.toContain("Queued");
   // Choosing a recipient for the next draft does not change the sent request.
   await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
   await act(async () => document.querySelector('[data-assignee-identity="agent:previous-agent"]')!.closest("button")!.click());
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+  expect(taskStatusAvatar()).toBe(identity);
   const live = { ...nativeRunningRun(), runtimeMode: adapterType === "paperclip_runner" ? "native" as const : "legacy" as const, adapterType, agentId: "next-agent", agentName: "Next worker" };
   render(<TaskChatThread {...props} comments={[saved]} issueStatus="in_progress" issueAssigneeAgentId="next-agent" currentAssigneeValue="agent:next-agent" activeRun={live} liveRuns={[live]} />);
-  expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
+  expect(taskStatusAvatar()).toBe(identity);
 });
 
 it("prepares comment-link history and its composer before reveal", async () => {
@@ -2085,12 +2118,15 @@ describe("TaskChatThread runtime transcript selection", () => {
   it.each([false, true])("keeps the runner identity and activity mounted through startup (mobile=%s)", async (mobile) => {
     sidebarState.isMobile = mobile;
     const run = nativeRunningRun();
+    const sentAt = new Date(Date.parse(run.createdAt) - 1_000);
+    vi.useFakeTimers({ now: sentAt });
+    onTestFinished(() => { vi.useRealTimers(); });
     const comment = {
       id: "startup-message", companyId: "company", issueId: "issue",
       authorType: "user" as const, authorUserId: "board", authorAgentId: null,
       body: "Check the sandbox configuration.",
       presentation: null, metadata: null,
-      createdAt: new Date(), updatedAt: new Date(),
+      createdAt: sentAt, updatedAt: sentAt,
     };
     const props = {
       comments: [comment], onAdd: async () => {}, issueStatus: "in_progress",
@@ -2103,30 +2139,33 @@ describe("TaskChatThread runtime transcript selection", () => {
       container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
     });
     renderThread({ ...props, comments: [{ ...comment, clientStatus: "pending" }] });
-    const identity = container.querySelector('[data-testid="task-chat-agent-identity"]');
-    const header = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
-    const activity = container.querySelector('[data-testid="task-chat-current-activity-label"]');
-    expect(identity?.textContent).toBe("Runner");
+    const identity = taskStatusAvatar();
+    const header = taskStatusLine();
+    const activity = taskActivity();
+    expect(identity?.getAttribute("aria-label")).toBe("Runner");
     expect(identity?.querySelector("svg, img")).not.toBeNull();
     expect(activity?.textContent).toBe("Getting ready");
 
     renderThread(props);
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
-    expect(container.querySelector('[data-testid="task-chat-current-activity-label"]')).toBe(activity);
+    expect(taskStatusAvatar()).toBe(identity);
+    expect(taskStatusLine()).toBe(header);
+    expect(taskActivity()).toBe(activity);
 
-    // The server's first stage after the claim is getting_ready, so the line does not change.
+    // The same line shows Starting while queued and the startup stage after the claim.
     for (const startup of [
       { ...run, runtimeMode: undefined, status: "queued", startedAt: null },
       { ...run, runtimeMode: "legacy" as const, currentStatusMessage: "run started", startupStage: "getting_ready" as const },
       { ...run, startupStage: "getting_ready" as const },
     ]) {
       renderThread({ ...props, activeRun: startup });
-      expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-      expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
-      expect(container.querySelector('[data-testid="task-chat-current-activity-label"]')).toBe(activity);
-      expect(activity?.textContent).toBe("Getting ready");
-      expect(header?.textContent).toContain("Working");
+      if (startup.status === "running") {
+        await act(async () => { await vi.advanceTimersByTimeAsync(STARTUP_LABEL_SHOW_DELAY_MS); });
+      }
+      expect(taskStatusAvatar()).toBe(identity);
+      expect(taskStatusLine()).toBe(header);
+      expect(taskActivity()).toBe(activity);
+      expect(activity?.textContent).toBe(startup.status === "queued" ? "Starting" : "Getting ready");
+      expect(header?.getAttribute("data-state")).toBe("working");
       expect(container.textContent).not.toContain("Queued");
       expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
       expect(container.textContent).not.toContain("run started");
@@ -2136,8 +2175,8 @@ describe("TaskChatThread runtime transcript selection", () => {
       { kind: "thinking", ts: "2026-08-25T18:00:01.000Z", text: "", lifecycle: "started", itemId: "reasoning-1" },
     ]);
     renderThread({ ...props, activeRun: run });
-    expect(container.querySelector('[data-testid="task-chat-agent-identity"]')).toBe(identity);
-    expect(container.querySelector('[data-testid="task-chat-runner-identity-row"]')).toBe(header);
+    expect(taskStatusAvatar()).toBe(identity);
+    expect(taskStatusLine()).toBe(header);
     expect(container.textContent).toContain("Thinking");
   });
 
@@ -2148,11 +2187,10 @@ describe("TaskChatThread runtime transcript selection", () => {
       currentUserId: "board", issueAssigneeAgentId: "agent-1",
       agentMap: new Map([["agent-1", { id: "agent-1", name: "Runner", adapterType: "paperclip_runner", icon: "code" } as Agent]]),
     };
-    const activity = () => container.querySelector('[data-testid="task-chat-current-activity-label"]');
+    const activity = taskActivity;
     renderThread({ ...props, activeRun: { ...run, startupStage: "connecting_tools" } });
     expect(activity()?.textContent).toBe("Connecting tools");
-    // The stage is the activity line; the header keeps its usual Working status.
-    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent).toContain("Working");
+    expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
 
     // A shown stage stays up long enough to read; the next one shows once it has stayed current for the show delay.
     await act(async () => { await new Promise(resolve => setTimeout(resolve, startupLabelHoldMs("Connecting tools"))); });
