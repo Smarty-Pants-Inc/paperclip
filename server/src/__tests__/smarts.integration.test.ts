@@ -403,6 +403,35 @@ describe("when something is in the way", () => {
     });
   });
 
+  it("the database is away for a moment: nobody is taken for signed out, and what was typed meanwhile is saved once it's back", async () => {
+    const id = await newSmart("Back in a moment");
+    const [a, b] = [await ada.open(id), await ben.open(id)];
+    await a.type("Before");
+    await b.sees("Before");
+    const url = new URL(server.databaseUrl), name = url.pathname.slice(1);
+    url.pathname = "/postgres";
+    const db = new pg.Client(url.href);
+    await db.connect();
+    let typed: Promise<any>;
+    try {
+      await db.query(`alter database "${name}" allow_connections false`);
+      await db.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = $1", [name]);
+      typed = a.type("Typed meanwhile");
+      const asked = await ada.ask("GET", `/api/smarts/${id}`);
+      expect([asked.status, asked.body.code]).toEqual([503, "failed"]);
+      await new Promise((go) => setTimeout(go, 1_500)); // so long it is away
+    } finally {
+      await db.query(`alter database "${name}" allow_connections true`);
+      await db.end();
+    }
+    expect((await typed).t).toBe("ack");
+    await b.sees("Typed meanwhile");
+    expect([a.closed, b.closed]).toEqual([null, null]);
+    // Whoever really has no sign-in is still told so.
+    const nobody = await new Person(server, "Nobody").ask("GET", `/api/smarts/${id}`);
+    expect([nobody.status, nobody.body.code]).toEqual([401, "signed-out"]);
+  }, 60_000);
+
   it("two servers on one database: one writes at a time, and a late save of the other is refused", async () => {
     const second = await TestServer.start({ DATABASE_URL: server.databaseUrl });
     try {
