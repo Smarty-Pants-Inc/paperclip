@@ -1669,6 +1669,7 @@ export const suggestTasksResultSchema = z.object({
 });
 
 export const askUserQuestionsQuestionOptionSchema = z.object({
+  recommended: z.boolean().optional().describe("Your suggested answer."),
   id: z.string().trim().min(1).max(160),
   label: z.string().trim().min(1).max(1000),
   description: z.string().trim().max(4000).nullable().optional(),

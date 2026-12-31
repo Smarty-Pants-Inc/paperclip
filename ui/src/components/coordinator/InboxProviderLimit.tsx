@@ -38,7 +38,7 @@ export function InboxProviderLimit({ item, evidence }: { item: AttentionItem; ev
   if (state.grouping === "retry_chain" && item.relatedIssue) {
     const task = item.relatedIssue;
     return <div className="space-y-2">
-      <h2><Link to={task.href!}>{task.identifier} <span className={ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span></Link></h2>
+      <h2 data-card-heading><Link to={task.href!}>{task.identifier} <span className={ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span></Link></h2>
       <p className="text-sm"><RetryStatus limit={state} /></p>
       <p className="text-sm text-muted-foreground">{state.attempts} {state.attempts === 1 ? "attempt" : "attempts"} · {state.resetAt
         ? <>Provider reset at <time dateTime={state.resetAt}>{formatDateTime(state.resetAt)}</time></>
@@ -60,7 +60,7 @@ export function InboxProviderLimit({ item, evidence }: { item: AttentionItem; ev
   const firstRetry = scheduled[0]?.providerLimit?.retryAt;
   const sharedRetryAt = firstRetry && scheduled.every(task => task.providerLimit!.retryAt === firstRetry) ? firstRetry : null;
   return <div className="space-y-3">
-    <h2>{title}</h2>
+    <h2 data-card-heading>{title}</h2>
     {state.resetAt && <p className="text-sm text-muted-foreground">Provider reset at <time dateTime={state.resetAt}>{formatDateTime(state.resetAt)}</time>.</p>}
     {scheduled.length > 0 && <p className="text-sm text-muted-foreground">Retry scheduled for {scheduled.length} {taskLabel(scheduled.length)}
       {sharedRetryAt && <> at <time dateTime={sharedRetryAt}>{formatDateTime(sharedRetryAt)}</time></>}.

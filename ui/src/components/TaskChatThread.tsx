@@ -281,6 +281,7 @@ import { safeNavigableUrl } from "@/lib/safe-url";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "@/components/task-chat/run-startup-stage";
 import { NATIVE_PRE_TURN_ACTIVITY_LABELS } from "@/components/transcript/native-run-events";
+import { isFloat } from "@/float/float";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
 const EMPTY_DOCUMENTS: NonNullable<TaskChatThreadProps["documents"]> = [];
@@ -6940,7 +6941,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
-          fitQuestion: isMobile && keepQuestionOpen(selectedPendingInput),
+          // Float: on a task too, so that Next and Submit stay in sight under a long question.
+          fitQuestion: isMobile && (keepQuestionOpen(selectedPendingInput) || (isFloat() && isQuestion)),
           openRequests,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
