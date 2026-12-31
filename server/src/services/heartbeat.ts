@@ -5395,7 +5395,9 @@ export function heartbeatService(
               parseObject(parseObject(latestRun.resultJson?.cancellation).initiator).type === "user");
           const interruptedPreparation = latestRun?.runtimeMode === "legacy" &&
             (latestRun.errorCode === "agent_paused" || latestRun.errorCode === "operator_interrupted" ||
-              (latestRun.errorCode === "cancelled" && isGovernancePauseStop(latestRun))) &&
+              // Fork: in an Emergency STOP the press, or another server that finds the agent paused, can close the run first, with its own reason.
+              (["cancelled", "company_emergency_stop", "agent_not_invokable"].includes(latestRun.errorCode ?? "")
+                && isGovernancePauseStop(latestRun))) &&
             readRunCancellation(latestRun.resultJson)?.expected === true;
           if (latestRun?.status === "cancelled" && (userStop || interruptedPreparation) &&
               !legacyAdapterEntered && !nativeDispatchStarted && !nativeOwnershipHeld) {
