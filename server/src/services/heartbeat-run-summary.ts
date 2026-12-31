@@ -553,7 +553,7 @@ function chooseHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
-  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  /** Server-verified response to a direct Board comment, independent of who owns a pending card. */
   boardResponseTurnFinished?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
@@ -761,6 +761,34 @@ function chooseHeartbeatRunResponse(input: {
   }
 
   const existingText = readCommentText(input.existingComment?.body);
+  // A card owns the action, not the written answer. Only explicit final prose can
+  // accompany a new card; never turn a synthetic parking notice into a reply.
+  const explicitFinal = explicitProviderFinal && finalAgentText && !isStructuredSemanticResultText(finalAgentText);
+  if (input.boardResponseTurnFinished && input.interactionOwnsResponse && !explicitFinal) {
+    return { text: null, decision: decision("none", { commentAction: "none", reasonCodes: ["interaction_owns_response"] }) };
+  }
+  const native = record(resultJson.nativeResult);
+  const wait = record(native.continuation);
+  const closing = input.nativeFinalAnswer && explicitFinal &&
+    ((input.boardResponseTurnFinished && resultJson.finalizationReasonCode !== "board_response_waiting") ||
+     (input.nativeConversationFinalResponse && input.conversationTurnFinished &&
+      resultJson.finalizationReasonCode === "governed_response_waiting")) &&
+    native.schema === "paperclip.run_result.v1" && native.reportedWorkDisposition === "yielded" &&
+    wait.kind === "response_wake" && !String(wait.idempotencyKey).startsWith("interaction-response:") &&
+    Array.isArray(native.attentionRequests) && native.attentionRequests.length === 0
+    ? readCommentText(native.summary)?.trim() : null;
+  if (closing && finalAgentText && !holdsWholeLines(finalAgentText, closing)) {
+    const posted = existingText && holdsWholeLines(existingText, finalAgentText);
+    const reuse = posted && holdsWholeLines(existingText, closing);
+    const text = posted ? closing : `${finalAgentText}\n\n${closing}`;
+    return {
+      text: reuse ? existingText : text,
+      decision: decision("final_agent_message", {
+        sourceEventId: input.finalAgentMessage?.sourceEventId, commentAction: reuse ? "reuse" : "create",
+        commentId: reuse ? input.existingComment!.id : null, reasonCodes: ["final_agent_message_with_closing_summary"],
+      }),
+    };
+  }
   if (input.nativeConversationFinalResponse) {
     // With chatProseBesideCard the model's final prose is the reply, even beside a pending card or a yielded unfinished turn; a run with no such prose (a card-only answer) leaves the
     // card to present it. Without the flag, and for a task, the upstream rule holds.

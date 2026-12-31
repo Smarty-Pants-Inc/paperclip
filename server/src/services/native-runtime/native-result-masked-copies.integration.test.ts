@@ -67,7 +67,10 @@ suite("masked copies of a native run's result", () => {
       emittedAt: new Date().toISOString(), payload });
     await port.appendEvent(event(1, "run.result.proposed", result as unknown as Record<string, unknown>));
     await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: input.finalReply }));
-    await port.completeRun({ result, terminal, callerResultId: `${runId}:result` });
+    // Recovery verifies the accepted result against its control-plane event and the exact turn.
+    await port.appendEvent({ ...event(1, "run.result.accepted", { result }), sourceKind: "control_plane",
+      sourceInstanceId: "masked-copies-control", sourceEventId: `${runId}:accepted` });
+    await port.completeRun({ result, terminal, turnId: "turn-1", callerResultId: `${runId}:result` });
     return { issueId, runId };
   }
 
@@ -183,12 +186,12 @@ suite("masked copies of a native run's result", () => {
     expect(copy).toContain("[content omitted]");
   }, 120_000);
 
-  async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>) {
+  async function boardAnswer(answer: string, beforeYield: (input: { issueId: string; runId: string }) => Promise<void>,
+    summary = answer, recover = false) {
     const { issueId, runId } = await completedRun({
       finalReply: answer,
-      result: { reportedWorkDisposition: "yielded", summary: answer,
+      result: { reportedWorkDisposition: "yielded", summary,
         continuation: { kind: "response_wake", summary: "Wait for the Board's reply.", idempotencyKey: "masked-copies-board" } },
-      // A Board comment woke the run, and the agent posted its answer itself before yielding the same answer.
       before: async ({ issueId, runId }) => {
         const asked = new Date(Date.now() - 60_000);
         const [question] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "local-board",
@@ -198,14 +201,39 @@ suite("masked copies of a native run's result", () => {
           payload: { issueId, commentId: question!.id } }).returning();
         await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, startedAt: new Date(Date.now() - 30_000) })
           .where(eq(heartbeatRuns.id, runId));
-        await postOwnAnswer({ issueId, runId });
+        await beforeYield({ issueId, runId });
       },
     });
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true,
+      skipNativeResponsePresentation: recover });
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
-    expect(decision?.reasonCode).toBe("board_response_waiting");
+    if (recover) {
+      expect(decision?.reasonCode).toMatch(/^(governed_response_waiting|board_response_wait_superseded)$/);
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId)))
+        .toMatchObject([{ status: "pending" }]);
+    } else {
+      expect(decision?.reasonCode).toBe("board_response_waiting");
+    }
     return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
   }
+
+  it.each(["prior", "own"])("recovers the answer and masked closing question once beside the %s card", async when => {
+    const replies = await boardAnswer("The report is ready.", async ({ issueId, runId }) => {
+      const sourceRunId = when === "own" ? runId : randomUUID();
+      if (when === "prior") {
+        await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, status: "succeeded",
+          createdAt: new Date(Date.now() - 120_000) });
+        await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+      }
+      await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId, createdByAgentId: agentId,
+        status: "pending", kind: "ask_user_questions", title: "Report title", continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "title", prompt: "Which title?", selectionMode: "single",
+          required: true, options: [{ id: "short", label: "Short" }, { id: "long", label: "Long" }] }] } });
+    }, "Send a PDF? TOKEN=ab", true);
+    expect(replies.map(row => row.body)).toEqual(["The report is ready.\n\nSend a PDF? TOKEN=***REDACTED***"]);
+  }, 120_000);
 
   it("posts one comment when the agent already posted the answer it gives the Board", async () => {
     const answer = "The deploy key is set: TOKEN=ab is in place. Tell me when to ship.";

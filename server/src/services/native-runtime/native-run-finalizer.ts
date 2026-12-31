@@ -26,7 +26,7 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
+import { boardResponseWaitPresentation, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -1431,7 +1431,7 @@ async function recoverCommittedNativeChatResponseInScope(
       const boardResponseTaskReply = !conversation && !externalChatContext &&
         result.reportedWorkDisposition === "yielded" &&
         terminal.reportedWorkDisposition === "yielded" &&
-        await boardResponseWaitPresentsAnswer({
+        await boardResponseWaitPresentation({
           db: tx,
           companyId: input.companyId,
           issueId: input.issueId,
@@ -1531,8 +1531,8 @@ async function recoverCommittedNativeChatResponseInScope(
           conversationTurnFinished: currentConversation && await conversationTurnPresentsAnswer({
             db: tx, ...input, finalizationPhase: coordinator.phase, finalizationReasonCode: decision.reasonCode,
           }),
-          boardResponseTurnFinished: boardResponseTaskReply,
-          interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
+          boardResponseTurnFinished: Boolean(boardResponseTaskReply),
+          interactionOwnsResponse: boardResponseTaskReply === "own_card" || (conversation && await hasChatRunOwnedProviderInteraction(tx, input)),
           existingComment,
           finalAgentMessage,
         };

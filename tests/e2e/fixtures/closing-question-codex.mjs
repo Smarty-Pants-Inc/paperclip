@@ -1,0 +1,130 @@
+// Scripted Codex app-server. Only the provider is substituted; card, run and reply are saved by the server.
+import { randomUUID } from "node:crypto";
+import { existsSync, watch, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+if (process.argv.includes("--version")) { console.log("codex-cli 0.115.0"); process.exit(0); }
+let threadId = `cq-${randomUUID()}`;
+let calls = 0;
+const waiting = new Map();
+const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const message = (turnId, text) => {
+  const id = `answer-${turnId}`;
+  send({ method: "item/started", params: { threadId, turnId, item: { id, type: "agentMessage", phase: "final_answer", text: "" } } });
+  send({ method: "item/completed", params: { threadId, turnId, item: { id, type: "agentMessage", phase: "final_answer", text } } });
+};
+
+function call(turnId, tool, args) {
+  const id = `cq-call-${++calls}-${turnId}`;
+  send({ id, method: "item/tool/call", params: { threadId, turnId, callId: id, tool, arguments: args } });
+  return new Promise((resolve) => waiting.set(id, resolve));
+}
+
+function completion(input, turnId) {
+  // The input is a JSON string inside a JSON string, so quotes may carry backslashes.
+  const plain = input.replace(/\\+"/g, '"');
+  const contract = [...plain.matchAll(/Current completion context: \{"revision":"([^"]+)","criterionIds":\[([^\]]*)\]/g)].at(-1);
+  // A resumed session's continuation names it as "completion"; the first turn's task as "completionContract".
+  const revision = contract?.[1] ?? plain.match(/"completion":\{"revision":"([^"]+)"/)?.[1]
+    ?? plain.match(/"completionContract":\{"revision":"([^"]+)"/)?.[1] ?? "1";
+  const ids = contract ? [...contract[2].matchAll(/"([^"]+)"/g)].map((match) => match[1])
+    : plain.includes('"human_response"') ? ["objective", "human_response"] : ["objective"];
+  return { contractRevision: revision, objectiveSatisfied: true, remainingWork: [],
+    criteria: ids.map((criterionId) => ({ criterionId, status: "satisfied", evidenceRefs: [`turn:${turnId}`] })) };
+}
+
+function report(input, turnId, disposition, summary) {
+  return { reportedWorkDisposition: disposition, summary, completionClaim: completion(input, turnId), evidence: [],
+    verification: [], attentionRequests: [], artifacts: [],
+    ...(disposition === "yielded" ? { continuation: { kind: "response_wake", summary: "Wait for the next reply.",
+      idempotencyKey: `cq-reply-${turnId}` } } : {}) };
+}
+
+// The browser releases the turn after submitting the answer or second comment.
+function atBoundary(tag) {
+  const dir = process.env.CQ_DIR;
+  return new Promise(resolve => {
+    const watcher = watch(dir, () => {
+      if (existsSync(join(dir, tag + ".resume"))) { watcher.close(); resolve(); }
+    });
+    writeFileSync(join(dir, tag + ".ready"), "");
+  });
+}
+
+async function ask(turnId) {
+  await call(turnId, "request_human_input", {
+    idempotencyKey: `title-${turnId}`, interactionKind: "questions", title: "Report title",
+    prompt: "Which title should the report have?", continuationPolicy: "wake_assignee",
+    payload: { version: 1, questions: [{ id: "title", prompt: "Which title should the report have?",
+      selectionMode: "single", required: true,
+      options: [{ id: "short", label: "Short" }, { id: "long", label: "Long" }] }] },
+  });
+}
+
+async function turn(input, turnId) {
+  const tag = input.match(/FOLLOWUP-([A-Z]+-\d+)/g)?.at(-1)?.slice(9);
+  const kind = tag?.split("-")[0];
+  const finish = (status, summary) => call(turnId, "paperclip_finish", report(input, turnId, status, summary));
+  const previous = tag && join(process.env.CQ_DIR, tag + ".started");
+  const plain = input.replace(/\\+"/g, '"');
+  const responded = plain.includes('"questionId":"title"') || plain.includes('"interactionStatus":"answered"');
+  if (responded || input.includes("ADD-CHART") || (previous && existsSync(previous))) {
+    await finish("done", "Updated the report.");
+    message(turnId, "Updated the report.");
+  } else if (tag) {
+    writeFileSync(previous, "");
+    const answer = `Report ready: ${tag}.`;
+    if (kind === "OWN") {
+      // A question may park the run at the tool call. Complete the message before it.
+      message(turnId, answer);
+      await ask(turnId);
+      await finish("yielded", answer);
+    } else {
+      if (kind === "BUSY") await atBoundary(tag);
+      await finish("yielded", kind === "SAME" ? answer : `PDF or spreadsheet? (${tag})`);
+      message(turnId, answer);
+      if (kind === "RACE") await atBoundary(tag);
+    }
+  } else if (input.includes("SETUP-CARD")) {
+    await ask(turnId);
+    await finish("yielded", "I asked for the title.");
+    message(turnId, "I asked for the title.");
+  } else {
+    const status = input.includes("SETUP-APPROVAL") ? "yielded" : "done";
+    await finish(status, "First pass is done.");
+    message(turnId, "First pass is done.");
+  }
+  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+}
+
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  const { id, method } = request;
+  if (!method) {
+    waiting.get(id)?.(request.result ?? request.error);
+    waiting.delete(id);
+    return;
+  }
+  if (method === "initialize") send({ id, result: { user: { sessionId: threadId } } });
+  else if (method === "thread/start" || method === "thread/resume") {
+    if (method === "thread/resume" && request.params?.threadId) threadId = request.params.threadId;
+    send({ id, result: { model: request.params?.model ?? "gpt-test", modelProvider: "openai", thread: { id: threadId, sessionId: threadId } } });
+  } else if (method === "thread/read") send({ id, result: { thread: { id: threadId, status: { type: "idle" }, turns: [] } } });
+  else if (method === "turn/start") {
+    const input = JSON.stringify(request.params?.input ?? "");
+    const turnId = randomUUID();
+    send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
+    send({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
+    if (input.includes("Respond only with hello")) {
+      message(turnId, "hello");
+      send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+      return;
+    }
+    void turn(input, turnId);
+  } else if (method === "turn/steer") {
+    send({ id, result: { accepted: true } });
+  } else if (method === "turn/interrupt") {
+    send({ id, result: {} });
+  } else if (id != null) send({ id, result: {} });
+});
