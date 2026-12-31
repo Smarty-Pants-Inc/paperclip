@@ -2,14 +2,17 @@
 // falls for real and goes through the real end of its run. Only the model and the provider's edge are stand-ins.
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import * as wakeComments from "./current-wake-comments.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import * as leases from "./native-execution-lease.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import * as toolTrace from "./native-tool-trace.js";
 import * as preTurn from "./pre-turn-session.js";
 
@@ -30,17 +33,34 @@ describeEmbeddedPostgres("a start that falls before it has asked for a Runner", 
     const [first] = await t.wake();
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
       .map(row => row.status), { timeout: 15_000, message: first!.error ?? "first turn" }).toContain("current");
+    // The save reopens the allocation at the folder recorded by the writer.
+    t.provider.reopenRecordedFolder = true;
     fall();
     await t.say(WORDS);
     return { first: first!, source: { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: (await t.drain())[1]!.id } };
   }
   /** The server's own periodic work until her words have their answer. Its clock runs ahead, but never past a save at work. */
   async function answered(words: string) {
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    const [owner] = await t.runs();
     for (let n = 0, end = Date.now() + 90_000; Date.now() < end && !((await t.runs()).at(-1)!.status === "succeeded" && await t.heard(words)); n++) {
       const later = new Date(Date.now() + n * 20_000);
+      // The disposition clock doesn't drive the file worker, lease cleanup or
+      // the first turn's ten-minute idle timer. Never close the receiver.
+      if (n * 20_000 === 600_000) await closeWarmNativeSessionsForEnvironment({ db: t.db,
+        environmentId: t.environmentId, ownerRunId: owner!.id, reason: "idle expiry" });
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await t.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+        '{systemRecovery,nextAttemptAt}', '0'::jsonb)` }).where(sql`${issueRecoveryActions.sourceIssueId} = ${t.issueId}
+        and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled','awaiting_evidence')
+        and ${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}' <= to_jsonb(${later.getTime()}::bigint)`);
+      // The reaper starts these jobs without waiting for them. Join them here first.
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await settleUnrecoverableExecutions(t.db, later);
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
       await t.heartbeat.promoteDueScheduledRetries(later).then(t.drain);
     }
     const runs = await t.runs(), alive = [...t.boxes.values()].map(box => box.runners()), seen = JSON.stringify([alive, await t.opens(), ...runs.map(run => [run.status, run.errorCode, run.nativeSessionId, run.error])]);
