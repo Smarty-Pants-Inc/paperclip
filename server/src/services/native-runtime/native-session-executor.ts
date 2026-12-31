@@ -143,9 +143,9 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, mayBeginAnew, NATIVE_SAVED_WORK_HOLD_CAUSES, NATIVE_TERMINAL_HOLD_CAUSE, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
-import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+import { earlierTriesRefusedBeforePi, findNativeCheckpointResumeRefusal, refusedBeforePi, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError, readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
 import {
@@ -21782,7 +21782,7 @@ async function executePaperclipNativeSessionAttempt(
             sql`exists (select 1 from ${heartbeatRuns} where ${writtenFailureRun})`))
           .returning({ runId: nativeRunFinalizations.runId, resultId: nativeRunFinalizations.resultId,
             phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
-            failureDetail: nativeRunFinalizations.failureDetail });
+            failureDetail: nativeRunFinalizations.failureDetail, recoveryHistory: nativeRunFinalizations.recoveryHistory });
         // A refused coordinator write rolls back the run write in this same
         // transaction. Only register work once both writes returned a row.
         if (!updated) throw unsettledFailure;
@@ -21850,6 +21850,11 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
+        // Fork: the server itself could not go on in the saved conversation, its own further tries included, and Pi was never asked for it. When the
+        // run need not have that conversation, its hold stays the system's and the task as it is: the comment comes back for a new conversation.
+        const beginsAnew = requireSameSession && !crashResumeOpened && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+          && refusedBeforePi(error) && earlierTriesRefusedBeforePi(updated.recoveryHistory) && await mayBeginAnew(tx as unknown as Db, input.execution.binding, updatedRun.contextSnapshot);
+        if (beginsAnew) recoveryProjection = { ...recoveryProjection, issueStatus: null, recoveryActionOwnerType: "system", recoveryActionCause: NATIVE_TERMINAL_HOLD_CAUSE };
         const replaceRefusedResume = !requireSameSession && preTurnRetrySession == null && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
@@ -21941,6 +21946,7 @@ async function executePaperclipNativeSessionAttempt(
             coordinatorAttempt: attempt,
             ...(piSignInWait ? { piSignInWait } : {}),
             ...(workspaceUnchanged ? { [WORKSPACE_UNCHANGED_KEY]: true } : {}),
+            ...(beginsAnew ? { beginsAnew, crashStatusVersion: failureTask!.statusVersion, crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
               crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             sourceFailureCode,

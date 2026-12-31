@@ -1354,6 +1354,8 @@ export async function settleUnrecoverableExecutions(
           // Fork: a hold of the system's that waits for another task stays the system's.
           if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending" ||
               (fresh.kind === "dependency_wait" && action.ownerType === "system") ||
+              // Fork: so does the one of a comment that comes back for a new conversation, while its agent is paused.
+              (fresh.kind === "person_owned" && fresh.reason === "agent_not_available" && action.evidence.beginsAnew === true && action.ownerType === "system") ||
               (fresh.kind === "person_owned" && fresh.reason === CAP_START_REFUSED)) {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;

@@ -5,6 +5,7 @@ import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { COMMENT_AGAIN_KEY } from "../../lib/queued-comment-context.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
+import { waitsBehindCommentAgain } from "../native-runtime/comment-after-crash.fork.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
 import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart, waitsAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
@@ -1471,6 +1472,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const stoppedNativeContinuation = nativeReady && (!start || releasedStartup);
       // Fork: this message waited for a start that fell or that somebody else stopped (native-runtime/crash-start-returned.fork.ts).
       const returned = await returnedMessageMayStart(db, run, issueId, wake);
+      // Fork: a comment that this run was to bring back, and that has one more run to come, goes first (native-runtime/comment-after-crash.fork.ts).
+      const behind = returned ? await waitsBehindCommentAgain(db, run, issueId, wake.id) : null;
+      if (behind) { await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: wake.id }, behind); continue; }
       // It goes on in the saved conversation when the fallen start left that as it was. Else the first one opens a new conversation, and another
       // person's goes on in it. The fallen start is named, so the page says that the conversation could not be continued, and not that somebody
       // asked for a new one.

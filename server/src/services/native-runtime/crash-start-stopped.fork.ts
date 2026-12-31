@@ -22,7 +22,7 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
       resolutionNote: "Stopped by a person.", evidence: sql`${issueRecoveryActions.evidence}
         || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"person_stop"}'::jsonb` })
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-        eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb`), eq(issueRecoveryActions.kind, "active_run_watchdog"),
         eq(issueRecoveryActions.ownerType, "system"), sql`${issueRecoveryActions.evidence}->>'runId' = ${stopped.id}`,
         or(eq(issueRecoveryActions.status, "active"), and(eq(issueRecoveryActions.status, "resolved"),
           // Also while the fallen run's comment waits to go its way once more (comment-after-crash.fork.ts).

@@ -174,7 +174,7 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
 /** Fork: whether a run that goes on after a crash need not have the saved conversation: it brings a comment back (comment-after-crash.fork.ts). When the
  * server itself refuses that conversation before Pi is asked for it, for example because the agent has another provider's model since, such a run
  * begins a new one. After any other crash the refusal stands, and a person is asked. */
-async function mayBeginAnew(db: Db, binding: RunBinding, context: Record<string, unknown> | null): Promise<boolean> {
+export async function mayBeginAnew(db: Db, binding: RunBinding, context: Record<string, unknown> | null): Promise<boolean> {
   if (context?.requireSameSession !== true || typeof context.recoveryActionId !== "string") return false;
   const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, binding.companyId),
     eq(issueRecoveryActions.sourceIssueId, binding.issueId), eq(issueRecoveryActions.returnOwnerAgentId, binding.agentId), eq(issueRecoveryActions.status, "resolved"),
@@ -182,6 +182,10 @@ async function mayBeginAnew(db: Db, binding: RunBinding, context: Record<string,
     sql`${issueRecoveryActions.evidence}#>'{freshContinuation,commentAgain}' is not null`)).limit(1);
   return record !== undefined;
 }
+
+/** The hold of such a run while the server still has to bring its comment back. */
+export const systemBeginsAnewCondition = () => and(eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "active"),
+  sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb`)!;
 
 /** Takes the demand for the saved conversation off such a run. The selection that follows is an ordinary one. */
 export async function withdrawKeptPiCrash(db: Db, binding: RunBinding, context: Record<string, unknown>): Promise<boolean> {
