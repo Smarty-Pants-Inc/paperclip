@@ -11954,6 +11954,33 @@ async function restorePerTurnRunnerdController(input: {
   await restoreRemoteSuspendedRunnerCheckpoint(input, root);
 }
 
+/**
+ * Fork: a conversation that goes on in its kept sandbox. The marker in this server's folder names the run that the last controller opened
+ * with. When that controller took its Runner on to the next run, only the database got the new journal, and the marker kept the old name.
+ * The journal holds the Runner's own receipt for that step, which its decoder has checked against the completed command. A receipt from
+ * exactly the marker's run to the journal's own says that the marker is an older name of the same authority. It holds nothing else.
+ * Whether that Runner has finished is not decided here. restoreRemoteSuspendedRunnerCheckpoint asks the Runner in this sandbox next, and
+ * refuses the start unless it names the journal's run, suspended and settled. Where it would ask nobody, this is false: for a run whose
+ * sandboxes have all ended, and for one that goes back to the last saved turn.
+ */
+async function markerHandedOnToJournal(db: Db, input: Parameters<typeof restorePerTurnRunnerdController>[0],
+  marker: RunnerdDurableIdentity, source: RunnerdDurableIdentity, journal: string): Promise<boolean> {
+  const target = input.runnerExecutionTarget, { companyId } = input.execution.binding;
+  if (target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask || !target.runner
+    || target.sandboxLeaseAcquisition?.outcome !== "resumed" || !target.sandboxLeaseAcquisition.providerLeaseId) return false;
+  const receipt = record(record(record(JSON.parse(journal)).completedWarmTransition).receipt);
+  if (REMOTE_RUNNER_IDENTITY_FIELDS.some(key => typeof marker[key] !== "string" || record(receipt.oldIdentity)[key] !== marker[key]
+    || record(receipt.newIdentity)[key] !== source[key])
+    || ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"].some(key => marker[key] !== source[key])
+    || await priorRemoteSandboxLeasesEnded(db, { companyId, runId: source.runId,
+      currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId })) return false;
+  if (conversationsGoBack() && await readLastSavedTurnPin(db, input.execution.binding)) return false;
+  const [run] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, source.runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
+  try { return nativeSessionScopeKey(parseNativeExecutionInput(record(run?.profile).nativeExecutionInput)) === nativeSessionScopeKey(input.execution); }
+  catch { return false; }
+}
+
 async function refreshFinishedPerTurnRunnerdProjection(
   input: Parameters<typeof restorePerTurnRunnerdController>[0], root: string, reference: RunnerdDurableIdentity, sourceRunId: string, external: boolean, referenceBytes: string,
 ): Promise<void> {
@@ -11986,8 +12013,9 @@ async function refreshFinishedPerTurnRunnerdProjection(
         if (marker.schema !== "paperclip.runner.external-control-plane-state.v1" ||
           ["runId", "runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "turnId", "itemId"]
             .some(key => record(marker.identity)[key] !== reference[key])) return refuse("prior_identity");
-        if (sourceRunId === reference.runId) {
-          if (["runId", "runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "turnId", "itemId"]
+        const handedOn = await markerHandedOnToJournal(tx as unknown as Db, input, reference, sourceIdentity, sourceBytes);
+        if (sourceRunId === reference.runId || handedOn) {
+          if (!handedOn && ["runId", "runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "turnId", "itemId"]
             .some(key => sourceIdentity[key] !== reference[key])) return refuse("prior_identity");
           if (readBoundedNativeFile(statePath, NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "native_runner_checkpoint_invalid").toString("utf8") !== referenceBytes) {
             return refuse("journal_changed");
