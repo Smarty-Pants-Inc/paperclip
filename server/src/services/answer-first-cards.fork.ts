@@ -34,12 +34,12 @@ const PERMISSION_CARD_KINDS = ["request_confirmation", "request_checkbox_confirm
 
 /** What to tell the agent about the card it has just put up in its chat or on the task that this run works on; null for any other card. */
 export async function ownCardInstruction(db: Pick<Db, "select">, card: { id: string; kind: string }, runId: string,
-  issue: { conversationAgentId?: string | null; conversationUserId?: string | null; executionRunId?: string | null }): Promise<string | null> {
+  issue: { companyId: string; conversationAgentId?: string | null; conversationUserId?: string | null; executionRunId?: string | null }): Promise<string | null> {
   const chat = Boolean(issue.conversationAgentId && issue.conversationUserId);
   if (chat && PERMISSION_CARD_KINDS.includes(card.kind)) return PERMISSION_CARD_INSTRUCTION;
   if (!(ANSWER_FIRST_CARD_KINDS as readonly string[]).includes(card.kind) || (!chat && issue.executionRunId !== runId)) return null;
   const [goesOn] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
-    .where(and(eq(issueThreadInteractions.id, card.id), answerFirstCardCondition())).limit(1);
+    .where(and(eq(issueThreadInteractions.id, card.id), eq(issueThreadInteractions.companyId, issue.companyId), answerFirstCardCondition())).limit(1);
   return goesOn ? (chat ? ANSWER_FIRST_CARD_INSTRUCTION : TASK_QUESTION_INSTRUCTION) : null;
 }
 

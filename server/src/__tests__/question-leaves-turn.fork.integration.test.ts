@@ -2,9 +2,9 @@
 // brought to the agent once, in a turn of its own: also when the agent has handed its task in while the question was open.
 // Real PostgreSQL, heartbeat service, executor, card and answer routes and run end; only the provider session is a stand-in (see the helper).
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, like, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, like, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRelations, issues, issueThreadInteractions, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRelations, issues, issueThreadInteractions, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { enqueueChatRunLifecycleMilestones } from "../services/chat-run-publications.js";
 import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issue-interaction-sweep.js";
 import { createDurableChatWakeupRequest } from "../services/durable-chat-wakeup.js";
@@ -269,9 +269,19 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     // As the server's worker goes on: it tries again until the delivery is over.
     for (let tries = 1; tries < 5; tries++) await sweep();
     await next.ended();
-    const [delivery] = await t.db().select({ status: issueQuestionResponseDeliveries.status }).from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, (await card(f)).id));
+    const [delivery] = await t.db().select({ status: issueQuestionResponseDeliveries.status, code: issueQuestionResponseDeliveries.lastErrorCode }).from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, (await card(f)).id));
     expect({ delivery, status: await f.status(), given: (await given(f)).length, next: (await given(next)).length, left: await toBeDelivered(f) }, await f.dump())
-      .toEqual({ delivery: { status: "failed" }, status: "done", given: 0, next: 1, left: false });
+      .toEqual({ delivery: { status: "failed", code: "question_response_reopen_failed" }, status: "done", given: 0, next: 1, left: false });
+  }, 180_000);
+
+  it("the saved answer to a question of a finished task no longer fits its delivery, so nobody is given it: the task stays finished", async () => {
+    const f = await finishedWithOpenQuestion(), { id } = await card(f), [task] = await t.db().select().from(issues).where(eq(issues.id, f.issueId));
+    await issueThreadInteractionService(t.db()).answerQuestions(task!, id, { answers: [{ questionId: "q1", optionIds: ["blue"] }] }, { userId: f.userId });
+    await t.db().update(issueQuestionResponseDeliveries).set({ payloadSha256: "0".repeat(64) }).where(eq(issueQuestionResponseDeliveries.interactionId, id));
+    await questionResponseDeliveryService(t.db(), { heartbeat: t.heartbeat() }).sweepPending();
+    await f.ended();
+    const [delivery] = await t.db().select({ status: issueQuestionResponseDeliveries.status, code: issueQuestionResponseDeliveries.lastErrorCode }).from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, id));
+    expect({ delivery, status: await f.status(), given: (await given(f)).length }, await f.dump()).toEqual({ delivery: { status: "failed", code: "question_response_payload_digest_mismatch" }, status: "done", given: 0 });
   }, 180_000);
 
   it.each([["the agent", "on a page that was still open"], ["the agent's manager", "on a page that was still open"], ["the agent", "by the one-line route"]] as const)("%s is retired before the person answers a question of a finished task, %s: the answer is refused, so that they see it", async (who, how) => {
@@ -469,8 +479,8 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
   }, 180_000);
 
   /** Somebody writes in the outside chat: the message with its receipt there, and its wake, as the server lets one in (chat-channels/inbound/wakeups.ts). */
-  const writeOutside = async (f: Chat, at: { endpointId: string; conversationId: string }) => {
-    const { companyId, issueId, agentId, userId } = f, body = "From outside: how many beds are there?", { id: commentId } = (await t.db().insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body }).returning())[0]!;
+  const writeOutside = async (f: Chat, at: { endpointId: string; conversationId: string }, userId = f.userId) => {
+    const { companyId, issueId, agentId } = f, body = "From outside: how many beds are there?", { id: commentId } = (await t.db().insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body }).returning())[0]!;
     await t.db().insert(chatMessageLinks).values({ companyId, ...at, commentId, providerMessageId: `written-${commentId}`, direction: "inbound" });
     await queueIssueAssignmentWakeup({ heartbeat: t.heartbeat(), issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, reason: EXTERNAL_CHAT_MESSAGE_WAKE_REASON, mutation: EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION,
       contextSource: "chat:slack", requestedByActorType: "user", requestedByActorId: userId, taskKey: issueId, wakeCommentId: commentId, chatConversationId: at.conversationId, rethrowOnError: true,
@@ -675,6 +685,60 @@ describeEmbeddedPostgres("an agent's question leaves its turn alone", () => {
     await until("the reply to the message", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
     await deliverSaved();
     await eachItsOwn(f, id, seen);
+  }, 180_000);
+
+  /** The answer's own start has failed, and the task is open. */
+  const startFell = async (seen: (f: Chat, id: string) => unknown) => {
+    const { f, id, ...at } = await askedInBoth(false);
+    await linkPerson(f, at);
+    seen(f, id);
+    t.refuseStarts(1);
+    await answerAs(f, id, "session");
+    await until("the answer's start to be refused", async () => (await bad(f)).length === 1, f);
+    await f.ended();
+    await stoppedForGood(f);
+    await open(f);
+    const delivery = async () => (await t.db().select({ status: issueQuestionResponseDeliveries.status, held: isNotNull(issueQuestionResponseDeliveries.heldAt), errors: issueQuestionResponseDeliveries.errorCount })
+      .from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, id)))[0]!;
+    return { f, id, at, delivery };
+  };
+  const OUTSIDE = "somebody writes in the outside chat";
+
+  it("the answer's own start fails, its person presses Stop, and then somebody else writes in the outside chat: the Stop still holds the answer, and its person's next message brings it", async () => {
+    const { f, id, at, delivery } = await startFell((f, id) => tellThemApart(f, id, OUTSIDE));
+    const [fell] = await t.db().select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "failed")));
+    // As the route goes on when the press comes just as the start falls.
+    await t.db().transaction(tx => returnQueuedStopInput(tx, { id: fell!.id, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId }, { userId: f.userId, pressedAt: new Date().toISOString() }));
+    expect(await delivery(), await f.dump()).toEqual({ status: "held", held: true, errors: 0 });
+    await t.db().insert(authUsers).values({ id: "colleague", name: "Sam Example", email: "sam@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await t.db().insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: "colleague", membershipRole: "owner", status: "active" });
+    await writeOutside(f, at, "colleague");
+    await until("the reply to the message", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
+    await f.ended();
+    await deliverSaved();
+    await f.ended();
+    expect({ delivery: await delivery(), given: (await given(f)).length }, await f.dump()).toEqual({ delivery: { status: "held", held: true, errors: 0 }, given: 0 });
+    await open(f);
+    await f.send("Please go on.");
+    await until("the answer to be brought", async () => (await f.replies()).some(reply => reply.includes("Blue it is.")), f);
+    await f.ended();
+    expect((await wordsOutside(f, id)).filter(words => /beds|Blue/.test(words)), await f.dump()).toEqual(["Two beds."]);
+  }, 180_000);
+
+  it("the answer's delivery has failed as often as it may: a message in the outside chat doesn't begin it anew, the answer is saved, and its person's next message here brings it", async () => {
+    const { f, id, at, delivery } = await startFell((f, id) => tellThemApart(f, id, OUTSIDE));
+    await t.db().update(issueQuestionResponseDeliveries).set({ errorCount: 4 }).where(eq(issueQuestionResponseDeliveries.interactionId, id));
+    await writeOutside(f, at);
+    await until("the reply to the message", async () => (await f.replies()).some(reply => reply.startsWith("Two beds.")), f);
+    await f.ended();
+    await deliverSaved();
+    await f.ended();
+    expect({ delivery: await delivery(), given: (await given(f)).length }, await f.dump()).toEqual({ delivery: { status: "held", held: true, errors: 4 }, given: 0 });
+    await open(f);
+    await f.send("Please go on.");
+    await until("the answer to be brought", async () => (await f.replies()).some(reply => reply.includes("Blue it is.")), f);
+    await f.ended();
+    expect((await wordsOutside(f, id)).filter(words => /beds|Blue/.test(words)), await f.dump()).toEqual(["Two beds."]);
   }, 180_000);
 
   /** Presses "answer now" on the message that waits behind the turn at work, over the route of the page. */

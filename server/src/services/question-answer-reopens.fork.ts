@@ -29,14 +29,15 @@ export async function answerGoesOnWhileBlocked(tx: Pick<Db, "select">, card: Ans
 /**
  * Ours: a person has answered a question of the task's own agent, and the agent had finished the task while its question was open (question-answer-mark.fork.ts).
  * The task is open again, as their message would open it, and the answer starts its turn. Null where that isn't so. The caller publishes after its commit.
+ * `owned`: whether the caller still has the answer's delivery, asked under the task's lock.
  */
-export async function reopenForAnswerInTransaction(tx: Db, card: AnsweredCard, publications: ActivityPublication[]) {
+export async function reopenForAnswerInTransaction(tx: Db, card: AnsweredCard, publications: ActivityPublication[], owned?: (tx: Db) => Promise<boolean>) {
   const [task] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId, identifier: issues.identifier }).from(issues)
     .where(and(eq(issues.id, card.issueId), eq(issues.companyId, card.companyId))).for("update");
   if (task?.status !== "done") return null;
   const [answered] = await tx.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.id, card.interactionId), eq(issueThreadInteractions.companyId, card.companyId),
     eq(issueThreadInteractions.issueId, card.issueId), eq(issueThreadInteractions.status, "answered")));
-  if (!answered || !personsAnswerStartsTurn(answered, task.assigneeAgentId)) return null;
+  if (!answered || !personsAnswerStartsTurn(answered, task.assigneeAgentId) || (owned && !await owned(tx))) return null;
   // Nobody can give a retired agent work. In progress, the update itself would refuse that; blocked, it wouldn't, and the task would stay open for nothing.
   await assertAssignableAgent(tx, card.companyId, task.assigneeAgentId!, { kind: "work" });
   const service = issueService(tx);
@@ -48,9 +49,9 @@ export async function reopenForAnswerInTransaction(tx: Db, card: AnsweredCard, p
   return reopened ?? null;
 }
 
-export async function reopenForAnswer(db: Db, card: AnsweredCard) {
+export async function reopenForAnswer(db: Db, card: AnsweredCard, owned: (tx: Db) => Promise<boolean>) {
   const publications: ActivityPublication[] = [];
-  const reopened = await db.transaction(tx => reopenForAnswerInTransaction(tx as unknown as Db, card, publications));
+  const reopened = await db.transaction(tx => reopenForAnswerInTransaction(tx as unknown as Db, card, publications, owned));
   for (const publication of publications) publishActivity(publication);
   return reopened;
 }

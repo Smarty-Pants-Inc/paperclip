@@ -1025,7 +1025,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           // answer has a delivery of its own.
           const owed = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? null : await answersNotBrought(db,
             { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
-          if (owed?.ownTurnCardIds.length) await db.transaction(tx => answerCustody.giveOwnTurn(tx as unknown as Db, { companyId: agent.companyId, issueId: issueRef.id }, owed.ownTurnCardIds));
+          if (owed?.ownTurnCardIds.length) await db.transaction(tx => answerCustody.giveOwnTurn(tx as unknown as Db, { companyId: agent.companyId, issueId: issueRef.id }, owed.ownTurnCardIds, "a failed start"));
           if (owed?.messageIds.length) {
             const own = Array.isArray(context.carriedQuestionCommentIds) ? context.carriedQuestionCommentIds : [];
             context.carriedQuestionCommentIds = [...new Set([...own, ...owed.messageIds])];
