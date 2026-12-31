@@ -767,9 +767,10 @@ test("What can't be read says so, and every other way in ends at the right home"
       let deliver = () => {};
       const late = new Promise<void>(resolve => { deliver = resolve; });
       const held: Promise<unknown>[] = [];
+      let delivered = false;
       await page.route(url, async route => {
         const response = await route.fetch();
-        if (old(await response.json(), held.length)) {
+        if (!delivered && old(await response.json(), held.length)) {
           const delivery = late.then(() => route.fulfill({ response }));
           held.push(delivery);
           return delivery;
@@ -778,10 +779,11 @@ test("What can't be read says so, and every other way in ends at the right home"
       });
       return {
         held: () => held.length,
+        // The route stays: taking it away while the page sends its next request can lose that request.
         deliver: async () => {
+          delivered = true;
           deliver();
           await Promise.all(held);
-          await page.unrouteAll({ behavior: "wait" });
         },
       };
     };
@@ -808,30 +810,39 @@ test("What can't be read says so, and every other way in ends at the right home"
 
     // The list of agents is slow, and the main agent changes in the meantime.
     await leave();
-    let released = false;
-    answers = await hold(`**${root(garden)}/agents`, () => !released);
+    answers = await hold(`**${root(garden)}/agents`, () => true);
     await start();
     await expect.poll(answers.held).toBeGreaterThan(0);
     await choose(juniper);
     await expect(nav(page).getByRole("link", { name: "Juniper", exact: true })).toBeVisible();
     await expect(page).toHaveURL(`/${garden.issuePrefix}`);
-    released = true;
     await answers.deliver();
     await opened("Juniper");
 
     // The main agent changes while the answer about it is on its way.
     await leave();
+    const seen: string[] = [];
+    page.on("websocket", socket => socket.on("framereceived", ({ payload }) => {
+      if (String(payload).includes('"primary_agent.')) seen.push("event");
+    }));
+    page.on("request", request => {
+      if (request.url().endsWith(`${root(garden)}/primary-agents`)) seen.push("list"); // The event reloads this list, too.
+    });
     answers = await hold(question, answer => answer.primaryAgentId === juniper);
     await start();
     await expect.poll(answers.held).toBeGreaterThan(0);
-    const heard = page.waitForResponse(`**${root(garden)}/primary-agents`); // The live event reloads this list, too.
-    await choose(poppy.id);
-    await heard;
+    seen.length = 0;
+    await expect(async () => {
+      await choose(juniper);
+      await choose(poppy.id);
+      await expect.poll(() => seen.includes("event") && seen.lastIndexOf("list") > seen.indexOf("event"), { timeout: 3_000 }).toBe(true);
+    }, "The live event has reached the page").toPass({ timeout: 20_000 });
     await answers.deliver();
     await opened("Poppy");
     await leave();
     await choose(juniper);
     await back("Juniper");
+    await page.unrouteAll({ behavior: "wait" });
   });
 
   await test.step("Changing the organization in the list of them leads to the person's own chat there", async () => {
