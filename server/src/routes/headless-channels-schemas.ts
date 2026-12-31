@@ -67,6 +67,7 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { advanceTaskMonitors } from "../services/issue-monitor-wake-when.fork.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { settingsForNewHolder } from "../services/main-agent-task-settings.fork.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
@@ -1246,6 +1247,8 @@ export function headlessChannelsSchemasRoutes(
           .set(updates)
           .where(eq(issues.id, locked.id))
           .returning();
+
+        if (statusChanging && saved) await advanceTaskMonitors(tx, saved);
 
         // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
         // Fork: so is a replaced title.
