@@ -2947,6 +2947,7 @@
     "server/src/services/native-runtime/native-harness-backup-stamp.test.ts": 966,
     "server/src/services/native-runtime/native-harness-backup-storage.integration.test.ts": 37867,
     "server/src/services/native-runtime/native-harness-backup-stored-sum.fork.integration.test.ts": 17417,
+    "server/src/services/native-runtime/native-harness-compressed-backup.fork.integration.test.ts": 22000,
     "server/src/services/native-runtime/native-harness-filesystem-independence.integration.test.ts": 119017,
     "server/src/services/native-runtime/native-harness-original-volume.test.ts": 646,
     "server/src/services/native-runtime/native-held-turn-steering.fork.integration.test.ts": 12133,
