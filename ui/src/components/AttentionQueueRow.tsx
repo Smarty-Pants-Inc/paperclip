@@ -1,4 +1,5 @@
 import { memo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { answerWithUndo, HeldInstead } from "@/float/answer-hold";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
@@ -785,7 +786,7 @@ function ResolverFooter({ toggle, children }: { toggle: ReactNode; children: Rea
   return (
     <div className="flex flex-wrap items-center justify-between gap-2" data-attention-actions="true">
       {toggle ?? <span />}
-      <div className="flex flex-wrap items-center gap-2">{children}</div>
+      <div className="flex flex-wrap items-center gap-2"><HeldInstead />{children}</div>
     </div>
   );
 }
@@ -875,11 +876,11 @@ export function ApprovalResolver({ item, companyId, toggle, onResolving, onResol
       {actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}
       <DecisionCardFooter leading={toggle}>
         {onViewDetails ? <Button size="sm" variant="ghost" onClick={onViewDetails}>{hire ? "View configuration" : "View details"}</Button> : null}
-        <Button size="sm" variant="outline" onClick={() => reject.mutate()} disabled={pending}>
+        <Button size="sm" variant="outline" onClick={answerWithUndo(item.id, "Rejected", reject)} disabled={pending}>
           {working === "reject" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Reject
         </Button>
-        <Button size="sm" onClick={() => approve.mutate()} disabled={pending}>
+        <Button size="sm" onClick={answerWithUndo(item.id, "Approved", approve)} disabled={pending}>
           {working === "accept" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           {hire ? "Approve hire" : "Approve"}
         </Button>
@@ -904,11 +905,11 @@ export function ApprovalResolver({ item, companyId, toggle, onResolving, onResol
           {working === "revise" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Request revision
         </Button>
-        <Button size="sm" variant="destructive" onClick={() => reject.mutate()} disabled={pending}>
+        <Button size="sm" variant="destructive" onClick={answerWithUndo(item.id, "Rejected", reject)} disabled={pending}>
           {working === "reject" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Reject
         </Button>
-        <Button size="sm" onClick={() => approve.mutate()} disabled={pending}>
+        <Button size="sm" onClick={answerWithUndo(item.id, "Approved", approve)} disabled={pending}>
           {working === "accept" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Approve
         </Button>
@@ -966,11 +967,11 @@ export function JoinRequestResolver({ item, companyId, toggle, onResolving, onRe
       </NeedsYouPanel>
       {actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}
       <DecisionCardFooter leading={toggle}>
-        <Button size="sm" variant="ghost" onClick={() => reject.mutate()} disabled={pending}>
+        <Button size="sm" variant="ghost" onClick={answerWithUndo(item.id, "Declined", reject)} disabled={pending}>
           {reject.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Decline
         </Button>
-        <Button size="sm" onClick={() => approve.mutate()} disabled={pending}>
+        <Button size="sm" onClick={answerWithUndo(item.id, "Access approved", approve)} disabled={pending}>
           {approve.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           Approve access
         </Button>
@@ -982,11 +983,11 @@ export function JoinRequestResolver({ item, companyId, toggle, onResolving, onRe
     <>
     {actionError ? <p role="alert" className="text-sm text-destructive">{actionError}</p> : null}
     <ResolverFooter toggle={toggle}>
-      <Button size="sm" variant="destructive" onClick={() => reject.mutate()} disabled={pending}>
+      <Button size="sm" variant="destructive" onClick={answerWithUndo(item.id, "Declined", reject)} disabled={pending}>
         {reject.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
         Reject
       </Button>
-      <Button size="sm" onClick={() => approve.mutate()} disabled={pending}>
+      <Button size="sm" onClick={answerWithUndo(item.id, "Access approved", approve)} disabled={pending}>
         {approve.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
         Approve
       </Button>

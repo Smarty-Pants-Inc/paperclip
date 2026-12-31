@@ -1,3 +1,4 @@
+import { outlivesPage } from "@/float/leaving";
 import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
@@ -149,6 +150,7 @@ export async function requestResponse(path: string, init?: RequestInit): Promise
     credentials: "include",
     ...init,
     headers,
+    ...(outlivesPage(init?.body) ? { keepalive: true } : {}),
   });
   if (!res.ok) {
     const errorBody = await readApiJson(res);
