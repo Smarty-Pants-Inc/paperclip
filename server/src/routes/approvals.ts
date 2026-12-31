@@ -357,6 +357,58 @@ export function approvalRoutes(
     return approval;
   }
 
+  async function wakeApprovalRequester(
+    approval: { id: string; companyId: string; status: string; requestedByAgentId: string | null },
+    userId: string,
+    linkedIssues: Awaited<ReturnType<typeof issueApprovalsSvc.listIssuesForApproval>>,
+    lostIssueIds: Set<string>,
+  ) {
+    const { id: approvalId, companyId, status: approvalStatus, requestedByAgentId: agentId } = approval;
+    if (!agentId) return null;
+
+    const issueIds = linkedIssues.map((issue) => issue.id);
+    // Dispatch cancels a task run for a different assignee. Keep all links, but
+    // send a standalone decision if the requester owns none of the tasks.
+    const issueId = linkedIssues.find((issue) => issue.assigneeAgentId === agentId)?.id ?? null;
+    const lostReviewPath = issueId !== null && lostIssueIds.has(issueId);
+    const wakeReason = `approval_${approvalStatus}`;
+    const payload = {
+      approvalId, approvalStatus, issueId, issueIds,
+      ...(lostReviewPath ? approvalReviewPathContext(approvalId) : {}),
+    };
+    const activity = {
+      companyId, actorType: "user" as const, actorId: userId, entityType: "approval", entityId: approvalId,
+    };
+    const details = { requesterAgentId: agentId, linkedIssueIds: issueIds };
+    try {
+      // A resubmission can be sent back again, so the approval ID is not a decision key.
+      const run = await heartbeat.wakeup(agentId, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: wakeReason,
+        approvalDecisionWake: true,
+        payload,
+        requestedByActorType: "user",
+        requestedByActorId: userId,
+        contextSnapshot: { ...payload, source: `approval.${approvalStatus}`, taskId: issueId, wakeReason },
+      });
+      await logActivity(db, {
+        ...activity,
+        action: "approval.requester_wakeup_queued",
+        details: { ...details, wakeRunId: run?.id ?? null },
+      });
+      return run && lostReviewPath ? { agentId, issueId } : null;
+    } catch (err) {
+      logger.warn({ err, approvalId, agentId }, "failed to queue requester wakeup after approval decision");
+      await logActivity(db, {
+        ...activity,
+        action: "approval.requester_wakeup_failed",
+        details: { ...details, error: err instanceof Error ? err.message : String(err) },
+      });
+      return null;
+    }
+  }
+
   async function assertApprovalAccessAllowed(req: Request, res: any, companyId: string) {
     const decision = await access.decide({
       actor: req.actor,
@@ -645,13 +697,15 @@ export function approvalRoutes(
         entityId: approval.id,
         details: { type: approval.type, ...attentionHandledDetails(handledFor, "rejected", { reason: req.body.decisionNote }) },
       });
+      const alreadyWoken = await wakeApprovalRequester(approval, decidedByUserId, linkedIssues, lostReviewIssueIds);
       await queueAdditionalApprovalReviewPathWakes({
         approvalId: approval.id,
         approvalStatus: approval.status,
         companyId: approval.companyId,
         linkedIssues,
         lostIssueIds: lostReviewIssueIds,
-        requestedByUserId: req.actor.userId ?? "board",
+        alreadyWoken,
+        requestedByUserId: decidedByUserId,
       });
     }
 
@@ -686,6 +740,11 @@ export function approvalRoutes(
           ...attentionHandledDetails(handledFor, "revision_requested", { reason: req.body.decisionNote }),
         },
       });
+      if (approval.requestedByAgentId) {
+        const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
+        const lostIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
+        await wakeApprovalRequester(approval, decidedByUserId, linkedIssues, lostIssueIds);
+      }
 
       res.json(redactApprovalPayload(approval));
     },
