@@ -483,6 +483,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (method === "environmentDestroyLease" && provider.destroyRefused?.()) {
       throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "destroy refused" });
     }
+    // A box that is gone: the provider looks for it, does not find it, and says so. It is no error.
+    if (method === "environmentStopLease" && !boxes.has(id)) return { state: "destroyed", providerLeaseId: id };
     if (method === "environmentStopLease" || method === "environmentDestroyLease" && provider.destroyOnlyStops) {
       if (provider.freezes) boxOf(id).freeze(true);
       else boxOf(id).halt();
