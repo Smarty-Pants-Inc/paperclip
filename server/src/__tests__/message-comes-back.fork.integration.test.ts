@@ -45,6 +45,7 @@ describe("a request that nobody read comes back to its sender", () => {
 
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
+    vi.stubEnv("PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "false");
     server = await startRunnerApiTestServer({ humanSessions: true });
     second = createDb(server.databaseUrl);
     closeProcessRunAdmission();
@@ -52,6 +53,7 @@ describe("a request that nobody read comes back to its sender", () => {
   afterAll(async () => {
     resetProcessRunAdmissionForTests();
     try { await second?.$client.end({ timeout: 5 }); await server?.close(); } finally {
+      vi.unstubAllEnvs();
       if (secret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
       else process.env.PAPERCLIP_AGENT_JWT_SECRET = secret;
     }
