@@ -11,6 +11,7 @@ export function TaskProjectAccessNotice({ access, issueId, agentName, projectNam
   agentName?: string;
   projectName?: string;
   canRetry: boolean;
+  warning?: string;
   onRetry: () => void;
   error?: Error | null;
   className?: string;

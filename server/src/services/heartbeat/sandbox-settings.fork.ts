@@ -12,6 +12,16 @@ type Selection = {
   selectedEnvironment: { id: string; driver: string; config: Record<string, unknown> } | null;
 };
 
+/** Whether the saved session ran in exactly this environment, in the form of any session writer so far. */
+export function isSavedEnvironment(selection: unknown, saved: string, secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[]) {
+  const equal = (environment: unknown) => createEffectiveRunConfigSubcategoryFingerprints({ category: "session",
+    value: { environment }, subcategories: ["environment"], secretManifest }).environment === saved;
+  for (const retainConfigKeys of [undefined, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION]) {
+    for (const piReattach of [true, false]) if (equal(sessionEnvironment(selection, { piReattach, retainConfigKeys }))) return true;
+  }
+  return equal(selection);
+}
+
 /** A lease supplies candidate values, not authority. Replay the environment comparison of the current and previous
  * session writers, without changing what a new session saves. Prefer a match that needs no new notice. */
 export function sandboxSettingsChange(selection: Selection, previous: Record<string, unknown>, saved: string,
@@ -25,13 +35,7 @@ export function sandboxSettingsChange(selection: Selection, previous: Record<str
       if (Object.hasOwn(previous, key)) config[key] = previous[key];
       else delete config[key];
     }
-    const before = { ...selection, selectedEnvironment: { ...selected, config } };
-    const equal = (environment: unknown) => createEffectiveRunConfigSubcategoryFingerprints({ category: "session",
-      value: { environment }, subcategories: ["environment"], secretManifest }).environment === saved;
-    for (const retainConfigKeys of [undefined, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION]) {
-      for (const piReattach of [true, false]) if (equal(sessionEnvironment(before, { piReattach, retainConfigKeys }))) return true;
-    }
-    return equal(before);
+    return isSavedEnvironment({ ...selection, selectedEnvironment: { ...selected, config } }, saved, secretManifest);
   };
   if (matches([])) return null;
   if (matches(IMAGE)) return "image";

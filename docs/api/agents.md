@@ -323,6 +323,16 @@ Returns process-local standby plugin lease counters, live active count, hit rate
 }
 ```
 
+## Check Retry from a run
+
+`POST /api/agents/{agentId}/check-run-retry` checks an exact-run wake without
+starting work. Send `{ "reason": "retry_failed_run", "failedRunId": "{runId}", "payload": { "issueId": "{issueId}" } }`.
+It applies the same wake, task, chat owner and rejected-model checks. A response
+of `{ "throughTask": true }` means the run belongs to the supplied task and
+does not require the exact review path. It is **not** permission to retry:
+check the current task offer and submit through its normal authorization.
+Otherwise use the exact-run wake if appropriate. A denied check is not a fallback.
+
 ## Invoke Heartbeat / Wake Agent
 
 ```

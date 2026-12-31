@@ -127,6 +127,7 @@ import {
 } from "../hooks/useResourceMemberships";
 import { Badge } from "@/components/ui/badge";
 import { LogViewer } from "../components/run-log/LogViewer";
+import { retryRunThroughTask } from "../lib/retry-conversation.fork";
 import { asRecord, asNonEmptyString } from "../components/run-log/RunDetails";
 
 export { LogViewer } from "../components/run-log/LogViewer";
@@ -2894,9 +2895,10 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
   const canRetryRun = (run.status === "failed" || run.status === "timed_out") && !recoveredByRunId;
   const retryRun = useMutation({
     mutationFn: async () => {
-      return agentsApi.retryFailedRun(run.agentId, run.id, run.companyId);
+      return retryRunThroughTask(run.agentId, run.id, run.companyId, asNonEmptyString(asRecord(run.contextSnapshot)?.issueId));
     },
     onSuccess: (newRun) => {
+      if (!newRun) return;
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(run.companyId, run.agentId) });
       if (newRun.runId)
         navigate(`/agents/${agentRouteId}/runs/${newRun.runId}`);

@@ -155,6 +155,7 @@ export interface TaskChatComposerTakeover {
 }
 
 export interface ChatModelRetryControl {
+  warning?: string;
   runId: string;
   rejectedModel: string;
   enabled: boolean;
@@ -2375,6 +2376,9 @@ export function TaskChatComposer({
           ) : null}
 
           {creation?.details}
+          {modelRetry?.warning && !modelRetry.pending && (
+            <p data-testid="retry-conversation" className="text-sm text-muted-foreground">{modelRetry.warning}</p>
+          )}
 
           <div
             className={phoneRow ? undefined : cn("mt-2 flex items-center gap-x-2 gap-y-3", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
