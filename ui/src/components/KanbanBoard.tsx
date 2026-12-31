@@ -27,7 +27,8 @@ import { Identity } from "./Identity";
 import type { Issue, IssueDisplayStatus, IssueStatus, Project } from "@paperclipai/shared";
 import { AlertTriangle } from "lucide-react";
 import { isSuccessfulRunHandoffRequired } from "../lib/successful-run-handoff";
-import { collectSubtreeLiveCounts } from "../lib/liveIssueIds";
+import { compactModelWait } from "../lib/agent-queue-wait";
+import { collectSubtreeLiveCounts, issueWaitingOf } from "../lib/liveIssueIds";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
 import { Card } from "@/components/ui/card";
@@ -247,6 +248,7 @@ function KanbanColumn({
               agents={agents}
               project={issue.projectId ? projectById?.get(issue.projectId) : undefined}
               isLive={liveIssueIds?.has(issue.id)}
+              modelWait={issueWaitingOf(liveIssueIds, issue.id)?.modelWait}
               subtreeLiveCount={subtreeLiveCounts?.get(issue.id) ?? 0}
               compact={compactCards}
               className={tone.card}
@@ -279,6 +281,7 @@ function KanbanCard({
   agents,
   project,
   isLive,
+  modelWait,
   subtreeLiveCount = 0,
   isOverlay,
   compact = false,
@@ -288,6 +291,7 @@ function KanbanCard({
   agents?: Agent[];
   project?: Pick<Project, "name" | "color">;
   isLive?: boolean;
+  modelWait?: string;
   subtreeLiveCount?: number;
   isOverlay?: boolean;
   compact?: boolean;
@@ -351,7 +355,7 @@ function KanbanCard({
               Next step
             </Badge>
           ) : null}
-          {isLive && (
+          {isLive && !modelWait && (
             <span className={`inline-flex shrink-0 items-center gap-1 text-(length:--text-nano) font-medium ${uiStyle("text-blue-600 dark:text-blue-400", "text-info")}`}>
               <span className="relative flex h-2 w-2">
                 <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
@@ -370,6 +374,7 @@ function KanbanCard({
             </Badge>
           )}
         </div>
+        {modelWait && <p className="text-xs text-muted-foreground" title={modelWait}>{compactModelWait(modelWait)}</p>}
         <p className={cn(compact ? "mb-1.5 text-xs" : "mb-2 text-sm", "leading-snug line-clamp-2", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</p>
         <div className="flex items-center gap-2 min-w-0">
           {/* PAP-411: priority UI hidden behind SHOW_TASK_PRIORITY_UI. */}
@@ -515,6 +520,7 @@ export function KanbanBoard({
         {activeIssue ? (
           <KanbanCard
             issue={activeIssue}
+            modelWait={issueWaitingOf(liveIssueIds, activeIssue.id)?.modelWait}
             agents={agents}
             project={showProjects && activeIssue.projectId ? projectById?.get(activeIssue.projectId) : undefined}
             isOverlay

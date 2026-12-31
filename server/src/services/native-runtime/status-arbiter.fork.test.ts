@@ -59,6 +59,14 @@ describe("native status authority", () => {
     }
   });
 
+  it("asks a person after a refusal, and keeps a block that already does", () => {
+    const refused = { providerPolicyRefused: true, terminalState: "failed" as const, priorIssueStatus: "blocked" as const };
+    expect(arbitrate({ ...refused, blockNamesNoPerson: true })).toMatchObject({ statusAction: "blocked", reasonCode: "provider_policy_refusal",
+      unblockDescriptor: { owner: "board", action: expect.stringContaining("Write on the task what to change") } });
+    expect(arbitrate({ ...refused, blockNamesNoPerson: false })).toMatchObject({ statusAction: "preserve", toStatus: "blocked", unblockDescriptor: null });
+    expect(arbitrate({ ...refused, blockNamesNoPerson: true, priorIssueStatus: "in_review" })).toMatchObject({ statusAction: "preserve", toStatus: "in_review" });
+  });
+
   it("continues a blocker the agent owns once, then hands it to the board, and never binds it back to the agent", () => {
     const blocked = (ownerKind: "agent" | "external") => assessment({ reportedDisposition: "blocked", objectiveSatisfied: false,
       allCriteriaSatisfied: false, blocker: { unblockAction: "Save the ledger.", boardOwned: false, ownerKind, scope: "task_wide" } });

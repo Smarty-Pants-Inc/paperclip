@@ -9,6 +9,16 @@ export function agentQueueWaitOf(
   return execution?.cause === "agent_at_capacity" && execution.agentQueue ? execution.agentQueue : null;
 }
 
+/** A model limit is not a queue for an agent with the same name. */
+export function modelWaitOf(execution: ExecutionProjection | null | undefined): string | null {
+  return execution?.cause === "model_at_capacity" ? execution.nextAction : null;
+}
+
+/** Shorten only the known sentence; otherwise keep the server's words intact. */
+export function compactModelWait(message: string): string {
+  return message.replace(/^This task waits (for .+)\.$/, "Waiting $1");
+}
+
 /** A run the server accepted but never started: it waits, it is not working. */
 export function isWaitingToStart(run: { status: string; startedAt?: string | Date | null }): boolean {
   return run.status === "queued" && !run.startedAt;

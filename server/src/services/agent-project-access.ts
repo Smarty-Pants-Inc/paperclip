@@ -1,4 +1,5 @@
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { agents, projects, type Db } from "@paperclipai/db";
 import { trustAuthorizationPolicySchema, type AgentProjectAccess } from "@paperclipai/shared";
@@ -27,6 +28,7 @@ export async function addAgentProjectAccess(db: Db, actor: AuthorizationActor, c
   if (actor.type !== "board") throw forbidden("User access required");
   const publications: ActivityPublication[] = [];
   const result = await db.transaction(async tx => {
+    await lockAgentChange(tx, agentId);
     const [agent] = await tx.select().from(agents)
       .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId))).for("update");
     if (!agent) throw notFound("Agent not found");

@@ -3,6 +3,7 @@ import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeHarnessBac
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { persistActivity } from "../activity-log.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
+import { runnerGotNoOrder } from "../native-runtime/runner-orders.fork.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import { transferRetryAfterMs } from "../native-runtime/transfer-refusal.fork.js";
 import {
@@ -35,7 +36,10 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
   const retirement = findNativePredecessorRetirementUnproven(error);
   const failure = retirement ?? beforeProviderTurn;
   if (!failure) return null;
-  if (!beforeProviderTurn && await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })) return null;
+  // Fork: the start can have launched the predecessor's Runner again only to ask whether it still answers. A Runner that
+  // got no order of this run did no work for it.
+  if (!beforeProviderTurn && await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })
+    && !await runnerGotNoOrder(db, { companyId: run.companyId, runId: run.id })) return null;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
     .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
   if (result) return null;
@@ -71,7 +75,9 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
               on writer.company_id = paid.company_id and writer.heartbeat_run_id = paid.run_id
               where paid.company_id = ${run.companyId} and paid.issue_id = ${lease.issueId}
                 and writer.provider = ${lease.provider} and writer.provider_lease_id = ${lease.providerLeaseId}
-                and paid.status in ('current', 'superseded') and paid.created_at > ${environmentLeases.createdAt})`))
+                and paid.status in ('current', 'superseded')
+                -- A close that kept its turn's backup publishes none of its own; the note on that backup says when.
+                and greatest(paid.created_at, (paid.reference#>>'{close,at}')::timestamptz) > ${environmentLeases.createdAt})`))
           .orderBy(sql`${mark}->>'recordedAt'`).limit(1) : [];
       const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id,
         predecessorRunId: failure.predecessorRunId, recordedAt: first && Date.parse(first.at) < Date.parse(now) ? first.at : now };

@@ -32,7 +32,8 @@ type NativeRetryLane = {
   reason: string;
   maxRetries: number;
   delayMs: (attempt: number) => number;
-  message: string;
+  message: string | null;
+  resetOpening?: true;
   idempotencyPrefix: string;
   exhaustedError: string;
   context?: (run: typeof heartbeatRuns.$inferSelect) => Record<string, unknown>;
@@ -139,13 +140,8 @@ export async function materializeNativeResumeRefusedContinuation(input: NativeRe
   const reason = providerRefusal ?? await readLeaseResumeRefusal(input);
   if (!reason) return null;
   const retryId = await materializeNativeFreshSessionRetry(input, {
-    reason: NATIVE_RESUME_REFUSED_CONTINUATION_CODE,
-    maxRetries: NATIVE_RESUME_REFUSED_MAX_CONTINUATIONS,
-    delayMs: () => NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS,
+    ...resumeRefusedLane,
     message: nativeResumeRefusedMessage(reason),
-    idempotencyPrefix: "native-resume-refused",
-    exhaustedError: "native_resume_refused_continuation_exhausted",
-    refuseStopped: true,
     context: source => ({
       livenessContinuationSourceRunId: source.id,
       livenessContinuationReason: NATIVE_RESUME_REFUSED_CONTINUATION_CODE,
@@ -153,6 +149,21 @@ export async function materializeNativeResumeRefusedContinuation(input: NativeRe
     }),
   });
   return retryId ? { retryId, reason } : null;
+}
+
+const resumeRefusedLane = {
+  reason: NATIVE_RESUME_REFUSED_CONTINUATION_CODE,
+  maxRetries: NATIVE_RESUME_REFUSED_MAX_CONTINUATIONS,
+  delayMs: () => NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS,
+  idempotencyPrefix: "native-resume-refused",
+  exhaustedError: "native_resume_refused_continuation_exhausted",
+  refuseStopped: true,
+};
+
+/** Same bounded, workspace-preserving continuation as a missing session, but
+ * the person asked for this change and the opening input was never sent. */
+export function materializeResetOpening(input: NativeRetryTarget) {
+  return materializeNativeFreshSessionRetry(input, { ...resumeRefusedLane, message: null, resetOpening: true });
 }
 
 async function readLeaseResumeRefusal(input: NativeRetryTarget) {
@@ -177,18 +188,39 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
   const [existing] = await input.tx.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.retryOfRunId, run.id),
   )).limit(1);
-  if (existing) return existing.id;
+  if (existing) return lane.resetOpening && existing.contextSnapshot?.sessionResetFromRunId !== run.id ? null : existing.id;
   const attempt = executionRetryAttemptCount(run, lane.reason) + 1;
+  if (lane.resetOpening && attempt > lane.maxRetries) return null;
   if (attempt > lane.maxRetries) throw new Error(lane.exhaustedError);
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
   const retryId = randomUUID();
-  const predecessorContext = freshSessionRetryContext(run.contextSnapshot);
+  const predecessorContext: Record<string, unknown> = freshSessionRetryContext(run.contextSnapshot);
+  if (lane.resetOpening) {
+    // Re-render the unspent input from its IDs. Do not copy a prompt, a seal,
+    // or the old delivery's authority to reopen the session.
+    predecessorContext.sessionResetFromRunId = run.id;
+    for (const key of ["wakeCommentId", "wakeCommentIds", "commentId", "commentIds", "latestCommentId", "carriedQuestionCommentIds"]) {
+      if (run.contextSnapshot?.[key] != null) predecessorContext[key] = run.contextSnapshot[key];
+    }
+    for (const key of ["requireSameSession", "recoveryActionId", "crashStatusVersion", "crashStatusDecisionId",
+      "freshOnlyAfterUnfinishedRun", "firstTurnQueuedInput", "resumeFromRunId", "resumeSessionParams", "resumeSessionDisplayId",
+      "paperclipHarnessCheckedOut", "paperclipExternalChatExecutionBound"]) {
+      delete predecessorContext[key];
+    }
+  }
   // A workspace reconstruction chain must stay fresh: its dispatch requires forceFreshSession on every run
   // (native-workspace-reconstruction.ts validateReconstructedWorkspaceDispatch).
   const keepTaskSession = lane.keepTaskSession === true && run.driverKind === "pi_rpc"
     && typeof predecessorContext.workspaceReconstructionActionId !== "string";
-  if (keepTaskSession) delete predecessorContext.forceFreshSession;
+  if (keepTaskSession) {
+    delete predecessorContext.forceFreshSession;
+    // The crash recovery authorized only the run that just took a turn. Resume its saved task session normally.
+    if (predecessorContext.requireSameSession === true) {
+      delete predecessorContext.requireSameSession;
+      delete predecessorContext.recoveryActionId;
+    }
+  }
   const contextSnapshot = {
     ...predecessorContext,
     issueId: input.issueId,
@@ -217,7 +249,7 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     responsibleUserId: run.responsibleUserId, wakeupRequestId: wake.id,
     retryOfRunId: run.id, scheduledRetryReason: lane.reason,
     scheduledRetryAttempt: attempt, scheduledRetryAt: dueAt,
-    error: lane.message, errorCode: lane.reason,
+    error: lane.message, errorCode: lane.resetOpening ? null : lane.reason,
     contextSnapshot,
   });
   return retryId;

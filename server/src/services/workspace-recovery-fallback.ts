@@ -8,7 +8,7 @@ import {
   agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
   issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, requiresExecutionReconciliation, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { logger } from "../middleware/logger.js";
 import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
@@ -25,8 +25,10 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
+import { isRestartClassFailureCode } from "./continuation-cause.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { isSystemHeldProviderCrash, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
@@ -316,6 +318,24 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   return settled && hasRemoteTerminationReceipt(settled) ? "stopped" : "unconfirmed";
 }
 
+/** Fork: whether the task's Blocked status still comes from this run. Its interruption may have blocked the task and left the
+ * run to this hold; the receipt of the block is then on the interruption's own hold. Where the run has a receipt it decides alone. Holds
+ * from before the receipts go by the block's timing, which can't see a later note: a task that names who unblocks it is not the run's. */
+async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$inferSelect, issue: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
+    eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
+  if (action.evidence.workspaceFinalizationBlock !== undefined) receipts.push(action);
+  // While another hold of the run is open that the server goes on from by itself, the block is still that one's: its own next start knows why
+  // a saved conversation can't go on. Nobody goes on from any other: there the files' own rule decides, or the task would stand.
+  const open = receipts.filter(hold => hold.id !== action.id && ["active", "escalated"].includes(hold.status));
+  if (open.some(hold => isRestartClassFailureCode(hold.cause) || requiresExecutionReconciliation(hold.cause) || isSystemHeldProviderCrash(hold)
+    || systemSignInWait(hold))) return false;
+  if (open.length) return !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run);
+  return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run))
+    : !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run);
+}
+
 /** The person's route on a stopped run's kept block: a Stop is never continued by itself. */
 const STOPPED_RUN_MESSAGE_ROUTE =
   "Send a message to continue this task from the last saved version. You stopped the run, so it does not continue by itself.";
@@ -376,7 +396,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // holds saved before receipts existed, a block set by this run's terminal
     // failure that nothing changed since) still names it. Otherwise a newer
     // decision owns the block: it is kept and no continuation is started.
-    const ownsBlock = holdOwnsBlockedStatus(action, issue, run);
+    const ownsBlock = await runBlockedTask(tx as unknown as Db, action, issue, run);
     // A GitHub review the system stopped as superseded is never continued automatically, with or without its
     // replacement: a continuation could carry the old review's GitHub delivery to an old head. Its hold is settled
     // with no continuation, and the task keeps its block; a person's message continues it.
@@ -557,7 +577,7 @@ export async function settleSiblingRecoveredHold(db: Db, input: Source) {
     // so saved input and normal wakes continue the task. An export hold's
     // status stays with its own result finalization. A newer decision's
     // Blocked status is kept.
-    if (noReplayHold && !await refuseCapRetry(tx as unknown as Db, run) && holdOwnsBlockedStatus(action, issue, run)) {
+    if (noReplayHold && !await refuseCapRetry(tx as unknown as Db, run) && await runBlockedTask(tx as unknown as Db, action, issue, run)) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);

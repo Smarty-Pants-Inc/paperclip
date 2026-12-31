@@ -229,6 +229,7 @@ import {
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
+  NO_RUNNING_EXECUTION_NOTICE_TITLE,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -5087,7 +5088,8 @@ export function recoveryService(
             },
             tx,
           );
-        } else {
+        } else if (!deliveryOwned || escalationNotice.presentation.title !== NO_RUNNING_EXECUTION_NOTICE_TITLE) {
+          // A committed start contradicts the generic Retry note, not a more specific failure that replaced it.
           await transactionIssuesSvc.addComment(
             input.issue.id,
             escalationNotice.body,
@@ -5345,6 +5347,20 @@ export function recoveryService(
     );
   }
 
+  // Discover these ids with the candidate, not in a separate scan of every company's interruptions
+  // per task. The company and context key are exactly those used by getLatestIssueRun below; the
+  // typed issue_id may be absent or different. Don't share a stale negative across task checks.
+  const shutdownRetryIds = sql<string[]>`case when ${issues.status} = 'in_progress'
+    and ${issues.assigneeAgentId} is not null and ${issues.executionRunId} is null
+    and ${issues.conversationAgentId} is null and ${issues.originKind} is distinct from 'chat_channel'
+    then array(select h.id from heartbeat_runs h
+      where h.company_id = issues.company_id and h.context_snapshot->>'issueId' = issues.id::text
+        and h.status = 'interrupted' and h.error_code = 'server_shutdown_interrupted' and h.runtime_mode = 'legacy'
+        and h.result_json#>>'{executionRecovery,kind}' = 'bootstrap'
+        and h.result_json#>>'{executionRecovery,providerWorkStarted}' = 'false'
+        and jsonb_typeof(h.context_snapshot->'explicitUserContinuation') = 'object')
+    else '{}'::uuid[] end`;
+
   /**
    * A person's Retry or message admitted a legacy run that a graceful shutdown
    * (an upgrade) then stopped before provider work. That person already
@@ -5355,26 +5371,15 @@ export function recoveryService(
    * A refusal escalates the task once with a working Retry.
    */
   async function resumeShutdownStoppedRetryPreparations(
-    candidates: RecoveryIssue[],
+    candidates: (RecoveryIssue & { shutdownRetryIds: string[] })[],
     result: { continuationRequeued: number; escalated: number; issueIds: string[] },
     onDeferredDeadline?: (at: number) => void,
   ) {
     const handled = new Set<string>();
-    const waiting = candidates.filter(issue => issue.status === "in_progress" && issue.assigneeAgentId
-      && !issue.executionRunId && !issue.conversationAgentId && issue.originKind !== "chat_channel");
-    if (!waiting.length) return handled;
-    const stopped = await db.select({ id: heartbeatRuns.id, issueId: heartbeatRuns.issueId,
-      contextIssueId: sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'` }).from(heartbeatRuns).where(and(
-      inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, waiting.map(issue => issue.id)),
-      eq(heartbeatRuns.status, "interrupted"), eq(heartbeatRuns.errorCode, "server_shutdown_interrupted"),
-      eq(heartbeatRuns.runtimeMode, "legacy"),
-      sql`${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'bootstrap'`,
-      sql`${heartbeatRuns.resultJson}#>>'{executionRecovery,providerWorkStarted}' = 'false'`,
-      sql`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'`,
-    ));
+    const stopped = candidates.flatMap(issue => issue.shutdownRetryIds.map(id => ({ id, issue })));
     for (const run of stopped) {
-      const issue = waiting.find(row => row.id === run.contextIssueId);
-      if (!issue?.assigneeAgentId || handled.has(issue.id)) continue;
+      const { issue } = run;
+      if (!issue.assigneeAgentId || handled.has(issue.id)) continue;
       const latestRun = await getLatestIssueRun(issue.companyId, issue.id);
       if (latestRun?.id !== run.id || latestRun.agentId !== issue.assigneeAgentId) continue;
       const agent = await getAgent(issue.assigneeAgentId);
@@ -5494,7 +5499,7 @@ export function recoveryService(
     succeededInProgressMaxAttempts?: number;
   }) {
     const candidates = await db
-      .select(recoveryIssueFields)
+      .select({ ...recoveryIssueFields, shutdownRetryIds })
       .from(issues)
       .where(
         and(
@@ -5655,6 +5660,19 @@ export function recoveryService(
       const stranded = await workspaceRecoverySource(issue, await getLatestIssueRun(issue.companyId, issue.id));
       if (stranded.stopped) { result.skipped += 1; continue; }
       let latestRun = stranded.latest;
+      // Shutdown can commit after the candidate read. Give a newly eligible Retry
+      // to the next sweep before generic escalation can block the task in place.
+      if (latestRun?.status === "interrupted" && latestRun.errorCode === "server_shutdown_interrupted"
+        && !issue.shutdownRetryIds.includes(latestRun.id)) {
+        const [current] = await db.select({ shutdownRetryIds }).from(issues).where(and(
+          eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+        ));
+        if (current?.shutdownRetryIds.includes(latestRun.id)) {
+          opts?.onDeferredDeadline?.(Date.now());
+          result.skipped += 1;
+          continue;
+        }
+      }
       await deps.afterStrandedLatestRunRead?.({ issueId: issue.id, runId: latestRun?.id ?? null });
       // The run's own executor still settles it: it schedules the bounded retry
       // and releases the claim itself. Escalating in that window clears the

@@ -22,6 +22,7 @@ import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { describeEmbeddedPostgres, realProcessIt, stopOwnedProcessGroup, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { freshAfterReset } from "../../__tests__/helpers/reset-before-turn.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
@@ -65,7 +66,10 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect.soft(receiver?.contextSnapshot?.preTurnRetrySession).toMatchObject({ receivingRunId: receiver!.id, lastRunId: t.first.id });
     expect.soft(await readFile(t.turns, "utf8")).toBe(mode === "resume" ? "turn\nturn\n" : "turn\n");
     expect(await t.opens()).toEqual(mode === "replaced before promotion" ? ["thread/start:-"] : ["thread/start:-", t.resume]);
-    if (mode !== "resume") expect(receiver?.errorCode).toBe("native_checkpoint_resume_refused");
+    if (mode === "reset") {
+      await freshAfterReset(t, receiver!.id);
+      expect((await t.inputs()).map(text => text.split("Please check April too.").length - 1)).toEqual([0, 1]);
+    } else if (mode !== "resume") expect(receiver?.errorCode).toBe("native_checkpoint_resume_refused");
     else expect(receiver?.status).toBe("succeeded");
   }, 60_000);
 

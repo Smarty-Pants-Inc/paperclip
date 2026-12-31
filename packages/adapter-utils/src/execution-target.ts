@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { githubLauncherSource } from "./github-launcher.js";
+import { onlyLatestStart, type LauncherStartFence } from "./launcher-start-fence.fork.js";
 import { NO_ENV_DUMP_GUARD, NO_ENV_DUMP_GUARD_FILE } from "./no-env-dump-guard.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
@@ -38,6 +39,7 @@ export type {
   SandboxAdditionalSource,
 } from "./sandbox-managed-runtime.js";
 import {
+  BRIDGE_PORT_MAX_ASKS,
   createCommandManagedSandboxCallbackBridgeQueueClient,
   createSandboxCallbackBridgeAsset,
   createSandboxCallbackBridgeToken,
@@ -98,7 +100,7 @@ import {
 } from "./acpx-engine/startup-timing.js";
 import type { RuntimeProgressSink, RuntimeStatusSink } from "./runtime-progress.js";
 import type { LocalProcessSandboxOptions } from "./local-process-sandbox.js";
-import type { RunnerIngressEndpoint } from "./runner-connectivity.js";
+import { PAPERCLIP_RUNNER_INGRESS_PORT, type RunnerIngressEndpoint } from "./runner-connectivity.js";
 
 export type { RuntimeProgressSink } from "./runtime-progress.js";
 
@@ -242,6 +244,8 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   readonly runnerIdleTimeoutMs?: number;
   /** Whether this environment is configured to reuse its provider lease. */
   readonly reusableLeaseConfigured?: boolean;
+  /** Private temporary directory reserved during this dispatch's sandbox preparation. */
+  readonly conversationStage?: string;
   /** Host-observed provenance for this exact sandbox acquisition. */
   readonly sandboxLeaseAcquisition?: SandboxLeaseAcquisition | null;
   /** Host-only reads for a disconnected Runner. Provider availability is not lease authority. */
@@ -781,6 +785,28 @@ function adapterExecutionTargetShellCommand(target: AdapterCommandCapableExecuti
 // sandbox runner keeps its existing budget. Launcher staging still runs as a
 // bridge control command, which caps every such command at 30 seconds.
 const SSH_GITHUB_PREPARATION_TIMEOUT_MS = 60_000;
+
+/** Fork: how long a person's Stop waits for the step that writes the GitHub launchers, counted from the step's beginning. */
+const GITHUB_LAUNCHER_STEP_LIMIT_AFTER_STOP_MS = 15_000;
+
+/** Fork: the step's answer; once the start is stopped, only until the shorter limit is over. The step writes files, so it isn't left at once:
+ * a command that ends later could still write into the next start. */
+async function untilShorterLimitAfterStop<T>(work: Promise<T>, stop: AbortSignal | undefined, limitMs: number): Promise<T> {
+  if (!stop) return work;
+  const startedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onStop = () => {};
+  try {
+    return await Promise.race([work, new Promise<never>((_resolve, reject) => {
+      onStop = () => { timer ??= setTimeout(() => reject(stop.reason), Math.max(0, startedAt + limitMs - Date.now())); };
+      if (stop.aborted) onStop();
+      else stop.addEventListener("abort", onStop, { once: true });
+    })]);
+  } finally {
+    clearTimeout(timer);
+    stop.removeEventListener("abort", onStop);
+  }
+}
 
 function githubPreparationTimeoutMs(target: AdapterCommandCapableExecutionTarget, sandboxTimeoutMs: number): number {
   return target.transport === "ssh" ? SSH_GITHUB_PREPARATION_TIMEOUT_MS : sandboxTimeoutMs;
@@ -1760,6 +1786,14 @@ export function runtimeAssetDir(
 
 type GitHubLauncherLocation = {
   runId: string; target: AdapterExecutionTarget | null | undefined;
+  /** Fork: for a folder that later starts use as well (launcher-start-fence.fork.ts). */
+  start?: string;
+};
+
+/** Beside the folder. Null: the folder is one start's own, or on this machine. */
+const launcherStartFence = (input: GitHubLauncherLocation): LauncherStartFence | null => {
+  const directory = githubOperationLauncherDirectory(input);
+  return input.start && input.target?.kind === "remote" ? { path: `${path.posix.dirname(directory)}/.${input.runId}.start`, start: input.start } : null;
 };
 
 /** Keep sandbox housekeeping within the producer-owned Runner runtime. */
@@ -1774,10 +1808,10 @@ export function githubOperationLauncherDirectory(input: GitHubLauncherLocation):
 
 /** Call only after execution settles, before releasing its remote environment lease. */
 export async function cleanupGitHubOperationLaunchers(input: GitHubLauncherLocation): Promise<void> {
-  const directory = githubOperationLauncherDirectory(input);
+  const directory = githubOperationLauncherDirectory(input), fence = launcherStartFence(input);
   if (input.target?.kind === "remote") {
     const result = await adapterExecutionTargetCommandRunner(input.target).execute({
-      command: "sh", args: ["-c", `rm -rf -- ${shellQuote(directory)}`],
+      command: "sh", args: ["-c", fence ? onlyLatestStart(fence, [`rm -rf -- ${shellQuote(directory)}`], ["exit 0"]) : `rm -rf -- ${shellQuote(directory)}`],
       cwd: input.target.remoteCwd, timeoutMs: githubPreparationTimeoutMs(input.target, 5_000),
     });
     if (result.exitCode !== 0) throw new Error("Could not clean managed GitHub launchers");
@@ -2239,7 +2273,7 @@ export function hasQualifiedGitHubLauncherTemplates(environmentConfig: unknown):
 async function tryInstallGitHubLauncherTemplates(input: {
   runId: string; remote: AdapterExecutionTarget & { kind: "remote"; transport: "sandbox" };
   directory: string; configDirectory: string; files: Record<string, string>;
-  brokerFile: boolean; anonymous: boolean;
+  brokerFile: boolean; anonymous: boolean; latestStart?: LauncherStartFence;
 }): Promise<boolean> {
   const metadata = githubLauncherTemplateMetadata(input.files, input.brokerFile, input.anonymous);
   const templateDir = path.posix.join("/opt/paperclip-runner/github-launcher-templates", metadata.variantSha256);
@@ -2263,8 +2297,10 @@ async function tryInstallGitHubLauncherTemplates(input: {
     ...buildRemotePidLockCleanupScript(shellQuote(lockDir), []),
     `node -e ${shellQuote(githubLauncherTemplateInstallProgram)}`,
   ].join("\n");
+  const latest = input.latestStart && onlyLatestStart(input.latestStart, [`node -e ${shellQuote(githubLauncherTemplateInstallProgram)}`],
+    ["echo 'A later start has its GitHub launchers here.' >&2", "exit 1"]);
   const result = await runSandboxBridgeControlCommand(adapterExecutionTargetCommandRunner(input.remote), {
-    command: "sh", args: ["-c", script], cwd: input.remote.remoteCwd,
+    command: "sh", args: ["-c", latest ?? script], cwd: input.remote.remoteCwd,
     env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" }, stdin: payload, timeoutMs: 15_000, bypassSession: true,
   });
   if (result.timedOut || result.exitCode !== 0) throw new Error("Could not stage prepared GitHub operation launchers");
@@ -2275,14 +2311,18 @@ async function tryInstallGitHubLauncherTemplates(input: {
 /** Stage token-free launchers next to the execution, not in shared global Git config. */
 export async function prepareGitHubOperationLaunchers(input: {
   runId: string; target: AdapterExecutionTarget | null | undefined; cwd: string; env: Record<string, string>;
+  /** Fork: the start that writes, when later ones use the folder as well. */
+  start?: string;
   broker?: { url: string; token: string };
   anonymous?: boolean;
   /** Controller-owned, read-only process-generation check; never supplied by the runtime environment. */
   warmProcess?: { check: string };
+  /** Fork: a Stop of the start that waits for this step. */
+  stop?: AbortSignal;
 }): Promise<Record<string, string>> {
   const remote = input.target?.kind === "remote" ? input.target : null;
   const directory = githubOperationLauncherDirectory(input);
-  const configDirectory = path.posix.join(directory, "gh-config");
+  const configDirectory = path.posix.join(directory, "gh-config"), latestStart = launcherStartFence(input) ?? undefined;
   const retainable = input.anonymous && !input.broker && remote?.transport === "sandbox" && !remote.runnerTask;
   const owner = retainable ? input.warmProcess : undefined;
   const configuredPath = retainable ? sanitizeRemoteExecutionEnv(input.env).PATH : undefined;
@@ -2325,7 +2365,7 @@ export async function prepareGitHubOperationLaunchers(input: {
       try {
         installedFromTemplate = await tryInstallGitHubLauncherTemplates({
           runId: input.runId, remote, directory, configDirectory, files,
-          brokerFile: input.broker !== undefined, anonymous: input.anonymous === true,
+          brokerFile: input.broker !== undefined, anonymous: input.anonymous === true, latestStart,
         });
       } catch {
         // Prepared templates are an optional accelerator; any check or install failure
@@ -2336,7 +2376,7 @@ export async function prepareGitHubOperationLaunchers(input: {
         catch { /* Diagnostic logging must not prevent the existing batch fallback. */ }
       }
     }
-    if (!installedFromTemplate) await syncRemoteTextFilesWithHashSkip({
+    if (!installedFromTemplate) await untilShorterLimitAfterStop(syncRemoteTextFilesWithHashSkip({
       runner, remoteCwd: remote.remoteCwd,
       files: Object.entries(files).map(([program, body]) => ({
         remoteDir: directory, remotePath: path.posix.join(directory, program), body,
@@ -2345,9 +2385,11 @@ export async function prepareGitHubOperationLaunchers(input: {
         executable: program === "git" || program === "gh",
         private: program === "broker.json",
       })),
-      ensureDirectories: [configDirectory], action: "stage GitHub operation launchers",
-      timeoutMs: githubPreparationTimeoutMs(remote, 15_000), shellCommand: adapterExecutionTargetShellCommand(remote),
-    });
+      ensureDirectories: [configDirectory], latestStart, action: "stage GitHub operation launchers",
+      // Fork: a sandbox that just woke up can answer after 15 seconds, and a lost
+      // staging ends the run. This is the bridge's own limit for one control command.
+      timeoutMs: githubPreparationTimeoutMs(remote, 30_000), shellCommand: adapterExecutionTargetShellCommand(remote),
+    }), input.stop, GITHUB_LAUNCHER_STEP_LIMIT_AFTER_STOP_MS);
   } else {
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     await fs.mkdir(configDirectory, { recursive: true, mode: 0o700 });
@@ -3957,9 +3999,9 @@ const DEFAULT_DUPLEX_CLEANUP_BUDGET_MS = 2_000;
  * chose, then closes the listener. The number is very likely free when the
  * gateway binds it a moment later. The gateway binds exactly this port or exits
  * nonzero, so a taken port fails closed to the file bridge and never steers the
- * endpoint.
+ * endpoint. Fork: the Runner's own port is not taken either, however often the system gives it.
  */
-async function reserveHostAssignedLoopbackPort(): Promise<number> {
+async function reserveHostAssignedLoopbackPort(asks = BRIDGE_PORT_MAX_ASKS): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const probe = net.createServer();
     probe.once("error", reject);
@@ -3970,7 +4012,11 @@ async function reserveHostAssignedLoopbackPort(): Promise<number> {
         return;
       }
       const reserved = address.port;
-      probe.close(() => resolve(reserved));
+      probe.close(() => {
+        if (reserved !== PAPERCLIP_RUNNER_INGRESS_PORT) resolve(reserved);
+        else if (asks > 1) resolve(reserveHostAssignedLoopbackPort(asks - 1));
+        else reject(new Error(`The system gave the Runner's port ${reserved} each time; the duplex gateway does not start.`));
+      });
     });
   });
 }

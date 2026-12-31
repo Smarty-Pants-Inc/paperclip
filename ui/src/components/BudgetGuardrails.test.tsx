@@ -240,7 +240,7 @@ describe("Budget guardrails UI components", () => {
       />,
     );
 
-    expect(el.textContent).toContain("506 provider sandbox termination receipts still unconfirmed");
+    expect(el.textContent).toContain("506 computers haven't confirmed they stopped.");
     expect(el.textContent).toContain("Stopped (506 unconfirmed)");
     expect(el.textContent).toContain("506 unconfirmed · 3 receipts");
   });
