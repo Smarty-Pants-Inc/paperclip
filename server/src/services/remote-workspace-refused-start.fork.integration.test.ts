@@ -7,7 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -18,6 +18,8 @@ import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { executionWorkspaceService, mergeExecutionWorkspaceConfig } from "./execution-workspaces.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { issueService } from "./issues.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { initialSaveDispatch } from "./remote-workspace-initial-save.js";
 import { initialRecipe } from "./remote-workspace-initial-recipe.js";
@@ -194,6 +196,53 @@ describe("a new task whose first starts get no sandbox", () => {
       throw new Error("unexpected save before the turn");
     })).toBe("overlap");
     expect((await folders.getById(workspace.id))!.config).toMatchObject({ teardownCommand: "echo done" });
+  }, 120_000);
+
+  it.each<[string, (input: { companyId: string; otherTaskId: string; otherEnvironmentId: string }) => Promise<unknown>, Record<string, unknown>]>([
+    ["another task's workspace settings are saved", ({ otherTaskId }) => issueService(db).update(otherTaskId, { executionWorkspaceSettings: {
+      mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", teardownCommand: "echo done" } } }), { teardownCommand: "echo done" }],
+    ["the environment chosen for the folder is deleted", ({ companyId, otherEnvironmentId }) =>
+      executionWorkspaceService(db).clearEnvironmentSelection(companyId, otherEnvironmentId), { environmentId: null, cleanupCommand: "echo kept" }],
+  ])("starts early although %s while the checkout is being sealed", async (_name, save, setting) => {
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    const task = await newTask(), folders = executionWorkspaceService(db), otherEnvironmentId = randomUUID();
+    const { workspace: unused } = await task.refused();
+    // A task that never runs may use the same folder. Its settings can be saved at any time, because only its own runs forbid that.
+    const other = await issueService(db).create(task.companyId, { title: "Another task", status: "backlog", priority: "medium",
+      executionWorkspaceId: unused.id, executionWorkspacePreference: "reuse_existing", executionWorkspaceSettings: { mode: "isolated_workspace" } });
+    expect(other.executionWorkspaceId).toBe(unused.id);
+    await folders.update(unused.id, { metadata: mergeExecutionWorkspaceConfig((await folders.getById(unused.id))!.metadata,
+      { environmentId: otherEnvironmentId, cleanupCommand: "echo kept" }) });
+    const { runId, workspace, authority } = await task.start(), lease = await task.lease(runId);
+    expect(authority.epoch).toBe(1);
+    const waiting = (count: number) => vi.waitFor(async () => expect((await db.execute(sql`select 1 from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'`)).length).toBe(count), { timeout: 20_000, interval: 10 });
+    // The seal stands first in line for the folder and the other write behind it, so that one began before the seal was there.
+    let line: Promise<unknown> | undefined, saving: Promise<unknown> | undefined;
+    const ready = await prepareRemoteWorkspace({ db, storage: task.storage, runId, workspace, lease, deferInitialSave: true,
+      target: sandbox(await fs.mkdtemp(path.join(directory, "sealing-")), lease),
+      assertOwned: async () => {
+        const recipe = initialRecipe(await task.read(workspace.id));
+        if (!recipe || recipe.sealedAt || line) return;
+        await new Promise<void>((resolve, reject) => {
+          line = db.transaction(async tx => {
+            await tx.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id)).for("update");
+            resolve();
+            await waiting(1);
+            saving = save({ companyId: task.companyId, otherTaskId: other.id, otherEnvironmentId });
+            await waiting(2);
+          });
+          line.catch(reject);
+        });
+      } });
+    await line;
+    await saving;
+    expect(saving).toBeDefined();
+    expect(await initialSaveDispatch(db, ready.workspace, runId, "native", async () => {
+      throw new Error("unexpected save before the turn");
+    })).toBe("overlap");
+    expect(initialRecipe(await task.read(workspace.id))).toMatchObject({ epoch: 1, runId, sealedAt: expect.any(String) });
+    expect((await folders.getById(workspace.id))!.config).toMatchObject(setting);
   }, 120_000);
 
   it("keeps the receipts for files that ended runs left in their sandboxes when the folder's settings are saved from an older page", async () => {

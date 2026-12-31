@@ -5996,9 +5996,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         let cleared = 0;
         const updatedAt = new Date();
         for (const row of rows) {
-          const metadata = (row.metadata as Record<string, unknown> | null) ?? null;
-          const config = readExecutionWorkspaceConfig(metadata);
-          if (config?.environmentId !== environmentId) continue;
+          if (readExecutionWorkspaceConfig(row.metadata as Record<string, unknown> | null)?.environmentId !== environmentId) continue;
+          // Fork: the whole record is written back, and a start may have changed it since the list was read.
+          const [current] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+            .where(eq(executionWorkspaces.id, row.id)).for("no key update");
+          const metadata = (current?.metadata as Record<string, unknown> | null) ?? null;
+          if (readExecutionWorkspaceConfig(metadata)?.environmentId !== environmentId) continue;
 
           await tx
             .update(executionWorkspaces)
