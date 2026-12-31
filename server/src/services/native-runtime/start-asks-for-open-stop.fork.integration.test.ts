@@ -112,11 +112,13 @@ describeEmbeddedPostgres("a start whose predecessor's sandbox still owes a stop"
     expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
   }
 
-  boxIt.each(SERVERS)("asks for that stop itself, and nothing else, and goes on in the same conversation: on %s", async which => {
+  boxIt.each(SERVERS)("asks for that stop itself, before anything else, and goes on in the same conversation: on %s", async which => {
     const wakeup = await server(which), { first, asked } = await fallen(async () => await started() ? "yes" : "no");
     await minutes(answered, wakeup);
     await expectSameConversation(first);
-    expect([...new Set(asked)], "never to remove the box, and nobody works in it").toEqual([STOP]);
+    // Once the provider has confirmed the stop, the conversation may go on in that very box, as in the case below.
+    expect(asked[0], "the first thing that is asked about the box").toBe(STOP);
+    expect(asked, "never to remove the box").not.toContain("environmentDestroyLease");
   }, 280_000);
 
   boxIt.each((["says no", "never answers"] as const).flatMap(how => SERVERS.map(which => [how, which] as const)))(

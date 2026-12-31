@@ -230,6 +230,28 @@ describeEmbeddedPostgres("a sandbox that crashed in the middle of a turn", () =>
     } finally { vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", ""); }
   }, 420_000);
 
+  boxIt.each(["nobody writes", "the person writes again"])("goes back to the same turn once more when the start that went back fell while it opened the conversation: %s", async who => {
+    const { first } = await crash(), pinned = async () => (await t.runs()).filter(run => run.runnerProfileJson?.lastSavedTurn);
+    await t.holdNextResume();
+    await t.say(WORDS);
+    await serverWorksUntil(t, async () => (await pinned())[0]?.status === "failed", 240_000);
+    const [fallen] = await pinned();
+    expect(fallen).toMatchObject({ errorCode: "native_provider_process_crashed", resultJson: { providerCrash: { failedStage: "thread_open" } } });
+    expect(await t.heard(WORDS), "no turn began in it").toBe(0);
+    if (who === "the person writes again") await t.say("And June, please.");
+    const { opens, last, said, more, told, seen } = await next(240_000);
+    expect(more, seen).toBe(1);
+    expect(last, seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId,
+      runnerProfileJson: { lastSavedTurn: { savedRunId: first.id, retry: { failedRunId: fallen!.id }, sandbox: "restarted", answers: 0 } } });
+    expect.soft(opens.filter(open => open.event === "start"), "one conversation").toHaveLength(1);
+    expect.soft(said.before, "it knows the saved turn").toBe(1);
+    expect.soft(said.text, "it is told of the turn that was cut").toContain(CUT);
+    expect.soft(said.text).toContain("Check April too.");
+    expect.soft(said.text).toContain(WORDS);
+    if (who === "the person writes again") expect.soft(said.text).toContain("And June, please.");
+    expect.soft(told.filter(body => body === PERSON), "the person hears it once").toHaveLength(1);
+  }, 420_000);
+
   boxIt("goes on at the second try when the save did not reach the sandbox at the first", async () => {
     const { first } = await crash();
     let refused = 0;
