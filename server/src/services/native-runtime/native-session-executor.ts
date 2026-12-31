@@ -127,7 +127,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
-import { assertPreTurnRetrySession } from "./pre-turn-session.js";
+import { assertPreTurnRetrySession, assertReplacesSavedSession } from "./pre-turn-session.js";
 import { savedByFallenOpening, savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, unansweredPiStart, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
@@ -16423,6 +16423,7 @@ async function executePaperclipNativeSessionAttempt(
   let scheduledResumeContinuation = false;
   let requireSameSession = false;
   let preTurnRetrySession: unknown;
+  let replacesSavedSession: unknown;
   let keptCrash: KeptPiCrash | null = null;
   let crashResumeOpened = false;
   // Fork: the retry budget belongs to the launch, not the provider conversation.
@@ -16479,6 +16480,7 @@ async function executePaperclipNativeSessionAttempt(
               retryOfRunId: heartbeatRuns.retryOfRunId,
               requireSameSession: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb, false)`,
               preTurnRetrySession: sql<unknown>`${heartbeatRuns.contextSnapshot}->'preTurnRetrySession'`,
+              replacesSavedSession: sql<unknown>`${heartbeatRuns.contextSnapshot}->'replacesSavedSession'`,
               scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
               agentId: heartbeatRuns.agentId,
               companyId: heartbeatRuns.companyId,
@@ -16504,6 +16506,8 @@ async function executePaperclipNativeSessionAttempt(
           }
           requireSameSession = boundRun.requireSameSession === true;
           preTurnRetrySession = boundRun.preTurnRetrySession;
+          // Once its turn is admitted, this run is the saved conversation's writer itself.
+          replacesSavedSession = record(boundRun.replacesSavedSession).admitted ? null : boundRun.replacesSavedSession;
           // A cancellation can win after heartbeat dispatch admission but
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
@@ -17858,6 +17862,7 @@ async function executePaperclipNativeSessionAttempt(
     if (preTurnRetrySession != null) {
       await assertPreTurnRetrySession(input.db, input.execution.binding, preTurnRetrySession, await controlPlane.loadSessionCheckpoint());
     }
+    if (replacesSavedSession != null) await assertReplacesSavedSession(input.db, input.execution.binding, replacesSavedSession);
     if (requireSameSession) {
       keptCrash = await readKeptPiCrash(input.db, input.execution.binding);
       const checkpoint = await controlPlane.loadSessionCheckpoint();
@@ -18795,8 +18800,11 @@ async function executePaperclipNativeSessionAttempt(
                 if (preTurnRetrySession != null && !run?.resultJson?.firstTurnDispatchCommitted) {
                   await assertPreTurnRetrySession(tx, binding, preTurnRetrySession, retryCheckpoint, "dispatch");
                 }
+                if (replacesSavedSession != null) await assertReplacesSavedSession(tx, binding, replacesSavedSession, "dispatch");
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+                  // The condition is over with this turn. Say so in it: a run that fails later writes its result anew.
+                  ...(replacesSavedSession != null ? { contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot}, '{replacesSavedSession,admitted}', 'true')` } : {}),
                 }).where(and(
                   eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
                   eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
@@ -18818,6 +18826,7 @@ async function executePaperclipNativeSessionAttempt(
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
               for (const publication of capPublications) publishActivity(publication);
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
+              replacesSavedSession = null;
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
                 if (admitted.parkedOpening) throw new ParkedOpeningNotSealedError(input.execution.binding.runId, error);
@@ -18901,6 +18910,7 @@ async function executePaperclipNativeSessionAttempt(
                 await assertPreTurnRetrySession(input.db, input.execution.binding, preTurnRetrySession,
                   persistedWarmSession ?? await controlPlane.loadSessionCheckpoint());
               }
+              if (replacesSavedSession != null) await assertReplacesSavedSession(input.db, input.execution.binding, replacesSavedSession);
               if (keptCrash) {
                 const current = await readKeptPiCrash(input.db, input.execution.binding);
                 if (!current || current.sourceRunId !== keptCrash.sourceRunId || current.nativeSessionId !== keptCrash.nativeSessionId
