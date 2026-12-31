@@ -477,6 +477,17 @@ for (const line of ${JSON.stringify(lines)}) console.log(JSON.stringify(line));
         await saving;
         expect(await t.listed(), "renamed").toMatchObject({ subscriptionBacked: !subscriptionBacked });
       }
+      // The same for a removal, because a removed connection can be connected again. Its first write waits for the grant.
+      let removing!: Promise<unknown>;
+      await t.mark(true);
+      await t.db.transaction(async tx => {
+        await tx.execute(sql`select 1 from connection_grants where connection_id = ${t.connectionId} for update`);
+        removing = toolAccessService(t.db).archiveConnection(t.connectionId, t.companyId);
+        await waiting();
+        expect((await t.patchMark(false)).status).toBe(200);
+      });
+      await removing;
+      expect(await t.config(), "removed").toMatchObject({ aiSubscriptionBacked: false });
 
       for (const account of ["plain key", "subscription login"] as const) {
         const other = await setup(on, "openai", account);

@@ -5940,7 +5940,7 @@ export function toolAccessService(
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
             config: existing.connectionPurpose === "ai" ? withStoredSubscriptionMark(config) : config,
-            transportConfig,
+            transportConfig: existing.connectionPurpose === "ai" ? withStoredSubscriptionMark(transportConfig) : transportConfig,
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,

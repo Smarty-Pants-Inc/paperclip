@@ -7,10 +7,11 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, boardApiKeys, costEvents, heartbeatRuns, instanceSettings, instanceUserRoles } from "@paperclipai/db";
+import { agents, authUsers, boardApiKeys, companies, costEvents, heartbeatRuns, instanceSettings, instanceUserRoles } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
+import { approvalRoutes } from "../routes/approvals.js";
 import { costRoutes } from "../routes/costs.js";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -52,6 +53,7 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
     app.post("/feed-mode", (req, res) => { feedMode.resolve(req.body.mode ?? null); res.json({}); });
     app.use(actorMiddleware(pg.db, { deploymentMode: "authenticated" }));
     app.use("/api", agentRoutes(pg.db, {}));
+    app.use("/api", approvalRoutes(pg.db));
     app.use("/api", costRoutes(pg.db));
     app.use("/api", issueRoutes(pg.db, {} as never));
     app.use("/api", projectRoutes(pg.db));
@@ -469,6 +471,23 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       expect(said).toEqual(expect.any(String));
       // A copy of another agent's settings.
       expect(await hired(said)).toBeUndefined();
+    }, 60_000);
+
+    it.each([["the same script", {}, true], ["another script", { args: ["-e", "console.log('another script')"] }, false],
+      ["another script, and says the mark itself", { args: ["-e", "console.log('another script')"], callsNoModel: true }, false],
+    ])("keeps the mark of a hire that waits for approval only for its own script: %s", async (_name, change, kept) => {
+      const b = await board();
+      await pg.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, b.companyId));
+      const { agent, approval } = await b.call("post", `/companies/${b.companyId}/agent-hires`, { name: `Timer ${randomUUID()}`, role: "engineer", adapterType: "process",
+        adapterConfig: { ...node("console.log('checked')"), callsNoModel: true } });
+      await b.call("post", `/approvals/${approval.id}/request-revision`, {});
+      const { payload } = await b.call("get", `/approvals/${approval.id}`);
+      expect(payload.adapterConfig).toMatchObject({ callsNoModel: expect.any(String) });
+      await b.call("post", `/approvals/${approval.id}/resubmit`, { payload: { ...payload, adapterConfig: { ...payload.adapterConfig, ...change } } });
+      await b.call("post", `/approvals/${approval.id}/approve`, {});
+      const { adapterConfig } = await b.call("get", `/agents/${agent.id}`);
+      expect(adapterConfig).toMatchObject("args" in change ? { args: change.args } : { args: payload.adapterConfig.args });
+      expect(adapterConfig.callsNoModel).toEqual(kept ? payload.adapterConfig.callsNoModel : undefined);
     }, 60_000);
 
     it.each([

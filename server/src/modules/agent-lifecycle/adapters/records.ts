@@ -164,6 +164,12 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         if (!existing || existing.status !== "pending_approval") return null;
         if (expectedCompanyId && existing.companyId !== expectedCompanyId) return null;
         const patch = await effects.prepareHireApproval(txDb, existing, approvedPayload);
+        if (patch.adapterConfig) {
+          // Fork: an approved proposal can be a revised copy. It keeps the waiting agent's mark for the same script, and says none itself.
+          const [stored] = await tx.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, id)).for("no key update");
+          const { callsNoModel, ...proposed } = patch.adapterConfig;
+          patch.adapterConfig = withNoPaidCallsMark({ ...proposed, ...(callsNoModel ? { callsNoModel: stored?.adapterConfig.callsNoModel } : {}) }, stored?.adapterConfig ?? null);
+        }
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, existing.companyId));
         const holds = existing.lifecycleHolds.filter(hold => hold !== "company_paused" && hold !== "company_archived");
         if (company?.status === "paused") holds.push("company_paused");
