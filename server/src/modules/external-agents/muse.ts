@@ -265,7 +265,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     },
     /** Connects a person's own computer to their agent. An older computer of this agent is disconnected in the same step. */
     async bindOwnComputerInTransaction(tx:ExternalAdmissionTransaction,input:{
-      companyId:string;agentId:string;ownerId:string;apiKeyId:string;replacesBindingId:string|null;replacesRevision?:number;paidUsageAllowed:boolean;
+      companyId:string;agentId:string;ownerId:string;apiKeyId:string;replacesBindingId:string|null;replacesRevision:number|null;paidUsageAllowed:boolean;
     }) {
       return withExternalAdmissionGuard(tx,input.companyId,input.agentId,async()=>{
         const [agent]=await tx.select().from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId))).for("no key update");
@@ -274,8 +274,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         // A computer gets a new binding id on every pairing. Never consume a Muse pairing
         // or someone else's connection, even when the caller supplies its id.
         if ((old?.id ?? null) !== input.replacesBindingId ||
-            (old && (old.kind !== "own_computer" || old.operatorId !== input.ownerId ||
-              (input.replacesRevision !== undefined && old.revision !== input.replacesRevision)))) {
+            (old?.revision ?? null) !== input.replacesRevision ||
+            (old && (old.kind !== "own_computer" || old.operatorId !== input.ownerId))) {
           throw conflict("The connection changed. Review it again.", { code: "own_computer_target_changed" });
         }
         const replacedRuns=old?await revokeBinding(tx,old,input.ownerId,"reconnect"):[];

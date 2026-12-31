@@ -29,7 +29,7 @@ export class OwnComputerWorker {
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
     });
     const text = await response.text();
-    if (!response.ok) throw Object.assign(new Error(`${path} ${response.status} ${text.slice(0, 300)}`), { status: response.status });
+    if (!response.ok) throw Object.assign(new Error(`${path} ${response.status} ${/"(?:code|error)":"([^"]{0,200})/.exec(text)?.[1] ?? ""}`), { status: response.status });
     return JSON.parse(text);
   }
 

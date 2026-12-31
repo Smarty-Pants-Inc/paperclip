@@ -2,70 +2,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { test, expect, type Browser } from "@playwright/test";
+import { test, expect } from "@playwright/test";
+import { BASE, PROXY, Person, approve, at, call, openRequest, request, targets, type Answer, type Json } from "./own-computer-people";
 import { OwnComputerWorker } from "./own-computer-worker";
-
-const BASE = `http://127.0.0.1:${process.env.PAPERCLIP_E2E_PORT ?? 3117}`;
-const ORIGIN = "https://paperclip.test";
-const PROXY = { "x-forwarded-host": "paperclip.test", "x-forwarded-proto": "https" };
-
-type Json = Record<string, any>;
-type Answer = { status: number; json: Json };
-
-async function call(path: string, init: { method?: string; body?: unknown; headers?: Record<string, string> } = {}): Promise<Answer & { cookies: string[] }> {
-  const response = await fetch(`${BASE}/api${path}`, { method: init.method ?? "GET",
-    headers: { ...PROXY, ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...init.headers },
-    body: init.body === undefined ? undefined : JSON.stringify(init.body) });
-  const text = await response.text();
-  let json: Json = {};
-  try { json = JSON.parse(text); } catch { json = { text }; }
-  return { status: response.status, json, cookies: response.headers.getSetCookie() };
-}
-
-/** Somebody with a real account and session. */
-class Person {
-  constructor(readonly cookie: string) {}
-  static async signUp(name: string) {
-    let answer!: Awaited<ReturnType<typeof call>>;
-    // Everybody here has the same address, and the server takes only a few new accounts from one address in ten seconds.
-    await expect.poll(async () => (answer = await call("/auth/sign-up/email", { method: "POST", headers: { origin: ORIGIN },
-      body: { name, email: `${name.toLowerCase()}-${randomUUID().slice(0, 8)}@example.test`, password: randomUUID() } })).status, { timeout: 30_000 }).not.toBe(429);
-    expect(answer.status, JSON.stringify(answer.json)).toBe(200);
-    return new Person(answer.cookies.map(cookie => cookie.split(";")[0]).join("; "));
-  }
-  send(method: string, path: string, body?: unknown) { return call(path, { method, body, headers: { cookie: this.cookie, origin: ORIGIN } }); }
-  async ok(method: string, path: string, body?: unknown) {
-    const answer = await this.send(method, path, body);
-    expect(answer.status, `${method} ${path} ${JSON.stringify(answer.json).slice(0, 300)}`).toBeLessThan(300);
-    return answer.json;
-  }
-  async page(browser: Browser) {
-    const context = await browser.newContext({ extraHTTPHeaders: PROXY });
-    await context.addCookies(this.cookie.split("; ").map(pair => {
-      const at = pair.indexOf("=");
-      return { name: pair.slice(0, at), value: pair.slice(at + 1), domain: "127.0.0.1", path: "/", secure: pair.startsWith("__Secure-"), httpOnly: true, sameSite: "Lax" as const };
-    }));
-    // After five finished tasks Paperclip asks for a star, in a window over the page. It would take a click meant for the page.
-    await context.addInitScript(() => window.localStorage.setItem("paperclip.github-star-prompt.seen", "test"));
-    const page = await context.newPage();
-    // The browser stands behind the same proxy as everybody else, and the server sees only the proxy's request.
-    await page.route("**/api/**", async route => {
-      try { await route.fulfill({ response: await route.fetch({ headers: { ...route.request().headers(), ...PROXY, origin: ORIGIN } }) }); }
-      catch { /* The page closed with this request open. Uncaught, it would fail the next test. */ }
-    });
-    return page;
-  }
-}
-
-/** A program on a computer asks. Without a company it is up to the person which one they mean. */
-const request = async (clientName: string, companyId?: string, command = "claude"): Promise<Json> => (await call("/cli-auth/challenges", { method: "POST", body: { command, clientName,
-  requestedAccess: "board", ...(companyId ? { requestedCompanyId: companyId } : {}), challengeKind: "own_computer", agentName: "Anna's helper" } })).json;
-const at = (challenge: Json) => `/cli-auth/challenges/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
-const pageOf = (challenge: Json) => `/cli-auth/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
-/** What the approval page shows this person, and the approval that names it again. */
-const targets = async (person: Person, challenge: Json) => (await person.ok("GET", at(challenge))).ownComputerTargets as Json[];
-const approve = (person: Person, challenge: Json, target: Json) => person.send("POST", `/cli-auth/challenges/${challenge.id}/approve`, { token: challenge.token,
-  ownComputer: { companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected?.bindingId ?? null } });
 
 test.describe.configure({ mode: "serial" });
 let admin: Person;
@@ -82,6 +21,17 @@ async function joins(person: Person, company: Json, humanRole: string) {
   return person;
 }
 
+/** The server's own database. */
+const database = (max = 1) => createRequire(path.resolve("packages/db/package.json"))("postgres")({ host: "127.0.0.1", user: "paperclip", password: "paperclip", database: "paperclip", max,
+  port: Number(fs.readFileSync(path.join(process.env.PAPERCLIP_E2E_OWN_COMPUTER_HOME!, "instances/default/db/postmaster.pid"), "utf8").split("\n")[3]) });
+/** What the database holds of an organization's ended runs, their events and its messages: one checksum for each row. */
+async function saved(sql: any, companyId: string) {
+  const rows: Json[] = await sql`select 'run ' || id as name, md5(concat_ws('|', status, started_at, finished_at, result_json)) as sum from heartbeat_runs where company_id = ${companyId} and finished_at is not null
+    union all select 'event ' || e.id, md5(e::text) from heartbeat_run_events e join heartbeat_runs r on r.id = e.run_id where r.company_id = ${companyId} and r.finished_at is not null
+    union all select 'message ' || id, md5(body) from issue_comments where company_id = ${companyId}`;
+  return new Map(rows.map(({ name, sum }) => [name as string, sum as string]));
+}
+
 test("a person connects their own computer, and only work that this person started reaches it", async ({ browser }) => {
   const company = await newCompany("Own computer");
   const anna = await joins(await Person.signUp("Anna"), company, "admin"), bob = await joins(await Person.signUp("Bob"), company, "operator");
@@ -90,18 +40,18 @@ test("a person connects their own computer, and only work that this person start
   const challenge = await request("Anna's MacBook", company.id);
   const asked = () => call(at(challenge));
   const page = await anna.page(browser);
-  await page.goto(pageOf(challenge));
+  await openRequest(page, challenge);
   await expect(page.getByRole("heading", { name: "Let Anna's MacBook work for Own computer?" })).toBeVisible();
   await expect(page.getByText("full user access")).toHaveCount(0);
   await page.getByRole("button", { name: "Allow", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Anna's MacBook is allowed" })).toBeVisible();
   const connected = (await asked()).json;
   expect(connected).toMatchObject({ status: "approved", isPersonsOwnAgent: true });
-  expect(JSON.stringify(connected)).not.toContain(challenge.boardApiToken);
+  expect(JSON.stringify(connected).includes(challenge.boardApiToken), "the answer repeats the key").toBe(false);
   const agentId = connected.agentId as string;
   expect((await anna.ok("GET", `/companies/${company.id}/primary-agent/me`)).primaryAgentId).toBe(agentId);
 
-  const worker = new OwnComputerWorker(BASE, PROXY, challenge.boardApiToken, connected.bindingId).start();
+  const worker = new OwnComputerWorker(BASE, PROXY, challenge.boardApiToken, connected.bindingId).start(), sql = database();
   try {
     await expect.poll(async () => (await anna.ok("GET", `/agents/${agentId}`)).status, { timeout: 60_000 }).toBe("idle");
     const task = (who: Person, over: Json = {}) => who.send("POST", `/companies/${company.id}/issues`, { title: `Task ${randomUUID()}`,
@@ -145,6 +95,10 @@ test("a person connects their own computer, and only work that this person start
 
     // What the page says about Pause: nothing new starts, and the work waits for her.
     await expect.poll(async () => (await anna.ok("GET", `/issues/${waiting}`)).status, { timeout: 90_000 }).toBe("done");
+    await expect.poll(async () => (await anna.ok("GET", `/agents/${agentId}`)).status, { timeout: 60_000 }).toBe("idle");
+    const before = await saved(sql, company.id);
+    expect([...before.keys()].filter(name => name.startsWith("run ")).length).toBeGreaterThanOrEqual(4);
+    expect([...before.keys()].filter(name => name.startsWith("event ")).length).toBeGreaterThan(20);
     await page.goto(`/${company.issuePrefix}/agents/${agentId}`);
     await page.getByRole("button", { name: /^Open actions for / }).first().click();
     await page.getByRole("button", { name: "Pause", exact: true }).click();
@@ -160,7 +114,7 @@ test("a person connects their own computer, and only work that this person start
     // Another computer takes over: the older one's key ends in the same step.
     const second = await request("Anna's new MacBook", company.id);
     await expect.poll(async () => (await anna.ok("GET", `/issues/${waiting}`)).status, { timeout: 90_000 }).toBe("done");
-    await page.goto(pageOf(second));
+    await openRequest(page, second);
     await expect(page.getByText("Anna's MacBook will be disconnected from Own computer.")).toBeVisible();
     await page.getByRole("button", { name: "Allow", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Anna's new MacBook is allowed" })).toBeVisible();
@@ -174,7 +128,14 @@ test("a person connects their own computer, and only work that this person start
     await page.goto(`/${company.issuePrefix}/agents/${agentId}/api-keys`);
     await page.getByText("Anna's new MacBook").first().locator("xpath=ancestor::div[.//button][1]").getByRole("button", { name: "Revoke" }).click();
     await expect.poll(() => newer.query({ query: "mailbox", after: 0 }).then(() => "works", ({ status }) => status)).toBe(401);
+
+    // Another computer, a cancelled key and the switch turned off: what the earlier runs saved is still there, as it was.
+    await admin.ok("PATCH", "/instance/settings/experimental", { enableOwnComputer: false });
+    const after = await saved(sql, company.id);
+    expect([...before].filter(([name, sum]) => after.get(name) !== sum).map(([name]) => name), "gone or changed").toEqual([]);
   } finally {
+    await admin.ok("PATCH", "/instance/settings/experimental", { enableOwnComputer: true });
+    await sql.end();
     await worker.stop();
   }
 });
@@ -190,7 +151,7 @@ test("an approval changes only what the page showed, where the person may change
   // Nobody picks the organization for her: not the page, and not the server.
   const unnamed = await request("Anna's MacBook"), page = await anna.page(browser);
   expect(await anna.send("POST", `/cli-auth/challenges/${unnamed.id}/approve`, { token: unnamed.token })).toMatchObject({ status: 422, json: { code: "own_computer_organization_required" } });
-  await page.goto(pageOf(unnamed));
+  await openRequest(page, unnamed);
   await expect(page.getByRole("heading", { name: "Let Anna's MacBook work for an organization?" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Allow", exact: true })).toBeDisabled();
   await page.getByLabel("Cafe").check();
@@ -202,7 +163,7 @@ test("an approval changes only what the page showed, where the person may change
 
   // The page is open, and another computer is connected in the meantime.
   const slow = await request("Anna's old Mac", cafe.id), quick = await request("Anna's Mac mini", cafe.id);
-  await page.goto(pageOf(slow));
+  await openRequest(page, slow);
   await expect(page.getByText("Anna's MacBook will be disconnected from Cafe.")).toBeVisible();
   expect((await approve(anna, quick, (await targets(anna, quick))[0]!)).status).toBe(200);
   const now = await state(cafe);
@@ -210,6 +171,14 @@ test("an approval changes only what the page showed, where the person may change
   await expect(page.getByText("Something changed since this page was opened")).toBeVisible();
   await expect(page.getByText("Anna's Mac mini will be disconnected from Cafe."), "the page shows how it is now").toBeVisible();
   expect(await state(cafe)).toEqual(now);
+
+  // An answer that leaves out which version of the connection she saw, or names another one, changes nothing either.
+  const seen = (await targets(anna, slow))[0]!, allow = (replacesRevision?: number) => anna.send("POST", `/cli-auth/challenges/${slow.id}/approve`, { token: slow.token,
+    ownComputer: { companyId: cafe.id, agentId: seen.agentId, replacesBindingId: seen.connected.bindingId, replacesRevision } });
+  for (const version of [undefined, seen.connected.revision + 1]) {
+    expect(await allow(version)).toMatchObject({ status: 409, json: { code: "own_computer_target_changed" } });
+    expect(await state(cafe)).toEqual(now);
+  }
 
   // She may still make agents, but no longer change their settings. Her agent stays as it is.
   const members = await admin.ok("GET", `/companies/${cafe.id}/members`);
@@ -245,9 +214,7 @@ test("another computer is allowed while a turn of the agent runs and reports", a
   // What a running turn reports is saved like this: its run or its task is locked first, and then the agent is needed.
   // An approval has the agent first and then needs the run and the task. When the two meet, PostgreSQL ends one of them.
   // Here they meet each time: this test locks the same rows in the same way, on the server's own database.
-  const pidFile = path.join(process.env.PAPERCLIP_E2E_OWN_COMPUTER_HOME!, "instances/default/db/postmaster.pid");
-  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")({ host: "127.0.0.1", port: Number(fs.readFileSync(pidFile, "utf8").split("\n")[3]),
-    user: "paperclip", password: "paperclip", database: "paperclip", max: 2 });
+  const sql = database(2);
   const seen: Json = {};
   try {
     // PostgreSQL looks for a deadlock once, this long after a wait begins. The approval looks first, so it is the one that ends.
@@ -271,14 +238,14 @@ test("another computer is allowed while a turn of the agent runs and reports", a
       await sql.begin(async (tx: any) => {
         await tx`set local deadlock_timeout = '60s'`;
         const [{ me }] = await tx`select pg_backend_pid() as me`;
-        await tx`select id from ${tx(table)} where id = ${row} for no key update`;
+        await tx`select id from ${tx(table)} where company_id = ${company.id} and id = ${row} for no key update`;
         approval = approve(anna, other, shown).finally(() => { answered = true; });
         // The turn itself may wait for this row first. Then the approval waits behind it, and only in the end for this test.
         const approvalWaits = async () => (await sql`with recursive waiting(pid) as (select ${me}::int
             union select a.pid from pg_stat_activity a join waiting w on w.pid = any(pg_blocking_pids(a.pid)))
           select 1 from waiting join pg_locks l on l.pid = waiting.pid where l.relation = 'cli_auth_challenges'::regclass`).length > 0;
         await expect.poll(async () => answered || await approvalWaits(), { timeout: 60_000, intervals: [50] }).toBe(true);
-        await tx`select id from agents where id = ${agentId} for key share`;
+        await tx`select id from agents where company_id = ${company.id} and id = ${agentId} for key share`;
       });
       seen[table] = [(await approval!).status, (await targets(anna, await request("A Mac", company.id)))[0]!.connected?.name];
     }
@@ -295,7 +262,7 @@ test("the page asks about paid extra usage in a box of its own, and it is not ti
     ["claude", "Let your Smarty use your usage credits. If they're turned on at Claude, work goes on after your plan's limit, and you pay Anthropic for it. We set no limit on that. You can set a monthly limit at Claude."],
     ["codex", "Let your Smarty use your ChatGPT credits. After your plan's limit, Codex can use paid credits of your own ChatGPT account. If you've turned on automatic reload there, it buys new ones. We can't see beforehand whether that will happen, and we set no limit on it. You can set a monthly limit for automatic reload at ChatGPT."],
   ] as const) {
-    await page.goto(pageOf(await request("Anna's MacBook", company.id, command)));
+    await openRequest(page, await request("Anna's MacBook", company.id, {}, command));
     const box = page.getByRole("checkbox");
     await expect(box).toHaveCount(1);
     await expect(box).toHaveAccessibleName(words);
@@ -306,13 +273,11 @@ test("the page asks about paid extra usage in a box of its own, and it is not ti
 });
 
 test("the computer hears the person's own yes to paid extra usage, and only on the connection it was given for", async ({ browser }) => {
-  const company = await newCompany("Garden"), anna = await joins(await Person.signUp("Anna"), company, "admin"), page = await anna.page(browser);
-  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")({ host: "127.0.0.1", user: "paperclip", password: "paperclip", database: "paperclip", max: 1,
-    port: Number(fs.readFileSync(path.join(process.env.PAPERCLIP_E2E_OWN_COMPUTER_HOME!, "instances/default/db/postmaster.pid"), "utf8").split("\n")[3]) });
+  const company = await newCompany("Garden"), anna = await joins(await Person.signUp("Anna"), company, "admin"), page = await anna.page(browser), sql = database();
   /** Anna answers on the page, her computer does one task, and this is what it heard and what is saved. */
   const connects = async (command: string, tick: boolean) => {
-    const challenge = await request("Anna's MacBook", company.id, command), before = Date.now();
-    await page.goto(pageOf(challenge));
+    const challenge = await request("Anna's MacBook", company.id, {}, command), before = Date.now();
+    await openRequest(page, challenge);
     await expect(page.getByRole("checkbox"), "the last answer is not carried over").not.toBeChecked();
     if (tick) await page.getByRole("checkbox").check();
     await page.getByRole("button", { name: "Allow", exact: true }).click();
@@ -320,12 +285,12 @@ test("the computer hears the person's own yes to paid extra usage, and only on t
     const { agentId, bindingId } = (await call(at(challenge))).json;
     const worker = new OwnComputerWorker(BASE, PROXY, challenge.boardApiToken, bindingId).start();
     try {
-      await expect.poll(async () => (await sql`select status from muse_agent_bindings where id = ${bindingId}`)[0].status, { timeout: 60_000 }).toBe("ready");
+      await expect.poll(async () => (await sql`select status from muse_agent_bindings where company_id = ${company.id} and id = ${bindingId}`)[0].status, { timeout: 60_000 }).toBe("ready");
       const task = await anna.ok("POST", `/companies/${company.id}/issues`, { title: "Water", description: "Please.", assigneeAgentId: agentId, status: "todo" });
       await expect.poll(async () => (await anna.ok("GET", `/issues/${task.id}`)).status, { timeout: 90_000 }).toBe("done");
       await expect.poll(async () => (await anna.ok("GET", `/agents/${agentId}`)).status, { timeout: 60_000 }).toBe("idle");
       const { authorizingUserId: person, paidUsageAllowed } = await worker.query({ query: "identify" });
-      const [row] = await sql`select paid_usage_allowed_by_user_id as who, paid_usage_allowed_at as at from muse_agent_bindings where id = ${bindingId}`;
+      const [row] = await sql`select paid_usage_allowed_by_user_id as who, paid_usage_allowed_at as at from muse_agent_bindings where company_id = ${company.id} and id = ${bindingId}`;
       const entry = (await anna.ok("GET", `/companies/${company.id}/activity?entityType=agent&entityId=${agentId}`) as unknown as Json[])
         .find(item => item.action === "own_computer.connected" && item.details.bindingId === bindingId)!;
       return { agentId, worker, identify: paidUsageAllowed, offers: worker.paidUsage, savedBy: row.who === null ? null : row.who === person ? "Anna" : row.who,
@@ -352,7 +317,7 @@ test("the computer hears the person's own yes to paid extra usage, and only on t
 
     // Only `true` is a yes, and a request that does not say it is a no.
     const loose = await request("Anna's MacBook", company.id), target = (await targets(anna, loose))[0]!;
-    const answer = { companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected.bindingId };
+    const answer = { companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected.bindingId, replacesRevision: target.connected.revision };
     expect((await anna.send("POST", `/cli-auth/challenges/${loose.id}/approve`, { token: loose.token, ownComputer: { ...answer, paidUsageAllowed: "true" } })).status).toBe(400);
     expect((await approve(anna, loose, target)).status).toBe(200);
     const last = new OwnComputerWorker(BASE, PROXY, loose.boardApiToken, (await call(at(loose))).json.bindingId);

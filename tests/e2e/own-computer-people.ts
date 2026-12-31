@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, type Browser } from "@playwright/test";
+import { expect, type Browser, type Page } from "@playwright/test";
 
 export const BASE = `http://127.0.0.1:${process.env.PAPERCLIP_E2E_PORT ?? 3117}`;
 const ORIGIN = "https://paperclip.test";
@@ -18,6 +18,10 @@ export async function call(path: string, init: { method?: string; body?: unknown
   return { status: response.status, json, cookies: response.headers.getSetCookie() };
 }
 
+// What stands in a step's title or in an error ends up in reports. So neither holds an address with a token, or an answer as it came.
+/** Why the server refused, in its own words. */
+const said = ({ json }: Answer) => String(json.code ?? json.error ?? "").slice(0, 200);
+
 /** Somebody with a real account and session. */
 export class Person {
   constructor(readonly cookie: string) {}
@@ -26,13 +30,13 @@ export class Person {
     // Everybody here has the same address, and the server takes only a few new accounts from one address in ten seconds.
     await expect.poll(async () => (answer = await call("/auth/sign-up/email", { method: "POST", headers: { origin: ORIGIN },
       body: { name, email: `${name.toLowerCase()}-${randomUUID().slice(0, 8)}@example.test`, password: randomUUID() } })).status, { timeout: 30_000 }).not.toBe(429);
-    expect(answer.status, JSON.stringify(answer.json)).toBe(200);
+    expect(answer.status, `sign-up ${said(answer)}`).toBe(200);
     return new Person(answer.cookies.map(cookie => cookie.split(";")[0]).join("; "));
   }
   send(method: string, path: string, body?: unknown) { return call(path, { method, body, headers: { cookie: this.cookie, origin: ORIGIN } }); }
   async ok(method: string, path: string, body?: unknown) {
     const answer = await this.send(method, path, body);
-    expect(answer.status, `${method} ${path} ${JSON.stringify(answer.json).slice(0, 300)}`).toBeLessThan(300);
+    expect(answer.status, `${method} ${path.split("?")[0]!.replace(/pcp_\w+?_[\w-]+/, "…")} ${said(answer)}`).toBeLessThan(300);
     return answer.json;
   }
   async page(browser: Browser) {
@@ -45,9 +49,16 @@ export class Person {
     await context.addInitScript(() => window.localStorage.setItem("paperclip.github-star-prompt.seen", "test"));
     const page = await context.newPage();
     // The browser stands behind the same proxy as everybody else, and the server sees only the proxy's request.
+    // It goes out by Node's own fetch: Playwright's would name each address in a step, with its token.
     await page.route("**/api/**", async route => {
-      try { await route.fulfill({ response: await route.fetch({ headers: { ...route.request().headers(), ...PROXY, origin: ORIGIN } }) }); }
-      catch { /* The page closed with this request open. Uncaught, it would fail the next test. */ }
+      const asked = route.request(), without = (all: Record<string, string>, ...names: string[]) => Object.fromEntries(Object.entries(all).filter(([name]) => !names.includes(name)));
+      try {
+        const answer = await fetch(asked.url(), { method: asked.method(), headers: { ...without(await asked.allHeaders(), "connection", "content-length"), ...PROXY, origin: ORIGIN },
+          body: asked.postDataBuffer() ?? undefined, redirect: "manual", signal: AbortSignal.timeout(30_000) });
+        await route.fulfill({ status: answer.status, body: Buffer.from(await answer.arrayBuffer()),
+          headers: { ...without(Object.fromEntries(answer.headers), "content-encoding", "content-length", "transfer-encoding", "set-cookie"),
+            ...(answer.headers.getSetCookie().length ? { "set-cookie": answer.headers.getSetCookie().join("\n") } : {}) } });
+      } catch { /* The page closed with this request open. Uncaught, it would fail the next test. */ }
     });
     return page;
   }
@@ -62,8 +73,13 @@ export async function request(clientName: string, companyId?: string, over: Json
   return answer.json;
 }
 export const at = (challenge: Json) => `/cli-auth/challenges/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
-export const pageOf = (challenge: Json) => `/cli-auth/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
-/** What the approval page shows this person, and the approval that names it again. */
+/** Opens the approval page. Its address holds a token, so the browser goes there by itself, and no step names the address. */
+export async function openRequest(page: Page, challenge: Json) {
+  const address = `${BASE}/cli-auth/${challenge.id}?token=${encodeURIComponent(challenge.token)}`;
+  await Promise.all([page.waitForEvent("domcontentloaded"), page.evaluate(to => { setTimeout(() => { location.href = to; }); }, address)]);
+}
+/** What the approval page shows this person, and the approval that names it again, with the version of the connection it replaces. */
 export const targets = async (person: Person, challenge: Json) => (await person.ok("GET", at(challenge))).ownComputerTargets as Json[];
 export const approve = (person: Person, challenge: Json, target: Json) => person.send("POST", `/cli-auth/challenges/${challenge.id}/approve`, { token: challenge.token,
-  ownComputer: { companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected?.bindingId ?? null } });
+  ownComputer: { companyId: target.companyId, agentId: target.agentId, replacesBindingId: target.connected?.bindingId ?? null,
+    ...(target.connected ? { replacesRevision: target.connected.revision } : {}) } });

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
-import { BASE, PROXY, Person, approve, at, call, pageOf, request, targets, type Json } from "./own-computer-people";
+import { BASE, PROXY, Person, approve, at, call, openRequest, request, targets, type Json } from "./own-computer-people";
 import { OwnComputerWorker } from "./own-computer-worker";
 
 // Who counts as the person who started a piece of work on their own computer. Each case has both halves:
@@ -188,7 +188,7 @@ test("the page says that her routines don't start by the clock on her computer, 
   const { company, anna, agentId, worker, task, done } = await bakery();
   try {
     const page = await anna.page(browser), again = await request("Anna's MacBook", company.id);
-    await page.goto(pageOf(again));
+    await openRequest(page, again);
     await expect(page.getByRole("button", { name: "Allow", exact: true })).toBeEnabled();
     const title = `Morning bread ${randomUUID().slice(0, 6)}`, made = await anna.ok("POST", `/companies/${company.id}/routines`, { title, description: "Bake", assigneeAgentId: agentId });
     const id = (made.id ?? made.routine?.id) as string;
@@ -208,7 +208,7 @@ test("the page says that her routines don't start by the clock on her computer, 
 test("the server names the new agent and gives it an ordinary role, whatever the computer asks for", async () => {
   const company = await admin.ok("POST", "/companies", { name: "Bakery" }), anna = await joins("Anna", company);
   const challenge = await request("Anna's MacBook", company.id, { agentName: "Head of everything", agentRole: "ceo", requestedAgentRole: "ceo" });
-  expect(challenge.id, JSON.stringify(challenge).slice(0, 300)).toBeTruthy();
+  expect(challenge.id, String(challenge.error ?? "")).toBeTruthy();
   expect((await approve(anna, challenge, (await targets(anna, challenge))[0]!)).status).toBe(200);
   const agent = await anna.ok("GET", `/agents/${(await call(at(challenge))).json.agentId}`);
   expect({ name: agent.name, role: agent.role }).toEqual({ name: "Anna's Smarty", role: "general" });
@@ -228,7 +228,7 @@ test("an agent that moves to a computer keeps the skills it was given", async ({
   expect(target!.agentId).toBe(agentId);
   const page = await anna.page(browser);
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(pageOf(challenge));
+  await openRequest(page, challenge);
   await expect(page.getByText(/keeps its skills.*model.*AI account.*environment settings/i)).toBeVisible();
   expect((await approve(anna, challenge, target!)).status).toBe(200);
   expect(await kept()).toBe(before);

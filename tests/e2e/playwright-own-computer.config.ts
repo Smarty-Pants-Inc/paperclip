@@ -21,7 +21,8 @@ export default defineConfig({
   workers: 1,
   fullyParallel: false,
   retries: 0,
-  use: { baseURL: `http://127.0.0.1:${PORT}`, headless: true, screenshot: "only-on-failure", trace: "retain-on-failure" },
+  // No trace: it would keep the session cookies, the tokens in addresses and the computer's key.
+  use: { baseURL: `http://127.0.0.1:${PORT}`, headless: true, screenshot: "only-on-failure", trace: "off" },
   projects: [{ name: "chromium", use: { browserName: "chromium",
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } } : {}) } }],
   outputDir: "../../test-results/own-computer",

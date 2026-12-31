@@ -130,7 +130,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         ));
         const [candidate] = await database.select().from(heartbeatRuns).where(activeRun);
         const run = requireCurrentRun(owner ? candidate : undefined);
-        const [binding] = await database.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${a.bindingId}::uuid`);
+        const [binding] = await database.execute<Binding>(sql`select ${bindingColumns} from ${bindingTable} where id=${a.bindingId}::uuid and company_id=${a.companyId}::uuid`);
         if (binding?.workerKind === "own_computer") {
           const refusal = await refuseOwnComputerRun(database, { run, ownerId: binding.operatorId });
           if (refusal) throw forbidden("Only work that the owner of this computer started can reach it.", { code: "own_computer_" + refusal });
