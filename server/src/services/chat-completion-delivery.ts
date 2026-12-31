@@ -6,6 +6,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -27,7 +28,13 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Connection = Db | Tx;
 const pending = ["pending", "queued"] as const;
 const activeRuns = ["queued", "scheduled_retry", "running"];
-function ids(run: Run): string[] {
+/** The columns existingChatCompletionReply and acknowledgeChatCompletionReply read. */
+const completionReplyRunColumns = {
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["chatCompletionDeliveryIds"]),
+};
+function ids(run: { contextSnapshot: { chatCompletionDeliveryIds?: unknown } | null }): string[] {
   const value = run.contextSnapshot?.chatCompletionDeliveryIds;
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
@@ -395,7 +402,7 @@ export function chatCompletionInstruction(context: Record<string, unknown>) {
 
 /** Called under the comment transaction, before insertion. An event can publish only once. */
 export async function existingChatCompletionReply(tx: Connection, runId: string, issueId: string) {
-  const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const [run] = await tx.select(completionReplyRunColumns).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run || ids(run).length === 0) return null;
   const rows = await tx.select().from(deliveries).where(and(eq(deliveries.companyId, run.companyId), inArray(deliveries.id, ids(run))));
   for (const delivery of rows) {
@@ -417,7 +424,7 @@ export async function existingChatCompletionReply(tx: Connection, runId: string,
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
   let reported = answers;
   if (!reported) {
-    const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [run] = await tx.select(completionReplyRunColumns).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     reported = run ? ids(run) : [];
   }
   if (!reported.length) return;

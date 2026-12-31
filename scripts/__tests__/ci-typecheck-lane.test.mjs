@@ -247,13 +247,9 @@ test("PR mode for a server-only change skips release registry, UI, runner, sandb
 });
 
 test("selectTestProjects follows the import graph so imported UI and server helpers trigger their callers", () => {
-  for (const helper of [
-    "ui/src/lib/company-routes.ts",
-    "ui/src/lib/issue-reference.ts",
-    "ui/src/lib/markdown-reply-content.ts",
-  ]) {
-    assert.deepEqual(selectTestProjects([helper]), ["tests/runner-e2e"], helper);
-  }
+  assert.deepEqual(selectTestProjects(["ui/src/lib/company-routes.ts"]), ["tests/e2e", "tests/runner-e2e"]);
+  assert.deepEqual(selectTestProjects(["ui/src/lib/issue-reference.ts"]), ["tests/e2e", "tests/runner-e2e"]);
+  assert.deepEqual(selectTestProjects(["ui/src/lib/markdown-reply-content.ts"]), ["tests/runner-e2e"]);
   assert.deepEqual(selectTestProjects(["ui/src/components/Sidebar.tsx"]), []);
   assert.ok(selectTestProjects(["server/src/services/issues.ts"]).includes("tests/runner-e2e"));
   assert.ok(selectTestProjects(["server/src/services/issues.ts"]).includes("server/src/__tests__/helpers/maintenance"));

@@ -67,6 +67,18 @@ A card with no owner enters Unassigned. After seven days it moves to Company. A 
 request that waits 30 days escalates to the configured decision owner or Company.
 Task privacy still applies. Escalation keeps the request pending and its gate closed.
 
+An open question stays in the Inbox after any comment if
+`supersedeOnUserComment` is `false`, even when it names nobody. If the field is
+`true`, any person's comment on a task ends the question. If it is missing, any
+person's comment removes an unaddressed question, but only the named person's own
+comment on a task removes a question addressed to them. In a chat with an agent, a
+question addressed to a person stays even after their own messages, also when the
+field is `true`. An unaddressed one leaves after any person's message unless the
+field is `false`. Questions leave the Inbox when answered, withdrawn, dismissed or
+expired, or when the task closes. If company policy narrows who may answer, a
+dismissal alone does not remove the question; it leaves once any person has also
+commented.
+
 `view=mine` also includes receipts when someone else handles the viewer's request.
 Receipts expire after seven days. They do not count as decisions or in the badge.
 Every approval-linked task must remain readable to return an approval receipt.

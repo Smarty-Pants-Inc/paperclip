@@ -107,7 +107,11 @@ export type UpdateMemberPermissions = z.infer<typeof updateMemberPermissionsSche
 export const updateAgentPermissionGrantSchema = z.object({
   permissionKey: z.enum(PERMISSION_KEYS),
   enabled: z.boolean(),
-}).strict();
+  scope: z.object({ instanceWide: z.literal(true) }).strict().optional(),
+}).strict().refine(grant => grant.permissionKey === "run_slots:manage"
+  ? !grant.enabled || grant.scope?.instanceWide === true
+  : grant.scope === undefined,
+  { message: "Only run_slots:manage accepts scope, and enabling it requires { instanceWide: true }" });
 
 export type UpdateAgentPermissionGrant = z.infer<typeof updateAgentPermissionGrantSchema>;
 

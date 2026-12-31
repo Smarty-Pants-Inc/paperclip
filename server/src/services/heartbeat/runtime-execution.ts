@@ -71,6 +71,7 @@ import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@pap
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
+import { SessionResetContinued } from "../native-runtime/resume-pointer.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
 import {
   buildNativeProviderEnvironment,
@@ -890,6 +891,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               }),
             );
             let nativeRunnerEnvironment: Record<string, string> = {};
+            let removeConversation: (() => Promise<void>) | undefined;
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
@@ -897,7 +899,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               execution: nativeExecution,
               observability,
-              getFreshSessionHandoff: getNativeFreshSessionHandoff,
+              getFreshSessionHandoff: getNativeFreshSessionHandoff && nativeExecution.provider.kind === "pi_rpc"
+                ? () => getNativeFreshSessionHandoff({ runId: run.id, context, target: executionTarget,
+                  onCleanup: remove => { removeConversation = remove; } }) : getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true || input.runtime.settingsChanged === true,
               otherConfiguredEnvironmentDigest: otherConfiguredEnvironmentDigest(configuredTaskEnvironment),
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
@@ -1040,7 +1044,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 markDispatchStarted();
                 await persistRunProcessMetadata(run.id, { ...meta, targetKind: executionTarget?.kind ?? "local" });
               },
-            });
+            }).finally(() => removeConversation?.());
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
@@ -1281,7 +1285,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           }
           await recordWorkspaceFinalize("succeeded", { owningService: "native_workspace_finalizer", storage: "remote" },
             async () => { await saveRemoteWorkspace({ db, workspace: current, runId: run.id, lease,
-              target: executionTarget, assertOwned: ownership.assertHeld }); });
+              target: executionTarget, assertOwned: ownership.assertHeld, ordinaryRunEnd: true }); });
         }
         if (nativeWorkspaceSync) {
           const exported = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
@@ -1351,6 +1355,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       await completeWorkspace();
     }
   } catch (thrown) {
+    if (thrown instanceof SessionResetContinued) throw thrown;
     if (thrown instanceof ConfigurationSupersededFailure && thrown.beforeRunnerLaunch) {
       // Refused before any Runner was spawned: no provider work, no output. Ownership is decided only by the
       // heartbeat's owner-checked park, and another controller may already hold the run. Until then nothing

@@ -22,6 +22,7 @@ import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { describeEmbeddedPostgres, realProcessIt, stopOwnedProcessGroup, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { freshAfterReset } from "../../__tests__/helpers/reset-before-turn.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
@@ -112,7 +113,11 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     }
     expect(continuation?.retryOfRunId).toBe(source.runId);
     expect(await t.opens()).toEqual(mode === "resume" ? ["thread/start:-", t.resume] : ["thread/start:-"]);
-    expect(continuation).toMatchObject({ status: mode === "resume" ? "succeeded" : "failed", nativeSessionId: t.first.nativeSessionId });
-    expect(await readFile(t.turns, "utf8")).toBe(mode === "resume" ? "turn\nturn\n" : "turn\n");
+    expect(continuation).toMatchObject({ status: mode === "resume" ? "succeeded" : "cancelled", nativeSessionId: t.first.nativeSessionId });
+    if (mode !== "resume") {
+      await freshAfterReset(t, continuation!.id);
+      expect(await t.opens()).toEqual(["thread/start:-", "thread/start:-"]);
+    }
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
   }, 60_000);
 });

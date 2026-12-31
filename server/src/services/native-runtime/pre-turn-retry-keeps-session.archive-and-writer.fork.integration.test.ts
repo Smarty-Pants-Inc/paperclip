@@ -22,6 +22,7 @@ import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { describeEmbeddedPostgres, realProcessIt, stopOwnedProcessGroup, waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { freshAfterReset, resetBeforeTurn } from "../../__tests__/helpers/reset-before-turn.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
@@ -75,19 +76,28 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(owner!.failureDetail?.beforeFirstTurn).toBe(true);
   }, 60_000);
 
-  realProcessIt.each(["duringSetup", "afterResume"] as const)("Reset Sessions wins before the retry's first turn: %s", async phase => {
+  realProcessIt.each(["duringSetup", "beforeResume", "afterResume", "no reset"] as const)("a pre-turn retry hears the comment once: %s", async phase => {
     const t = await open("chat");
     const id = await neverAttached(t);
-    t.edits[phase] = async () => {
+    let opening = "";
+    if (phase !== "no reset") t.edits[phase] = async () => {
       delete t.edits[phase];
-      expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+      opening = await resetBeforeTurn(t, t.otherHeartbeat(), phase === "beforeResume");
     };
     const runs = await next(t, id, "comment");
-    expect(await readFile(t.turns, "utf8")).toBe("turn\n");
-    expect(runs[2]?.errorCode).toBe("native_checkpoint_resume_refused");
-    expect(await t.opens()).toEqual(phase === "duringSetup" ? ["thread/start:-"] : ["thread/start:-", t.resume]);
-    expect(await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId))).toHaveLength(0);
-  }, 60_000);
+    expect(runs[2]?.contextSnapshot?.preTurnRetrySession).toBeTruthy();
+    if (phase === "no reset") {
+      expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    } else {
+      expect(opening).toBe(runs[2]?.id);
+      expect(await readFile(t.turns, "utf8")).toBe("turn\n");
+      await freshAfterReset(t, opening);
+      expect(await t.opens()).toEqual(["thread/start:-", ...(phase === "duringSetup" ? [] : [t.resume]), "thread/start:-"]);
+      expect((await t.holds()).filter(h => h.status === "active" && h.ownerType === "board")).toEqual([]);
+    }
+    expect((await t.inputs()).map(text => text.split("Please finish checking April.").length - 1)).toEqual([0, 1]);
+  }, 120_000);
 
   realProcessIt.each(["system", "task Retry", "changed workspace", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
     const t = await open("chat", carrier === "task Retry");
