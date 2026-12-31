@@ -8500,20 +8500,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // If attachment completed, replay only its latest identity event into the
     // transport's in-memory evidence; session events are consumed internally
     // and are not duplicated onto the provider notification stream.
-    this.#eventSourceSeq =
-      runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
-        ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
-          1
-        : core.store.state.ackedSourceSeq;
-    if (warmRecovery === null && exactAuthority && runAttachment === null &&
-      !sourceAttachmentTarget && this.options.applicationFrontier) {
-      this.#resumeFromApplicationFrontier(committedEvents, await this.options.applicationFrontier());
+    const attachedAfter = runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
+      ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq - 1 : null;
+    this.#eventSourceSeq = core.store.state.ackedSourceSeq;
+    // Fork: a server that takes over the second or a later turn of a kept Runner while it works asks the transcript,
+    // too. From the attachment on it would deliver the whole turn again. The live Runner keeps the provider session,
+    // so the identity event applied below is all it needs from before. Nothing recorded yet: from the attachment.
+    let resumesAttached = false;
+    if (warmRecovery === null && exactAuthority && !sourceAttachmentTarget && this.options.applicationFrontier &&
+      (runAttachment === null || (attachedAfter !== null && this.options.adoptExistingRunner !== undefined))) {
+      const frontier = await this.options.applicationFrontier();
+      resumesAttached = attachedAfter !== null && frontier !== null && frontier.sourceSeq > attachedAfter;
+      if (runAttachment === null || resumesAttached) this.#resumeFromApplicationFrontier(committedEvents, frontier);
     }
+    if (attachedAfter !== null && !resumesAttached) this.#eventSourceSeq = attachedAfter;
     // One decision: when the frontier does not deliver the acknowledged
     // events again, delivery resumes after the ACK, and only the reattached
     // turn's agent messages the transcript lacks are delivered again.
     this.#reattachedThroughSourceSeq =
-      warmRecovery === null && exactAuthority && runAttachment === null &&
+      warmRecovery === null && exactAuthority && (runAttachment === null || resumesAttached) &&
       !sourceAttachmentTarget && this.options.recordedTurnItemIds &&
       this.#redeliveredThroughSourceSeq === null
         ? this.#eventSourceSeq
