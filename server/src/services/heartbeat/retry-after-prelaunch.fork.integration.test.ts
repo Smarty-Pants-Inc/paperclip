@@ -230,7 +230,9 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     }
   }, 60_000);
 
-  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B after claim", "B answer", "B before failure"].map(order => ({ route, order }))))(
+  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B after claim", "B answer", "B before failure"].map(order => ({ route, order })))
+    // A run-detail Retry names its failed run, so B's message waits for its own run (the case below).
+    .filter(({ route, order }) => route === "task" || order !== "B then A"))(
     "a queued manual $route Retry checks the authors on its shared account: $order", async ({ route, order }) => {
     const { db, companyId, agentId, owner, commenter, grantId, heartbeat } = box.current();
     const text = "Check the cedar ledger.";
@@ -283,5 +285,34 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     const keep = order === "A only" || order === "B before failure";
     expect(next.nativeSessionId === prior.nativeSessionId).toBe(keep);
     expect((await opens()).slice(1)).toEqual([`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt("another person's message waits behind a queued detail Retry and starts a run of its own", async () => {
+    const { db, companyId, agentId, owner, commenter } = box.current();
+    const { issueId, runId } = await lostUpload(owner, 1, true);
+    const browser = await openBoard(owner, true), release = await occupySlot();
+    await browser.post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual",
+      reason: "retry_failed_run", failedRunId: runId, payload: { issueId }, idempotencyKey: randomUUID() }).expect(202);
+    const queued = (await runs(issueId)).at(-1)!;
+    const { token } = await boardAuthService(db).createNamedBoardApiKey({ companyId, userId: commenter, name: "Comment" });
+    const text = "Check the cedar ledger.";
+    const theirs = await request.agent(box.api!).set("Origin", "http://127.0.0.1:3100").set("Authorization", `Bearer ${token}`)
+      .post(`/api/issues/${issueId}/comments`).send({ body: text }).expect(201);
+    await waitForCondition("the message waits for its own run", async () => (await taskWakes(issueId))
+      .some(w => w.payload?.commentId === theirs.body.id && w.status === "deferred_issue_execution"));
+    const own = await browser.post(`/api/issues/${issueId}/comments`).send({ body: "Check the pine ledger too." }).expect(201);
+    await waitForCondition("the Retry's own person joins it", async () => (await taskWakes(issueId))
+      .some(w => w.payload?.commentId === own.body.id && w.runId === queued.id));
+    await release();
+    await waitForCondition("the message's own run ends", async () => {
+      await drain();
+      return (await runs(issueId)).some(run => run.contextSnapshot?.wakeCommentId === theirs.body.id && run.status === "succeeded");
+    });
+    const all = await runs(issueId), last = all.at(-1)!;
+    expect(all.find(run => run.id === queued.id)).toMatchObject({ status: "succeeded", responsibleUserId: owner });
+    expect(last).toMatchObject({ responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [theirs.body.id] } });
+    expect(await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`))).toEqual([{ run: last.id }]);
   }, 60_000);
 });

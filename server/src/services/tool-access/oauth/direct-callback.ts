@@ -19,6 +19,7 @@ import type { ConnectToolAppResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { configAfterReconnect, reconnectKeepsAccess } from "../profiles/taken-away-access.fork.js";
 import { secretService } from "../../secrets.js";
 
 import { type OAuthStateStore } from "./state.js";
@@ -160,7 +161,10 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     );
     // Reauthorization refreshes credentials and catalog without rebuilding the
     // operator's action profile, policy rules, or access bindings.
-    const shouldFinalizeDefaults = connection.status === "draft";
+    // Fork: a shared sign-in that ended left a draft too. Renewing it is a reauthorization, not a new app.
+    const keepsAccess = await reconnectKeepsAccess(db, connection);
+    if (keepsAccess) connection = { ...connection, config: configAfterReconnect(connection.config) };
+    const shouldFinalizeDefaults = connection.status === "draft" && !keepsAccess;
     const preCallbackLifecycle = {
       status: connection.status,
       enabled: connection.enabled,
@@ -484,6 +488,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
       const refresh = await refreshCatalog(connection.id, input.actor, {
         enableAllByDefault: shouldFinalizeDefaults,
         skipDefaultProfileSync: shouldFinalizeDefaults,
+        restoreDraftDefaults: shouldFinalizeDefaults, // Fork: this sign-in adds the app; the connection is already active here.
         credentialHeaders: { Authorization: `Bearer ${token.accessToken}` },
       });
       const [application] = await db
@@ -730,6 +735,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
     const refresh = await refreshCatalog(connection.id, input.actor, {
       enableAllByDefault: shouldFinalizeDefaults,
       skipDefaultProfileSync: shouldFinalizeDefaults,
+      restoreDraftDefaults: shouldFinalizeDefaults, // Fork: this sign-in adds the app; the connection is already active here.
     });
     const [application] = await db
       .select()
