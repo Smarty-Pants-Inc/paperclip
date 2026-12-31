@@ -631,10 +631,9 @@ Two limits bound what a compressed archive can put on the server's disk:
   margin. A restore in a sandbox does not check.
 
 A save can also need another one, its base (`paperclip.remote-workspace-archive.v3`).
-**This build reads such a save and cannot make one.** No product code gives a save
-a base. The capture has the options `base` and `keepList` for it, which nothing in
-the product passes and no setting turns on. A build without this reader refuses such
-a save with `remote_workspace_archive_invalid_header`.
+A server writes such saves only where [a setting](#saves-that-keep-only-what-has-changed)
+asks for them. A build without this reader refuses such a save with
+`remote_workspace_archive_invalid_header`.
 
 Such a save has the full list of the folder, so the list's digest is the one that a
 whole save of the same folder has. A file that the base has with the same bytes at
@@ -664,9 +663,9 @@ which isn't deleted still names.
   `workspace_unavailable` if either part cannot be verified. Its scratch limit
   counts the larger of rebuilding the archive and extracting it, not both at
   once. The stored sizes include the notes, even for a very small folder.
-- **When it is received,** its row must name the base already, and no row of this
-  build does. So the server refuses such an archive from a sandbox that sends it by
-  itself, before it stores anything. A sandbox can only spoil its own save that way.
+- **When it is received,** its row must name the base already. So the server refuses
+  such an archive from a sandbox that sends it by itself, before it stores anything. A
+  sandbox can only spoil its own save that way.
   For a row that names its base, the server checks that each file is in the save,
   whole, or is in the base's list and was still taken from the base by the save
   before it.
@@ -678,26 +677,86 @@ not retried, and never starts the task in an empty folder. A storage outage and 
 full disk keep their own names. When the newest whole save is missing from the store,
 the task can go on from an older save that needs a base, if both parts are sound.
 
-**This build does not finish a save of a later build.** After a step back, a run can
-have an unfinished save, pending or uploaded, whose row names a base. This build
-does not publish it, and it keeps the upload and the base for a limited time ([below](#an-unfinished-upload-that-needs-a-base)).
-The run's next try saves the
-whole folder in a row of its own, with the next generation. If that gives exactly the
-current save again (the same list, archive hash and size), and the store still has
-that save's object at its recorded size, the current save stays, as for every run. A
-later try finds the newest row. What remains:
+**A run's next try takes up its own unfinished save again,** in the same row. An upload
+that is complete and on record is published, if the store still has the base. Otherwise
+the folder is captured again, or the capture that is still in the sandbox is used. If the
+setting is off by then, or the base is gone, the row lets its base go and the save is a
+whole one. An earlier upload that needs the base stays listed for the cleanup, and is
+never published after that, also when it ends later. What remains:
 
-- If the sandbox is gone too, this build cannot save that run. An upload that was
-  completed is still in the store, and the server's operator can get its files back.
+- If the sandbox is gone before the upload was complete, that run can't be saved.
+- A recovery that captures the folder of a run anew saves it whole in a row of its own,
+  because the folder can be another one by then. The run's earlier upload and the base are
+  kept for a limited time ([below](#an-unfinished-upload-that-needs-a-base)).
 - A server that stops in the middle of a multipart upload can leave parts in the
   store. They are no readable copy. They are aborted when the row ends, as for every
   save, or when the bucket itself expires incomplete uploads.
 - A stopped SSH writer still saves once for each boundary, so its unfinished save
   stays the reason to refuse another.
 
-If the later build had already let the base go, to start the same save over as a
-whole one, this build finishes that row with a whole archive. It never publishes it
-from an upload that needs the base.
+#### Saves that keep only what has changed
+
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_DELTA` is `off` (the default), `on` or `beside`. Any
+other value stops the start of the server. Only the server's own environment sets it:
+
+| Setting, each begins with `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_DELTA` | Meaning |
+|---|---|
+| `_COMPANIES` | comma-separated company UUIDs. A company that isn't listed has the setting off |
+| `_REPOSITORIES` | comma-separated `owner/name`, or `*`. Every repository of the folder has to be listed. An empty list means no folder |
+| `_MAX_SAVES` | so many deltas on one base, 1 to 100, default 10 |
+| `_MAX_HOURS` | how old a base may be, 1 to 47, default 24. A replaced whole save can be cleared from the store 48 hours after it was replaced, so a base is never that old |
+
+Turn it on only when every server, controller and cleanup worker runs a build that reads
+such saves. After the first one, don't go back to a build that doesn't.
+
+**A save is a delta only if all of this holds,** and whole otherwise:
+
+- The base is the workspace's newest whole save. It is committed, is within the two
+  limits above, has more than 1 MB of files, and has the folder's size on its row. So it
+  was made after the setting was turned on for the folder.
+- The store has the base now, at its recorded length. If it doesn't answer within 15
+  seconds, the save is whole.
+- The delta before this one was under a quarter of the base.
+- The sandbox still holds the list of exactly that base, in
+  `.paperclip-runtime/workspace-save-base/list.json`. A new sandbox has none.
+- The folder has more than 1 MB, and at most 32 GiB.
+- This server does not delete old saves of the company itself
+  (`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION=on`). Its cleanup can't end a delta
+  yet. If both are set, the server says so once at its start.
+- The save comes from a sandbox, not from a machine over SSH, and not from a recovery that
+  captures the folder anew.
+
+**How it is made.** The base is chosen and named in the transaction that reserves the
+save. The sandbox captures the whole folder as always. Then a second process in the
+sandbox makes the delta out of that finished archive. It doesn't read the folder again. It
+has 30 seconds. The server fetches only the delta and checks it against the base's list.
+
+**When something about the base fails,** the same save starts over whole, once, from the
+whole archive that is still in the sandbox. A base that the store no longer has, also
+after a second question, goes on record as `workspace.snapshot_missing` in the company's
+activity log, and as an error in the server log. That also happens when nothing in the
+folder has changed. After such a start over, the next save is whole once more, because the
+sandbox still holds the list of the old base.
+
+**Nothing has changed** goes by the list's digest when the last save is a delta, and only
+while the store has its base. The list holds every file's hash.
+
+**`metadata.folder` of a save has the folder's real size,** `bytes` and `files`, for every
+save of a folder that the setting covers, whole ones too. If a folder has lost more than
+half of either since the save before, that save and its base get no end date
+(`metadata.keptBeforeShrink`), and the cleanup leaves them alone.
+
+**`beside` is for a trial.** Every save is whole, written as without the setting, and
+counts. The delta of the same moment is laid beside it. Nothing about it can fail the
+save, and the end of a turn waits at most 30 seconds in the sandbox and 60 on the server
+for it. It has no row. `metadata.beside` on the whole save's row says where it is, on which
+base, and both sums. Its objects lie under `<company>/workspace-snapshots-beside/`, which
+no code that opens a save accepts, and no cleanup looks at. Let the bucket expire that
+prefix. Nothing keeps the base of such a delta.
+
+**The way back:** turn the setting off. The next save of each folder is whole, also when
+nothing has changed. The deltas from before still open. Before you go back to a build that
+can't read them, every folder needs a whole save.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
@@ -724,12 +783,12 @@ the check, but a crash can leave it behind.
 before it looks for a replacement: at the claim, before the deletion and in a dry
 run. Cleanup cannot verify a save that needs a base yet. It neither deletes a
 published one nor accepts it as a replacement, so that save stays in the store, and
-its base with it. A build that writes such saves needs a cleanup that can end them.
+its base with it. That is why a server whose own cleanup is on writes none.
 An unfinished one ends as follows.
 
 #### An unfinished upload that needs a base
 
-This build cannot finish such a save, and its upload can hold the only copy of a file.
+If its run doesn't come back to such a save, its upload can hold the only copy of a file.
 **A newer whole save of the same run does not end it early:** that save may have been made
 while the sandbox lacked a file, or the store may have lost it since. So the upload and its
 base stay for 90 days from the start of the save. Then cleanup writes a report, and
