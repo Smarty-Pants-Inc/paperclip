@@ -5,6 +5,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, companies, controllerInstances, createDb, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { activeRunExecutions } from "../services/live-run-executions.js";
 import { settleIssueLock } from "../services/recovery/issue-lock-settlement.js";
 import { NATIVE_CONCLUSION_LIMIT_MS } from "../services/recovery/native-conclusion.fork.js";
@@ -67,6 +68,51 @@ describeEmbeddedPostgres("a finished run's task while its server still writes th
   it.each([["has stopped", { stoppedAt: new Date() }], ["was fenced", { fencedAt: new Date() }], ["is being fenced", { fencedByEpoch: 1 }], ["never had a lease", null]] as const)(
     "frees the task at once when the run's server %s", async (_, instance) => {
     expect(await sweep(await finished({ instance }))).toEqual({ freed: true, again: [] });
+  });
+
+  // The executor is gone. Releasing a token lease clears its owner and expiry, but leaves
+  // the holder stamp on the committed finalization. The holder's controller lease is separate.
+  async function afterTakeover(kind: "native-finalizer" | "native-cleanup", bootId: string = randomUUID()) {
+    const f = await finished({ instance: null });
+    const leaseExpiresAt = new Date(Date.now() + 60_000);
+    await db.insert(controllerInstances).values({ bootId, processSpace: "elsewhere", pid: 1, leaseExpiresAt })
+      .onConflictDoUpdate({ target: controllerInstances.bootId, set: { leaseExpiresAt } });
+    await db.update(nativeRunFinalizations).set({
+      leaseHolder: { token: `${kind}:${randomUUID()}`, bootId, pid: 1, hostHash: "elsewhere", processStartedAt: null },
+    }).where(eq(nativeRunFinalizations.runId, f.runId));
+    return { ...f, bootId, deadline: leaseExpiresAt.getTime() };
+  }
+
+  // Heartbeat supplies this process's live executions. A local finalizer isn't one of them.
+  async function sweepAsController({ companyId, issueId }: { companyId: string; issueId: string }) {
+    const again: number[] = [];
+    await heartbeatService(db).sweepStaleIssueLocks({ companyId, issueId, onDeferredDeadline: at => again.push(at) });
+    const [lock] = await db.select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
+      .from(issues).where(eq(issues.id, issueId));
+    return { ...lock, again };
+  }
+
+  it("keeps the task after a remote finalizer releases its token, until its controller lease expires", async () => {
+    const f = await afterTakeover("native-finalizer");
+    expect(await sweepAsController(f)).toEqual({ executionRunId: f.runId, checkoutRunId: f.runId, again: [f.deadline] });
+    await db.update(controllerInstances).set({ leaseExpiresAt: sql`now() - interval '1 second'` }).where(eq(controllerInstances.bootId, f.bootId));
+    expect(await sweepAsController(f)).toEqual({ executionRunId: null, checkoutRunId: null, again: [] });
+  });
+
+  it("keeps another server's task while this server finishes the run without executing it", async () => {
+    const f = await afterTakeover("native-finalizer", currentControllerBootId());
+    expect(await sweepAsController(f)).toEqual({ executionRunId: f.runId, checkoutRunId: f.runId, again: [f.deadline] });
+  });
+
+  it("frees the task when only a cleanup lease holder is live", async () => {
+    const f = await afterTakeover("native-cleanup");
+    expect(await sweepAsController(f)).toEqual({ executionRunId: null, checkoutRunId: null, again: [] });
+  });
+
+  it("frees the task of a terminal run without a finish time even when its executor is live", async () => {
+    const f = await finished();
+    await db.update(heartbeatRuns).set({ finishedAt: null }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await sweepAsController(f)).toEqual({ executionRunId: null, checkoutRunId: null, again: [] });
   });
 
   it("frees a closed task at once, as before", async () => {
