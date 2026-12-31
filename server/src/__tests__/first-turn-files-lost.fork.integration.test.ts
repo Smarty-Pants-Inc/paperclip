@@ -11,7 +11,7 @@ import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssue
 import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
 import { issueService } from "../services/issues.js";
-import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
+import { claimFirstTurnQueuedInput, type FirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
@@ -19,8 +19,8 @@ import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-// A person's message joined the first turn of a task's run, and that turn was lost. Its words are in the next run's history, its files aren't:
-// a message with a file comes again, once, whether the retry is made before the lost run is closed or after it.
+// An older server could take a picture into a task's first turn or steer it into the running turn.
+// A new server can still find either receipt when it closes the run, even though it won't issue one now.
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a message with a file in a first turn that was lost (fork)", () => {
   let db: ReturnType<typeof createDb>;
@@ -82,16 +82,21 @@ const support = await getEmbeddedPostgresTestSupport();
       requestedByActorType: "user", requestedByActorId: "sam", requestedAt: at(30), payload: { issueId: taskId, commentId: messageId, _paperclipWakeContext: { issueId: taskId, taskId,
         source: "issue.comment", wakeReason: "issue_commented", commentId: messageId, wakeCommentId: messageId, wakeCommentIds: messageIds } } }).returning();
     const claim = (runId: string) => claimFirstTurnQueuedInput(db, { companyId, runId, issueId: taskId, agentId });
+    // The seal kept the original deferred wake intact. Only the run that wrote it can own it.
+    const oldSeal = async (runId: string) => {
+      const firstTurnQueuedInput: FirstTurnQueuedInputReceipt = { schema: "paperclip.first-turn-queued-input.v1", runId,
+        wakeupRequestIds: [wake!.id], commentIds: messageIds, wholeCommentIds: messageIds, claimedAt: new Date().toISOString() };
+      await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ firstTurnQueuedInput })}::jsonb` })
+        .where(eq(heartbeatRuns.id, runId));
+    };
     if (!input.steered) {
-      const text = await claim(first);
-      expect(text).toContain("What is wrong here?");
-      if (input.beside) expect(text).toContain("Compare with February.");
-      if (input.file !== false) expect(text?.match(/artifactId:/g)).toHaveLength(input.beside === "picture" ? 2 : 1);
+      if (input.file === false) expect(await claim(first)).toContain("What is wrong here?");
+      else await oldSeal(first);
       if (!input.sealed) await event(first, 1, "turn.started");
     }
     if (input.answered) await event(first, 2, "turn.completed");
     if (!input.running) await ends(first, "failed", input.stopped ? { personStop: { requestedAt: new Date().toISOString(), userId: "sam" } } : {});
-    return { companyId, taskId, agentId, messageId, messageIds, openingId, wakeId: wake!.id, first, run, claim, event, ends, close: (runId: string) => release({ companyId, runId }),
+    return { companyId, taskId, agentId, messageId, messageIds, openingId, wakeId: wake!.id, first, run, claim, oldSeal, event, ends, close: (runId: string) => release({ companyId, runId }),
       delivered: async () => (await deliveredQueuedCommentIds(db, { companyId, issueId: taskId, agentId, commentIds: [messageId] })).has(messageId),
       /** The runs that the message opened, and the requests that still hold it. */
       async owners() {
@@ -184,12 +189,16 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(comments.filter(row => row.authorType === "system" && row.body.includes("send the files again"))).toHaveLength(1);
   });
 
-  it.each(["failed", "stopped", "answered"])("warns once only for an uncertain first-turn copy: %s", async outcome => {
-    const f = await lost({ running: true });
+  async function installed(f: Awaited<ReturnType<typeof lost>>) {
     const [asset] = await db.select().from(assets).where(eq(assets.companyId, f.companyId));
     await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, runId: f.first,
       action: "runner.artifact_install", entityType: "issue", entityId: f.taskId, details: { artifactId: asset!.id,
         destination: `message-file-${asset!.id}.png`, byteSize: asset!.byteSize, sha256: asset!.sha256, outcome: "completed" } });
+  }
+
+  it.each(["failed", "stopped", "answered"])("warns once only for an uncertain first-turn copy: %s", async outcome => {
+    const f = await lost({ running: true });
+    await installed(f);
     if (outcome === "answered") {
       // The driver lists steers in answers, not the opening itself.
       await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.first, agentId: f.agentId, seq: 2, eventType: "item.completed",
@@ -204,43 +213,69 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(comments.filter(row => row.authorType === "system" && row.body.includes("send the files again"))).toHaveLength(outcome === "answered" ? 0 : 1);
   });
 
-  it("does not lose the picture to a retry that only received the words in history", async () => {
-    const f = await lost();
+  async function retryWithHistory(f: Awaited<ReturnType<typeof lost>>) {
     const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, f.messageId));
-    const retry = await f.run(300, { retryOfRunId: f.first, runnerProfileJson: { nativeDeliveredContinuationMessages: { [f.messageId]: comment!.updatedAt.toISOString() },
+    return f.run(300, { retryOfRunId: f.first, runnerProfileJson: { nativeDeliveredContinuationMessages: { [f.messageId]: comment!.updatedAt.toISOString() },
       nativeExecutionInput: { provider: { kind: "codex" }, task: { workMode: "standard" } } }, contextSnapshot: { issueId: f.taskId,
       wakeCommentId: f.openingId, wakeCommentIds: [f.openingId], executionContinuation: { messages: [{ id: f.messageId, body: "What is wrong here?" }] } } });
-    expect(await f.claim(retry)).toContain("artifactId:");
-    await f.event(retry, 1, "turn.started");
-    await f.close(f.first);
-    expect(await f.owners()).toEqual({ runs: 0, waiting: 1 });
+  }
+
+  it("returns the picture when a retry starts with only the words in history and fails", async () => {
+    const f = await lost(), retry = await retryWithHistory(f);
     expect(await f.delivered()).toBe(true);
-    await f.event(retry, 2, "turn.completed");
-    await f.ends(retry, "succeeded");
+    expect(await f.claim(retry)).toBeNull();
+    await f.event(retry, 1, "turn.started");
+    // The claim must have settled the old receipt already, without a second close to rescue it.
+    expect(await f.delivered()).toBe(false);
+    expect(await f.owners()).toEqual({ runs: 0, waiting: 1 });
+    await f.close(f.first);
+    await f.ends(retry, "failed");
     await f.close(retry);
-    expect(await f.owners()).toEqual({ runs: 0, waiting: 0 });
+    expect(await f.owners()).toEqual({ runs: 1, waiting: 0 });
   });
 
-  it("gives a retry the picture that joined the lost turn while it worked", async () => {
+  async function lostSteer(outcome: "installed" | "stopped" | "unread") {
     const f = await lost({ running: true, steered: true });
-    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, f.wakeId));
+    const now = new Date();
+    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, f.wakeId));
+    if (outcome === "installed") await installed(f);
     await f.ends(f.first, "failed", { queuedSteeringAcknowledgements: { [f.messageId]: {
-      status: "acknowledged", queueId: f.wakeId, turnId: `turn-of-${f.first}`, afterEventSeq: 1, acknowledgedAt: new Date().toISOString() } } });
-    const retry = await f.run(300, { retryOfRunId: f.first, runnerProfileJson: { nativeExecutionInput: { provider: { kind: "codex" }, task: { workMode: "standard" } } },
-      contextSnapshot: { issueId: f.taskId, wakeCommentId: f.openingId, wakeCommentIds: [f.openingId], executionContinuation: { messages: [{ id: f.messageId, body: "What is wrong here?" }] } } });
-    expect(await f.claim(retry)).toContain("artifactId:");
+      status: "acknowledged", queueId: f.wakeId, turnId: `turn-of-${f.first}`, afterEventSeq: 1, acknowledgedAt: now.toISOString() } },
+      ...(outcome === "stopped" ? { personStop: { requestedAt: now.toISOString(), userId: "sam" } } : {}) });
+    return f;
+  }
+
+  // A lost runner leaves the same install record whether or not it got as far as opening the copy.
+  it.each(["installed", "stopped"] as const)("does not repeat an old task steer: %s", async outcome => {
+    const f = await lostSteer(outcome);
+    await f.close(f.first);
+    await f.close(f.first);
+    expect(await f.owners()).toEqual({ runs: 0, waiting: 0 });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.taskId));
+    expect(comments.filter(row => row.authorType === "system" && row.body.includes(`#comment-${f.messageId}`)))
+      .toHaveLength(outcome === "installed" ? 1 : 0);
   });
 
-  it("does not silently strip the picture on a second claim when the file tool is no longer available", async () => {
+  it("restores the cancelled wake when a retry finds an old steer of a picture", async () => {
+    const f = await lostSteer("unread"), retry = await retryWithHistory(f);
+    expect(await f.claim(retry)).toBeNull();
+    const [returned] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+    expect(returned).toMatchObject({ status: "deferred_issue_execution", payload: { steeredWakeReleasedFromRun: f.first } });
+    expect(queuedCommentIdsFromWakePayload(returned!.payload)).toEqual([f.messageId]);
+  });
+
+  it("does not silently strip the picture on replay of an old task seal, even before a switch to planning", async () => {
     const f = await lost({ running: true, sealed: true });
-    expect(await f.claim(f.first)).toContain("download_artifact");
-    await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, f.taskId));
-    const repeat = await f.claim(f.first);
-    expect(repeat).not.toContain("download_artifact");
-    expect(repeat).toContain("file");
+    for (const workMode of ["standard", "planning"]) {
+      await db.update(issues).set({ workMode }).where(eq(issues.id, f.taskId));
+      const repeat = await f.claim(f.first);
+      expect(repeat).toContain("What is wrong here?");
+      expect(repeat).not.toContain("download_artifact");
+      expect(repeat).toContain("files that are no longer available to this turn");
+    }
   });
 
-  it.each(["named", "left out", "earlier unknown", "later unrelated turn"])("checks the actual final for a steered picture: %s", async which => {
+  it.each(["named", "left out", "no steers read", "earlier unknown", "later unrelated turn"])("checks the actual final for a steered picture: %s", async which => {
     const f = await lost({ running: true, steered: true });
     const turnId = `turn-of-${f.first}`;
     const now = new Date();
@@ -250,7 +285,8 @@ const support = await getEmbeddedPostgresTestSupport();
       payload: { prpEvent: { turnId: turn, itemId: `${turn}:${id}`, payload } } });
     await item(2, `steer:${f.messageId}`, { kind: "steering_acknowledgement" });
     if (which === "earlier unknown") await item(3, "note", { kind: "agentMessage", channel: "unknown", text: "Checking." });
-    await item(4, "final", { kind: "agentMessage", channel: "final", text: "Done.", answers: [which === "named" ? f.messageId : f.openingId] });
+    const answers = which === "no steers read" ? [] : [which === "named" ? f.messageId : f.openingId];
+    await item(4, "final", { kind: "agentMessage", channel: "final", text: "Done.", answers });
     await f.event(f.first, 5, "turn.completed");
     if (which === "later unrelated turn") {
       await item(6, "final", { kind: "agentMessage", channel: "final", text: "Recovery complete." }, "recovery");
@@ -261,6 +297,9 @@ const support = await getEmbeddedPostgresTestSupport();
       status: "acknowledged", queueId: f.wakeId, turnId, afterEventSeq: 2, acknowledgedAt: now.toISOString() } } });
     await f.close(f.first);
     expect(await f.owners()).toEqual({ runs: which === "named" ? 0 : 1, waiting: 0 });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.taskId));
+    expect(comments.filter(row => row.authorType === "system" && row.body.includes(`#comment-${f.messageId}`)))
+      .toHaveLength(which === "named" ? 1 : 0);
   });
 
   async function handover(f: Awaited<ReturnType<typeof lost>>) {
@@ -427,27 +466,28 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.owners()).toEqual({ runs: 1, waiting: 0 });
   });
 
-  it("joins the retry that was made before the lost run is closed, and gets no run of its own", async () => {
-    const f = await lost(), retry = await f.run(300, { retryOfRunId: f.first });
+  it("gets no extra run if the retry already sealed it on the old server", async () => {
+    const f = await lost(), retry = await retryWithHistory(f);
     await f.close(f.first);
     expect(await f.owners()).toEqual({ runs: 0, waiting: 1 });
-    expect(await f.claim(retry)).toContain("artifactId:");
+    await f.oldSeal(retry);
     await f.event(retry, 1, "turn.started");
+    expect(await f.delivered()).toBe(true);
     await f.event(retry, 2, "turn.completed");
     await f.ends(retry, "succeeded");
     await f.close(retry);
     expect(await f.owners()).toEqual({ runs: 0, waiting: 0 });
   });
 
-  it("is brought once when the retry's first turn begins before the lost run is closed", async () => {
+  it("gets its own run once when a new retry begins before the lost run is closed", async () => {
     const f = await lost(), retry = await f.run(300, { retryOfRunId: f.first });
-    const joined = (await f.claim(retry))?.includes("artifactId:") ?? false;
+    expect(await f.claim(retry)).toBeNull();
     await f.event(retry, 1, "turn.started");
     await f.close(f.first);
     await f.event(retry, 2, "turn.completed");
     await f.ends(retry, "succeeded");
     await f.close(retry);
-    expect(await f.owners()).toEqual({ runs: joined ? 0 : 1, waiting: 0 });
+    expect(await f.owners()).toEqual({ runs: 1, waiting: 0 });
   });
 
   it.each([["after a person's Stop", { stopped: true }], ["without a file", { file: false }], ["when its turn ended", { answered: true }]] as const)(
