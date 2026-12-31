@@ -9,7 +9,8 @@ import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-ba
 import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
 import { obsoleteBoxHoldsWarmSession, ownBoxStillNew } from "./native-runtime/obsolete-box-owner.fork.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
+import { ENVIRONMENT_LEASE_CONTROLLER_KEY, withEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { FINISHED_TASK_CLEANUP_OWED_KEY } from "./environment-retained-orphan-settlement.js";
 import { finishedSecretWriteCount } from "./secrets.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
 import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
@@ -49,7 +50,7 @@ import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisiti
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { nativeRunNeverLaunchedRunner } from "./environment-lease-release-deferral.js";
-import { borrowedOwnerDone, peerHoldingUnsavedSession, requestPeerClose, sessionRunOnBox } from "./unsaved-session-box.fork.js";
+import { peerHoldingUnsavedSession, requestPeerClose, sessionRunOnBox } from "./unsaved-session-box.fork.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
@@ -5142,6 +5143,15 @@ export function environmentRuntimeService(
     /** An operator consented to discard this sandbox (environment delete): the unsaved-session guard does not apply. */
     operatorDiscard?: boolean;
   }): Promise<EnvironmentLease | null> {
+    // Fork: the server that ran it can still be closing its session. This cleanup is then owed on the lease: once the sandbox
+    // is stopped and kept, the retained-orphan settle removes it, on whichever server and after any restart.
+    if (!input.operatorDiscard && await peerWarmCloseHoldEnds(db, input.leaseRow) !== null) {
+      await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+        || ${JSON.stringify({ [FINISHED_TASK_CLEANUP_OWED_KEY]: { leaseId: input.leaseRow.id } })}::jsonb` })
+        .where(and(eq(environmentLeases.id, input.leaseRow.id), eq(environmentLeases.status, "active"))),
+      { companyId: input.leaseRow.companyId, leaseId: input.leaseRow.id });
+      return null;
+    }
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
     if (!input.operatorDiscard
       && await keepSandboxForUnsavedWarmSession(db, input.leaseRow, input.failureReason, { condition: input.scopeCondition })) return null;
@@ -5448,6 +5458,9 @@ export function environmentRuntimeService(
             await isBorrowedReusableSandboxLease(db, leaseRow);
           const providerResourceDisposition = borrowed || failedPreparationBorrow
             ? "stop_and_retain" : requestedDisposition;
+          // A peer has no local session to inspect. Its empty registry is not proof the owner finished. Fork: that holds for
+          // every release that stops or removes the sandbox; keep_running does neither.
+          if (providerResourceDisposition !== "keep_running" && await peerWarmCloseHoldEnds(db, leaseRow) !== null) continue;
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
           if (!(await allowLegacyShutdownWorkspaceCleanup(db, leaseRow, new Date(), {
@@ -5483,12 +5496,6 @@ export function environmentRuntimeService(
                 && nativeSessionCleanupBlock({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }) === "pending"
                 && nativeSessionCleanupRemoteScopes({ companyId: leaseRow.companyId, issueId: leaseRow.issueId! }).includes(leaseScope!);
               let owed = readWarmCloseOwed(leaseRow);
-              // A peer has no local session to inspect. Its empty registry is not proof the owner finished.
-              if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId()
-                && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()
-                && !await borrowedOwnerDone(db, leaseRow, owed.borrowedCloseBootId)) continue;
-              // Fork: the same for the run's own session, while its server is up and can still be closing it.
-              if (await peerWarmCloseHoldEnds(db, leaseRow) !== null) continue;
               // Fork: a run that failed before its runtime was chosen has no session here, so the close it waits for is
               // always an earlier run's. No release retry is recorded for such a run: the boot id is what brings the release
               // back, at the end of the hold at the latest.
@@ -5506,8 +5513,10 @@ export function environmentRuntimeService(
                 owed = { leaseId: leaseRow.id, since: new Date().toISOString(), failedCloses: 0,
                   ...(borrowedClose || peer ? { borrowedCloseBootId: peer?.controllerBootId ?? currentControllerBootId() } : {}),
                   ...(borrowedCloseRunId ? { borrowedCloseRunId } : {}) };
+                // Fork: when this server closes the session, the lease names it from now on, also after a hand-over: by that stamp
+                // it stays up while it closes. A peer's session is the peer's to close, so then the stamp stays as it is.
                 const mark = (tx: Db) => tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
-                  || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: owed })}::jsonb`, updatedAt: new Date() })
+                  || ${JSON.stringify(peer ? { [WARM_CLOSE_OWED_KEY]: owed } : withEnvironmentLeaseController({ [WARM_CLOSE_OWED_KEY]: owed }))}::jsonb`, updatedAt: new Date() })
                   .where(and(eq(environmentLeases.id, leaseRow.id), eq(environmentLeases.companyId, leaseRow.companyId),
                     eq(environmentLeases.status, "active"),
                     sql`${environmentLeases.heartbeatRunId} is not distinct from ${leaseRow.heartbeatRunId}`,

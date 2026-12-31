@@ -80,7 +80,26 @@ the sandbox, and when that pass runs depends on what the lease records:
 | --- | --- | --- |
 | `releaseDeferral` | The borrower's runtime was chosen (`runtimeMode` is `native`) | At its saved retry time. The delays grow, but no retry skips past the limit. While the mark names the server of an earlier run's session, a retry is due every 30 seconds |
 | `borrowedCloseBootId` in the mark, and no deferral | The borrower was stopped, or failed, before its runtime was chosen | Every 30 seconds, and at the limit. Until the limit, another server releases the sandbox only when the named one has closed the session, has answered that it holds none, or is gone |
-| Neither | Not expected | None of its own. Only another cleanup signal for the company, the lease or the run, a server start, or the end of the holding server leads to one |
+| Neither | The run's own server is up and has not put its release off | Every 30 seconds, and at the limit. Once that server is gone, the native settlement or the ownership pass takes the lease |
+
+## Another server comes to a finished run's sandbox
+
+The server that ran the run last closes its session, and then stops the sandbox
+itself. `native_run_finalizations.controller_boot_id` names that server; after a
+hand-over the lease's `leaseController` can still name an earlier one. While it is
+up (not expired, stopped or fenced), every other server leaves the sandbox alone
+until the limit, counted from the mark, or from the end of the run while there is
+no mark (`peerWarmCloseHoldEnds`). No save ends that wait. It writes nothing on the
+lease: no attempt, no retry time, no boot id. A person's Stop is not waited for.
+
+For a borrowed sandbox the mark names the server of the earlier run's session, and
+that wait ends as the next section says. The server that closes a session writes
+its own `leaseController` with the mark. A server that only asks a peer to close
+leaves that field alone, because it names who holds the sandbox.
+
+A task that finishes, or a workspace that closes, during the wait is noted as
+`finishedTaskCleanupOwed`. The retained-orphan settle removes the sandbox once it is
+stopped and its session was saved, unless the task or workspace is open again.
 
 ## Stopping a borrowed warm sandbox
 
