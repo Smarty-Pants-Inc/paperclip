@@ -1,8 +1,8 @@
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
-import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
+import { retryInstructionText, statusSentences, TaskStatusCopy, unshownStatusText, useContinuationPlacement, useTaskChatStatus } from "./task-chat/TaskChatStatusContext";
 import { describeError } from "../api/errors";
 import type { IssueChatComment } from "../lib/issue-chat-messages";
-import { readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { readProviderFailure, type ExecutionBlocker, type IssueQueuedCommentQueue, type IssueRelationIssueSummary, type IssueScheduledRetry, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { AlertCircle, LoaderCircle, PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { createIssueDetailPath } from "../lib/issueDetailBreadcrumb";
@@ -238,8 +238,9 @@ export function ExecutionBlockerNotice(props: Omit<ComponentProps<typeof Executi
     </div> : null}</>;
 }
 
-function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
+function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatus = false, recoveryStopPassed = false, retryWaiting = false, presentation, scheduledRetry, observedStatus, observedResultJson, observedErrorCode, observedRunPending = false, observedAgentId, assigneeAgentId, observedSandboxStopPending = false, blocker, canRetry, onRetry, optimistic, takingLonger, error, className, issueId, companyId, agentName, agentConfigHref, preconfiguredHome, projectName, blockers, savedMessageBlocked = false, conversationMode = false, nothingHeld = false, remedyControls, queuedMessageWait, compact = false }: {
   presentation: TaskInterruptionPresentation | null | undefined;
+  scheduledRetry?: IssueScheduledRetry | null;
   heldVisible?: boolean;
   /** The recovery's stop time has passed (latched by the notice's timer). */
   recoveryStopPassed?: boolean;
@@ -282,6 +283,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   preconfiguredHome?: boolean;
   projectName?: string;
 }) {
+  const continuation = useContinuationPlacement(presentation?.observedRunId, scheduledRetry, presentation);
   const repairWait = queuedMessageWait?.reason === "workspace_repair_required" ? queuedMessageWait
     : presentation?.retryWait?.reason === "workspace_repair_required" ? presentation.retryWait : null;
   const workspaceRepairRequired = blocker?.workspaceRepairRequired || Boolean(repairWait);
@@ -421,6 +423,12 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   if (presentation?.projectAccess && !optimistic && !takingLonger) return <TaskProjectAccessNotice
     access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
     canRetry={canRetry && presentation.canRetry && !retainingSlowStatus} onRetry={onRetry} className={className} />;
+  const queueRecovery = !presentation?.retryWait && queuedMessageWait && ["saved_work_recovery_failed", "saved_work_recovery_refused", "retry_authority_denied", "remote_cleanup", "process_identity_missing"].includes(queuedMessageWait.reason)
+    ? queuedMessageWait.message : undefined;
+  // Leave this turn's wait to the chat line or strip, not a second retry clock.
+  if (continuation && !blocker && !workspaceRepairRequired && !queueRecovery && !presentation?.providerFailure &&
+    !presentation?.recoveryStep && !hourlyBackoff && !savedMessageBlocked &&
+    (presentation?.state === "retry_scheduled" || presentation?.state === "working")) return null;
   if (recovery && presentation) {
     // A discarded delivery is not a failed reply. Keep independent recovery instructions and saved input.
     if (conversationMode && isSupersededChatCompletion(observedStatus, observedErrorCode)
@@ -430,8 +438,7 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     // server fact adds detail; it must never replace nextAction or saved input.
     const specificReason = [presentation.retryWait?.message, presentation.providerFailure
       ? `${providerFailureTitle(presentation.providerFailure)}. ${presentation.providerFailure.message}` : undefined,
-      !presentation.retryWait && queuedMessageWait && ["saved_work_recovery_failed", "saved_work_recovery_refused", "retry_authority_denied", "remote_cleanup", "process_identity_missing"].includes(queuedMessageWait.reason)
-        ? queuedMessageWait.message : undefined].filter(Boolean).join(" ");
+      queueRecovery].filter(Boolean).join(" ");
     const decisive = Boolean(specificReason || presentation.canRetry || blocker?.canRetry || blocker?.nextAction?.trim());
     const scheduled = presentation.state === "retry_scheduled" || Boolean(presentation.nextRetryAt);
     // The current recovery projection outranks the failed attempt. A named
