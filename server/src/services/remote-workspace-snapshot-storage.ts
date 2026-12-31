@@ -10,7 +10,7 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -948,21 +948,23 @@ async function assertDeltaOf(input: Pick<WorkspaceSnapshotUpload, "storage" | "a
 }
 
 /** What a whole save's row says of the trial delta that lies beside it. It isn't a save: no row names its base, and nothing keeps that. */
-export type BesideDelta = UploadAttempt & { schema: "paperclip.workspace-snapshot-beside.v1"; id: string; base: { snapshotId: string; manifestDigest: string }; uploadedAt: string;
+export type BesideDelta = UploadAttempt & { schema: "paperclip.workspace-snapshot-beside.v1"; id: string; base: { snapshotId: string; manifestDigest: string }; uploadedAt: string; heldMs?: number;
   /** What the server found when it compared the two (remote-workspace-delta-compare.fork.ts). Absent until then. */
   compared?: Record<string, unknown> };
 export function wholeReference(row: SnapshotRow): WorkspaceSnapshotRef { return reference(row); }
 export function besideReference(row: SnapshotRow): WorkspaceSnapshotRef | null {
   const beside = row.metadata?.beside as BesideDelta | undefined;
   if (beside?.schema !== "paperclip.workspace-snapshot-beside.v1") return null;
-  const { base: _base, uploadedAt: _at, compared: _compared, ...own } = beside;
+  const { base: _base, uploadedAt: _at, heldMs: _held, compared: _compared, ...own } = beside;
   return { ...own, schema: SCHEMA, companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation, beside: true };
 }
 
 /** Checks, encrypts and stores a delta as a save's is, but beside its whole save. Only the last step writes to that save's row. */
 export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "storage" | "archivePath" | "manifestDigest" | "expectedArchive"> & {
   db: Db; row: SnapshotRow; base: WorkspaceSnapshotRef; before: WorkspaceSnapshotRef | null; signal: AbortSignal;
-}): Promise<string> {
+  /** How long the trial has held the turn, and whether nobody has given it up yet. */
+  held: () => number; stillOpen: SQL;
+}): Promise<string | null> {
   await assertDeltaOf(input, input.base, input.before);
   const { row, storage, signal } = input, identity = { id: randomUUID(), companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation, beside: true as const };
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-encrypt-")), encrypted = path.join(scratch, "archive.encrypted");
@@ -972,10 +974,10 @@ export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "st
       body: createReadStream(encrypted), byteSize: attempt.byteSize, sha256: attempt.sha256, sourceFile: encrypted, signal });
     await verifyStoredSize(storage, { schema: SCHEMA, ...identity, ...attempt }, signal);
     const beside: BesideDelta = { ...attempt, schema: "paperclip.workspace-snapshot-beside.v1", id: identity.id,
-      base: { snapshotId: input.base.id, manifestDigest: input.base.manifestDigest }, uploadedAt: new Date().toISOString() };
-    await input.db.update(executionWorkspaceSnapshots).set({ metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ beside })}::jsonb` })
-      .where(and(scope({ ...identity, snapshotId: row.id }), inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"])));
-    return identity.id;
+      base: { snapshotId: input.base.id, manifestDigest: input.base.manifestDigest }, uploadedAt: new Date().toISOString(), heldMs: input.held() };
+    const [laid] = await input.db.update(executionWorkspaceSnapshots).set({ metadata: sql`(${executionWorkspaceSnapshots.metadata} - 'besideResult') || ${JSON.stringify({ beside })}::jsonb` })
+      .where(and(scope({ ...identity, snapshotId: row.id }), inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"]), input.stillOpen)).returning({ id: executionWorkspaceSnapshots.id });
+    return laid ? identity.id : null;
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
