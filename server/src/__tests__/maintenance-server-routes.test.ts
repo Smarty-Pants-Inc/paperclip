@@ -23,7 +23,7 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
     await prepareMaintenanceRuntime();
   }, 150_000);
 
-  maintenanceTest.concurrent("releases an ordinary held task Retry into one real process execution", async ({ databaseUrl, expect }) => {
+  maintenanceTest.concurrent("asks the database nothing for a held task, whose Retry is refused and leaves nothing waiting", async ({ databaseUrl, expect }) => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
     const fixture = createDb(databaseUrl, { maxConnections: 1 });
     try {
@@ -37,44 +37,19 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
       const [issue] = await fixture.insert(issues).values({ companyId: company.id, title: "Resume saved task", status: "todo", assigneeAgentId: agent!.id, responsibleUserId: "local-board" }).returning();
       const [source] = await fixture.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent!.id, issueId: issue!.id, status: "failed", finishedAt: new Date(), responsibleUserId: "local-board", errorCode: "process_failed",
         contextSnapshot: { issueId: issue!.id }, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).returning();
-      const hold = await server.api<{ hold: { id: string } }>("POST", `/issues/${issue!.id}/tree-holds`, { mode: "pause", reason: "Retain ordinary Retry" });
-      const retry = await server.api<{ accepted: boolean; requestId: string }>("POST", `/issues/${issue!.id}/retry`, { observedRunId: source!.id, idempotencyKey: randomUUID() });
-      expect(retry.accepted).toBe(true);
+      await server.api("POST", `/issues/${issue!.id}/tree-holds`, { mode: "pause", reason: "Retain ordinary Retry" });
+      // A board hold refuses every Retry (assertTaskNotHeld), so no request may stay behind that the hold would have to keep.
+      // Release and the Retry after it: held-task-retry-refusal.integration.test.ts.
+      await expect(server.api("POST", `/issues/${issue!.id}/retry`, { observedRunId: source!.id, idempotencyKey: randomUUID() })).rejects.toThrow(/409 .*task_retry_held/);
       await settleClock(server);
-      const [waiting] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
-      expect(waiting).toMatchObject({ status: "deferred_issue_execution", run_id: null, reason: "issue_tree_hold_active" });
-      const beforeGrace = server.proxy.queries.length;
+      const waiting = await fixture.$client`select id, status from agent_wakeup_requests where company_id=${company.id} and reason='task_retry'`;
+      expect(waiting).toHaveLength(0);
+      // The failed task has one dated recheck of its own. After it, a task on hold costs the database nothing.
       await server.realtime(); await delay(31_000); await server.freeze(); await settleClock(server);
-      const grace = receipt(server.proxy.queries.slice(beforeGrace));
-      const [parked] = await fixture.$client`select status, run_id, payload->'executionWait'->>'reason' as reason from agent_wakeup_requests where id=${retry.requestId}`;
-      expect(parked).toEqual(waiting);
-      const baseline = server.proxy.queries.length;
-      await server.realtime(); await delay(30_000); await server.freeze(); await settleClock(server);
-      expect(server.proxy.queries.length).toBe(baseline);
-      await server.api("POST", `/issues/${issue!.id}/tree-holds/${hold.hold.id}/release`, { reason: "Resume accepted Retry", metadata: { wakeAgents: false } });
-      await server.realtime();
-      let executed: Record<string, unknown> | undefined;
-      for (let step = 0; step < 300; step++) {
-        await delay(100);
-        [executed] = await fixture.$client`select status, stdout_excerpt, error, error_code from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
-        if (executed?.status === "succeeded") break;
-      }
-      await server.freeze();
-      expect(executed, JSON.stringify(executed)).toMatchObject({ status: "succeeded", stdout_excerpt: expect.stringContaining("assembled-receipt-proof") });
-      const [count] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where context_snapshot->>'taskRetryRequestId'=${retry.requestId}`;
-      expect(count!.count).toBe(1);
-      await server.updateIssue({ id: issue!.id, status: "done" }); await settleClock(server);
-      const quiet = server.proxy.queries.length;
       for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
-      // The controller instance lease may check once more that the boot no longer holds the
-      // run's stamped records, then stops (it renews only while the boot holds work).
-      expect(server.proxy.queries.slice(quiet).filter(query => !query.sql.includes("controller_instances"))).toEqual([]);
-      const leaseIdle = server.proxy.queries.length;
-      for (let step = 0; step < 2; step++) { await server.advance(30_000); await settleClock(server); }
-      expect(server.proxy.queries.length).toBe(leaseIdle);
-      await writeFile(path.join(server.directory, "receipt-measurement.json"), JSON.stringify({ phase: "ordinary-held-task-retry", companyId: company.id, issueId: issue!.id,
-        requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, parkedQueries: 0, settledClockMs: 120_000, settledQueries: 0,
-        boundary: "actual Retry and subtree release HTTP, wakeAgents false, real clock through process/controller authority, real local process, no outcome seeded", frames: server.proxy.frames }, null, 2));
+      const baseline = server.proxy.queries.length;
+      for (let step = 0; step < 4; step++) { await server.advance(30_000); await settleClock(server); }
+      expect(server.proxy.queries.slice(baseline).map(query => query.sql.replace(/\s+/g, " ").slice(0, 200))).toEqual([]);
     } finally { await server.stop(); await fixture.$client.end(); }
   }, 150_000);
 

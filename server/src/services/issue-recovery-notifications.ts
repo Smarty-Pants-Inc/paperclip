@@ -125,6 +125,10 @@ export async function resolveIssueGraph(db: Db, scope: { companyId: string; runI
       union select parent_id from issues where company_id = ${company} and id in (select id from seed) and parent_id is not null
       union (select related_issue_id from issue_relations where company_id = ${company} and type = 'blocks'
         and issue_id in (select id from seed) limit ${ISSUE_RECOVERY_MAX_ISSUE_IDS + 1})
+      -- A stopped child tells whoever has its parent (continuation-refusal-relay.ts), so it is looked at when the parent moves.
+      union (select child.id from issues child inner join issue_recovery_deferrals waiting
+        on waiting.issue_id = child.id and waiting.queue = ${DELIVERY_QUEUES.assignedWorkInvariant}
+        where child.company_id = ${company} and child.parent_id in (select id from seed) limit ${ISSUE_RECOVERY_MAX_ISSUE_IDS / 2})
     ) select id::text as id from affected limit ${ISSUE_RECOVERY_MAX_ISSUE_IDS + 1}`);
   const issueIds = rows.map(row => row.id).sort();
   if (issueIds.length === 0) return scope.issueId ? null : [];

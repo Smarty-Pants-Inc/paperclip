@@ -256,6 +256,64 @@ for (const width of [393, 1280]) test(`a waiting message can be moved before the
   }
 });
 
+// The page shows its own move at once and keeps it until a read brings another revision. A move back in another window is one.
+test("a message moved here and moved back in another window stands where the server has it", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    const texts = ["Sent first.", "Sent second."];
+    for (const text of texts) await send(page, text);
+    const up = page.getByRole("button", { name: "Move message up" });
+    await expect(up).toHaveCount(1, { timeout: 20_000 });
+    const chat = await json(await request.get(f.chatPath));
+    const queue = async () => json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    const moved = [...texts].reverse();
+    for (const round of ["first", "second"]) {
+      await log(page).getByText(texts[1]!).hover();
+      await up.click();
+      await expect.poll(async () => (await queue()).entries.map((entry: { comment: { body: string } }) => entry.comment.body)).toEqual(moved);
+      await expect.poll(() => drawnTexts(page, texts)).toEqual(moved);
+      const { queueId, revision, entries } = await queue();
+      await json(await request.put(`/api/issues/${chat.id}/queued-comments/order`, { data: {
+        queueId, revision, orderedCommentIds: entries.map((entry: { comment: { id: string } }) => entry.comment.id).reverse(),
+      } }));
+      await expect.poll(() => drawnTexts(page, texts), { message: `moved back, ${round} time`, timeout: 30_000 }).toEqual(texts);
+    }
+  } finally {
+    await f.restore();
+  }
+});
+
+// A message changed into /new begins a new session, so what waits before it goes out in the order sent: a move no longer counts.
+test("a move is undone on the page as well when a later message becomes a new session", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    const texts = ["Sent first.", "Sent second."];
+    for (const text of texts) await send(page, text);
+    const up = page.getByRole("button", { name: "Move message up" });
+    await expect(up).toHaveCount(1, { timeout: 20_000 });
+    const chat = await json(await request.get(f.chatPath));
+    const queue = async () => json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    const stored = async () => (await queue()).entries.map((entry: { comment: { body: string } }) => entry.comment.body);
+    await log(page).getByText(texts[1]!).hover();
+    await up.click();
+    await expect.poll(stored).toEqual([...texts].reverse());
+    await send(page, "Sent third.");
+    await expect.poll(async () => (await stored()).length, { timeout: 20_000 }).toBe(3);
+    const { queueId, revision, entries } = await queue();
+    await json(await request.patch(`/api/issues/${chat.id}/queued-comments/${entries[2].comment.id}`, { data: { queueId, revision, body: "/new" } }));
+    await expect.poll(stored).toEqual(texts);
+    await expect.poll(() => drawnTexts(page, texts), { timeout: 30_000 }).toEqual(texts);
+  } finally {
+    await f.restore();
+  }
+});
+
 // With a /new among the waiting messages the server names them all, also those behind it. A move shows at once there too.
 test("a waiting message moves at once also while messages wait behind a new session", async ({ page, request }) => {
   const f = await setup(request);

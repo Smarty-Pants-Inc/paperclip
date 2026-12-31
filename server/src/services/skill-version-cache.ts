@@ -230,19 +230,25 @@ export function skillRunNeedsFilesSql(options: { releaseBlockedFailures?: boolea
 // A terminal run can still own provider execution or recovery. Only fully settled
 // runs release their pins; resume preparation reacquires the same cache lock.
 export async function protectedVersions(db: Db, companyId: string, targetSkill?: { createdAt: Date }): Promise<{ versions: Set<string> | null; leaseDeadlines: Map<string, number> }> {
-  const rows = await db.select({
+  // OFFSET 0 keeps the pin extraction below the legacy check. A modern run then
+  // opens its context once, not once to read the map and again to test for it.
+  const kept = db.select({
     id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, nativeIssueId: heartbeatRuns.nativeIssueId,
     status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
     leaseDeadline: sql<number | null>`case when ${heartbeatRuns.status} in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
       and ${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.controllerLeaseExpiresAt} > now()
-      then extract(epoch from ${heartbeatRuns.controllerLeaseExpiresAt}) * 1000 end`,
-    pins: sql<unknown>`${heartbeatRuns.contextSnapshot}->'skillVersions'`,
-    // Avoid loading large execution inputs for runs with the modern pin map.
-    legacyInput: sql<unknown>`case when ${heartbeatRuns.runtimeMode} = 'native'
-      and not coalesce(${heartbeatRuns.contextSnapshot} ? 'skillVersions', false)
-      then ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' end`,
-  })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), skillRunNeedsFilesSql({ releaseBlockedFailures: true })));
+      then extract(epoch from ${heartbeatRuns.controllerLeaseExpiresAt}) * 1000 end`.as("lease_deadline"),
+    pins: sql<unknown>`${heartbeatRuns.contextSnapshot}->'skillVersions'`.as("pins"),
+    runtimeMode: heartbeatRuns.runtimeMode, contextSnapshot: heartbeatRuns.contextSnapshot, profile: heartbeatRuns.runnerProfileJson,
+  }).from(heartbeatRuns).where(sql`${and(eq(heartbeatRuns.companyId, companyId), skillRunNeedsFilesSql({ releaseBlockedFailures: true }))} offset 0`).as("kept");
+  const rows = await db.select({
+    id: kept.id, agentId: kept.agentId, nativeIssueId: kept.nativeIssueId, status: kept.status,
+    finishedAt: kept.finishedAt, leaseDeadline: kept.leaseDeadline, pins: kept.pins,
+    // Keep the existence test for non-object snapshots. JSON null is still a present key.
+    legacyInput: sql<unknown>`case when ${kept.runtimeMode} = 'native' and ${kept.pins} is null
+      and not coalesce(${kept.contextSnapshot} ? 'skillVersions', false)
+      then ${kept.profile}->'nativeExecutionInput' end`,
+  }).from(kept);
   const versions = new Set<string>();
   const leaseDeadlines = new Map<string, number>();
   const unknown = () => ({ versions: null, leaseDeadlines });

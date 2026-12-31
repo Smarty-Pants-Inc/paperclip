@@ -7,6 +7,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { keyValueRow, runLinkRow } from "../recovery/notice-format.js";
 import { nativeFreshSessionMarker } from "./continued-session.js";
+import { UNSAVED_LAST_TURN_FILES_REASON } from "./unsaved-last-turn.fork.js";
 
 /** Ours: the run keeps the selection's own code (session-continuity.ts); the person reads what it means. */
 const PLAIN_REASONS: Readonly<Record<string, string>> = {
@@ -81,7 +82,7 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
       companyId: issue.companyId, issueId: issue.id, authorType: "system",
       authorAgentId: null, authorUserId: null, createdByRunId: null,
       conversationSessionGeneration: issue.conversationSessionGeneration,
-      body: nativeFreshSessionMarker(run.id, context),
+      body: nativeFreshSessionMarker(run.id, context, (namedFresh ? freshContinuity.reason : input.reason) === UNSAVED_LAST_TURN_FILES_REASON),
       presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
       metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections }, createdAt: markerAt,
     });

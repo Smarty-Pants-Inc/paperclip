@@ -44,7 +44,7 @@ import {
   filterSuspectReviews,
 } from "./attention-summary-enrichment.js";
 import { budgetService } from "./budgets.js";
-import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
+import { deferrableInteractionCondition, listedForPersonCondition } from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
@@ -215,7 +215,7 @@ export async function loadInteractionLane(
         effectiveResolverPolicySource: issueThreadInteractions.effectiveResolverPolicySource,
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
-        active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
+        active: listedForPersonCondition(),
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
@@ -225,7 +225,7 @@ export async function loadInteractionLane(
         sql`${issueThreadInteractions.status} = 'pending'`,
         questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
         questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
-        questionIssueIds ? activeIssueInteractionCondition() : undefined,
+        questionIssueIds ? listedForPersonCondition() : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
   );

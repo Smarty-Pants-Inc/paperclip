@@ -37,6 +37,7 @@ describePostgres("a saved Pi session across agent and connection model edits (fo
   let app: express.Express;
   let actorCompanyId = "";
   let actorUserId = "";
+  let actorSource: "local_implicit" | "session" = "local_implicit";
   let fixtureNumber = 0;
 
   type Fixture = Awaited<ReturnType<typeof seedAgentFixture>>;
@@ -60,7 +61,7 @@ describePostgres("a saved Pi session across agent and connection model edits (fo
     app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "local_implicit", userId: actorUserId, companyIds: [actorCompanyId] };
+      req.actor = { type: "board", source: actorSource, userId: actorUserId, companyIds: [actorCompanyId] };
       next();
     });
     app.use("/api", agentRoutes(db));
@@ -337,6 +338,30 @@ describePostgres("a saved Pi session across agent and connection model edits (fo
       expect(published?.__paperclipConfigFingerprint).not.toBe(params.__paperclipConfigFingerprint);
       expect((await turn(undefined, { ...saved!, sessionParamsJson: published })).prepared.taskResumeSessionId).toBe(initial.sessionId);
     } finally { server.close(); }
+  });
+
+  it.each(["pi_rpc", "codex"])("keeps a saved %s conversation when its agent's warm idle override is set and cleared", async provider => {
+    const f = await seedAgentFixture({ provider, model: "paperclip/model-a" });
+    const issue = f.issueIds[0]!;
+    await runAsActorLikePatch(f);
+    // Use a real configuration write so provider defaults are already present on the saved session.
+    await request(app).patch(`/api/agents/${f.agentId}`).send({ adapterConfig: { lifecycleMode: "warm" } }).expect(200);
+    const first = await prepareSession(f, issue, { save: true });
+    const patch = (runnerIdleTimeoutOverrideMs: number | null) => request(app)
+      .patch(`/api/agents/${f.agentId}`).send({ adapterConfig: { runnerIdleTimeoutOverrideMs } });
+    await runAsActorLikePatch(await seedAgentFixture({ provider: "pi_rpc", model: "paperclip/model-a" }));
+    actorSource = "session";
+    try { expect([403, 404]).toContain((await patch(10_800_000)).status); }
+    finally { actorSource = "local_implicit"; }
+    await runAsActorLikePatch(f);
+    for (const ms of [10_800_000, null]) {
+      expect((await patch(ms)).status).toBe(200);
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+      expect(agent!.adapterConfig.runnerIdleTimeoutOverrideMs ?? null).toBe(ms);
+      const turn = await prepareSession(f, issue, { taskSession: await readTaskSession(f, issue), save: true, sessionId: first.sessionId });
+      expect.soft(turn.prepared.taskResumeSessionId, String(turn.prepared.sessionResetReason)).toBe(first.sessionId);
+      expect.soft(turn.prepared.sessionConfigMetadata.fingerprint).toBe(first.prepared.sessionConfigMetadata.fingerprint);
+    }
   });
 
   it("a saved Pi model change to another qualified model of the same provider keeps both sessions and resumes the same session with the new model", async () => {

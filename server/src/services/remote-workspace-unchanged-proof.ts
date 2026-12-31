@@ -1,6 +1,6 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import {
-  executionWorkspaceRepositories, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+  executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
   nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -11,6 +11,7 @@ import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherite
 import { PROVIDER_TURN_EVENT_TYPES, readFailedBeforeProviderTurnRecord, REFUSED_TURN_COMMAND_CAUSE,
   STARTUP_REFUSED_SESSION_CAUSE } from "./native-runtime/failed-before-provider-turn.js";
 import { stoppedFollowerDidNoProviderWork } from "./native-runtime/stopped-follower.js";
+import { attachmentNeverLeft } from "./native-runtime/undelivered-attachment.fork.js";
 import { inheritedSessionId } from "./native-runtime/refused-turn-follower.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-baseline.js";
@@ -79,7 +80,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
 
   const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt,
-    status: heartbeatRuns.status, processPid: heartbeatRuns.processPid,
+    status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt,
+    processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
     sessionIdAfter: heartbeatRuns.sessionIdAfter, resultJson: heartbeatRuns.resultJson,
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
@@ -99,7 +101,9 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   // A follow-up stopped before its first turn has the same proof in its own journal.
   const stoppedFollower = failedBeforeTurn === null
     && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  if (input.retiredAttachmentOnly) {
+  // Fork: no Runner ever signed in for this start. Without an order nobody touched a file.
+  const neverHadRunner = await attachmentNeverLeft(tx, { companyId: workspace.companyId, runId });
+  if (input.retiredAttachmentOnly && !neverHadRunner) {
     const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
     const proof = await preTurnFailure(tx, { companyId: workspace.companyId, runId });
     const location = authority.location;
@@ -107,7 +111,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
       lease.id === location.leaseId && lease.providerLeaseId === location.providerLeaseId)) return { proven: false, reason: "runner_commanded" };
   }
   const beforeProviderTurn = input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
-    || await runnerEndpointNeverAcquired(tx, run);
+    || neverHadRunner || await runnerEndpointNeverAcquired(tx, run);
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
   // provider work and its rebound checkpoint had already recorded that inherited session (stopped-follower.ts).
@@ -141,22 +145,46 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   const [commanded] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, workspace.companyId), eq(nativeRunnerCheckpoints.runId, runId))).limit(1);
   if (commanded && !beforeProviderTurn) return { proven: false, reason: "runner_commanded" };
+  // The strict event check above is the one in nativeRunNeverLaunchedRunner. Don't use the weaker
+  // no-provider-turn or inherited-process exceptions to excuse a first save. Only its own settled
+  // capture of this exact folder can be the baseline; a reservation or a second operation cannot.
+  const stoppedFirst = run.status === "cancelled" && authority.epoch === 1 && !beforeProviderTurn && !run.ownerFenceHeld
+    && (run.runtimeMode === "native" || !run.runtimeModeResolvedAt) && run.processPid === null && run.processGroupId === null
+    && run.processStartedAt === null && run.resultJson?.firstTurnDispatchCommitted == null
+    && reference.data.providerLeaseId === authority.location.providerLeaseId;
+  const [initial] = stoppedFirst ? await tx.select({ id: workspaceOperations.id }).from(executionWorkspaceSnapshots)
+    .innerJoin(workspaceOperations, eq(workspaceOperations.id, executionWorkspaceSnapshots.sourceOperationId)).where(and(
+      eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+      eq(executionWorkspaceSnapshots.sourceRunId, runId), eq(executionWorkspaceSnapshots.epoch, baseline.epoch),
+      eq(executionWorkspaceSnapshots.id, baseline.snapshotId), eq(executionWorkspaceSnapshots.status, "committed"),
+      eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+      eq(workspaceOperations.heartbeatRunId, runId), eq(workspaceOperations.phase, "remote_workspace_snapshot"),
+      eq(workspaceOperations.status, "succeeded"), sql`${workspaceOperations.metadata}->>'sha256' = ${executionWorkspaceSnapshots.sha256}`,
+      sql`${workspaceOperations.metadata} @> ${JSON.stringify({ boundary: "initial", epoch: baseline.epoch, snapshotId: baseline.snapshotId,
+        exportCleanup: authority.location, saveWork: { unknown: false } })}::jsonb`,
+      sql`${workspaceOperations.metadata}#>'{saveWork,activeIds}' = '[]'::jsonb`,
+      sql`${workspaceOperations.metadata}#>>'{saveWork,quiescedAt}' is not null`)) : [];
   // Provisioning and saves record their operation before they touch files.
   const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
-    sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
-    // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
-    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
-      and ${workspaceOperations.status} = 'succeeded')`] : []),
+    initial ? ne(workspaceOperations.id, initial.id)
+      : sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
+    // Fork: a finished workspace_config_freshness records a comparison only (heartbeat/workspaces.ts). It is written before
+    // the files are laid out and the baseline above is published; what touches them afterwards has a record of its own.
+    sql`not (${workspaceOperations.phase} = 'workspace_config_freshness' and ${workspaceOperations.status} = 'succeeded')`,
+    // Fork: workspace_recovery_quarantine records a copy that was only read from the folder (workspace-recovery-fallback.ts).
+    // Only an explicit false says so. Without it the comparison is null, and the record would drop out of the search.
+    ...(input.retiredAttachmentOnly ? [sql`not (${workspaceOperations.phase} = 'workspace_recovery_quarantine'
+      and ${workspaceOperations.status} = 'succeeded' and coalesce(${workspaceOperations.metadata}->'applied' = 'false'::jsonb, false))`] : []),
     // A writer whose provider refused its session before any turn changed no file after its own first save,
-    // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
+    // which produced the baseline version by capturing the folder.
     ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
       and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);
   if (operation) return { proven: false, reason: "workspace_operation_recorded" };
-  if (beforeProviderTurn) {
+  if (beforeProviderTurn || initial) {
     const [unsettled] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
       eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
       eq(workspaceOperations.status, "running"), sql`${workspaceOperations.heartbeatRunId} is distinct from ${runId}`)).limit(1);

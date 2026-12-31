@@ -55,6 +55,9 @@ export interface ExecutionAgentQueue {
 export interface ExecutionProjection {
   /** The board can Stop this run now: any queued or running run, or a failed native run whose retry is still pending. */
   canStop?: boolean;
+  turnStart?: { seq: number; saving: boolean } | null;
+  /** Set while the files of this run's ended turn are being saved. Absent once that save ends, or its server is gone. */
+  saving?: boolean;
   phase:
     | "working"
     | "waiting_for_provider"
@@ -207,6 +210,8 @@ export interface TaskInterruptionPresentation {
   observedRunStatus?: string;
   /** That exact attempt carries a person's Stop receipt: the person stopped it, so it is not a failure. */
   observedRunPersonStopped?: boolean;
+  /** Display only: automatic continuation of this company-stopped task, or its brief Resume window. */
+  companyStopContinuation?: "planned" | { until: string };
   /** The saved-work recovery step that must finish before the task continues. */
   recoveryStep?: "checking_previous_run" | "saving_previous_files" | "finishing_recovery";
 }

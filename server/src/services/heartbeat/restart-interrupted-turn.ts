@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { nativeTurnWorkSql } from "../pre-dispatch-execution-evidence.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { isUserCommentContinuationReason } from "../explicit-native-continuation.js";
@@ -9,6 +10,7 @@ import { loadLatestAttemptRunIdsForIssues } from "../task-retry-eligibility.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, previousStartCrashed, unansweredPiStart } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
 
 /** Reattachment could not find the run's original runner or allocation: the
@@ -19,7 +21,7 @@ const REATTACHMENT_LOST_ERRORS = [NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, "native
 
 /** A failure message is one of the closed codes, optionally followed by
  * ": " and bounded diagnostic detail (for example, the archive's exit status). */
-function isReattachmentLoss(error: string | null): boolean {
+export function isReattachmentLoss(error: string | null): boolean {
   return error !== null && REATTACHMENT_LOST_ERRORS.some(code => error === code || error.startsWith(`${code}: `));
 }
 
@@ -173,19 +175,12 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   const latest = (await loadLatestAttemptRunIdsForIssues(db, companyId, [issueId])).get(issueId);
   if (!latest) return null;
   const [source] = await db.select({ error: heartbeatRuns.error, context: heartbeatRuns.contextSnapshot,
+    failedOpening: sql<string | null>`case when ${heartbeatRuns.driverKind} = 'pi_rpc' and ${heartbeatRuns.errorCode} = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE}
+      and ${heartbeatRuns.resultJson}#>>'{providerCrash,failedStage}' = 'thread_open' then ${heartbeatRuns.nativeSessionId} end`,
     reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload, person: heartbeatRuns.responsibleUserId,
     asked: sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType} = 'user' and ${agentWakeupRequests.requestedByActorId} = ${userId}, false)`,
     inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
-    work: sql<boolean>`coalesce(heartbeat_runs.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb, false)
-      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,activeTurnId}' is not null
-      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,semanticResult}' is not null
-      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminal}' is not null
-      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminalTurns}', '[]') <> '[]'
-      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,pendingRuntimeRequests}', '[]') <> '[]'
-      or exists (select 1 from native_run_results r where r.company_id = heartbeat_runs.company_id and r.run_id = heartbeat_runs.id)
-      or exists (select 1 from heartbeat_run_events e where e.company_id = heartbeat_runs.company_id and e.run_id = heartbeat_runs.id
-        and (e.event_type like 'turn.%' or e.event_type like 'tool.%' or e.event_type like 'item.%'
-          or e.event_type in ('provider.event', 'provider.rpc_result')))`,
+    work: nativeTurnWorkSql("heartbeat_runs"),
   }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
       eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, latest)))
@@ -202,7 +197,13 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
   // once, and the server then has no start left to make: nobody else would bring this person's messages of the ended one.
   if (!isReattachmentLoss(source.error)) {
     const { preTurnFailure } = await import("../native-runtime/pre-turn-session.js");
-    if (source.person !== userId || !await preTurnFailure(db, { companyId, issueId, agentId, runId: latest })) return null;
+    if (source.person !== userId) return null;
+    const binding = { companyId, issueId, agentId, runId: latest };
+    // Without a file-recovery hold there is no explicit continuation to request a fresh session after the
+    // second failed opening. Don't send the next message back to the same unusable state a third time.
+    if (source.failedOpening && await previousStartCrashed(db, binding, source.failedOpening)
+      && await crashSourceStillSaved(db, binding)) return "fresh" as const;
+    if (!(await preTurnFailure(db, binding) || await unansweredPiStart(db, binding))) return null;
     const { ids } = await liveUserWakeComments(db, companyId, issueId, userId, context, source.payload);
     return ids.length ? { ids, heldRunId: null } : null;
   }

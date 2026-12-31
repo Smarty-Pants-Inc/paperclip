@@ -15,7 +15,7 @@ export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
 export function buildNativeContinuationPrompt(input: {
   wakePayload: unknown;
   previousRunId: string;
-  issue: { title: string; description: string | null };
+  issue: { title: string; description: string | null; notice?: string | null };
   /** The brief the session last received; null when unknown (its last run submitted none), so the turn carries it. */
   previousIssue: { title: string; description: string | null } | null;
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
@@ -34,6 +34,8 @@ export function buildNativeContinuationPrompt(input: {
   if (typeof rawWake.agentInstructionsUpdate === "string" && rawWake.agentInstructionsUpdate.trim()) return null;
   // The same for the one-time notice that the agent's own agent-file change was refused and put back.
   if (typeof rawWake.agentFilesNotice === "string" && rawWake.agentFilesNotice.trim()) return null;
+  // Fork: answers to several cards wait for one turn after a refusal. Only the full framing carries every card's outcome.
+  if (Array.isArray(rawWake.savedInteractionIds) && rawWake.savedInteractionIds.length > 0) return null;
   // Attachment descriptors are intentionally omitted by the generic normalizer.
   // Retain the complete bootstrap framing whenever current input needs them or
   // an omission notice. The compact path never guesses an unavailable file.
@@ -101,10 +103,15 @@ export function buildNativeContinuationPrompt(input: {
   // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
   // full framing would give the session its whole history, messages it has already answered among them.
   const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
+  const answersOnTheWay = asString(rawWake.answersOnTheWay, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+    // Fork: cards that a person has answered while this turn waited, or while the turn that asked was at work (answers-not-brought.fork.ts).
+    ...(answersOnTheWay ? { answersOnTheWay } : {}),
+    ...(wake.monitorEvent ? { monitorEvent: wake.monitorEvent } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
+    ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
     ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
       : held === null ? { tasksHeldByOtherRuns: { state: "cleared" } } : {}),

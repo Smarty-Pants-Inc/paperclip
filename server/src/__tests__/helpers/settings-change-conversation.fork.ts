@@ -46,6 +46,10 @@ export function settingsChangeFixture() {
     const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
       /** The provider confirms each turn, as the real ones do: only then may the next turn carry the news alone. */
       accepts?: boolean;
+      /** While the program is being prepared: the run is the native executor's, and no turn is reserved yet. */
+      whileOpening?: () => Promise<void>;
+      /** The next turn is stopped at the tool-call limit: the Runner's notice, and the report the limit asks for. */
+      stopsAtToolLimit?: boolean;
       /** The saved session was selected, and the program cannot open it. */
       losesSession?: boolean } = { closes: 0 };
     let execution!: Execution;
@@ -86,12 +90,22 @@ export function settingsChangeFixture() {
             fresh = false;
             yield event(2, gate.accepts ? "turn.accepted" : "turn.started", {});
             await gate.duringTurn?.();
-            yield event(3, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
+            if (gate.stopsAtToolLimit) yield event(3, "provider.notice.recorded", { schema: "paperclip.provider.notice.v1", noticeId: "codex-warning", severity: "warning",
+              category: "pi_tool_call_limit_reached", scope: "turn", recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." });
+            yield event(4, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
             turn = Promise.withResolvers<string>();
-            yield event(4, "turn.completed", { status: "completed" });
+            yield event(5, "turn.completed", { status: "completed" });
           },
           result: async () => {
             const contract = execution.completionContract.contract;
+            if (gate.stopsAtToolLimit) {
+              gate.stopsAtToolLimit = false;
+              return { terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "blocked" }, turnId, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
+                reportedWorkDisposition: "blocked", summary: "Reached the tool-call limit; the notes are half written.", evidence: [], verification: [], attentionRequests: [],
+                blocker: { owner: { kind: "system", name: "Paperclip" }, scope: "task_wide", reasonCode: "run_tool_call_limit_reached", unblockAction: "Continue this task in a new run." },
+                completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false, criteria: contract.criteria.map(item => ({ criterionId: item.id,
+                  status: "not_satisfied" as const, evidenceRefs: [] })), remainingWork: [{ description: "Finish the notes", blocksCompletion: true }] } } };
+            }
             return { terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
               completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
                 criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
@@ -118,7 +132,7 @@ export function settingsChangeFixture() {
         };
       };
       return {
-        descriptor: async () => ({ kind: "mock", name: "secret-version-keeps-session", version: "1", capabilities,
+        descriptor: async () => (await gate.whileOpening?.(), { kind: "mock", name: "secret-version-keeps-session", version: "1", capabilities,
           runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }),
         openSession: async input => start(input.identity, "opened"),
         recoverSession: async snapshot => gate.losesSession ? { recovered: false, reason: "resume_failed" }

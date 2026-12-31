@@ -154,6 +154,7 @@ import { instanceSettingsApi } from "../api/instanceSettings";
 import { accessApi } from "../api/access";
 import {
   canBoardManageRuntime,
+  canBoardWriteTask,
   canBoardConfirmOwnerStop,
   canBoardResolveRecoveryAction,
   isRetainedWorkspaceExportCause,
@@ -281,7 +282,8 @@ import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
 import { ProjectTile } from "../components/ProjectTile";
 import { InlineEditor } from "../components/InlineEditor";
-import { TaskPinnedBody, type TaskBriefEditor } from "../components/task-detail/TaskPinnedBody";
+import { TaskTitleCard } from "../components/task-detail/TaskTitleCard";
+import { TaskLoadingTitle } from "../components/task-detail/TaskLoadingTitle";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
 import type {
   IssueChatComposerHandle,
@@ -460,7 +462,7 @@ import {
   type ExecutionAgentQueue,
 } from "@paperclipai/shared";
 import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
-import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
+import { agentQueueWaitOf, isWaitingToStart, modelWaitOf } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
 import { announceSameTaskRoute } from "@/lib/open-route.fork";
@@ -742,6 +744,8 @@ const FEEDBACK_TERMS_URL =
   import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() ||
   "https://paperclip.ing/tos";
 const ISSUE_COMMENT_AUTOLOAD_LIMIT = ISSUE_COMMENT_PAGE_SIZE * 3;
+/** Fork: how often an open page reads a run again while it says its files are being saved. */
+const RUN_SAVING_REREAD_MS = 10_000;
 const JUMP_TO_LATEST_MAX_COMMENT_PAGES = 10;
 function treeControlPreviewErrorCopy(error: unknown): string {
   if (error instanceof ApiError) {
@@ -770,17 +774,19 @@ export function shouldScrollIssueDetailToTopOnNavigation(input: {
   return input.previousIssueId !== input.nextIssueId;
 }
 
-type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null };
-const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null };
+type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null; modelWait: string | null; workingAgentId: string | null };
+const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null, modelWait: null, workingAgentId: null };
 
 function summarizeLiveRuns(
-  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution">>,
+  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution" | "agentId">>,
 ): LiveRunSummary {
   if (!runs.length) return EMPTY_LIVE_RUN_SUMMARY;
   return {
     count: runs.length,
     waitingOnly: runs.every(run => isWaitingToStart(run)),
     agentQueue: runs.map(run => agentQueueWaitOf(run.execution)).find(Boolean) ?? null,
+    modelWait: runs.map(run => modelWaitOf(run.execution)).find(Boolean) ?? null,
+    workingAgentId: runs.find(run => !isWaitingToStart(run))?.agentId ?? null,
   };
 }
 
@@ -1953,6 +1959,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
     ...(historyExpanded ? {} : { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS }),
+    // Fork: a server that dies while it saves a turn's files tells nobody. Ask again while a run says it is saving.
+    refetchInterval: ({ state: { data } }) => (Array.isArray(data) ? data : data?.runs)?.some(run => run.execution?.saving)
+      ? RUN_SAVING_REREAD_MS : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   // Polling stops once the task leaves in_progress, so this window can keep a
@@ -3317,6 +3326,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              chatOwnerUserId: conversationUserId,
               secondaryQueriesReady: conversationMode ? secondaryQueriesReady : true,
               onStopDeferredRun: onStopResponse && issueAssigneeAgentId ? async (runId: string) => {
                 const agent = agentMap.get(issueAssigneeAgentId);
@@ -3482,7 +3492,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
-            hiddenQueuedCommentIds={hiddenQueuedCommentIds} waitingInLogCommentIds={waitingInLogCommentIds} serverQueueOrder={serverQueueOrder}
+            hiddenQueuedCommentIds={hiddenQueuedCommentIds} waitingInLogCommentIds={waitingInLogCommentIds} serverQueueOrder={authoritativeQueuedCommentQueue ? serverQueueOrder : undefined}
             onRetainedSubmissionChange={setRetainedSubmissionId}
             onRestoreReady={onRestoreReady}
             onEditQueuedComment={editQueuedComment}
@@ -3862,7 +3872,7 @@ function IssueDetailActivityTab({
                     agentMap={agentMap}
                     userProfileMap={userProfileMap}
                   />
-                  <span>
+                  <span className="min-w-0 whitespace-pre-wrap break-words">
                     {formatIssueActivityAction(evt.action, evt.details, {
                       agentMap,
                       userProfileMap,
@@ -4634,6 +4644,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     && (liveRunCount === 0 || liveRunSummary.waitingOnly)
     && (!resolvedHasActiveRun || activeRunSummary.waitingOnly);
   const headerAgentQueue = liveRunSummary.agentQueue ?? (resolvedHasActiveRun ? activeRunSummary.agentQueue : null);
+  const headerModelWait = liveRunSummary.modelWait ?? (resolvedHasActiveRun ? activeRunSummary.modelWait : null);
   useEffect(() => {
     if (!hasLiveRuns && locallyQueuedCommentRunIds.size > 0) {
       setLocallyQueuedCommentRunIds(new Map());
@@ -5197,19 +5208,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
   }, [issue?.id, openTaskSidePanel, isMobile]);
+  const readingKey = taskChatScrollEntry(location).key;
   const decisionAttachmentOpened = useRef<string | null>(null);
   useEffect(() => {
     if (!coordinatorWorkspaceEnabled || !issue?.id) return;
     const params = new URLSearchParams(location.hash.split("&").slice(1).join("&"));
     const attachmentId = params.get("attachment") ?? new URLSearchParams(location.search).get("attachmentId");
     if (!attachmentId) { decisionAttachmentOpened.current = null; return; }
-    const key = `${issue.id}:${location.key}:${attachmentId}`;
+    const key = `${issue.id}:${readingKey}:${attachmentId}`;
     if (decisionAttachmentOpened.current === key) return;
     const attachment = attachments?.find(item => item.id === attachmentId);
     if (!attachment) return;
     decisionAttachmentOpened.current = key;
     handleOpenTextAttachment(attachment.id, attachment.originalFilename ?? "Attachment");
-  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.search, location.key, attachments, handleOpenTextAttachment]);
+  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.search, readingKey, attachments, handleOpenTextAttachment]);
 
   // History links restore the exact point of decision while its artifact opens
   // in the side pane. Wait for the real thread to mount, without guessing a row.
@@ -5231,7 +5243,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     observer.observe(document.getElementById("main-content") ?? document.body, { subtree: true, childList: true });
     const timeout = window.setTimeout(() => observer.disconnect(), 10_000);
     return () => { observer.disconnect(); window.clearTimeout(timeout); };
-  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
+  }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, readingKey]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
   const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled && postPaintReady, issueId);
   const availability = useQuery({ queryKey: ["agent-chat-composer-availability", currentUserId, issue?.conversationAgentId] as const, enabled: !!issue?.conversationAgentId, staleTime: 0,
@@ -5715,11 +5727,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const readCurrentIssueText = useCallback(
-    async (target: Issue, field: "title" | "description") => {
+    async (target: Issue, field: "title" | "description", accepts: () => boolean = () => true) => {
       const account = bindAccount(queryClient);
       const cacheConfirmedText = startConfirmedIssueTextRead(queryClient, target, field);
       const current = await issuesApi.getCore(target.id, { cache: "no-store", fresh: true });
-      if (account.isCurrentAccount()) cacheConfirmedText(current[field]);
+      if (account.isCurrentAccount() && accepts()) cacheConfirmedText(current[field]);
       return current[field] ?? "";
     },
     [queryClient],
@@ -5770,7 +5782,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       const issueRefs = new Set<string>([issueId!, nextIssue.id]);
       if (nextIssue.identifier) issueRefs.add(nextIssue.identifier);
-      mergeIssueResponseIntoCaches(issueRefs, nextIssue);
+      // The card confirms only the fields still waiting for this reply.
+      // Merging a whole old task here would undo a later conflict choice.
+      if (data.expectedTitle === undefined && data.expectedDescription === undefined) {
+        mergeIssueResponseIntoCaches(issueRefs, nextIssue);
+      }
       recordLocalTaskActivity(nextIssue);
       if (comment) {
         retainComment(comment);
@@ -6062,8 +6078,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
       for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
-      // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
-      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
+      // A cold Pi start can take 330 s (0234). Wait for the reply to stop, not for its machine: that proof is hours late or never comes.
+      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000, replyOnly: true });
     },
     onSettled: () => Promise.all(
       issueCacheRefs.flatMap((ref) => [
@@ -7574,7 +7590,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // task's company, not the organization that happened to be selected first.
   useEffect(() => {
     if (conversation || !loadedIssue) return;
-    const nextState = resolvedIssueDetailState ?? location.state;
+    // Fork: keeps location.state, so the title-and-text page stays open.
+    const nextState = resolvedIssueDetailState ? { ...location.state, ...resolvedIssueDetailState } : location.state;
     const taskCompany = loadedIssueCompany;
     const canonicalRef = loadedIssue.identifier ?? loadedIssue.id;
     const companyMismatch =
@@ -9012,16 +9029,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         titleEditor={taskRouteReady && currentUserId && !issue.conversationAgentId ? (
           // The known account can edit the title without choosing a task
           // presentation before its workspace preference has loaded.
-          <InlineEditor
+          <TaskLoadingTitle
             key={issue.id}
-            value={issue.title}
-            replayContent="work"
-            onSave={(title) => updateIssue.mutateAsync({ title })}
+            issue={issue}
+            canEdit={boardAccess === undefined || canBoardWriteTask(issue.companyId, boardAccess)}
+            save={(data, keepalive) => updateIssueMutation.mutateAsync({ id: issue.id, data, keepalive })}
             onEditingChange={handleLoadingTitleEditingChange}
-            draftKey={`issue:${issue.id}:title`}
-            readCurrentValue={() => readCurrentIssueText(issue, "title")}
-            as="h2"
-            className="text-xl font-semibold leading-normal"
           />
         ) : undefined}
         headerSeed={
@@ -9218,24 +9231,194 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const headerLayoutClass = streamlinedTaskDetailEnabled ? "relative space-y-2" : "space-y-3";
-  const renderIssueSubject = (editor?: TaskBriefEditor) => (
+  const renderIssueSubject = () => (
     <InlineEditor
       value={issue.title}
       replayContent="work"
       onSave={(title) => updateIssue.mutateAsync({ title })}
       draftKey={`issue:${issue.id}:title`}
       readCurrentValue={() => readCurrentIssueText(issue, "title")}
-      {...editor}
       as="h2"
       className={streamlinedTaskDetailEnabled
         ? cn(
             "min-w-0 text-balance",
-            editor ? "wrap-anywhere" : taskChatShellEnabled && "max-md:line-clamp-2",
+            taskChatShellEnabled && "max-md:line-clamp-2",
             proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
             "leading-normal",
           )
-        : cn(taskChatShellEnabled ? "text-base font-semibold" : "text-xl font-bold", editor && "wrap-anywhere")}
+        : cn(taskChatShellEnabled ? "text-base font-semibold" : "text-xl font-bold")}
     />
+  );
+  const renderTitleActions = (compact: boolean) => (
+    <div
+      data-slot="task-title-actions"
+      className={cn(
+        "flex shrink-0 items-center gap-0.5",
+        streamlinedTaskDetailEnabled && (compact
+          ? cn("ml-auto", fileViewerEnabled && "md:ml-0")
+          : "absolute right-0 top-0 h-7"),
+        !streamlinedTaskDetailEnabled && isMobile && isFromInbox && "ml-auto md:ml-0",
+      )}
+    >
+      {/* Fork: the card leaves Properties to the top bar and the row under it. */}
+      {!compact && streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) ? (
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          className="md:hidden shrink-0"
+          onClick={() => setMobilePropsOpen(true)}
+          aria-label="Properties"
+          title="Properties"
+        >
+          <SlidersHorizontal className="h-4 w-4" />
+        </Button>
+      ) : null}
+      <IssuePrivacyActions
+            issue={issue}
+            companyId={issue.companyId}
+            canManage={canManagePrivacy}
+            closeMenu={() => setMoreOpen(false)}
+            implicitPrincipals={privacyImplicitPrincipals}
+    >
+            {(privacyMenuItems) => (
+        <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className={cn("shrink-0", compact && "max-md:size-(--sz-44px)")}
+              aria-label="More task actions"
+              title="More task actions"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  setMoreOpen(true);
+                }
+              }}
+            >
+              <MoreHorizontal className={proposedTaskHeader ? "h-3 w-3" : "h-4 w-4"} />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent className="w-52 p-1" align="end">
+            {taskChatShellEnabled && !historyExpanded ? (
+              <button
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                onClick={() => {
+                  expandHistory();
+                  setMoreOpen(false);
+                }}
+              >
+                <ActivityIcon className="h-3 w-3" />
+                Show task activity
+              </button>
+            ) : null}
+            {streamlinedTaskDetailEnabled ? (
+              <>
+                <button
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                  onClick={() => {
+                    openNewSubIssue();
+                    setMoreOpen(false);
+                  }}
+                >
+                  <Plus className="h-3 w-3" />
+                  Add subtask
+                </button>
+                <button
+                  className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
+                  onClick={() => {
+                    void copyIssueToClipboard();
+                    setMoreOpen(false);
+                  }}
+                >
+                  {copied ? (
+                    <Check className="h-3 w-3" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  Copy as markdown
+                </button>
+                {canArchiveFromInbox ? (
+                  <button
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50 disabled:opacity-50"
+                    disabled={archivePending}
+                    onClick={() => {
+                      if (!archivePending && issue?.id)
+                        archiveFromInbox.mutate(issue.id);
+                      setMoreOpen(false);
+                    }}
+                  >
+                    <Archive className="h-3 w-3" />
+                    Archive from inbox
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+            {privacyMenuItems}
+            <TaskTreeControlMenuItems
+              scope={treeControlScope}
+              {...(pauseScopeChanged ? { scope: "subtree" as const } : {})}
+              canPause={
+                pauseScopeConfirmed &&
+                (canPauseLeafWork ||
+                  (canShowSubtreeControls &&
+                    !activePauseHold &&
+                    !isTerminalIssue))
+              }
+              canResume={canResumeLeafWork || canResumeSubtree}
+              canCancel={canShowSubtreeControls}
+              canRestore={canRestoreSubtree}
+              pending={executeTreeControl.isPending}
+              onPause={() => {
+                executeTreeControl.mutate({
+                  mode: "pause",
+                  scope: treeControlScope,
+                  ...(pauseScopeChanged ? { scope: "subtree" as const } : {}),
+                  pauseScopeIssueId: issue.id,
+                });
+                setMoreOpen(false);
+              }}
+              onResume={() => {
+                executeTreeControl.reset();
+                setTreeControlMode("resume");
+                setTreeControlWakeAgentsOnResume(
+                  isAgentOwnedNonTerminalIssue || canShowSubtreeControls,
+                );
+                setTreeControlOpen(true);
+                setMoreOpen(false);
+              }}
+              onCancel={() => {
+                executeTreeControl.reset();
+                setTreeControlMode("cancel");
+                setTreeControlOpen(true);
+                setMoreOpen(false);
+              }}
+              onRestore={() => {
+                executeTreeControl.reset();
+                setTreeControlMode("restore");
+                setTreeControlWakeAgentsOnResume(false);
+                setTreeControlOpen(true);
+                setMoreOpen(false);
+              }}
+            />
+            <button
+              className="flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-destructive"
+              onClick={() => {
+                updateIssue.mutate(
+                  { hiddenAt: new Date().toISOString() },
+                  { onSuccess: () => navigate("/issues/all") },
+                );
+                setMoreOpen(false);
+              }}
+            >
+              <EyeOff className="h-3 w-3" />
+              Hide this task
+            </button>
+          </PopoverContent>
+        </Popover>
+            )}
+          </IssuePrivacyActions>
+    </div>
   );
   const renderIssueHeaderDetails = (compact: boolean) => (
     <>
@@ -9275,8 +9458,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         )}
       >
         {compact || proposedTaskHeader ? (
-          <div className={cn("flex shrink-0 items-center", compact ? "gap-1 [&>button]:size-6" : "gap-2")}>
-            {issueStatusControl}
+          <div className={cn("flex shrink-0 items-center", compact ? "gap-1" : "gap-2")}>
+            {compact ? null : issueStatusControl}
             <span data-slot="task-title-identifier" className="font-mono text-sm text-muted-foreground">
               {issue.identifier ?? issue.id.slice(0, 8)}
             </span>
@@ -9303,9 +9486,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             {issue.identifier ?? issue.id.slice(0, 8)}
           </span>
         ) : null}
-        {headerWaiting ? (
+        {compact ? null : headerWaiting ? (
           <span className="shrink-0" data-testid="issue-header-waiting">
-            <AgentQueueWaitChip queue={headerAgentQueue} />
+            <AgentQueueWaitChip queue={headerAgentQueue} modelWait={headerModelWait} />
           </span>
         ) : hasLiveRuns && (
           <Badge
@@ -9439,9 +9622,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           </div>
         )}
 
-        {!streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) && (
+        {/* Fork: the card holds no Properties button, so the row that scrolls with the thread keeps one. */}
+        {(compact || !streamlinedTaskDetailEnabled) && !(isMobile && isFromInbox) && (
           <div className="ml-auto flex items-center gap-0.5 md:hidden shrink-0">
-            <Button
+            {streamlinedTaskDetailEnabled ? null : <Button
               variant="ghost"
               size="icon-xs"
               onClick={copyIssueToClipboard}
@@ -9452,11 +9636,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               ) : (
                 <Copy className="h-4 w-4" />
               )}
-            </Button>
+            </Button>}
             <Button
               variant="ghost"
               size="icon-xs"
               onClick={() => setMobilePropsOpen(true)}
+              aria-label="Properties"
               title="Properties"
             >
               <SlidersHorizontal className="h-4 w-4" />
@@ -9518,174 +9703,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             </TooltipProvider>
           ) : null}
         </div>
-        <div
-          data-slot="task-title-actions"
-          className={cn(
-            "flex shrink-0 items-center gap-0.5",
-            streamlinedTaskDetailEnabled && (compact
-              ? cn("ml-auto", fileViewerEnabled && "md:ml-0")
-              : "absolute right-0 top-0 h-7"),
-            !streamlinedTaskDetailEnabled && isMobile && isFromInbox && "ml-auto md:ml-0",
-          )}
-        >
-          {streamlinedTaskDetailEnabled && !(isMobile && isFromInbox) ? (
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="md:hidden shrink-0"
-              onClick={() => setMobilePropsOpen(true)}
-              aria-label="Properties"
-              title="Properties"
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-            </Button>
-          ) : null}
-          <IssuePrivacyActions
-                issue={issue}
-                companyId={issue.companyId}
-                canManage={canManagePrivacy}
-                closeMenu={() => setMoreOpen(false)}
-                implicitPrincipals={privacyImplicitPrincipals}
->
-                {(privacyMenuItems) => (
-            <Popover open={moreOpen} onOpenChange={setMoreOpen}>
-              <PopoverTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  className="shrink-0"
-                  aria-label="More task actions"
-                  title="More task actions"
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      setMoreOpen(true);
-                    }
-                  }}
-                >
-                  <MoreHorizontal className={proposedTaskHeader ? "h-3 w-3" : "h-4 w-4"} />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-52 p-1" align="end">
-                {taskChatShellEnabled && !historyExpanded ? (
-                  <button
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
-                    onClick={() => {
-                      expandHistory();
-                      setMoreOpen(false);
-                    }}
-                  >
-                    <ActivityIcon className="h-3 w-3" />
-                    Show task activity
-                  </button>
-                ) : null}
-                {streamlinedTaskDetailEnabled ? (
-                  <>
-                    <button
-                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
-                      onClick={() => {
-                        openNewSubIssue();
-                        setMoreOpen(false);
-                      }}
-                    >
-                      <Plus className="h-3 w-3" />
-                      Add subtask
-                    </button>
-                    <button
-                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50"
-                      onClick={() => {
-                        void copyIssueToClipboard();
-                        setMoreOpen(false);
-                      }}
-                    >
-                      {copied ? (
-                        <Check className="h-3 w-3" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      Copy as markdown
-                    </button>
-                    {canArchiveFromInbox ? (
-                      <button
-                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-accent/50 disabled:opacity-50"
-                        disabled={archivePending}
-                        onClick={() => {
-                          if (!archivePending && issue?.id)
-                            archiveFromInbox.mutate(issue.id);
-                          setMoreOpen(false);
-                        }}
-                      >
-                        <Archive className="h-3 w-3" />
-                        Archive from inbox
-                      </button>
-                    ) : null}
-                  </>
-                ) : null}
-                {privacyMenuItems}
-                <TaskTreeControlMenuItems
-                  scope={treeControlScope}
-                  {...(pauseScopeChanged ? { scope: "subtree" as const } : {})}
-                  canPause={
-                    pauseScopeConfirmed &&
-                    (canPauseLeafWork ||
-                      (canShowSubtreeControls &&
-                        !activePauseHold &&
-                        !isTerminalIssue))
-                  }
-                  canResume={canResumeLeafWork || canResumeSubtree}
-                  canCancel={canShowSubtreeControls}
-                  canRestore={canRestoreSubtree}
-                  pending={executeTreeControl.isPending}
-                  onPause={() => {
-                    executeTreeControl.mutate({
-                      mode: "pause",
-                      scope: treeControlScope,
-                      ...(pauseScopeChanged ? { scope: "subtree" as const } : {}),
-                      pauseScopeIssueId: issue.id,
-                    });
-                    setMoreOpen(false);
-                  }}
-                  onResume={() => {
-                    executeTreeControl.reset();
-                    setTreeControlMode("resume");
-                    setTreeControlWakeAgentsOnResume(
-                      isAgentOwnedNonTerminalIssue || canShowSubtreeControls,
-                    );
-                    setTreeControlOpen(true);
-                    setMoreOpen(false);
-                  }}
-                  onCancel={() => {
-                    executeTreeControl.reset();
-                    setTreeControlMode("cancel");
-                    setTreeControlOpen(true);
-                    setMoreOpen(false);
-                  }}
-                  onRestore={() => {
-                    executeTreeControl.reset();
-                    setTreeControlMode("restore");
-                    setTreeControlWakeAgentsOnResume(false);
-                    setTreeControlOpen(true);
-                    setMoreOpen(false);
-                  }}
-                />
-                <button
-                  className="flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 text-destructive"
-                  onClick={() => {
-                    updateIssue.mutate(
-                      { hiddenAt: new Date().toISOString() },
-                      { onSuccess: () => navigate("/issues/all") },
-                    );
-                    setMoreOpen(false);
-                  }}
-                >
-                  <EyeOff className="h-3 w-3" />
-                  Hide this task
-                </button>
-              </PopoverContent>
-            </Popover>
-                )}
-              </IssuePrivacyActions>
-        </div>
+        {compact ? null : renderTitleActions(false)}
       </div>
 
       {!compact && !streamlinedTaskDetailEnabled ? renderIssueSubject() : null}
@@ -9693,10 +9711,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
-  const monitorBanner = hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+  // Check only whether to mount here. The surfaces need their own clocks running
+  // even while a recent message (including an optimistic send) hides them.
+  const mountMonitorSurfaces = hasVisibleMonitorSurface(issue, hasLiveRuns);
+  const monitorBanner = mountMonitorSurfaces ? (
     <Suspense fallback={null}>
       <LazyIssueMonitorBanner
         key={`monitor:${issue.id}`}
+        comments={threadComments}
         hasActiveRun={hasLiveRuns}
         onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
         issue={issue}
@@ -9708,22 +9730,30 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </Suspense>
   ) : null;
 
-  const renderIssueBody = (editor?: TaskBriefEditor) => (
+  const textUploads = {
+    imageUploadHandler: async (file: File) => (await uploadAttachment.mutateAsync({ file, issueLevel: true })).contentPath,
+    onDropFile: async (file: File) => {
+      await uploadAttachment.mutateAsync({ file, issueLevel: true });
+    },
+  };
+  const textSchemaBlocks = (
+    <Suspense fallback={null}>
+      <LazyStandaloneSchemaBlockList markdown={issue.description} schemaBlocks={issue.schemaBlocks} />
+    </Suspense>
+  );
+
+  const renderIssueBody = () => (
     <>
       <InlineEditor
         value={issue.description ?? ""}
-        {...editor}
-        bodyEditor={Boolean(editor)}
-        onSave={(description, expectedDescription) => expectedDescription === undefined
-          ? updateIssue.mutateAsync({ description })
-          : updateIssueMutation.mutateAsync({ id: issue.id, data: { description }, expectedDescription })}
+        onSave={(description) => updateIssue.mutateAsync({ description })}
         draftKey={`issue:${issue.id}:description`}
         readCurrentValue={() => readCurrentIssueText(issue, "description")}
         as="p"
         className="text-sm leading-7 text-foreground"
         placeholder="Add a description..."
         multiline
-        foldable={!editor}
+        foldable
         replayContent="work"
         mentions={mentionOptions}
         externalReferences={
@@ -9731,17 +9761,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             ? externalObjectsState.markdownReferences
             : undefined
         }
-        imageUploadHandler={async (file) => {
-          const attachment = await uploadAttachment.mutateAsync({ file, issueLevel: true });
-          return attachment.contentPath;
-        }}
-        onDropFile={async (file) => {
-          await uploadAttachment.mutateAsync({ file, issueLevel: true });
-        }}
+        {...textUploads}
       />
-      <Suspense fallback={null}>
-        <LazyStandaloneSchemaBlockList markdown={issue.description} schemaBlocks={issue.schemaBlocks} />
-      </Suspense>
+      {textSchemaBlocks}
     </>
   );
 
@@ -9749,24 +9771,24 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Task metadata and actions stay mounted outside the brief disclosure.
   const showCompactBrief = taskChatShellEnabled && issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND;
   const issueHeaderBlock = issue.conversationAgentId ? null : showCompactBrief ? (
-    <div key={issue.id} data-testid="issue-detail-header" className={cn("flex flex-col gap-1", shellSectionClass)}>
-      {renderIssueHeaderDetails(true)}
-      <TaskPinnedBody
-        title={issue.title}
-        description={issue.description ?? ""}
-        phone={isMobile}
-        expandedClassName={headerLayoutClass}
+    <div key={issue.id} data-testid="issue-detail-header" className={shellSectionClass}>
+      <TaskTitleCard
+        issue={issue}
+        // Read only once we know so: the server refuses a viewer's write either way.
+        canEdit={boardAccess === undefined || canBoardWriteTask(issue.companyId, boardAccess)}
+        save={(data, keepalive) => updateIssueMutation.mutateAsync({ id: issue.id, data, keepalive })}
+        status={issueStatusControl}
+        actions={renderTitleActions(true)}
+        agent={(hasLiveRuns && agentMap.get(liveRunSummary.workingAgentId ?? activeRunSummary.workingAgentId ?? "")) || null}
+        queued={headerWaiting}
+        queue={headerAgentQueue}
+        modelWait={headerModelWait}
+        mentions={mentionOptions}
+        externalReferences={externalObjectsState.isEnabled ? externalObjectsState.markdownReferences : undefined}
+        {...textUploads}
       >
-        {(subject, body, collapseControl) => ({
-          subject: (
-            <div data-slot="task-detail-title" className="flex min-w-0 items-start gap-2">
-              <div className="min-w-0 flex-1">{renderIssueSubject(subject)}</div>
-              {collapseControl}
-            </div>
-          ),
-          body: renderIssueBody(body),
-        })}
-      </TaskPinnedBody>
+        {textSchemaBlocks}
+      </TaskTitleCard>
     </div>
   ) : (
     <div data-testid="issue-detail-header" className={cn(headerLayoutClass, shellSectionClass)}>
@@ -9827,12 +9849,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const continuationHold = boardContinuationHold(issue);
   // The task's own title and description stay at the top of the chat-style
   // thread; an agent conversation has no task header to keep there.
+  // Fork: only the thin title card stays pinned; the rest of the task's header
+  // scrolls at the top of the conversation.
   const taskChatPinnedHeader = taskChatShellEnabled && issueHeaderBlock ? (
     <>
-      {ancestorsNav}
-      {createdFromNote}
+      {showCompactBrief ? null : ancestorsNav}
+      {showCompactBrief ? null : createdFromNote}
       {issueHeaderBlock}
-      {showCompactBrief ? monitorBanner : null}
     </>
   ) : null;
 
@@ -9866,10 +9889,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const taskChatThreadHeader = taskChatShellEnabled ? (
     <>
       {isMobile ? externallyConnectedBanner : null}
-      {taskChatPinnedHeader ? null : ancestorsNav}
-      {taskChatPinnedHeader ? null : createdFromNote}
-      {/* The non-streamlined subtask list stays in the thread, outside the pinned brief. */}
-      {showCompactBrief && taskChatPinnedHeader ? subTasksTree : null}
+      {taskChatPinnedHeader && !showCompactBrief ? null : ancestorsNav}
+      {taskChatPinnedHeader && !showCompactBrief ? null : createdFromNote}
+      {showCompactBrief && taskChatPinnedHeader ? (
+        <>
+          <div key={issue.id} className={cn("flex flex-col gap-1", shellSectionClass)}>{renderIssueHeaderDetails(true)}</div>
+          {monitorBanner}
+          {/* The non-streamlined subtask list stays in the thread, outside the pinned card. */}
+          {subTasksTree}
+        </>
+      ) : null}
       {!issue.conversationAgentId && issue.status === "blocked" && boardDecisionAfterSuccess &&
         activeRecoveryAction?.cause === "stranded_assigned_issue" &&
         (activeRecoveryAction.status === "active" || activeRecoveryAction.status === "escalated") && (
@@ -9967,7 +9996,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               <TaskStatusBoundary>
                 <PageRetryDrawn runId={verifiedRetry.state === "waiting" && !rejectedChatModel ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
                 <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
-                  queuedMessageWait={queuedMessageWait}
+                  scheduledRetry={taskChatShellEnabled ? undefined : issue.scheduledRetry} queuedMessageWait={queuedMessageWait}
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
@@ -10511,10 +10540,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
-                      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+                      {mountMonitorSurfaces ? (
                         <Suspense fallback={null}>
                           <LazyIssueMonitorComposerStrip
                             issue={issue}
+                            comments={threadComments}
                             hasActiveRun={hasLiveRuns}
                             workProducts={workProducts}
                             checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
@@ -10548,7 +10578,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={issue.conversationUserId ?? null}
+                  conversationUserId={agentChatOwnerId(issue) ?? null}
                   chatViewer={chatViewer}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"

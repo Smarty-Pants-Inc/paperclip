@@ -15,7 +15,7 @@ export type ActiveInterruptionContextAndGates = {
   anyActivePauseHold: boolean;
   approvalIssueIds: string[];
   questionIssueIds: string[];
-  company: { status: string; pauseReason: string | null } | null;
+  company: { status: string; pauseReason: string | null; lastResumedAt: Date | null } | null;
 };
 
 export async function loadActiveInterruptionContextAndGates(
@@ -71,6 +71,7 @@ export async function loadActiveInterruptionContextAndGates(
     .select({
       companyStatus: companies.status,
       companyPauseReason: companies.pauseReason,
+      lastResumedAt: companies.lastResumedAt,
       agentRows: agentsSubquery,
       projectRows: projectsSubquery,
       pausedIssueIds: sql<string[]>`coalesce((
@@ -137,7 +138,7 @@ export async function loadActiveInterruptionContextAndGates(
     anyActivePauseHold: row.anyActivePauseHold === true,
     approvalIssueIds: Array.isArray(row.approvalIssueIds) ? row.approvalIssueIds : [],
     questionIssueIds: Array.isArray(row.questionIssueIds) ? row.questionIssueIds : [],
-    company: { status: row.companyStatus, pauseReason: row.companyPauseReason },
+    company: { status: row.companyStatus, pauseReason: row.companyPauseReason, lastResumedAt: row.lastResumedAt },
   };
 }
 

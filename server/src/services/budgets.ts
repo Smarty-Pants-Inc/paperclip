@@ -1,3 +1,4 @@
+import { inBudgetWriteTurn } from "./budget-write-turns.fork.js";
 import { markBudgetCancelledWorkForResume } from "./budget-resume-continuation.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
@@ -1276,12 +1277,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         END
         ELSE 0
       END`;
-      // Cheap scalar exclusions run inside each unpriced candidate branch so
-      // zero-token metered rows are dropped before UNION deduplication and before
-      // probing heartbeat_runs for lost-receipt exemptions.
+      // Match the zero-token exemption in budget-exposure before UNION and
+      // the more expensive probes for lost run receipts.
       const unpricedCheapFilterExpr = sql`ce.cost_cents <= 0
         AND NOT (
           ce.billing_type IN ('metered_api', 'api', 'subscription')
+          AND NOT (ce.usage_kind = 'prompt_injection' AND ce.biller <> 'openrouter')
           AND ce.input_tokens = 0
           AND ce.cached_input_tokens = 0
           AND ce.output_tokens = 0
@@ -2771,14 +2772,14 @@ export async function reconcileDueBudgetPolicies(db: Db, options: { startup?: bo
 
 export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
   const mutate = <T>(companyId: string, work: (service: ReturnType<typeof budgetServiceInTransaction>) => Promise<T>,
-    scope?: { scopeType: string; scopeId: string }) => withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
+    scope?: { scopeType: string; scopeId: string }) => inBudgetWriteTurn(companyId, () => withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
       const now = new Date();
       const policies = await fenceBudgetPolicies(tx, companyId, scope);
       const result = await work(budgetServiceInTransaction(tx, publications, { evaluate: true, now }));
       if ((policies.some(policy => policy.windowKind === "calendar_month_utc") || scope) && Date.now() >= currentUtcMonthWindow(now).end.getTime())
         throw Object.assign(new Error("Budget window changed during publication"), { code: "40001" });
       return result;
-    });
+    }));
   return {
     listPolicies: (companyId: string) => withAccountingReadSnapshot(db, companyId,
       tx => budgetServiceInTransaction(tx).listPolicies(companyId)),

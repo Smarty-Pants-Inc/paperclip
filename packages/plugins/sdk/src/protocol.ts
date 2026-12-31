@@ -728,7 +728,8 @@ export interface PluginEnvironmentResumeLeaseParams extends PluginEnvironmentDri
   leaseStatus?: EnvironmentLeaseStatus;
   /** Most recent heartbeat run bound to this lease, not the incoming acquiring
    * run. Null when no bound run is available; finishedAt is an ISO 8601 timestamp. */
-  lastRun?: { id: string; status: string; finishedAt: string | null } | null;
+  lastRun?: { id: string; status: string; finishedAt: string | null;
+    /** The newest turn in this sandbox never ended, so its program can still be at work on the machine it had. */ turnNeverEnded?: true } | null;
   /** New run authority for a retained task; omitted by legacy environment consumers. */
   runId?: string;
   providerLeaseId: string;

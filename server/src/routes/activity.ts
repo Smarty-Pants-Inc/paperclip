@@ -4,8 +4,10 @@ import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
+import { MAX_ISSUE_ACTIVITY_ROWS } from "../services/activity-issue-queries.js";
 import { ISSUE_RUN_PREVIEW_LIMIT } from "../services/heartbeat/run-work-preview.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { readableTaskIds } from "./task-reader-gate.fork.js";
 import {
   accessService,
   heartbeatService,
@@ -164,7 +166,10 @@ export function activityRoutes(db: Db) {
     const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
     // The all-actors list and its export name connections as the company feed does: same rule for hidden drafts.
     const items = await withoutHiddenDraftConnectionActivity(db, req.actor, query.companyId, redacted);
-    return { ...page, items };
+    // Fork: what happened on a task the reader may not open stays listed, without its text.
+    const readable = await readableTaskIds(db, req, items.map((item) => item.entity?.issue?.id));
+    return { ...page, items: items.map((item) => !item.entity?.issue || readable.has(item.entity.issue.id) ? item
+      : { ...item, details: null, entity: { issue: null, comment: null, document: null } }) };
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
@@ -436,6 +441,8 @@ export function activityRoutes(db: Db) {
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
+    // Fork: the list can end before the task's first entry; the header says so.
+    if (rows.length >= MAX_ISSUE_ACTIVITY_ROWS) res.setHeader("x-activity-truncated", String(MAX_ISSUE_ACTIVITY_ROWS));
     if (rows.length === 0) {
       res.json([]);
       return;

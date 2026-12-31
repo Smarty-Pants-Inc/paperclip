@@ -1,5 +1,6 @@
 import { heartbeatRuns, nativeRunFinalizations, providerTraceRecords, type Db } from "@paperclipai/db";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { traceWithinRetention } from "./provider-trace-policy.js";
 import { providerTraceStore } from "./provider-trace-store.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerDeadlineWork } from "./deadline-work.js";
@@ -46,7 +47,7 @@ export function registerProviderTraceRetentionWork(
         .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
           eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId)))
         .where(and(eq(providerTraceRecords.status, "capturing"),
-          isNull(providerTraceRecords.deletedAt), gt(providerTraceRecords.expiresAt, new Date()),
+          isNull(providerTraceRecords.deletedAt), traceWithinRetention(new Date()),
           eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_dependencies_blocked"),
           eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.resultId),
           eq(nativeRunFinalizations.failureCode, "issue_dependencies_blocked"),
