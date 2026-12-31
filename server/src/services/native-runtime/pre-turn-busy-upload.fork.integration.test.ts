@@ -27,6 +27,7 @@ import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.j
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { stopWarmSandboxesPastWindow } from "../warm-sandbox-expiry.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
@@ -820,6 +821,12 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const [box] = t.boxes.keys();
     const source = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.id)))[0]!;
     const [history] = await t.histories();
+    // An earlier close named a different copy. The later refusal must not be hidden by that event.
+    const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first.id));
+    await appendHeartbeatRunEvent(t.db, { companyId: t.companyId, agentId: t.agentId, runId: first.id,
+      eventType: "native.warm_session_close_failed", stream: "system", level: "error", message: "Earlier close",
+      payload: { providerLeaseId: box, refusedProviderState: { backupId: randomUUID(),
+        controllerBootId: owner!.controllerBootId, controllerGeneration: owner!.controllerGeneration } } });
     t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
     // The first refused close is inside the hold. Only after it expires does the provider stop the box and keep its files.
     await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 13 * 60_000));

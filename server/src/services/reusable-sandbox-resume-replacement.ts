@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -49,7 +49,8 @@ export async function stoppedAfterRefusedWarmSave(db: Db, lease: EnvironmentLeas
   const [event] = await db.select({ agentId: heartbeatRunEvents.agentId, payload: heartbeatRunEvents.payload })
     .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
       eq(heartbeatRunEvents.eventType, "native.warm_session_close_failed"), sql`${heartbeatRunEvents.sourceEventId} is null`,
-      sql`${heartbeatRunEvents.payload}->>'providerLeaseId' = ${providerLeaseId} and ${heartbeatRunEvents.payload} ? 'refusedProviderState'`)).limit(1);
+      sql`${heartbeatRunEvents.payload}->>'providerLeaseId' = ${providerLeaseId} and ${heartbeatRunEvents.payload} ? 'refusedProviderState'`))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
   const saved = event?.payload?.refusedProviderState as { backupId?: string; controllerBootId?: string; controllerGeneration?: number } | undefined;
   if (!event?.agentId || !saved?.backupId || !isUuidLike(saved.backupId) || typeof saved.controllerBootId !== "string"
     || typeof saved.controllerGeneration !== "number") return null;
