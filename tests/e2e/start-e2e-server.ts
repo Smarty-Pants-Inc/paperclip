@@ -36,6 +36,11 @@ import {
 //   3. Overlaps `import("../../server/src/index.js")` with Postgres bootstrap
 //      and starts `server/src/index.ts` directly via `startServer()`.
 
+// One server can make a database that others start from: KEEP moves the cluster there when the server has stopped, FROM
+// starts on such a cluster (and uses it up) instead of `initdb`. Migrations it already has are not applied again.
+const DATABASE_KEEP = process.env.PAPERCLIP_E2E_DATABASE_KEEP;
+const DATABASE_FROM = process.env.PAPERCLIP_E2E_DATABASE_FROM;
+
 type EmbeddedPostgresCtor = new (opts: {
   databaseDir: string;
   user: string;
@@ -152,7 +157,7 @@ async function startFastDisposablePostgres(
   // Allocate port and kick off `initdb` BEFORE returning so the `initdb` child
   // process runs in parallel on another core while the caller concurrently
   // transpiles `server/src/index.ts` via `tsx`.
-  const firstDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-e2e-pg-"));
+  const firstDataDir = DATABASE_FROM ?? fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-e2e-pg-"));
   const firstPort = await getAvailablePort();
 
   const attemptStart = async (
@@ -204,7 +209,10 @@ async function startFastDisposablePostgres(
           try {
             await closeRegisteredClients(connectionString).catch(() => {});
           } finally {
-            await instance.stop().catch(() => {});
+            // A database that others start from has to end cleanly, with everything written; if it doesn't, it isn't kept.
+            if (DATABASE_KEEP) await instance.stopGracefully();
+            else await instance.stop().catch(() => {});
+            if (DATABASE_KEEP) await fs.promises.cp(dataDir, DATABASE_KEEP, { recursive: true });
             await fs.promises.rm(dataDir, { recursive: true, force: true });
           }
         },
@@ -245,7 +253,7 @@ async function startFastDisposablePostgres(
     firstDataDir,
   );
   // Spawns the `initdb` child process synchronously before returning.
-  const firstInitPromise = firstInstance.initialise();
+  const firstInitPromise = DATABASE_FROM ? Promise.resolve() : firstInstance.initialise();
 
   const ready = (async () => {
     let lastError: unknown = new Error("embedded Postgres startup failed");
@@ -440,7 +448,7 @@ try {
     },
     logging: { mode: "file", logDir: logsDir },
     server: {
-      deploymentMode: "local_trusted",
+      deploymentMode: process.env.PAPERCLIP_DEPLOYMENT_MODE ?? "local_trusted",
       exposure: "private",
       bind: "loopback",
       host: "127.0.0.1",
