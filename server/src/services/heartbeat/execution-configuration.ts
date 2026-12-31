@@ -810,7 +810,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   await publishHeldConfiguration();
   // Fingerprinting, resolution and the dispatch fence share the same content snapshot
   // (the environment and project env were replaced from configurationRows above).
-  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
+  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, withheldSecrets } =
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
       db,
       managedAiCredentials: stripAiEnv,
@@ -836,9 +836,11 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const assertReplacementLaunchCurrent = configurationFence(secretManifest, undefined, true);
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
   identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
-  if (secretManifest.length > 0) {
+  if (secretManifest.length > 0 || withheldSecrets.length > 0) {
     context.paperclipSecrets = {
       manifest: secretManifest,
+      // Which bindings supplied no value and why; never a value.
+      ...(withheldSecrets.length > 0 ? { withheld: withheldSecrets } : {}),
     };
   } else {
     delete context.paperclipSecrets;
@@ -1233,6 +1235,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
     !prewarmSignal?.aborted &&
     !hasStoredVersions &&
     !holdsOnePasswordValue &&
+    // A turn that withheld a value is prepared again, so the next turn checks again and is told again.
+    withheldSecrets.length === 0 &&
     warmCacheKey &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
@@ -1256,6 +1260,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     resolve: async () => connectionInstructions,
     unavailable: preparedInstructions.value.unavailable,
     leftOutForHealth: preparedInstructions.value.leftOutForHealth,
+    withheldSecrets,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
   const agentIdentity = preparedAgentIdentity.value;
@@ -1387,9 +1392,11 @@ async function prepareHeartbeatExecutionConfigurationInner(
       ? `ineligible:${warmIneligibilityReason ?? "unknown"}`
       : holdsOnePasswordValue
         ? "onepassword_value"
-        : hasStoredVersions
-          ? "stored_skill_versions"
-          : "missing_pre_ai_snapshot";
+        : withheldSecrets.length > 0
+          ? "withheld_secret"
+          : hasStoredVersions
+            ? "stored_skill_versions"
+            : "missing_pre_ai_snapshot";
     nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: nowMs, endedAtMs: nowMs,

@@ -1,7 +1,7 @@
 import {
   chatSlackManagerGrants, chatSlackRegistrations, companyObservability,
   companySecretBindingApprovalRequirements, companySecretBindingUnsortedSecrets,
-  companySecretBindings, companySecretProposals, companySecretVersions,
+  companySecretBindings, companySecretPolicyBindings, companySecretProposals, companySecretVersions,
   connectionGrants, googlePendingRevocations, grokBotRoutines, managedAgentProfiles,
   routineTriggers, secretAccessEvents, tailscaleConnections, toolConnections,
 } from "@paperclipai/db";
@@ -27,6 +27,7 @@ export const secretReferenceColumns = [
   { column: tailscaleConnections.secretId, kind: "id" },
   { column: companySecretBindingApprovalRequirements.secretId, kind: "metadata" },
   { column: companySecretBindingUnsortedSecrets.secretId, kind: "metadata" },
+  { column: companySecretPolicyBindings.secretId, kind: "metadata" },
   { column: companySecretProposals.secretId, kind: "metadata" },
   { column: companySecretProposals.createdSecretId, kind: "metadata" },
   { column: companySecretVersions.secretId, kind: "metadata" },
