@@ -6062,8 +6062,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
       for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
-      // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
-      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
+      // A cold Pi start can take 330 s (0234). Wait for the reply to stop, not for its machine: that proof is hours late or never comes.
+      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000, replyOnly: true });
     },
     onSettled: () => Promise.all(
       issueCacheRefs.flatMap((ref) => [
@@ -9693,10 +9693,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
-  const monitorBanner = hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+  // Check only whether to mount here. The surfaces need their own clocks running
+  // even while a recent message (including an optimistic send) hides them.
+  const mountMonitorSurfaces = hasVisibleMonitorSurface(issue, hasLiveRuns);
+  const monitorBanner = mountMonitorSurfaces ? (
     <Suspense fallback={null}>
       <LazyIssueMonitorBanner
         key={`monitor:${issue.id}`}
+        comments={threadComments}
         hasActiveRun={hasLiveRuns}
         onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
         issue={issue}
@@ -10511,10 +10515,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
-                      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+                      {mountMonitorSurfaces ? (
                         <Suspense fallback={null}>
                           <LazyIssueMonitorComposerStrip
                             issue={issue}
+                            comments={threadComments}
                             hasActiveRun={hasLiveRuns}
                             workProducts={workProducts}
                             checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
