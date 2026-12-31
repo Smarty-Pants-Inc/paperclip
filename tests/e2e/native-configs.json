@@ -29,6 +29,10 @@
       "reason": "it came with the merge of the two fork lines and has not run in the native CI job yet"
     },
     {
+      "config": "playwright-primary-agent-link-settings.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-primary-agent-listing.config.ts",
       "mode": "strict"
     },
