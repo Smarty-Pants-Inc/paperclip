@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { toldToLeaveAnswer } from "./answers-not-brought.fork.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 /** The exact resolved response returned to a live assignee run by its tools. */
@@ -15,6 +16,7 @@ export function resultRevisionSql(result: SQL) {
 // A silent/tool-only success is not acknowledgment: require a durable reply
 // by that run on this task after the exact response read.
 // A person's comment cannot stand in for the run's own reply.
+// Ours: nor does a run count that was told to leave the answer to the next turn: counted here, nobody would act on it.
 export function consumedInteractionResponseExists(companyId: string, issueId: string, runId?: string, agentId?: string) {
   // Keep the assignee join outside the issue lookup. Otherwise PostgreSQL
   // can unpack every context in a busy agent's history to find this task.
@@ -37,6 +39,7 @@ export function consumedInteractionResponseExists(companyId: string, issueId: st
       AND (response_read.payload->>'resultSha256' = ${resultRevisionSql(sql`issue_thread_interactions.result`)}
         OR response_read.payload->'result' = COALESCE(issue_thread_interactions.result, 'null'::jsonb))
       AND consuming_run.agent_id = consumed_task.assignee_agent_id
+      AND NOT ${toldToLeaveAnswer(companyId, sql`consuming_run.id`, sql`issue_thread_interactions.resolved_at`)}
       AND response_read.created_at >= issue_thread_interactions.resolved_at
       AND response_read.created_at >= consuming_run.started_at
       AND consuming_run.finished_at >= date_trunc('milliseconds', response_read.created_at)
