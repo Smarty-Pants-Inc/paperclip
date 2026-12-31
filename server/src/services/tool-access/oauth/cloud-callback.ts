@@ -497,6 +497,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           connection,
           catalog: refresh.catalog,
           suggestedDefaults,
+          signedInUserId: subjectUserId,
           activateQuarantined: true,
           actor: input.actor,
         })
@@ -535,7 +536,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
       connection: finished?.connection ?? refresh.connection,
       catalog,
       actions: groupedActions(catalog),
-      suggestedDefaults,
+      suggestedDefaults: finished?.ownAccess ? { ...suggestedDefaults, access: finished.ownAccess } : suggestedDefaults,
       auth: null,
     };
   }

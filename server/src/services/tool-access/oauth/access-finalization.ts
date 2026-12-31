@@ -1,3 +1,5 @@
+import { hasAgentAccessConfiguredMarker } from "../connection-access-boundary.js";
+import { ownSignInAccess } from "./own-sign-in-access.fork.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import { connectionActorUserId } from "../actor.js";
@@ -411,6 +413,20 @@ async function finalizeOAuthAccess(
           )
         : [],
     );
+    // With no choice sent, a person's own sign-in keeps the choice already saved, "no agents" included, or starts with that person's primary agent.
+    const ownInstalls = !setupAccess && !requestingAgentId && input.grantKind === "user"
+      ? await db.select().from(toolConnectionInstalls).where(and(
+          eq(toolConnectionInstalls.companyId, companyId),
+          eq(toolConnectionInstalls.connectionId, connection.id),
+        ))
+      : null;
+    const ownAccess: FinishToolApp["access"] | null = !ownInstalls
+      ? null
+      : ownInstalls.some((install) => install.targetType === "company")
+        ? "all_agents"
+        : ownInstalls.length > 0
+          ? { agentIds: ownInstalls.filter((install) => install.targetType === "agent").map((install) => install.targetId) }
+          : hasAgentAccessConfiguredMarker(connection.config) ? { agentIds: [] } : await ownSignInAccess(db, companyId, actorUserId);
     const finished = await finishGalleryAppConnection(
       companyId,
       connection.id,
@@ -419,22 +435,24 @@ async function finalizeOAuthAccess(
         askFirstCatalogEntryIds: catalog
           .filter((entry) => askFirstRiskLevels.has(entry.riskLevel))
           .map((entry) => entry.id),
-        access: setupAccess ?? (requestingAgentId
+        access: setupAccess ?? ownAccess ?? (requestingAgentId
           ? { agentIds: [requestingAgentId] }
           : "all_agents"),
         preserveExistingAccess: Boolean(requestingAgentId),
       },
       actor,
     );
-    if (!setupAccess) await db
+    const installTargets = ownAccess && ownAccess !== "all_agents"
+      ? ownAccess.agentIds.map((agentId) => ({ targetType: "agent" as const, targetId: agentId }))
+      : [{ targetType: requestingAgentId ? "agent" as const : "company" as const, targetId: requestingAgentId ?? companyId }];
+    if (!setupAccess && installTargets.length > 0) await db
       .insert(toolConnectionInstalls)
-      .values({
+      .values(installTargets.map((target) => ({
         companyId,
         connectionId: connection.id,
-        targetType: requestingAgentId ? "agent" : "company",
-        targetId: requestingAgentId ?? companyId,
+        ...target,
         createdByUserId: actorUserId,
-      })
+      })))
       .onConflictDoNothing();
     return finished;
   }

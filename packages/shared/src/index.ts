@@ -366,6 +366,7 @@ export {
   isAppStoreVisibleSlug,
   isRetiredReconnectableConnectionMethod,
   listPluginAppDefinitions,
+  appStartsPersonal,
   recommendedDefaultsForApp,
   resolveConnectionMethodServerUrl,
   setPluginAppDefinitions,

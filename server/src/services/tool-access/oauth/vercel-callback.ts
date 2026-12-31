@@ -283,6 +283,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
           connection,
           catalog: refresh.catalog,
           suggestedDefaults,
+          signedInUserId: stateRow.subjectUserId,
           actor: input.actor,
         })
       : null;
@@ -296,7 +297,7 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
       connection: finished?.connection ?? refresh.connection,
       catalog: refresh.catalog,
       actions: groupedActions(refresh.catalog),
-      suggestedDefaults,
+      suggestedDefaults: finished?.ownAccess ? { ...suggestedDefaults, access: finished.ownAccess } : suggestedDefaults,
       auth: null,
     };
   }
