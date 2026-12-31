@@ -37,7 +37,7 @@ async function until<T>(description: string, check: () => Promise<T | null | und
   }
 }
 
-type App = { name: string; appId: string; publicKey: string; repositories: string[]; state: "ok" | "suspended" | "silent"; owner?: string; requests: number };
+type App = { name: string; appId: string; publicKey: string; repositories: string[]; state: "ok" | "suspended" | "silent" | "down"; owner?: string; requests: number };
 const text = (name: string) => `Checklist for ${name}.`;
 
 /** GitHub: the installations and tokens of api.github.com, and the hosted tool server. It logs whose token read what. */
@@ -82,6 +82,7 @@ function gitHub() {
       if (app) {
         app.requests++;
         if (app.state === "silent") return;
+        if (app.state === "down") return json(res, 503, {});
       }
       if (app) return json(res, 200, { id: Number(id), app_slug: `app-${id}`, account, repository_selection: "selected", suspended_at: app.state === "suspended" ? "2026-01-01T00:00:00Z" : null });
       if (url.startsWith("/installation/repositories")) return json(res, 200, { total_count: tokens.get(bearer)?.repositories.length ?? 0,
@@ -331,6 +332,16 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     expect((await turn()).tools).toEqual(tools("Older"));
     expect((await turn()).tools).toEqual(tools("Older"));
     expect([older.requests - before[0], newer.requests - before[1]]).toEqual([1, 1]);
+  }, 300_000);
+
+  it("offers both own Apps on the next turn after a quick 503 with no prior answer", async () => {
+    const { app, turn } = await company("Brief outage");
+    const first = (await app("Older", ["acme/older"], { own: true })).installation;
+    const second = (await app("Newer", ["acme/newer"], { own: true })).installation;
+    first.state = second.state = "down";
+    expect((await turn()).tools).toEqual([]);
+    first.state = second.state = "ok";
+    expect((await turn()).tools).toEqual(["Newer: get_file_contents", "Older: get_file_contents"]);
   }, 300_000);
 
   it("omits an own App whose installation owner differs from its saved repositories", async () => {

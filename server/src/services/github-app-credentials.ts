@@ -85,6 +85,7 @@ export async function listedGitHubAppInstallation(db: Db, connection: Connection
 }
 
 async function refreshListingAnswer(db: Db, connection: Connection, grant: Grant, entry: ListingEntry) {
+  const started = performance.now();
   try {
     const answer = await readInstallation(db, connection, grant, undefined, 3_000);
     const owner = answer.account!.login!.toLowerCase();
@@ -93,7 +94,8 @@ async function refreshListingAnswer(db: Db, connection: Connection, grant: Grant
       ? null : { account: { login: owner }, repository_selection: answer.repository_selection };
   } catch (error) {
     if (!(error instanceof HttpError) || error.status >= 500 || (error.details as { retryable?: boolean } | undefined)?.retryable) {
-      entry.checkAfter = Date.now() + 30_000;
+      // A quick error should not hide a recovered installation for the next 30 seconds.
+      entry.checkAfter = performance.now() - started >= 1_000 ? Date.now() + 30_000 : 0;
       return entry.value;
     }
     entry.value = null;
