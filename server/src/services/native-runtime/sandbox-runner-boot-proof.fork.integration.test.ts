@@ -359,9 +359,9 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       }
       const next = randomUUID();
       await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, status: "running" });
-      const admit = (runner = sandboxRunner) => retireSandboxRunnerPortHolders({ db, companyId, agentId, runId: next,
-        runner, runtimeRoot, ownSessionRoot: path.join(runtimeRoot, "sessions", "next"), providerLeaseId: "resumed",
-        retireInProcess: async () => false });
+      const admit = (runner = sandboxRunner, retireInProcess = async () => false) => retireSandboxRunnerPortHolders({
+        db, companyId, agentId, runId: next, runner, runtimeRoot, ownSessionRoot: path.join(runtimeRoot, "sessions", "next"),
+        providerLeaseId: "resumed", retireInProcess });
       return { box, companyId, runId, state, admit };
     }
 
@@ -382,18 +382,46 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       expect(alive(box.runner.pid)).toBe(true);
     });
 
-    it.each([1, 2])("a gone Runner's second look that stays unanswered %s time(s)", async unanswered => {
+    it.each(["single", "batch"])("admits gone holders with just the inventory and PID probe: %s", async mode => {
       const { box, admit } = await portHolder("succeeded", "idle");
-      process.kill(box.runner.pid!, "SIGKILL");
+      process.kill(box.runner.pid, "SIGKILL");
       await vi.waitFor(() => expect(alive(box.runner.pid)).toBe(false));
-      let looks = 0;
-      const start = admit({ execute: async input => {
-        if (input.args?.[2] === "paperclip-runner-port-holders" && ++looks > 1 && looks <= 1 + unanswered) throw new Error("transport closed");
+      if (mode === "batch") await recordRunner({ pid: process.pid, fingerprint: `linux:${otherBoot(await currentBoot())}:1` });
+      const calls: string[] = [];
+      expect(await admit({ execute: async input => {
+        calls.push(input.args?.[2] ?? input.command);
         return sandboxRunner.execute(input);
-      } });
-      if (unanswered === 1) expect(await start).toEqual([]);
-      else await expect(start).rejects.toThrow("runner_port_holder_recheck_unanswered");
-      expect(looks).toBe(3);
+      } })).toEqual([]);
+      expect(calls).toEqual(["paperclip-runner-port-holders", mode === "batch"
+        ? "paperclip-runner-port-holder-batch" : "paperclip-runner-port-holder-check"]);
+    });
+
+    it.each(["single", "batch", "in-process"])("a concurrent stop after inventory cannot hide a writing tool: %s", async mode => {
+      const { box, runId, admit } = await portHolder("failed", "tool");
+      if (mode === "batch") await recordRunner({ pid: 4_000_001, fingerprint: `linux:${await currentBoot()}:1` });
+      const notes = path.join(root, "notes.txt");
+      await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(0));
+      const interrupt = () => expect(admit({ execute: async input => {
+        if (input.args?.[2] === "paperclip-runner-lineage-reap") throw new Error("transport closed");
+        return sandboxRunner.execute(input);
+      } })).rejects.toThrow("runner_port_holder_owner_not_settled");
+      let lists = 0;
+      const start = admit({ execute: async input => {
+        const reply = await sandboxRunner.execute(input);
+        if (input.args?.[2] === "paperclip-runner-port-holders" && ++lists === 1 && mode !== "in-process") await interrupt();
+        return reply;
+      } }, async () => {
+        if (mode !== "in-process") return false;
+        await interrupt();
+        return true;
+      });
+      await expect(start).rejects.toThrow("runner_port_holder_reap_pending");
+      expect(lists).toBe(1);
+      expect(alive(box.runner.pid)).toBe(false);
+      const before = (await fs.stat(notes)).size;
+      await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(before));
+      expect(await admit()).toEqual([runId]);
+      expect(alive(box.tool!.pid)).toBe(false);
     });
 
     it.each(["first try", "interrupted reap"])("stops a detached writer before admission: %s", async scenario => {

@@ -90,13 +90,27 @@ export function parseSandboxRunnerHolders(stdout: string): SandboxRunnerHolder[]
   return holders;
 }
 
-type HolderProbe = "alive" | "gone" | "unproven";
+type HolderProbe = "alive" | "gone" | "unproven" | "reap_pending";
+type HolderAction = "TERM" | "KILL" | "admission";
+
+// A concurrent stop creates this nonce's marker BEFORE signalling. Check it AFTER observing
+// absence (45) or a different generation (47), including the batch's missing-PID shortcut.
+const CHECK_REAP_AFTER_EXIT = [
+  'case "$code" in 45|47)',
+  '  if test ! -x "${1%/*}"; then code=46',
+  '  elif test -e "$1.reaping-$2" || test -L "$1.reaping-$2"; then code=49; fi;;',
+  'esac',
+].join("\n");
+// Confine the identity check's `set -e` and `exit` to a subshell; preserve every other exit code.
+const ADMISSION_CHECK = ["(", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, ")", "code=$?", CHECK_REAP_AFTER_EXIT, 'exit "$code"'].join("\n");
 
 async function checkHolder(runner: CommandManagedRuntimeRunner, holder: SandboxRunnerHolder, label: string,
-  signal?: "TERM" | "KILL"): Promise<number | null> {
+  action?: HolderAction): Promise<number | null> {
+  const signal = action === "admission" ? undefined : action;
+  const check = action === "admission" ? ADMISSION_CHECK : REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT;
   const result = await runner.execute({
     command: "sh",
-    args: ["-c", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT + (signal ? '; kill -"$6" "$pid"' : ""),
+    args: ["-c", check + (signal ? '; kill -"$6" "$pid"' : ""),
       label, holder.identityPath, holder.nonce, holder.runnerInstanceId, String(holder.pid),
       holder.processStartFingerprint ?? "", ...(signal ? [signal] : [])],
     bypassSession: true,
@@ -105,12 +119,18 @@ async function checkHolder(runner: CommandManagedRuntimeRunner, holder: SandboxR
   return !result || result.timedOut ? null : result.exitCode;
 }
 
-async function probeHolder(runner: CommandManagedRuntimeRunner, holder: SandboxRunnerHolder,
-  signal?: "TERM" | "KILL"): Promise<HolderProbe> {
-  const exitCode = await checkHolder(runner, holder, "paperclip-runner-port-holder-check", signal);
-  if (exitCode === 0) return "alive";
-  if (exitCode === 45 || exitCode === 47) return "gone";
+function holderProbe(code: string, admissionHolder?: SandboxRunnerHolder): HolderProbe {
+  if (code === "0") return "alive";
+  // A known marker resumes the existing boot/lineage proof. A new one invalidates this inventory.
+  if (code === "49" && admissionHolder) return admissionHolder.reaping ? "gone" : "reap_pending";
+  if (code === "45" || code === "47") return "gone";
   return "unproven";
+}
+
+async function probeHolder(runner: CommandManagedRuntimeRunner, holder: SandboxRunnerHolder,
+  action?: HolderAction): Promise<HolderProbe> {
+  const code = await checkHolder(runner, holder, "paperclip-runner-port-holder-check", action);
+  return holderProbe(String(code), action === "admission" ? holder : undefined);
 }
 
 // One sandbox command for every holder. A finished session's Runner has no
@@ -123,6 +143,7 @@ export const SANDBOX_RUNNER_HOLDER_BATCH_CHECK_SCRIPT = [
   'while test $# -ge 5; do',
   '  if test -d /proc/self && test -n "$4" && test ! -e "/proc/$4" && ! kill -0 "$4" 2>/dev/null; then code=45',
   '  else code=0; sh -c "$check" paperclip-runner-port-holder-check "$1" "$2" "$3" "$4" "$5" || code=$?; fi',
+  CHECK_REAP_AFTER_EXIT,
   '  printf "%s\\n" "$code"; shift 5',
   "done",
   'printf "END\\n"',
@@ -131,7 +152,7 @@ export const SANDBOX_RUNNER_HOLDER_BATCH_CHECK_SCRIPT = [
 async function probeHolders(runner: CommandManagedRuntimeRunner, holders: SandboxRunnerHolder[]) {
   if (!holders.length) return [];
   // One holder is one command either way.
-  if (holders.length === 1) return [await probeHolder(runner, holders[0]!)];
+  if (holders.length === 1) return [await probeHolder(runner, holders[0]!, "admission")];
   const result = await runner.execute({
     command: "sh",
     args: ["-c", SANDBOX_RUNNER_HOLDER_BATCH_CHECK_SCRIPT, "paperclip-runner-port-holder-batch", REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
@@ -142,8 +163,7 @@ async function probeHolders(runner: CommandManagedRuntimeRunner, holders: Sandbo
   }).catch(() => null);
   const lines = result && !result.timedOut && result.exitCode === 0 ? result.stdout.split("\n") : [];
   if (lines.length !== holders.length + 2 || lines[holders.length] !== "END") return null;
-  return lines.slice(0, holders.length).map((code): HolderProbe => code === "0" ? "alive"
-    : code === "45" || code === "47" ? "gone" : "unproven");
+  return lines.slice(0, holders.length).map((code, index) => holderProbe(code, holders[index]!));
 }
 
 async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, runtimeRoot: string, ownSessionRoot: string) {
@@ -473,10 +493,11 @@ export async function inspectSandboxSessionRunner(input: {
   } catch { return null; }
 }
 
-async function waitUntilGone(runner: CommandManagedRuntimeRunner, holder: SandboxRunnerHolder, waitMs: number, pollMs: number) {
+async function waitUntilGone(runner: CommandManagedRuntimeRunner, holder: SandboxRunnerHolder, waitMs: number, pollMs: number,
+  action?: "admission") {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    const probe = await probeHolder(runner, holder);
+    const probe = await probeHolder(runner, holder, action);
     if (probe !== "alive") return probe;
     if (Date.now() >= deadline) return "alive" as const;
     await new Promise(done => setTimeout(done, pollMs));
@@ -513,17 +534,12 @@ export async function retireSandboxRunnerPortHolders(input: {
     throw new NativePredecessorRetirementUnprovenError(null, input.providerLeaseId,
       new Error("runner_port_holder_unverifiable: the holder check did not report every holder"));
   }
-  // Another caller may have stopped a Runner since our list and lost contact before its tools: its marker is only in a list read after the probe.
-  const again = async () => (await listSandboxRunnerHolders(input.runner, input.runtimeRoot, input.ownSessionRoot)).holders;
-  const after = probes.includes("gone") ? await again() ?? await again() : [];
   for (const [index, holder] of candidates.entries()) {
     const initial = probes[index];
-    if (initial === "gone" && !holder.reaping) {
-      if (after?.every(other => other.nonce !== holder.nonce || !other.reaping)) continue;
-      throw new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId, new Error(`runner_port_holder_${after ? "reap_pending" : "recheck_unanswered"}`));
-    }
+    if (initial === "gone" && !holder.reaping) continue;
     const unproven = (reason: string) => new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId,
       new Error(`runner_port_holder_${reason}`));
+    if (initial === "reap_pending") throw unproven("reap_pending");
     if (initial === "unproven") throw unproven("unverifiable");
     if (initial === "gone") {
       const boot = await currentBoot(input.runner);
@@ -531,7 +547,9 @@ export async function retireSandboxRunnerPortHolders(input: {
       if (!boot || !start) throw unproven("unverifiable");
       if (boot !== start.boot) continue;
     } else if (holder.runId && await input.retireInProcess(holder.runId)) {
-      if (await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500) !== "gone") throw unproven("still_running");
+      const closed = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500, "admission");
+      if (closed === "reap_pending") throw unproven("reap_pending");
+      if (closed !== "gone") throw unproven("still_running");
       if (!holder.reaping) {
         retired.push(holder.runId);
         continue;
