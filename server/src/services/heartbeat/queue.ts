@@ -1315,7 +1315,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .where(
         and(
           eq(heartbeatRuns.agentId, agentId),
-          eq(heartbeatRuns.status, "running"),
+          // Written into the text, so a kept plan can use the index of queued and running runs.
+          sql`${heartbeatRuns.status} = 'running'`,
         ),
       );
     return Number(count ?? 0);
@@ -4656,7 +4657,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         sql`${key}::text, ${contextText(key)}`), sql`, `)})`,
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.agentId, agentId),
-      eq(heartbeatRuns.status, "queued"),
+      // Written into the text, like the running count above.
+      sql`${heartbeatRuns.status} = 'queued'`,
       cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
     )).orderBy(asc(heartbeatRuns.createdAt));
     return rows.map(({ orderContext, ...run }) => ({
