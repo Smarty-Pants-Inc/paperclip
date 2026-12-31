@@ -2450,7 +2450,8 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
   });
 
   const search = (data: CompanySearchResponse) => data.results?.some(item => item.issue && matches(item.issue));
-  const drawsSign = (queryKey: readonly unknown[], data: unknown) => {
+  // `wasReading`: a read was on its way when the change came, so what it answered may be older than the change.
+  const drawsSign = (queryKey: readonly unknown[], data: unknown, wasReading = false) => {
     if (!data) return false;
     const [root, scope, kind, tab] = queryKey;
     if (root === "issues" && scope === "detail") return detailDrawsSign(data as Issue);
@@ -2476,7 +2477,10 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
     if (root === "records" && kind === "detail") return (data as CompanyRecordDetail).linkedIssues?.some(matches);
     if (root === "user-profile") return (data as UserProfileResponse).recentIssues?.some(matches);
     if (root === "company-search" && queryKey[6] !== "preview") return search(data as CompanySearchResponse);
-    if (source !== "approval" || root !== "issues" || kind === "visible-row-details") return false;
+    // Other changes reach the company's task reads through their own refreshes. Two cases those miss: a read that was
+    // on its way, and task summaries after a change to another task that somebody waits on.
+    const missed = wasReading || (source === "wait" && kind === "summaries");
+    if ((source !== "approval" && !missed) || root !== "issues" || kind === "visible-row-details") return false;
     // The Mine index read also supplies its context rows under a separate, disabled key.
     if (kind === "mine-by-me" && tab === "index" && typeof queryKey.at(-1) === "string") {
       const mine = queryClient.getQueryData<InboxMineSnapshot>(["issues", companyId, "mine-context", queryKey.at(-1)]);
@@ -2488,7 +2492,7 @@ function invalidateTaskSignViews(queryClient: QueryClient, companyId: string, re
   for (const query of queryClient.getQueryCache().findAll()) {
     const { queryKey, state } = query;
     const refresh = () => {
-      if (drawsSign(queryKey, query.state.data)) void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
+      if (drawsSign(queryKey, query.state.data, true)) void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
     };
     // A read on its way may still carry the old sign, and a new one could join it. Look again once it has answered.
     if (state.fetchStatus === "fetching" && query.promise) void query.promise.catch(() => undefined).then(refresh);

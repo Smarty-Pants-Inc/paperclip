@@ -1112,6 +1112,63 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     await expect.soft.poll(() => sign(rowSign(recent, task)).catch(() => "no sign"), { message: device, timeout: 30_000 }).toBe(BLUE);
     await picture(page, info, `${device}-held-dashboard`);
     await page.unrouteAll({ behavior: "wait" });
+
+    // The same with a change that is no approval: the held answer is from before a person was asked, and says nothing.
+    const patch = async (changed: { id: string }, data: object) => json(await request.fetch(`/api/issues/${changed.id}`, { method: "PATCH", data }));
+    const create = async (title: string): Promise<Task> => post(`/api/companies/${company.id}/issues`, { title, status: "todo" });
+    const offer = await create("Offer the stall");
+    let releaseLate = () => {};
+    let releasedLate = false;
+    const lateGate = new Promise<void>((resolve) => { releaseLate = () => { releasedLate = true; resolve(); }; });
+    let caughtLate = () => {};
+    const heldLate = new Promise<void>((resolve) => { caughtLate = resolve; });
+    await page.route((url) => url.pathname === `/api/companies/${company.id}/issues/summaries` && !url.searchParams.has("navigation"),
+      async (route) => {
+        if (releasedLate) return route.continue();
+        const response = await route.fetch();
+        caughtLate();
+        await lateGate;
+        await route.fulfill({ response }).catch(() => undefined);
+      });
+    const again = await openLive(page, `/${company.issuePrefix}/dashboard`);
+    await heldLate;
+    // The dashboard's own task list is read again for the change, and already says who must act.
+    const listed = page.waitForResponse(async (got) => new URL(got.url()).pathname === `/api/companies/${company.id}/issues`
+      && (await got.text().catch(() => "")).includes(SEND), { timeout: 60_000 });
+    const heard = again.waitForEvent("framereceived",
+      { predicate: (frame) => String(frame.payload).includes("issue.updated") && String(frame.payload).includes(offer.id), timeout: 60_000 });
+    await patch(offer, { status: "blocked", unblockDescriptor: { owner: { userId: "local-board" }, action: SEND } });
+    await heard;
+    await listed;
+    releaseLate();
+    const late = () => sign(rowSign(recent, offer)).catch(() => "no sign");
+    await expect.soft.poll(late, { message: `named person, ${device}`, timeout: 30_000 }).toBe(`red · Person: ${SEND}`);
+    await picture(page, info, `${device}-held-named-person`);
+    await page.unrouteAll({ behavior: "wait" });
+
+    // A finished blocker hands the next step to the board: Recents hears of it although the task itself did not change.
+    const count = await create("Count the guests");
+    const chairs = await create("Order the chairs");
+    await patch(chairs, { status: "blocked", blockedByIssueIds: [count.id], unblockDescriptor: { owner: "board", action: VENUE } });
+    await post(`/api/companies/${company.id}/recent-tasks/me`, { issueId: chairs.id });
+    await openLive(page, `/${company.issuePrefix}/projects`);
+    await openRecents(page, device === "phone");
+    const listedRecent = () => sign(rowSign(recents(page), chairs)).catch(() => "no sign");
+    await expect.poll(listedRecent, { message: `recents before, ${device}`, timeout: 30_000 }).toBe(BLUE);
+    await patch(count, { status: "done" });
+    await expect.soft.poll(listedRecent, { message: `recents after, ${device}`, timeout: 30_000 }).toBe(`red · Person: ${VENUE}`);
+    await picture(page, info, `${device}-recents-after-blocker`);
+
+    // The server keeps a list's answer for a moment. An approval has to end that, or the next read says red again.
+    const paid = await create("Pay the baker");
+    const bill = await post(`/api/companies/${company.id}/approvals`,
+      { type: "request_board_approval", payload: { title: "Pay the baker" }, issueIds: [paid.id] });
+    await patch(paid, { status: "blocked" });
+    const asks = async () => (await json(await request.get(`/api/companies/${company.id}/issues?view=compact`)))
+      .find((row: any) => row.id === paid.id).actionRequired?.action ?? null;
+    expect(await asks(), "the list before the approval").toBe("Decide approval");
+    await post(`/api/approvals/${bill.id}/approve`, {});
+    expect.soft(await asks(), "the same list right after the approval").toBe(null);
   });
 }
 
