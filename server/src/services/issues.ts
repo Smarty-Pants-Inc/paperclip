@@ -486,11 +486,14 @@ export async function executeIssuePostCommitActions(
 }
 
 function wakeRequestTargetsIssue(issueId: string) {
-  return sql`(
-    ${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}
-    or ${agentWakeupRequests.payload} ->> 'taskId' = ${issueId}
-    or ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId' = ${issueId}
-    or ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId' = ${issueId}
+  // Fork: the empty path returns the whole JSON value. Keep it below OFFSET 0 so all four
+  // independent matches share one decompression, without losing the ordered scan's early exit.
+  return sql`(select
+    wake.body ->> 'issueId' = ${issueId}
+    or wake.body ->> 'taskId' = ${issueId}
+    or wake.body -> '_paperclipWakeContext' ->> 'issueId' = ${issueId}
+    or wake.body -> '_paperclipWakeContext' ->> 'taskId' = ${issueId}
+    from (select ${agentWakeupRequests.payload} #> '{}' as body offset 0) wake
   )`;
 }
 
