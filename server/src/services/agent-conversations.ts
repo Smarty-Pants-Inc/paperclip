@@ -237,6 +237,14 @@ export async function prepareConversationTurn(
     // The boundary lives on the command comment. A crash/retry reuses it instead of resetting twice.
     if (reset && comment && comment.conversationSessionGeneration == null) {
       await notifyChatRunMilestones(tx, { companyId: issue.companyId, issueId: issue.id });
+      // /new ends the old conversation under this same task lock. Its parked
+      // input can no longer join a turn; close only the receipts it could have taken.
+      const { pendingParkedInputCondition } = await import("./native-runtime/native-predispatch-input.js");
+      const now = new Date();
+      await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+        error: "The user started a new conversation." }).where(pendingParkedInputCondition(issue, {
+        companyId: issue.companyId, agentId: issue.conversationAgentId!,
+      }));
       generation += 1;
       await tx
         .update(issues)
