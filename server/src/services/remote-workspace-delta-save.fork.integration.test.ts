@@ -465,7 +465,7 @@ describe("a save that leaves out what the workspace's last whole save has", () =
   const onlyOf = (work: { companyId: string }) => db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId} and ${snapshots.baseSnapshotId} is not null`)
     .then(() => db.update(snapshots).set({ status: "deleted", deleteAfter: null }).where(sql`${snapshots.companyId} <> ${work.companyId}`));
 
-  describe("left unfinished by a later build", () => {
+  describe("left unfinished", () => {
     /** The stamp of a server process that is gone: a real one that has ended. */
     async function endedServer() {
       const child = exec(process.execPath, ["-e", ""]), { pid } = child.child;
@@ -479,25 +479,22 @@ describe("a save that leaves out what the workspace's last whole save has", () =
       kinds: OWNABLE_KINDS.filter(kind => ["remote_snapshot_save", "remote_snapshot_ledger"].includes(kind.id)) });
 
     it.each((["reserved", "sent", "uploaded"] as const).flatMap(at => (["failed", "running"] as const).map(status => [at, status] as const)))(
-      "stays as it is, and the run saves whole beside it (%s, its operation %s)", async (at, status) => {
+      "is taken up again by its run, in the same row (%s, its operation %s)", async (at, status) => {
       const work = await changed(await wholeSaved());
       const left = await work.run.saveAgainstBase({ leave: { at, ...(status === "running" ? { owner: await endedServer() } : {}) } });
       const row = await save(left), operation = await operationOf(left);
       expect(row).toMatchObject({ status: at === "uploaded" ? "uploaded" : "pending", baseSnapshotId: work.base });
       expect(operation.status).toBe(status);
       const upload = at === "reserved" ? null : (row.metadata!.uploads as Array<{ objectKey: string }>)[0]!.objectKey;
-      const { snapshotId } = await work.run.save(), published = await save(snapshotId);
-      expect(published).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, parentSnapshotId: work.base, sourceRunId: work.run.runId });
-      expect(published.generation).toBe(row.generation + 1);
-      expect(await save(left)).toEqual(row);
-      expect(await operationOf(left)).toEqual(operation);
+      const { snapshotId } = await work.run.save(), published = await save(snapshotId), done = at === "uploaded";
+      // The setting is off here. An upload that is complete and on record is published. Anything else is saved whole, and what was sent stays listed for the cleanup.
+      expect(published).toMatchObject({ id: left, status: "committed", generation: row.generation, parentSnapshotId: work.base, sourceRunId: work.run.runId,
+        ...(done ? { format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base } : { format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null }) });
+      expect((published.metadata!.uploads as Array<{ objectKey: string }>).map(attempt => attempt.objectKey)).toEqual([...new Set([upload, published.objectKey])].filter(Boolean));
 
-      // The reconciler closes the abandoned operation, and the row if nothing was sent. An upload stays, also beside the newer whole
-      // save of its run. That one stays the current save, also for a late retry of the same run.
+      // Nothing is left for the reconciler. The save stays the current one, also for a late retry of the same run.
       await reconcile();
-      expect(await operationOf(left)).toMatchObject({ status: "failed" });
-      if (status === "running") expect((await operationOf(left)).metadata).toMatchObject({ lastFailure: { code: "remote_workspace_save_abandoned" } });
-      expect((await save(left)).status).toBe({ reserved: "deleted", sent: "pending", uploaded: "uploaded" }[at]);
+      expect(await operationOf(left)).toMatchObject({ status: "succeeded" });
       expect((await work.run.save()).snapshotId).toBe(snapshotId);
       const current = async () => readRemoteWorkspaceAuthority((await work.workspace()).metadata);
       expect(await current()).toMatchObject({ snapshotId, dirty: false, writerRunId: null });
@@ -516,18 +513,18 @@ describe("a save that leaves out what the workspace's last whole save has", () =
       for (const name of ["large.bin", "even.log", "repo/code.ts"]) expect([name, restored[name]]).toEqual([name, work.before[name]]);
       expect(restored["notes.md"]).toBe((await tree(next.root))["notes.md"]);
 
-      // The cleanup lets the replaced saves go. An upload and its base go seven days after the report, which comes after 90 days.
-      const begun = row.createdAt.getTime(), stored = async () => upload !== null && (await boxes.storage.headObject(work.companyId, upload)).exists;
-      await onlyOf(work); await cleanUp(new Date(begun + 60 * DAY)); await cleanUp(new Date(begun + 90 * DAY));
-      expect([await stored(), await (await object(work.base)).exists()]).toEqual([upload !== null, upload !== null]);
-      await cleanUp(new Date(begun + 97 * DAY)); await cleanUp(new Date(begun + 98 * DAY));
-      for (const id of [snapshotId, left, work.base]) expect((await save(id)).status).toBe("deleted");
-      for (const key of [upload, (await save(work.base)).objectKey]) if (key) expect((await boxes.storage.headObject(work.companyId, key)).exists).toBe(false);
+      // Nothing needs what was sent any more. The cleanup lets it go with the replaced whole saves. It can't end a save that needs its base yet, so both of those
+      // stay. While the operation still names an invocation of the server that is gone, it holds its saves, as for every save.
+      if (status === "running") return;
+      const end = new Date(Date.now() + 60 * DAY);
+      await onlyOf(work); await cleanUp(end); await cleanUp(new Date(end.getTime() + 30 * DAY));
+      expect([(await save(work.base)).status, (await save(snapshotId)).status]).toEqual(done ? ["superseded", "committed"] : ["deleted", "deleted"]);
+      for (const key of [upload, (await save(work.base)).objectKey]) if (key) expect((await boxes.storage.headObject(work.companyId, key)).exists).toBe(done);
     }, 240_000);
 
     it("is finished whole when that build let the base go first, and not from the upload that needs it", async () => {
       const work = await changed(await wholeSaved()), left = await work.run.saveAgainstBase({ leave: { at: "uploaded" } }), { objectKey: upload } = await save(left);
-      // How a later build starts a save over as a whole one. Its first upload stays listed for the cleanup.
+      // As when a save starts over as a whole one. Its first upload stays listed for the cleanup.
       await db.update(snapshots).set({ ...UNPUBLISHED, baseSnapshotId: null }).where(eq(snapshots.id, left));
       const { snapshotId } = await work.run.save(), saved = await save(snapshotId);
       expect(saved).toMatchObject({ id: left, status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });

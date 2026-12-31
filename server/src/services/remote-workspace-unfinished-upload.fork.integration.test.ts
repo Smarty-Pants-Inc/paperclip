@@ -24,8 +24,10 @@ describe("an unfinished upload that needs a base", () => {
   let db: typeof boxes.db;
   beforeAll(() => { ({ db } = boxes); });
 
+  /** A run takes its own unfinished final save up again, so only the upload of a checkpoint can lie beside a whole save of the same run. */
+  const CHECKPOINT = "repository:one:abc";
   type Left = { at: "reserved" | "sent" | "uploaded"; boundary?: string };
-  /** A task with one whole save, and a next run in the same box whose save a later build began and did not finish. */
+  /** A task with one whole save, and a next run in the same box whose save was begun and not finished. */
   async function unfinished(leave: Left = { at: "uploaded" }) {
     const work = await task(), first = await work.start(), large = randomBytes(256 * 1024);
     await fs.writeFile(path.join(first.root, "large.bin"), large);
@@ -72,8 +74,7 @@ describe("an unfinished upload that needs a base", () => {
       { cwd: path.dirname(path.dirname(script)), env }).then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }), (error: { code: number; stdout: string; stderr: string }) => error);
   }
 
-  it.each<[string, Left]>([["the final save, uploaded", { at: "uploaded" }], ["the final save, sent", { at: "sent" }],
-    ["a checkpoint, uploaded", { at: "uploaded", boundary: "repository:one:abc" }], ["a checkpoint, sent", { at: "sent", boundary: "repository:one:abc" }]])(
+  it.each<[string, Left]>([["a checkpoint, uploaded", { at: "uploaded", boundary: CHECKPOINT }], ["a checkpoint, sent", { at: "sent", boundary: CHECKPOINT }]])(
     "stays when its run saves whole while a file is missing from its box, until it has been reported (%s)", async (_, leave) => {
     const work = await unfinished(leave), file = path.join(work.run.root, "only-here.txt"), away = path.join(boxes.directory, randomUUID());
     // A box that has just been woken can lack a file for a while. The new save has none of it, and it is the current one.
@@ -152,7 +153,7 @@ describe("an unfinished upload that needs a base", () => {
     ["was given up by its owner", (_, newer) => db.update(snapshots).set({ metadata: sql`coalesce(${snapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ retirementActivityId: randomUUID() })}::jsonb` }).where(eq(snapshots.id, newer))],
     ["is older", work => db.update(snapshots).set({ generation: work.row.generation + 100 }).where(eq(snapshots.id, work.upload))],
   ])("is not ended early by a whole save of its run that %s", async (_, change, before) => {
-    const work = await unfinished(); await before?.(work);
+    const work = await unfinished({ at: "uploaded", boundary: CHECKPOINT }); await before?.(work);
     const { snapshotId } = await work.run.save();
     await change(work, snapshotId);
     await reconcile(); await cleanUp(after(work.row.createdAt, 60 * DAY));
