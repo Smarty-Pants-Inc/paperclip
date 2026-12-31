@@ -49,8 +49,8 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
   // Fork: the caller read the number before this lock. An admin of the server may have set another one since.
   if (data.runtimeConfig && !options?.maySetReservedRuns) data = { ...data, runtimeConfig: withSavedReservedRuns(data.runtimeConfig, current.runtimeConfig) };
   const patch = await effects.prepareConfiguration(tx, current, data, options);
-  if (patch.adapterConfig) patch.adapterConfig = withNoPaidCallsMark(patch.adapterConfig,
-    (patch.adapterType ?? current.adapterType) === current.adapterType ? current.adapterConfig : null);
+  if (patch.adapterConfig) patch.adapterConfig = withNoPaidCallsMark(patch.adapterType ?? current.adapterType, patch.adapterConfig,
+    current.adapterType === "process" ? current.adapterConfig : null);
   assertConfigurationFields(patch);
   const patched = <K extends "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">(key: K) =>
     Object.prototype.hasOwnProperty.call(patch, key) && !jsonEqual(patch[key], current[key]);

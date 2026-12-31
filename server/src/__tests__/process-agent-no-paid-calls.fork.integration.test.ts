@@ -473,21 +473,26 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       expect(await hired(said)).toBeUndefined();
     }, 60_000);
 
-    it.each([["the same script", {}, true], ["another script", { args: ["-e", "console.log('another script')"] }, false],
-      ["another script, and says the mark itself", { args: ["-e", "console.log('another script')"], callsNoModel: true }, false],
-    ])("keeps the mark of a hire that waits for approval only for its own script: %s", async (_name, change, kept) => {
-      const b = await board();
+    const OTHER_SCRIPT = { args: ["-e", "console.log('another script')"] };
+    it.each<[string, { adapterType?: string; linked?: boolean }, Record<string, unknown>, boolean]>([
+      ["the same script", {}, {}, true], ["another script", {}, OTHER_SCRIPT, false],
+      ["another script, and says the mark itself", {}, { ...OTHER_SCRIPT, callsNoModel: true }, false],
+      ["an agent that was no script agent before", { adapterType: "http" }, {}, false],
+      ["a proposal without a waiting agent", { linked: false }, {}, false], ["another script in such a proposal", { linked: false }, OTHER_SCRIPT, false],
+    ])("after the approval of a hire that was revised, the mark counts only for a waiting agent's own script: %s", async (_name, { adapterType = "process", linked = true }, change, kept) => {
+      const b = await board(), name = `Timer ${randomUUID()}`;
       await pg.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, b.companyId));
-      const { agent, approval } = await b.call("post", `/companies/${b.companyId}/agent-hires`, { name: `Timer ${randomUUID()}`, role: "engineer", adapterType: "process",
-        adapterConfig: { ...node("console.log('checked')"), callsNoModel: true } });
-      await b.call("post", `/approvals/${approval.id}/request-revision`, {});
-      const { payload } = await b.call("get", `/approvals/${approval.id}`);
-      expect(payload.adapterConfig).toMatchObject({ callsNoModel: expect.any(String) });
-      await b.call("post", `/approvals/${approval.id}/resubmit`, { payload: { ...payload, adapterConfig: { ...payload.adapterConfig, ...change } } });
-      await b.call("post", `/approvals/${approval.id}/approve`, {});
-      const { adapterConfig } = await b.call("get", `/agents/${agent.id}`);
-      expect(adapterConfig).toMatchObject("args" in change ? { args: change.args } : { args: payload.adapterConfig.args });
-      expect(adapterConfig.callsNoModel).toEqual(kept ? payload.adapterConfig.callsNoModel : undefined);
+      const hire = { name, role: "engineer", adapterType, adapterConfig: { ...node("console.log('checked')"), url: hookUrl, callsNoModel: true } };
+      const { id } = linked ? (await b.call("post", `/companies/${b.companyId}/agent-hires`, hire)).approval
+        : await b.call("post", `/companies/${b.companyId}/approvals`, { type: "hire_agent", payload: hire });
+      await b.call("post", `/approvals/${id}/request-revision`, {});
+      const { payload } = await b.call("get", `/approvals/${id}`);
+      await b.call("post", `/approvals/${id}/resubmit`, { payload: { ...payload, adapterType: "process", adapterConfig: { ...payload.adapterConfig, ...change } } });
+      await b.call("post", `/approvals/${id}/approve`, {});
+      const [agent] = await pg.db.select().from(agents).where(eq(agents.name, name));
+      expect(agent).toMatchObject({ adapterType: "process", lifecycleState: expect.not.stringMatching("pending_approval"), adapterConfig: { args: change.args ?? hire.adapterConfig.args } });
+      expect(agent!.adapterConfig.callsNoModel).toEqual(kept ? payload.adapterConfig.callsNoModel : undefined);
+      if (kept) expect(agent!.adapterConfig.callsNoModel).toEqual(expect.any(String));
     }, 60_000);
 
     it.each([

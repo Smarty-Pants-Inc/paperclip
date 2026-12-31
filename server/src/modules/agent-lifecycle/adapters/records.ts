@@ -58,7 +58,8 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const responsibleUserId = options?.responsibleUserId ?? options?.createdByUserId;
         const values: typeof agents.$inferInsert = {
           ...prepared,
-          ...(prepared.adapterConfig ? { adapterConfig: withNoPaidCallsMark(prepared.adapterConfig, setup?.adapterConfig ?? null) } : {}),
+          ...(prepared.adapterConfig ? { adapterConfig: withNoPaidCallsMark(prepared.adapterType ?? setup?.adapterType ?? "process",
+            prepared.adapterConfig, setup?.adapterType === "process" ? setup.adapterConfig : null) } : {}),
           // Fork: finishing a setup draft that does not mention permissions keeps the draft's: an omission is
           // never read as "standard" (it would lift a trust restriction the draft was saved with).
           ...(setup ? { permissions: data.permissions === undefined ? setup.permissions
@@ -166,9 +167,10 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const patch = await effects.prepareHireApproval(txDb, existing, approvedPayload);
         if (patch.adapterConfig) {
           // Fork: an approved proposal can be a revised copy. It keeps the waiting agent's mark for the same script, and says none itself.
-          const [stored] = await tx.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, id)).for("no key update");
-          const { callsNoModel, ...proposed } = patch.adapterConfig;
-          patch.adapterConfig = withNoPaidCallsMark({ ...proposed, ...(callsNoModel ? { callsNoModel: stored?.adapterConfig.callsNoModel } : {}) }, stored?.adapterConfig ?? null);
+          const [stored] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, id)).for("no key update");
+          const saved = stored?.adapterType === "process" ? stored.adapterConfig : null;
+          patch.adapterConfig = withNoPaidCallsMark(patch.adapterType ?? stored?.adapterType ?? "process",
+            patch.adapterConfig.callsNoModel === true ? { ...patch.adapterConfig, callsNoModel: saved?.callsNoModel } : patch.adapterConfig, saved);
         }
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, existing.companyId));
         const holds = existing.lifecycleHolds.filter(hold => hold !== "company_paused" && hold !== "company_archived");

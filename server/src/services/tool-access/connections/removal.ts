@@ -704,8 +704,13 @@ async function removeConnection(
       .set({
         credentialRefs: [],
         credentialSecretRefs: [],
-        config: connection.connectionPurpose === "ai" ? withStoredSubscriptionMark(withoutInlineOAuthTokens(connection.config)) : withoutInlineOAuthTokens(connection.config),
-        transportConfig: withoutInlineOAuthTokens(connection.transportConfig),
+        ...(connection.connectionPurpose === "ai" ? {
+          config: withStoredSubscriptionMark(withoutInlineOAuthTokens(connection.config)),
+          transportConfig: withStoredSubscriptionMark(withoutInlineOAuthTokens(connection.transportConfig)),
+        } : {
+          config: withoutInlineOAuthTokens(connection.config),
+          transportConfig: withoutInlineOAuthTokens(connection.transportConfig),
+        }),
         updatedAt: now,
       })
       .where(eq(toolConnections.id, connection.id))

@@ -1,3 +1,4 @@
+import { withoutNoPaidCallsMark } from "../../../lib/no-paid-calls-mark.js";
 import { runWithoutAutomaticPrimary } from "../../../lib/request-attribution.js";
 import { agentAppearanceSchema } from "@paperclipai/shared";
 import { approvals, type Db } from "@paperclipai/db";
@@ -85,7 +86,8 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
             adapterType: String(payload.adapterType ?? "process"),
             adapterConfig:
               typeof payload.adapterConfig === "object" && payload.adapterConfig !== null
-                ? (payload.adapterConfig as Record<string, unknown>)
+                // Fork: the proposal can be a revised copy, so it doesn't say for its script that it makes no paid calls.
+                ? withoutNoPaidCallsMark(payload.adapterConfig as Record<string, unknown>)
                 : {},
             budgetMonthlyCents:
               typeof payload.budgetMonthlyCents === "number" ? payload.budgetMonthlyCents : 0,

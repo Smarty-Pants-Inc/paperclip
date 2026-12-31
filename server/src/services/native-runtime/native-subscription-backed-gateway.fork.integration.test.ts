@@ -488,6 +488,8 @@ for (const line of ${JSON.stringify(lines)}) console.log(JSON.stringify(line));
       });
       await removing;
       expect(await t.config(), "removed").toMatchObject({ aiSubscriptionBacked: false });
+      const [removed] = await t.db.select().from(toolConnections).where(eq(toolConnections.id, t.connectionId));
+      expect(removed!.transportConfig).toMatchObject({ aiSubscriptionBacked: false });
 
       for (const account of ["plain key", "subscription login"] as const) {
         const other = await setup(on, "openai", account);
