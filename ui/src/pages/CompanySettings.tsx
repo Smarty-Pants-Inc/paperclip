@@ -43,6 +43,7 @@ import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
 import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
 import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 import { useServerDoor } from "../components/settings-short/useSettingsRows";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { useShortMenus } from "../hooks/useShortMenus";
 import { SERVER_GENERAL_PATH, SERVER_PATH, SETTINGS_HOME_PATH } from "../lib/settings-short";
 import { Link } from "@/lib/router";
@@ -56,6 +57,13 @@ export function CompanySettings({ part: asked }: { part?: "server" } = {}) {
   const showOrg = part !== "server";
   const showServer = part !== "org";
   const door = useServerDoor();
+  const { hidden } = useHiddenSettings();
+  const serverTopics = [
+    "Budget owner", "cards", "AI billing",
+    ...(door.serverAdmin && !hidden.has("instance.general.deploymentStatus") ? ["deployment"] : []),
+    ...(door.serverAdmin && !hidden.has("instance.general.censorUsernameInLogs") ? ["names in logs"] : []),
+    ...(door.serverAdmin && !hidden.has("instance.general.backupRetention") ? ["backups"] : []),
+  ];
   const {
     companies,
     selectedCompany,
@@ -639,7 +647,7 @@ export function CompanySettings({ part: asked }: { part?: "server" } = {}) {
 
       {part === "org" && door.show ? (
         <p className="text-sm text-muted-foreground">
-          Budget owner, cards and AI billing are under{" "}
+          {new Intl.ListFormat("en-GB").format(serverTopics)} are under{" "}
           <Link to={SERVER_GENERAL_PATH} className="underline underline-offset-4">Server</Link>.
         </p>
       ) : null}

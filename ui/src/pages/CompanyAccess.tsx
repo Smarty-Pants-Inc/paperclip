@@ -386,7 +386,7 @@ export function CompanyAccess() {
         ) : null}
 
         {access?.canApproveJoinRequests && pendingAgentJoinRequests.length > 0 ? (
-          <div className="space-y-3">
+          <div className="space-y-3 wrap-anywhere">
             <h3 className="text-sm font-semibold">Pending agent joins</h3>
             {pendingAgentJoinRequests.map((request) => (
               <PendingJoinRequestCard

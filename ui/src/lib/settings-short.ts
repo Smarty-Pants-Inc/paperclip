@@ -7,8 +7,8 @@
  */
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "./instance-settings";
 
-export const SETTINGS_HOME_PATH = "/company/settings/home";
-export const SERVER_PATH = "/company/settings/server";
+export const SETTINGS_HOME_PATH = `${INSTANCE_SETTINGS_PATH_PREFIX}/home`;
+export const SERVER_PATH = `${INSTANCE_SETTINGS_PATH_PREFIX}/server`;
 export const SERVER_GENERAL_PATH = `${SERVER_PATH}/general`;
 export const PROFILE_PATH = `${INSTANCE_SETTINGS_PATH_PREFIX}/profile`;
 
@@ -45,12 +45,12 @@ export function settingsRowFor(segments: readonly string[], search = ""): Settin
   if (settings === "export" || settings === "import") return "server";
   if (settings !== "settings") return null;
   if (!page) return "org";
-  if (page === "home") return null;
   if (page === "members" || page === "access" || page === "invites") return "people";
   // Outside vaults are the Keys page opened from behind the Server door.
   if (page === "secrets") return new URLSearchParams(search).get("tab") === "vaults" ? "server" : "keys";
-  if (page === "server" || page === "connections" || page === "environments") return "server";
+  if (page === "connections" || page === "environments") return "server";
   if (page === "instance") {
+    if (sub === "home") return null;
     if (sub === "profile") return "you";
     if (!sub || sub === "general" || sub === "heartbeats") return "org";
     return "server";

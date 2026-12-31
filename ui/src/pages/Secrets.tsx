@@ -780,16 +780,16 @@ export function Secrets() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
-  const [activeTab, setActiveTab] = useState<SecretsTab>("secrets");
+  const [localTab, setLocalTab] = useState<SecretsTab>("secrets");
   // Operator-hidden sub-tabs (UI-only; the secrets APIs stay live for agents).
   const { hidden: hiddenSettings } = useHiddenSettings();
   const hideVaultsTab = hidesCompanySection(hiddenSettings, "company.secrets.vaults");
   const hideProposalsTab = hidesCompanySection(hiddenSettings, "company.secrets.proposals");
   useEffect(() => {
-    if ((activeTab === "vaults" && hideVaultsTab) || (activeTab === "proposals" && hideProposalsTab)) {
-      setActiveTab("secrets");
+    if ((localTab === "vaults" && hideVaultsTab) || (localTab === "proposals" && hideProposalsTab)) {
+      setLocalTab("secrets");
     }
-  }, [activeTab, hideVaultsTab, hideProposalsTab]);
+  }, [localTab, hideVaultsTab, hideProposalsTab]);
   // In the short Settings this page is "Keys". Outside vaults are behind the "Server" door,
   // which opens this page with `?tab=vaults`.
   const { short } = useShortMenus();
@@ -800,10 +800,32 @@ export function Secrets() {
   const [providerFilter, setProviderFilter] = useState<SecretProvider | "all">("all");
   const [providedByFilter, setProvidedByFilter] = useState<ProvidedByFilter>("all");
   const [searchParams, setSearchParams] = useSearchParams();
-  const askedForVaults = short && searchParams.get("tab") === "vaults" && !hideVaultsTab;
+  // The vaults address and the Keys row use the same mounted page. Don't copy
+  // that address into tab state: Back, reload and the sidebar must agree.
+  const outsideVaults = short && searchParams.get("tab") === "vaults";
+  const activeTab = outsideVaults && !hideVaultsTab ? "vaults" : localTab;
+  // Back can return here from My secrets or Proposals. A later click on the
+  // Keys row must open Secrets, not the tab from that previous visit.
   useEffect(() => {
-    if (askedForVaults) setActiveTab("vaults");
-  }, [askedForVaults]);
+    if (outsideVaults) setLocalTab("secrets");
+  }, [outsideVaults]);
+
+  function setActiveTab(tab: SecretsTab) {
+    const openVaults = short && tab === "vaults";
+    setLocalTab(openVaults ? "secrets" : tab);
+    if (!openVaults && !outsideVaults) return;
+    const next = new URLSearchParams(searchParams);
+    if (openVaults) {
+      next.set("tab", "vaults");
+      // Manage vaults can also be opened from the secret detail sheet.
+      next.delete("secret");
+      next.delete("definition");
+    } else {
+      next.delete("tab");
+    }
+    setSearchParams(next);
+  }
+
   // The detail sheet is deep-linkable: `?secret=<id>` /
   // `?definition=<id>` are the source of truth for the current selection, so
   // every open secret has a shareable URL and Back closes the sheet.
@@ -2777,7 +2799,7 @@ export function Secrets() {
                       hideVaultsTab
                         ? undefined
                         : () => {
-                            setDetailSelection(null);
+                            if (!short) setDetailSelection(null);
                             setActiveTab("vaults");
                           }
                     }

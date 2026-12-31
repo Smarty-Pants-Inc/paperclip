@@ -43,13 +43,13 @@ export function ShortSettingsSidebar() {
               label={row.label}
               icon={row.icon}
               badge={row.badge}
-              active={current === row.key}
+              currentPage={current === row.key}
             />
           ))}
         </div>
         {door.show ? (
           <div className="flex flex-col gap-0.5 border-t border-border pt-3">
-            <SidebarNavItem to={SERVER_PATH} label="Server" icon={ServerCog} active={current === "server"} />
+            <SidebarNavItem to={SERVER_PATH} label="Server" icon={ServerCog} currentPage={current === "server"} />
             <p className="pl-10.5 pr-4 text-xs text-muted-foreground">Administrators only</p>
           </div>
         ) : null}
@@ -62,10 +62,9 @@ export function ShortSettingsSidebar() {
 export function ShortSettingsBack() {
   const { segments, current } = useSettingsPlace();
   const door = useServerDoor();
-  const onHome = segments[2]?.toLowerCase() === "home";
-  if (onHome) return null;
-  const onServerList = segments[2]?.toLowerCase() === "server" && !segments[3];
-  const behindDoor = door.show && current === "server" && !onServerList;
+  const path = `/${segments.join("/")}`.toLowerCase();
+  if (path === SETTINGS_HOME_PATH) return null;
+  const behindDoor = door.show && current === "server" && path !== SERVER_PATH;
   return (
     <nav aria-label="Settings" className="-ml-2">
       <Link

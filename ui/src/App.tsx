@@ -529,11 +529,6 @@ function LegacySettingsRedirect() {
     return <PaperclipLoading />;
   }
 
-  // The short Settings opens on the person, not on the organization.
-  if (savedShortMenus() && /\/settings\/?$/.test(location.pathname)) {
-    return <Navigate to={SETTINGS_HOME_PATH} replace />;
-  }
-
   const targetCompany =
     (companyPrefix
       ? companies.find((company) => company.issuePrefix.toUpperCase() === companyPrefix.toUpperCase())
@@ -552,6 +547,11 @@ function LegacySettingsRedirect() {
       return <Navigate to="/onboarding" replace />;
     }
     return <NoCompaniesStartPage />;
+  }
+
+  // An unprefixed bookmark can resolve before the selected company is set.
+  if (savedShortMenus() && /\/settings\/?$/.test(location.pathname)) {
+    return <Navigate to={`/${targetCompany.issuePrefix}${SETTINGS_HOME_PATH}`} replace />;
   }
 
   const normalizedPath = filterHiddenInstanceSettingsPath(
