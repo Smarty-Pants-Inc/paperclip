@@ -383,7 +383,7 @@ import {
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
-import { automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
+import { answersBlockedTask, automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
 import { handOffChangedCrashProvider } from "./native-interruption-continuation.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -2842,7 +2842,8 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        (savedCheckout || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
+        // Fork: a resumed answer on a blocked task takes no checkout, as the start before it, also when the other task is done by now.
+        (savedCheckout || removal || (!dependencyResponse && (automaticCrash && !answersBlockedTask(context) || isResolvedInteractionContinuationWakeContext(context))))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         let answeredBlock = null as number | null; // Fork: the version of the block that a person's answer lifts

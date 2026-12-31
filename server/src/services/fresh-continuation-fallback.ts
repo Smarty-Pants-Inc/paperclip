@@ -48,7 +48,7 @@ import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
+import { answersBlockedTask, crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
@@ -1215,7 +1215,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
-  if (issue.status === "blocked") {
+  // Fork: the crashed start only answered a comment on a task that another one blocks. Its answer goes on, and the block stays.
+  const answersBlocked = crash !== undefined && answersBlockedTask(crash.evidence) && crashDecisionCurrent(issue, crash.evidence);
+  if (issue.status === "blocked" && !answersBlocked) {
     // Fork: the note of this run's own block can stand on another run's hold: one that was still open on the task when this run fell.
     ownsBlock = failureOwnsBlock(holds, issue, run) || (await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
@@ -1601,7 +1603,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Blocked so no sweep starts a turn that would repeat the refused run's actions.
     await issueService(tx).addComment(issue.id, GIT_STATE_RESTORED_TEXT, {}, { authorType: "system",
       presentation: systemNoticePresentation({ tone: "info", title: "Last saved files restored" }) });
-  } else if (issue.status === "blocked") {
+  } else if (issue.status === "blocked" && !answersBlocked) {
     // Fork: an answered card resumes work already in progress. The dispatch
     // gate would cancel it on todo. Verify the saved receipt and its answer
     // under this task lock, without changing ordinary comment admission.

@@ -130,6 +130,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { savedByFallenOpening, savedByRunBeforeOpening } from "./fallen-opening-writer.fork.js";
+import { answersCommentOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, unansweredPiStart, readKeptPiCrash, SIGN_IN_HANDOFF, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -20626,10 +20627,13 @@ async function executePaperclipNativeSessionAttempt(
         ) {
           terminalRunToReport = updatedRun;
         }
+        // Fork: a start that only answers a comment runs on a task that another one blocks.
+        const answeredBlockedTask = crashSession !== null && failureTask?.status === "blocked" && !failureTask.checkoutRunId
+          && answersCommentOnBlockedTask(updatedRun);
         const stillOwnsTask =
           (updatedRun.resultJson?.firstTurnDispatchCommitted === true || automaticTurnStillOwned(failureTask, updatedRun)) &&
           failureTask?.assigneeAgentId === input.execution.binding.agentId &&
-          ["in_progress", "in_review"].includes(failureTask.status) &&
+          (["in_progress", "in_review"].includes(failureTask.status) || answeredBlockedTask) &&
           (!failureTask.executionRunId ||
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
@@ -20725,7 +20729,7 @@ async function executePaperclipNativeSessionAttempt(
             coordinatorAttempt: attempt,
             ...(piSignInWait ? { piSignInWait } : {}),
             ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
-              crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
+              crashStatusDecisionId: failureTask!.lastStatusDecisionId, ...(answeredBlockedTask ? { crashTaskStatus: "blocked" } : {}) } : {}),
             sourceFailureCode,
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             ...(pluginTaskError ? { pluginTaskError } : {}),
