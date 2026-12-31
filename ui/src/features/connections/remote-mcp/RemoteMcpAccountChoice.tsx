@@ -28,7 +28,7 @@ export function RemoteMcpAccountChoice({
       <StepHeader
         title={upstreamServiceName ? `Connect ${upstreamServiceName} through ${providerName}` : undefined}
         appIdentity={{ name: providerName, logoUrl: null }}
-        step="key" activeIndex={0} labels={[]} onCancel={onCancel}
+        step="key" activeIndex={0} labels={[]} onCancel={onCancel} cancelDisabled={Boolean(pendingId)}
       />
       <p className="text-sm text-muted-foreground">
         Use an existing connection or connect a new account. Existing access

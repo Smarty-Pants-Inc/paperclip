@@ -19,6 +19,8 @@ export interface StepHeaderProps {
    */
   unverifiedHost?: string | null;
   onCancel?: () => void;
+  /** Something the person chose is being saved, and closing would not stop it. */
+  cancelDisabled?: boolean;
   /** A step without a header. It also takes away the one its dialog shows. */
   hidden?: boolean;
 }
@@ -43,6 +45,7 @@ export function SetupHeader({
   appIdentity,
   unverifiedHost,
   onCancel,
+  cancelDisabled = false,
   hidden = false,
   keepPlace = false,
 }: StepHeaderProps & {
@@ -65,7 +68,7 @@ export function SetupHeader({
             {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} className="mt-2" /> : null}
           </div>
         </div>
-        {onCancel && <Button variant="ghost" size="sm" onClick={onCancel}>
+        {onCancel && <Button variant="ghost" size="sm" disabled={cancelDisabled} onClick={onCancel}>
           Cancel
         </Button>}
       </div>

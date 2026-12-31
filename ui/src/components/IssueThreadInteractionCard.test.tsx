@@ -12,8 +12,6 @@ import { queryKeys } from "@/lib/queryKeys";
 import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
 import { ApiError } from "../api/client";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
-// A card fetches connection setup when it opens. Load it with this file, so that no case waits for its first import.
-import "@/features/connections/ConnectionSetupFlow";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
 import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
 import { interactionQuestionDraftKey } from "@/lib/question-draft";
@@ -399,7 +397,8 @@ describe("IssueThreadInteractionCard", () => {
       expect(setupDialog).toBeTruthy();
       expect(setupDialog?.textContent).not.toContain("Loading connection options");
       expect(routerMocks.readSearchParams).toHaveBeenCalled();
-    });
+      // The first open fetches the setup code; the limit only stops a hang.
+    }, { timeout: 30_000 });
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).toBeTruthy();
     expect(dialog?.textContent).toContain("Connect Notion");

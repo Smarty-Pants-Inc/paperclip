@@ -275,6 +275,47 @@ test("with saved accounts to choose from, the name and Cancel stay where they we
   }
 });
 
+test("while a saved account is being given to the agent, Cancel waits too", async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const server = await fakeServer();
+  try {
+    const home = await company(request);
+    await savedAccounts(request, home.id, "zapier", server.url);
+    const { url } = await conversation(request, { service: "zapier" }, home);
+    await page.goto(url);
+    await connect(page).click({ timeout: 30_000 });
+    const dialog = page.getByRole("dialog");
+    const account = dialog.getByRole("button", { name: "Design team" });
+    const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+    const connectNew = dialog.getByRole("button", { name: "Connect new", exact: true });
+    await expect(account).toBeEnabled({ timeout: 30_000 });
+    await expect(cancel).toBeEnabled();
+
+    // The first try is lost on the way: Cancel works again, and so does the choice.
+    const complete = /\/api\/connection-intents\/[^/]+\/complete/;
+    let lose!: () => void;
+    const lost = new Promise<void>((resolve) => { lose = resolve; });
+    await page.route(complete, async (route) => { await lost; await route.abort(); });
+    await Promise.all([page.waitForRequest(complete), account.click()]);
+    for (const button of [account, connectNew, cancel]) await expect(button).toBeDisabled();
+    lose();
+    await expect(dialog.getByRole("alert")).toBeVisible();
+    for (const button of [account, connectNew, cancel]) await expect(button).toBeEnabled();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+
+    const granted = await hold(page, complete);
+    await account.click();
+    await granted.requested;
+    for (const button of [account, connectNew, cancel]) await expect(button).toBeDisabled();
+    const answer = page.waitForResponse(complete);
+    granted.release();
+    expect((await answer).ok()).toBe(true);
+    await expect(dialog).toHaveCount(0);
+  } finally {
+    await server.close();
+  }
+});
+
 test("setup that can't be loaded says so, and offers Close and Reload page", async ({ page, request, context }) => {
   test.setTimeout(120_000);
   const { url } = await conversation(request, { service: "notion" });
