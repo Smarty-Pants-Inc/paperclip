@@ -39,6 +39,8 @@ import { useDialogActions } from "../context/DialogContext";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useSidebar } from "../context/SidebarContext";
+import { isFloat } from "@/float/float";
+import { FloatDesk, FloatHead } from "@/float/frame";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { standsAloneAgentPage } from "../pages/agent-detail/stands-alone";
@@ -189,6 +191,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const { enabled: classicStreamlinedUiEnabled } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, userId: workspacePreferenceUserId } = useCoordinatorWorkspaceEnabled();
   const { short: shortNavigation } = useShortMenus();
+  const floatFrame = isFloat() && coordinatorWorkspaceEnabled && !isMobile;
   useBrowserTimeZoneSync(selectedCompanyId, workspacePreferenceUserId);
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
   const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
@@ -668,6 +671,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : coordinatorWorkspaceEnabled ? DEVICE_STORAGE_KEYS.coordinatorSidebarWidth : undefined}
           >
             {designSandbox ? <Suspense fallback={null}><DesignSandboxSidebar /></Suspense> : <>
+              {floatFrame ? <FloatHead /> : null}
               <div className="flex flex-1 min-h-0 min-w-0">
                 <PrimarySidebarSlot
                   showContextual={replacesPrimarySidebar}
@@ -860,7 +864,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           />
         </div>
       ) : null}
-      <DeferredCommandPalette />
+      {floatFrame ? <FloatDesk /> : <DeferredCommandPalette />}
       <BoardDialogs />
       <CloudTrialGate />
       <AiProviderConnectHostDialog />
