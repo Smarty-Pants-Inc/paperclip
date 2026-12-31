@@ -1,0 +1,168 @@
+/* Float's measures. Colors come from the theme the app already has, so each color theme works, light and dark.
+   The coordinator workspace has a palette of its own, so the values that mix colors are worked out there again. */
+[data-ui-float],
+[data-ui-float] .coordinator-workspace {
+  /* Colors */
+  --float-bg: var(--background);
+  --float-fg: var(--foreground);
+  --float-card: var(--card);
+  --float-card-fg: var(--card-foreground);
+  --float-primary: var(--primary);
+  --float-primary-fg: var(--primary-foreground);
+  --float-muted: var(--muted);
+  --float-muted-fg: var(--muted-foreground);
+  --float-accent: var(--accent);
+  --float-ring: var(--ring);
+  --float-selected: var(--sidebar-accent);
+  --float-pressed: var(--card);
+  --float-hairline: color-mix(in oklab, var(--foreground) 10%, transparent);
+  --float-glass: color-mix(in oklab, var(--card) 72%, transparent);
+  --float-glass-solid: color-mix(in oklab, var(--background) 97%, transparent);
+  --float-glass-line: color-mix(in oklab, var(--foreground) 8%, transparent);
+  --float-scrim: color-mix(in oklab, var(--foreground) 28%, transparent);
+  --float-todo: var(--status-task-icon-todo);
+  --float-live: var(--status-task-icon-in_progress);
+  --float-review: var(--status-task-icon-in_review);
+  --float-done: var(--status-task-icon-done);
+  --float-problem: var(--status-task-icon-blocked);
+  /* The same red for text and signs: mixed toward the text color until both read well on a button or a tile, light and dark. */
+  --float-problem-text: color-mix(in oklab, var(--status-task-icon-blocked) 74%, var(--foreground));
+  --float-quiet: var(--status-task-icon-cancelled);
+
+  /* Shadows */
+  --float-shadow-1: 0 1px 2px color-mix(in oklab, var(--foreground) 6%, transparent), 0 2px 8px color-mix(in oklab, var(--foreground) 4%, transparent);
+  --float-shadow-2: 0 1px 2px color-mix(in oklab, var(--foreground) 6%, transparent), 0 10px 32px color-mix(in oklab, var(--foreground) 10%, transparent);
+  --float-shadow-sheet: 0 24px 80px oklch(0 0 0 / 0.24);
+  --float-edge: 0 0 0 1px var(--float-hairline);
+}
+
+.dark[data-ui-float],
+.dark[data-ui-float] .coordinator-workspace {
+  --float-pressed: var(--sidebar-accent);
+  --float-hairline: oklch(1 0 0 / 0.1);
+  --float-glass: color-mix(in oklab, color-mix(in oklab, var(--card) 97%, white) 70%, transparent);
+  --float-glass-solid: color-mix(in oklab, color-mix(in oklab, var(--card) 99%, white) 98%, transparent);
+  --float-glass-line: oklch(1 0 0 / 0.12);
+  --float-scrim: oklch(0 0 0 / 0.5);
+  --float-shadow-1: 0 1px 2px oklch(0 0 0 / 0.3);
+  --float-shadow-2: 0 1px 2px oklch(0 0 0 / 0.3), 0 12px 36px oklch(0 0 0 / 0.38);
+}
+
+[data-ui-float] {
+  /* Type: size / unitless leading. Round repeating ratios UP to five places. Rounding down
+     can drop a 20px line just below 20 and move a text baseline a full pixel in Chromium. */
+  --float-font: var(--font-sans);
+  --float-mono: var(--font-mono);
+  --float-text: 14px/1.42858;
+  --float-note: 13px/1.38462;
+  --float-small: 12px/1.33334;
+  --float-lead: 15px/1.46667;
+  --float-row-title: 14px/1.42858;
+  --float-heading: 15px/1.33334;
+  --float-title: 30px/1.2;
+  --float-title-track: -0.025em;
+  --float-empty-title: 20px/1.3;
+  --float-control-text: 14px;
+  --float-field-text: 14px;
+  --float-field-line: 1.42858;
+
+  /* Corners */
+  --float-r-row: 8px;
+  --float-r-item: 11px;
+  --float-r-field: 12px;
+  --float-r-menu: 16px;
+  --float-r-card: 16px;
+  --float-r-island: 18px;
+  --float-r-group: 20px;
+  --float-r-sheet: 24px;
+  --float-r-full: 999px;
+
+  /* Times */
+  --float-fast: 0.16s;
+  --float-med: 0.26s;
+  --float-sheet-time: 0.18s;
+  --float-ease: cubic-bezier(0.25, 0.1, 0.3, 1);
+  --float-ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* The page: one left edge for its title, headings, switches, groups and notes */
+  --float-page-w: 860px;
+  --float-page-x: 28px;
+  --float-page-top: 40px;
+  --float-page-end: 120px;
+
+  /* Heights of what is pressed */
+  --float-control: 34px;
+  --float-control-x: 14px;
+  --float-round: 40px;
+  --float-seg: 28px;
+  --float-seg-x: 14px;
+  --float-menu-item: 34px;
+  --float-menu-w: 210px;
+  --float-sheet-btn: 36px;
+  --float-undo: 44px;
+  --float-undo-btn: 32px;
+  --float-row-h: 44px;
+  --float-row-y: 11px;
+  --float-row-x: 14px;
+
+  /* Where the undo note stands. A page with a message field raises it; one beside a sidebar moves its middle. */
+  --float-undo-bottom: 24px;
+  --float-undo-middle: 50%;
+
+  --float-blur: saturate(180%) blur(20px);
+}
+
+/* A finger needs 44 px, on a phone and on a tablet. */
+@media (width < 48rem), (pointer: coarse) {
+  [data-ui-float] {
+    --float-control: 44px;
+    --float-round: 44px;
+    --float-seg: 44px;
+    --float-menu-item: 46px;
+    --float-sheet-btn: 44px;
+    --float-undo: 52px;
+    --float-undo-btn: 44px;
+    --float-row-h: 52px;
+    /* Under 16 px, Safari zooms the page in when a field takes the focus. */
+    --float-field-text: 17px;
+    --float-field-line: 1.17648;
+  }
+}
+
+@media (width < 48rem) {
+  [data-ui-float] {
+    --float-text: 16px/1.375;
+    --float-note: 14px/1.35715;
+    --float-lead: 17px/1.35295;
+    --float-row-title: 17px/1.29412;
+    --float-title: 34px/1.17648;
+    --float-control-text: 16px;
+    --float-field-line: 1.29412;
+    --float-control-x: 18px;
+    --float-seg-x: 6px;
+    --float-menu-w: 240px;
+    --float-row-y: 13px;
+    --float-r-sheet: 28px;
+    --float-sheet-time: 0.3s;
+    --float-page-x: 16px;
+    --float-page-top: 72px;
+    --float-undo-bottom: var(--mobile-nav-overlay-bottom);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-ui-float],
+  [data-ui-float] .coordinator-workspace,
+  .dark[data-ui-float],
+  .dark[data-ui-float] .coordinator-workspace {
+    --float-glass: var(--float-glass-solid);
+    --float-blur: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-ui-float] {
+    --float-fast: 0s;
+    --float-med: 0s;
+    --float-sheet-time: 0s;
+  }
+}

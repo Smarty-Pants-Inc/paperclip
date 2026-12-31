@@ -35,7 +35,8 @@
         // the saved preference before the module runs.
         document.paperclipUiRefresh = false;
         try {
-          const refreshed = !document.querySelector('meta[name="paperclip-hidden-menus"][content~="navigation.advanced"]')
+          const refreshed = !document.documentElement.hasAttribute("data-ui-float")
+            && !document.querySelector('meta[name="paperclip-hidden-menus"][content~="navigation.advanced"]')
             && window.localStorage.getItem("paperclip.legacy-ui") === "false";
           document.paperclipUiRefresh = refreshed;
           document.documentElement.toggleAttribute("data-ui-refresh", refreshed);
