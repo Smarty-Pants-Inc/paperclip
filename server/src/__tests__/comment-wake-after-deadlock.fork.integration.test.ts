@@ -31,9 +31,8 @@ const CASE_MS = 180_000, STEP_MS = 60_000, READY_MS = 180_000;
 /** A wake that comes "at once" is there before the ownership check can act, which is 30 seconds after the comment. */
 const AT_ONCE_MS = 20_000;
 /** A case that counts tries stops here, so that an endless retry fails and does not hang. */
-const MOST_TRIES = 10;
-/** How often a whole transaction is tried when PostgreSQL ends it as a deadlock victim each time. */
-const DEADLOCK_TRIES = 3;
+const ADMISSIONS = 5, LOCK_TRIES = 3, MOST_TRIES = ADMISSIONS * LOCK_TRIES + 1;
+const SAVED = "a person's message lost every try to wake its agent; it is saved and sent later";
 
 async function freePort() {
   const reservation = createNetServer();
@@ -64,7 +63,7 @@ describe("a comment whose wake is chosen as a deadlock victim", () => {
     const admin = createDb(database.connectionString);
     // The server's own transactions look for a deadlock after this long. The test must close its cycle within it.
     const [{ name }] = await admin.execute<{ name: string }>(sql`select current_database() as name`) as unknown as [{ name: string }];
-    await admin.execute(sql.raw(`alter database "${name}" set deadlock_timeout = '3s'`));
+    await admin.execute(sql.raw(`alter database "${name}" set deadlock_timeout = '1s'`));
     await admin.$client.end();
     db = createDb(database.connectionString);
     testHome = createIsolatedTestHome();
@@ -252,16 +251,18 @@ describe("a comment whose wake is chosen as a deadlock victim", () => {
   }
 
   /**
-   * Ends every try of the wake as a deadlock victim, as soon as `waiting` shows it held up by this transaction, until the server
-   * logs the wake as lost. Returns the number of tries.
+   * Stop at the handoff to the receipt writer. It takes the task lock too,
+   * so waiting for its post-commit log while holding that row would hang.
    */
-  async function deadlockEveryTry(tx: Tx, companyId: string, issueId: string, waiting: () => Promise<{ pid: number; began: string }[]>) {
+  async function deadlockEveryTry(tx: Tx, companyId: string, handedOff: () => Promise<boolean>, waiting: () => Promise<{ pid: number; began: string }[]>) {
     const seen = new Set<string>();
     while (seen.size < MOST_TRIES) {
       let next = false;
-      await waitForCondition("another try of the wake waits, or the wake is logged as lost", async () => {
-        next = (await waiting()).some(one => !seen.has(`${one.pid} ${one.began}`) && !!seen.add(`${one.pid} ${one.began}`));
-        return next || lostLogged(issueId);
+      await waitForCondition("another admission or a saved-message handoff", async () => {
+        const blocked = await waiting();
+        if (await handedOff()) return true;
+        next = blocked.some(one => !seen.has(`${one.pid} ${one.began}`) && !!seen.add(`${one.pid} ${one.began}`));
+        return next;
       }, STEP_MS);
       if (!next) break;
       // Take the company's row and give it back, so that the next try can take its first lock. What held this try up stays held.
@@ -357,21 +358,31 @@ describe("a comment whose wake is chosen as a deadlock victim", () => {
     expect({ tries, lost: lostLogged(issueId), wakes: (await c.wakesFor(issueId, comment.id)).length }).toEqual({ tries: 1, lost: true, wakes: 0 });
   }, CASE_MS);
 
-  realProcessIt("4b: a deadlock on every try is tried three times, then ends with the log line", async () => {
-    const c = await company(), issueId = await c.task("in_review", await c.agent("Worker"));
+  async function expectSavedOnce(c: Company, agentId: string, issueId: string, commentId: string) {
+    await waitForCondition("the saved wake is logged", () => output.some(line => line.includes(SAVED) && line.includes(agentId)), STEP_MS);
+    expect(lostLogged(issueId)).toBe(false);
+    await waitForCondition("the receipt starts a run", async () => (await c.runsFor(issueId, commentId)).length > 0, STEP_MS);
+    expect(await c.wakesFor(issueId, commentId)).toHaveLength(1);
+    expect(await c.runsFor(issueId, commentId)).toHaveLength(1);
+  }
+
+  realProcessIt("4b: each admission retries the task lock three times, then the message is saved", async () => {
+    const c = await company(), agentId = await c.agent("Worker"), issueId = await c.task("in_review", agentId);
     let tries = 0;
     const comment = await commentWhileHoldingTask(c, issueId, {}, async (tx, holder) => {
-      tries = await deadlockEveryTry(tx, c.companyId, issueId, () => wakesWaitingOn(holder));
+      tries = await deadlockEveryTry(tx, c.companyId, async () => (await db.execute(sql`
+        select 1 from pg_stat_activity where wait_event_type = 'Lock' and ${holder} = any(pg_blocking_pids(pid))
+        and query like '%"assignee_agent_id", "conversation_agent_id" from "issues"%for update'`)).length > 0,
+        () => wakesWaitingOn(holder));
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toEqual([]);
     });
-    await waitForCondition("the lost wake is logged", () => lostLogged(issueId), STEP_MS);
-    console.log(JSON.stringify({ issueId, case: "4b", tries, lostWakeLogged: lostLogged(issueId) }));
-    expect(tries).toBe(DEADLOCK_TRIES);
-    expect(await c.wakesFor(issueId, comment.id)).toEqual([]);
+    expect(tries).toBe(ADMISSIONS * LOCK_TRIES);
+    await expectSavedOnce(c, agentId, issueId, comment.id);
     expect(output.some(line => line.includes("deadlock detected"))).toBe(true);
   }, CASE_MS);
 
-  realProcessIt("4c (control): a deadlock after the wake's decision has started is not tried again", async () => {
-    const c = await company(), issueId = await c.task("in_review", await c.agent("Worker"));
+  realProcessIt("4c (control): a deadlock after the decision retries only the whole admission", async () => {
+    const c = await company(), agentId = await c.agent("Worker"), issueId = await c.task("in_review", agentId);
     const body = `Please look at the second span. ${randomUUID()}`;
     let tries = 0, posted: Promise<unknown> | undefined;
     await db.transaction(async tx => {
@@ -381,12 +392,15 @@ describe("a comment whose wake is chosen as a deadlock victim", () => {
       const [{ pid }] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`) as unknown as [{ pid: number }];
       posted = api("POST", `/issues/${issueId}/comments`, { body });
       posted.catch(() => undefined);
-      tries = await deadlockEveryTry(tx, c.companyId, issueId, () => runSavesWaitingOn(pid));
+      tries = await deadlockEveryTry(tx, c.companyId, async () => (await db.select().from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'wake_lost'`))).length === 1, () => runSavesWaitingOn(pid));
+      expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued")))).toEqual([]);
     });
     await posted;
     const [comment] = await db.select({ id: issueComments.id }).from(issueComments)
       .where(and(eq(issueComments.companyId, c.companyId), eq(issueComments.issueId, issueId), eq(issueComments.body, body)));
-    console.log(JSON.stringify({ issueId, case: "4c", tries, lostWakeLogged: lostLogged(issueId) }));
-    expect({ tries, lost: lostLogged(issueId), wakes: (await c.wakesFor(issueId, comment!.id)).length }).toEqual({ tries: 1, lost: true, wakes: 0 });
+    expect(tries).toBe(ADMISSIONS);
+    await expectSavedOnce(c, agentId, issueId, comment!.id);
   }, CASE_MS);
 });
