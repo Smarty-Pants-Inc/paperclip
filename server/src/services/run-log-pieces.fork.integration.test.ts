@@ -1295,3 +1295,36 @@ it("guard: a finished tail restores a smaller seal and keeps its original previe
   expect((await answer.json() as { stdoutExcerpt: string }).stdoutExcerpt).toContain("retained preview");
   expect(objects.writes(run.runId)).toBe(before);
 }, 120_000);
+
+const bothForms = [["numbered pieces", inPieces as Record<string, string>], ["today's form", {} as Record<string, string>]] as const;
+const firstWrite = (runId: string) => ({ method, key }: StoreRequest) => method === "PUT" && key.includes(runId);
+const rowNames = async (runId: string) => (await rowOf(runId)).logStore;
+
+it.each(bothForms)("%s: a start stops before its first line when its run's content was deleted meanwhile", async (_form, env) => {
+  const run = await startRun(), held = objects.hold(firstWrite(run.runId), "answer");
+  const start = run.start({ env });
+  await held.reached;
+  try { await db.update(heartbeatRuns).set({ resultJson: { contentDeletedAt: new Date().toISOString() } }).where(eq(heartbeatRuns.id, run.runId)); }
+  finally { held.release(); }
+  await expect.soft(start).rejects.toThrow("run_log_content_deleted");
+  expect.soft(await rowNames(run.runId)).toBeNull();
+  if (env.PAPERCLIP_RUN_LOG_PIECES) expect(pieces(run.runId).map(({ head }) => head.kind)).toEqual(["claim"]);
+  else expect(JSON.parse(objects.bytes(objects.keys().find(key => key.includes(run.runId) && key.endsWith("/head.json"))!)!.toString("utf8"))).toMatchObject({ end: 0, closed: false });
+}, 120_000);
+
+it.each([1, 0])("today's form: a start goes on only if the log holds what the row counts (%s more)", async more => {
+  const run = await startRun(), writer = await run.start({ env: {} });
+  await writer.emit("before");
+  await writer.tell({ do: "drain" });
+  await writer.kill();
+  const { content } = await read(run.runId), bytes = Buffer.byteLength(content);
+  expect(bytes).toBeGreaterThan(0);
+  await db.update(heartbeatRuns).set({ lastOutputBytes: bytes + more }).where(eq(heartbeatRuns.id, run.runId));
+  const next = run.start({ env: {}, takeover: true });
+  if (more) await expect.soft(next).rejects.toThrow("run_log_missing_bytes");
+  else await (await next).kill();
+  // Refused or not, the log stays open, and a person can still read it.
+  expect((await read(run.runId)).content).toBe(content);
+  const head = objects.keys().find(key => key.includes(run.runId) && key.endsWith("/head.json"))!;
+  expect(JSON.parse(objects.bytes(head)!.toString("utf8"))).toMatchObject({ end: bytes, closed: false });
+}, 120_000);

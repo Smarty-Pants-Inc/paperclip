@@ -3,7 +3,7 @@ import { RunLogPieceError } from "../run-log-pieces.js";
 import { isJournaledRunLogStore, isPieceStore, matchesLogStore, knownBytes } from "../run-log-journal-stores.js";
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
@@ -248,7 +248,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         if (!pieces) handle = writer;
         outputSeq = writer.initialSequence ?? outputSeq;
         persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
-        const save = (client: Db) => client
+        const save = (client: Db, onlyIf?: SQL) => client
           .update(heartbeatRuns)
           .set({
             logStore: writer.store,
@@ -257,7 +257,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             ...(isJournaledRunLogStore(writer.store) ? { logBytes: null, logSha256: null } : {}),
             updatedAt: new Date(),
           })
-          .where(eq(heartbeatRuns.id, runId));
+          .where(onlyIf ? and(eq(heartbeatRuns.id, runId), onlyIf) : eq(heartbeatRuns.id, runId));
         // Every server passes this question. Without it, a numbered log is refused below.
         const askInsideWrite = input.assertWriterAuthority?.insideWrite;
         if (!askInsideWrite && !pieces) {
@@ -274,7 +274,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
               if (isJournaledRunLogStore(writer.store) && Math.max(row.logBytes ?? 0, row.lastOutputBytes ?? 0) > persistedLogBytes)
                 throw pieces ? new RunLogPieceError("run_log_piece_missing") : new RunLogRefusedError("run_log_missing_bytes");
             });
-            if (!(await save(tx as unknown as Db).returning({ id: heartbeatRuns.id })).length) throw new RunLogRefusedError();
+            // The question above has found and locked this row, so only the deletion of its content can keep the write from it.
+            if (!(await save(tx as unknown as Db, runLogContentNotDeletedSql).returning({ id: heartbeatRuns.id })).length)
+              throw new RunLogRefusedError("run_log_content_deleted");
           });
         } catch (error) {
           // A write that failed is no refusal: the failed run closes its log. Numbered pieces stay open either way.

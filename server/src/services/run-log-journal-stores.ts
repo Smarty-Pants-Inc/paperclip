@@ -18,6 +18,13 @@ export function isJournaledRunLogStore(value: unknown): value is JournaledRunLog
 }
 // Match a specific binding when known. Discovery (including cleanup) must include every named store.
 const pieceStoreSql = sql`${heartbeatRuns.logStore} ~ ${sql.raw("'" + pieceWord.source + "'")}`;
+/**
+ * A log that no server deletes: this form under any store's name, also one that this server does not know, and the word without a name.
+ * Wider than `isPieceStore`, which says what this server can open.
+ */
+const keptWord = "^s3_logs_v2(:|$)";
+export const isKeptRunLog = (value: unknown) => typeof value === "string" && new RegExp(keptWord).test(value);
+export const keptRunLogSql = sql`${heartbeatRuns.logStore} ~ ${sql.raw(`'${keptWord}'`)}`;
 export const journalStoreSql = sql`(${heartbeatRuns.logStore} = 's3_segments' or ${pieceStoreSql})`;
 export function matchesLogStore(word: string): SQL;
 export function matchesLogStore(word: string, actual: string | null): boolean;

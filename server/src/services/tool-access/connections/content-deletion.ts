@@ -21,6 +21,7 @@ import type {
   ToolConnectionStoredContent,
 } from "@paperclipai/shared";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../../run-log-store.js";
+import { isKeptRunLog, keptRunLogSql } from "../../run-log-journal-stores.js";
 import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
@@ -616,6 +617,23 @@ export function createConnectionContentDeletion(db: Db, deps: {
     return batch.length < EVENT_BATCH_SIZE;
   }
 
+  /**
+   * No server deletes a log in numbered pieces (run-log-pieces.ts). A run with such a log keeps everything: clearing its rows would leave
+   * the same content in the log. So every step looks before it clears anything, and the deletion stays open and names the run.
+   */
+  const keptRunLog = (runId: string) => new Error(`run_log_kept_for_good: nothing was cleared for run ${runId}, because no server deletes its log`);
+  async function refuseKeptRunLogs(tx: Db, scope: Scope) {
+    const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(keptRunLogSql, runsWithStoredContentSql(scope))).orderBy(asc(heartbeatRuns.id)).limit(1);
+    if (run) throw keptRunLog(run.id);
+  }
+  /** The same for one run, whose row this step then holds: no log can be named in it until the step has committed. */
+  async function holdRunWithoutKeptLog(tx: Db, companyId: string, runId: string) {
+    const [run] = await tx.select({ logStore: heartbeatRuns.logStore }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("update");
+    if (isKeptRunLog(run?.logStore)) throw keptRunLog(runId);
+  }
+
   async function removeRunLog(companyId: string, runId: string, signal: AbortSignal) {
     let removedAny = false;
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -624,6 +642,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         .from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
       if (!run?.logRef && !run?.logStore) return removedAny;
+      if (isKeptRunLog(run.logStore)) throw keptRunLog(runId);
       if (!run.logRef || !isRunLogStoreType(run.logStore)) throw new Error("run_log_store_unrecognised");
       const handle: RunLogHandle = { store: run.logStore, logRef: run.logRef };
       const store = deps.runLogStore();
@@ -761,6 +780,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         progress.counts.runsInProgress += 1;
         return false;
       }
+      await holdRunWithoutKeptLog(tx, scope.companyId, runId);
       progress.currentRun = { id: runId, eventAfterId: 0, changed: false, stage: "events" };
       return false;
     }
@@ -770,6 +790,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       progress.currentRun = null;
       return false;
     }
+    await holdRunWithoutKeptLog(tx, scope.companyId, run.id);
     if (!(await runEventPage(tx, scope.companyId, run))) return false;
     await finishRun(tx, scope, progress, run);
     run.stage = "log";
@@ -917,6 +938,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
     }
     return db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
+      await refuseKeptRunLogs(tx, scope);
       const done = progress.phase === "invocations" ? await invocationsStep(tx, scope, progress, deletedAt)
         : progress.phase === "events" ? await eventsStep(tx, scope, progress, deletedAt)
           : progress.phase === "auditEvents" ? await auditEventsStep(tx, scope, progress, deletedAt)
