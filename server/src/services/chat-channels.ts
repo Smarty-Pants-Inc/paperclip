@@ -2467,7 +2467,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               ),
               description: `Started from ${PROVIDER_LABELS[taskEndpoint.provider]}: ${resource.label}`,
               status: "todo",
-              priority: "medium",
+              priority: githubAutomatic ? "high" : "medium",
               assigneeAgentId: taskEndpoint.assignedAgentId,
               createdByUserId: taskUserId ?? taskEndpoint.sponsorUserId,
               responsibleUserId: taskUserId ?? taskEndpoint.sponsorUserId,
