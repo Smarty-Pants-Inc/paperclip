@@ -207,7 +207,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
 
   // The first turn publishes a real task pointer. Model the next run's
   // durable interruption either before dispatch or after a provider turn.
-  async function interrupted(input: { actor: string; writer?: string; owed?: boolean; hold?: boolean; owned?: boolean; afterTurn?: string }) {
+  async function interrupted(input: { actor: string; writer?: string; owed?: boolean; hold?: boolean; owned?: boolean; afterTurn?: string;
+    afterFirst?: (issueId: string, databaseUrl: string) => Promise<void> }) {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Long conversation task", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId, responsibleUserId: owner, statusVersion: 4 });
@@ -215,6 +216,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true, reason: "manual",
       requestedByActorType: "user", requestedByActorId: input.writer ?? owner, payload: { issueId, taskId: issueId } });
     await drain();
+    await input.afterFirst?.(issueId, fixture.current.temporary.connectionString);
     const prior = (await runs(issueId)).at(-1)!;
     expect(prior.status, prior.error ?? "first turn").toBe("succeeded");
     expect(prior.nativeSessionId).toBeTruthy();

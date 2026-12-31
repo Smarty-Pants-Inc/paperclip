@@ -6,6 +6,7 @@ import { closeFileStorageDb, createDb } from "@paperclipai/db";
 import { endLog } from "../src/middleware/logger.js";
 import { copyRuns, type Options } from "../src/services/run-event-copies/copies.js";
 import { RunEventCopyError } from "../src/services/run-event-copies/lines.js";
+import { shortenOptions, shortenRuns } from "../src/services/run-event-copies/shorten.js";
 import { putBack } from "../src/services/run-event-copies/shortened.js";
 import { openCopyStore } from "../src/services/run-event-copies/store.js";
 
@@ -30,14 +31,18 @@ function options() {
 
 let line: string;
 try {
-  const args = options();
+  const args = process.argv[2] === "shorten"
+    ? { action: "shorten", options: await shortenOptions(process.argv.slice(3)) } as const
+    : options();
   if (!connectionContentDeletionDisabled()) throw new RunEventCopyError("content_deletion_enabled");
   if (!process.env.DATABASE_URL) throw new RunEventCopyError("database_required");
   const db = createDb(process.env.DATABASE_URL);
   try {
     const store = openCopyStore();
     try {
-      if (args.action === "put-back") {
+      if (args.action === "shorten") {
+        line = JSON.stringify(await shortenRuns(db, store, args.options));
+      } else if (args.action === "put-back") {
         line = JSON.stringify(await putBack(db, store, args.run));
       } else {
         const result = await copyRuns(db, store, args.options);

@@ -1,0 +1,212 @@
+import { readFile } from "node:fs/promises";
+import { parseArgs } from "node:util";
+import { sql, type SQL } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import { queryWorkPreviewsForRuns } from "../heartbeat/run-work-preview.js";
+import { settledRunSql } from "../tool-access/connections/tool-invocation-liveness.js";
+import { runEventCopyCountsSql } from "./copies.js";
+import { inSnapshot, uncompress } from "./file.js";
+import { readRunEventLines, RunEventCopyError, type RunEventCopyRun, type Tx } from "./lines.js";
+import { downloadOriginal, lockRows, rowSum } from "./shortened.js";
+import type { CopyStore } from "./store.js";
+
+type Candidate = RunEventCopyRun & { contentSha256: string; objectKey: string; storeId: string };
+const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+export async function shortenOptions(args: string[]) {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    apply: { type: "boolean" }, limit: { type: "string" }, "archive-check": { type: "string" },
+  } });
+  const [companyId, ...ids] = positionals.map(id => id.toLowerCase());
+  const limit = values.limit === undefined ? ids.length : Number(values.limit);
+  if (!companyId || !uuid.test(companyId) || ids.some(id => !uuid.test(id)) ||
+      (values.limit !== undefined && (ids.length || !/^\d+$/.test(values.limit))) ||
+      !Number.isSafeInteger(limit) || limit < 1 || limit > 10000) throw new RunEventCopyError("usage");
+
+  // This is the independent comparator's output, not a list of copy notes.
+  // Never take a store credential, read the archive, or manufacture approval.
+  const checks = new Map<string, string>();
+  if (values["archive-check"]) {
+    const rows = JSON.parse(await readFile(values["archive-check"], "utf8"));
+    if (!Array.isArray(rows)) throw new RunEventCopyError("invalid_archive_check");
+    for (const row of rows) {
+      if (row?.companyId !== companyId || typeof row.runId !== "string" || !uuid.test(row.runId) || typeof row.contentSha256 !== "string" ||
+          !/^[a-f0-9]{64}$/.test(row.contentSha256) || checks.has(row.runId)) throw new RunEventCopyError("invalid_archive_check");
+      checks.set(row.runId, row.contentSha256);
+    }
+  }
+  if (values.apply && !checks.size) throw new RunEventCopyError("archive_check_required");
+  return { companyId, ids, limit, checks, apply: values.apply === true };
+}
+type Options = Awaited<ReturnType<typeof shortenOptions>>;
+
+// Only closed tasks with a known conversation. A retry can pin the row count
+// of both the source and the previous writer, so check the whole task.
+const task = (r: string) => sql.raw(`coalesce(${r}.issue_id::text, ${r}.native_issue_id::text,
+  ${r}.context_snapshot->>'issueId', ${r}.context_snapshot->>'taskId')`);
+
+function eligible(companyId: string, storeId: string, restrict: SQL) {
+  return sql`select r.id::text as "runId", r.company_id::text as "companyId",
+      n.content_sha256 as "contentSha256", n.store_id as "storeId", n.object_key as "objectKey"
+    from heartbeat_runs r join heartbeat_run_event_copies n on n.run_id=r.id
+    join issues i on i.company_id=r.company_id and i.id::text=${task("r")}
+    where r.company_id=${companyId} and ${restrict} and ${runEventCopyCountsSql("n", "r")}
+      and n.store_id=${storeId} and n.content_sha256 is not null and n.object_version is null
+      and not exists (select from heartbeat_run_event_shortenings s where s.run_id=r.id)
+      and not exists (select from heartbeat_run_events e where e.run_id=r.id and e.seq>=r.next_event_seq)
+      and ${settledRunSql(sql`n.run_id`)} and r.finished_at <= now()-interval '336 hours'
+      and not (coalesce(r.result_json,'{}'::jsonb) ? 'contentDeletedAt')
+      and i.status in ('done','cancelled') and i.checkout_run_id is null and i.execution_run_id is null
+      and i.monitor_next_check_at is null
+      and not exists (select from issue_thread_interactions q where q.company_id=i.company_id
+        and (q.issue_id=i.id or q.source_run_id=r.id) and q.status='pending')
+      and not exists (select from native_run_finalizations f where f.company_id=i.company_id
+        and (f.issue_id=i.id or f.run_id=r.id) and
+        (f.recovery_state in ('awaiting_evidence','awaiting_runner_reattach','resuming_session','bootstrap_incomplete')
+          or f.lease_owner is not null or f.next_attempt_at is not null))
+      and not exists (select from issue_recovery_actions a where a.company_id=i.company_id
+        and (a.source_issue_id=i.id or a.recovery_issue_id=i.id)
+        and (a.status not in ('resolved','cancelled') or a.evidence->>'continuationDelivery'='pending'
+          or a.evidence#>>'{legacyWorkspaceRehome,wake}'='pending' or a.evidence#>>'{releasedWorkspaceWriter,wake}'='pending'
+          or a.evidence#>>'{systemRecovery,state}' in ('scheduled','running','awaiting_evidence')))
+      and not exists (select from issue_relations l join issues child on child.id=l.related_issue_id
+        where l.issue_id=i.id and l.type='blocks' and child.status not in ('done','cancelled'))
+      and not exists (select from agent_wakeup_requests w where w.company_id=i.company_id
+        and w.status in ('queued','deferred_issue_execution','claimed')
+        and (w.run_id=r.id or w.payload->>'issueId'=i.id::text or w.payload->>'taskId'=i.id::text))
+      and not exists (select from heartbeat_runs other where other.company_id=i.company_id
+        and ${task("other")}=i.id::text and other.status in ('running','queued','scheduled_retry'))
+      and not exists (select from issue_approvals l join approvals a on a.id=l.approval_id
+        where l.issue_id=i.id and a.status in ('pending','revision_requested'))
+      and (exists (select from heartbeat_runs newer where newer.company_id=i.company_id
+        and newer.agent_id=r.agent_id and ${task("newer")}=i.id::text
+        and (newer.created_at,newer.id)>(r.created_at,r.id) and newer.finished_at is not null
+        and newer.native_session_id is not distinct from r.native_session_id offset 1)
+        or not exists (select from heartbeat_runs recent where recent.company_id=i.company_id
+          and recent.agent_id=r.agent_id and ${task("recent")}=i.id::text
+          and (recent.finished_at is null or recent.finished_at>now()-interval '336 hours')))`;
+}
+
+// Transform only the allowlisted JSON subtrees. Work in PostgreSQL to
+// preserve numeric precision, distinguish JSON null and count Unicode
+// characters rather than UTF-16 code units. Both helpers are session-local.
+async function plan(tx: Tx, runId: string) {
+  await tx.execute(sql`create temporary table event_changes(id bigint primary key, preview jsonb) on commit drop`);
+  await tx.execute(sql`create or replace function pg_temp.event_clip(v jsonb) returns jsonb
+    language plpgsql immutable strict as $$
+    begin
+      case jsonb_typeof(v)
+        when 'string' then return to_jsonb(left(v#>>'{}',300));
+        when 'object' then return coalesce((select jsonb_object_agg(key,pg_temp.event_clip(value)) from jsonb_each(v)),v);
+        when 'array' then return coalesce((select jsonb_agg(pg_temp.event_clip(value) order by ordinality)
+          from jsonb_array_elements(v) with ordinality),v);
+        else return v;
+      end case;
+    end $$`);
+  await tx.execute(sql`create or replace function pg_temp.event_preview(t text, body jsonb) returns jsonb
+    language plpgsql immutable strict as $$
+    declare p jsonb := body#>'{prpEvent,payload}'; k text; paths text[]; field text; loc text[];
+    begin
+      k := coalesce(p->>'kind',p#>>'{item,kind}',p#>>'{item,type}');
+      if t in ('tool.execution.started','tool.execution.completed') then paths := array['subject','output'];
+      elsif t in ('session.started','session.resumed') then paths := array['context.baseInstructions'];
+      elsif t in ('item.started','item.delta','item.completed')
+        and k in ('dynamicToolCall','commandExecution','mcpToolCall','fileChange','webSearch','tool_use','tool_result')
+        then paths := array['item.input','item.result'];
+      else return body;
+      end if;
+      foreach field in array paths loop
+        loc := array['prpEvent','payload'] || string_to_array(field,'.');
+        if body#>loc is not null then body := jsonb_set(body,loc,pg_temp.event_clip(body#>loc),false); end if;
+      end loop;
+      return body;
+    end $$`);
+  await tx.execute(sql`with events as materialized (
+      select id, seq, event_type t, payload, payload#>'{prpEvent,payload}' p,
+        payload#>>'{prpEvent,payload,executionId}' call_id from heartbeat_run_events
+      where run_id=${runId} and event_type in ('tool.execution.started','tool.execution.completed','tool.execution.progressed',
+        'item.started','item.delta','item.completed','run.performance.span','session.started','session.resumed')
+    ), calls as (
+      select call_id, min(seq) filter(where t='tool.execution.started') first_seq,
+        max(seq) filter(where t='tool.execution.completed') last_seq
+      from events where t in ('tool.execution.started','tool.execution.completed') and jsonb_typeof(p->'executionId')='string'
+        and btrim(call_id)<>'' group by call_id having count(*)=2
+    ), changes as materialized (
+      select id, payload, case
+        when t='item.delta' and coalesce(p->>'kind',p#>>'{item,kind}',p#>>'{item,type}')='reasoning' then null
+        when t='run.performance.span' and payload->>'outcome'='ok' then null
+        when t='tool.execution.progressed' and jsonb_typeof(p->'executionId')='string'
+          and seq>first_seq and seq<last_seq then null
+        else pg_temp.event_preview(t,payload) end preview
+      from events left join calls using(call_id)
+      where payload is not null and not (payload ? '$paperclipRunEventJsonV1')
+    )
+    insert into event_changes select id,preview from changes where preview is distinct from payload`);
+  const [counts] = await tx.execute<{ removed: number; clipped: number }>(sql`select
+    count(*) filter(where preview is null)::int removed, count(preview)::int clipped from event_changes`);
+  return counts!;
+}
+
+async function shortenOne(db: Db, store: CopyStore, run: Candidate, options: Options) {
+  const checked = options.checks.get(run.runId) === run.contentSha256;
+  if (options.apply && !checked) throw new RunEventCopyError("archive_check_required");
+  const file = await downloadOriginal(store, run, 600_000);
+  try {
+    return await inSnapshot(db, async tx => {
+      await lockRows(tx, run);
+      const confirm = async () => {
+        const [current] = await tx.execute<Candidate>(sql`${eligible(run.companyId, store.id, sql`r.id=${run.runId}`)}
+          for update of n,i`);
+        if (!current || current.objectKey !== run.objectKey || current.contentSha256 !== run.contentSha256)
+          throw new RunEventCopyError("eligibility_changed");
+      };
+      await confirm();
+      // Check the file through its trailer AND reproduce the same digest
+      // from the locked rows, including every column, in this transaction.
+      for await (const _line of readRunEventLines(uncompress(file.body()), run, run.contentSha256)) { /* verify to EOF */ }
+      const original = await rowSum(tx, run);
+      if (original.sha256 !== run.contentSha256) throw new RunEventCopyError("rows_changed");
+      const counts = await plan(tx, run.runId);
+      if (counts.removed >= original.count || !(counts.removed + counts.clipped)) return { outcome: "unchanged" };
+      if (!options.apply) return { outcome: "preview", checked, ...counts };
+      // A progress event can be the only source of a display label, even
+      // between a start and an end. Never change a task's compact work list.
+      const preview = async () => {
+        const marks = await queryWorkPreviewsForRuns(tx as unknown as Db, run.companyId, [run.runId]);
+        return JSON.stringify(marks.get(run.runId));
+      };
+      const before = await preview();
+      await tx.execute(sql`delete from heartbeat_run_events e using event_changes c
+        where e.run_id=${run.runId} and e.id=c.id and c.preview is null`);
+      await tx.execute(sql`update heartbeat_run_events e set payload=c.preview from event_changes c
+        where e.run_id=${run.runId} and e.id=c.id and c.preview is not null`);
+      if (await preview() !== before) throw new RunEventCopyError("work_preview_changed");
+      const kept = await rowSum(tx, run);
+      if (kept.count !== original.count - counts.removed) throw new RunEventCopyError("count_changed");
+      // Recheck under the task lock in a fresh statement: a recovery or
+      // question may have committed while we were acquiring the lock.
+      await confirm();
+      const [marked] = await tx.execute(sql`insert into heartbeat_run_event_shortenings
+        (run_id,company_id,store_id,object_key,content_sha256,kept_sha256,next_event_seq,run_finished_at)
+        select run_id,company_id,store_id,object_key,content_sha256,${kept.sha256},next_event_seq,run_finished_at
+          from heartbeat_run_event_copies where run_id=${run.runId} returning run_id`);
+      if (!marked) throw new RunEventCopyError("mark_missing");
+      return { outcome: "shortened", ...counts };
+    }, "locked");
+  } finally { await file.close(); }
+}
+
+export async function shortenRuns(db: Db, store: CopyStore, options: Options) {
+  // An automatic pass with a partial manifest must not spend its limit on
+  // unchecked runs. Named requests report a missing check rather than skipping.
+  const selected = options.ids.length ? options.ids : options.apply ? [...options.checks.keys()] : [];
+  const restrict = selected.length ? sql`r.id = any(${sql.param(selected)}::uuid[])` : sql`true`;
+  const candidates = await db.execute<Candidate>(sql`${eligible(options.companyId, store.id, restrict)}
+    order by r.finished_at,r.id limit ${options.limit}`);
+  const results = [];
+  for (const run of candidates) {
+    const result = await shortenOne(db, store, run, options);
+    results.push({ runId: run.runId, ...result });
+  }
+  return { apply: options.apply, results };
+}
