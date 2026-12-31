@@ -5,7 +5,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" | "unconfirmed";
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" | "reaped" | "unconfirmed";
   /** Skip these staged checkpoints, but don't replay them as missing turns. */ openingRunIds?: string[];
   /** Retry the original writer, never the failed opening's archive. For an unconfirmed submission
    * failedRunId is the lost run itself, not a silent opening: never restore its tail from the history store. */
@@ -47,11 +47,12 @@ export async function wentBackUnheard(db: Pick<Db, "select">, run: Run): Promise
 }
 
 /**
- * This run doesn't use what its sandbox holds of the conversation: that is moved aside, and the save is opened in its place. After a restart it was
+ * This run doesn't use what its sandbox holds of the conversation: that is moved aside, and the save is opened in its place. After a restart or a reap it was
  * cut off in the middle of a turn. In another sandbox only a start that went back before this one can have left something there, and it fell or was
  * refused; the history store has to be told the place again, and that is done when the save is opened.
  */
-export const opensTheSaveInstead = (pin: LastSavedTurnPin | null) => pin?.sandbox === "restarted" || pin?.sandbox === "unconfirmed" || pin?.cutOff === true;
+export const opensSameSandboxSave = (pin: LastSavedTurnPin | null) => pin?.sandbox === "restarted" || pin?.sandbox === "reaped" || pin?.sandbox === "unconfirmed";
+export const opensTheSaveInstead = (pin: LastSavedTurnPin | null) => opensSameSandboxSave(pin) || pin?.cutOff === true;
 
 /**
  * Whether this run goes on behind a turn that was cut off, in another sandbox, and the run that holds the conversation's session has nothing
@@ -88,12 +89,13 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, run: Run): Pro
   const pin = await readLastSavedTurnPin(db, run);
   if (!pin) return null;
   if (pin.sandbox === "unconfirmed") return "The last request was sent but its acceptance wasn't confirmed. You are continuing from the save before it. Check the task and files before repeating any action.";
-  if (pin.sandbox === "restarted" || pin.cutOff) {
+  if (pin.sandbox === "restarted" || pin.sandbox === "reaped" || pin.cutOff) {
     const before = !pin.answers ? "" : pin.answers === 1 ? " You don't remember the answer before it either."
       : ` You don't remember the ${pin.answers} answers before it either.`;
     if (pin.cutOff) return `The connection to your last turn broke in the middle of it, and you don't remember that turn.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
       + "Its last commands may have run, and it may already have acted elsewhere: comments, pull requests, messages. Its files can be missing from your folder or be half done. Check both before you do any of it again.";
-    return `Your last turn was cut off when the sandbox stopped, and you don't remember it.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
+    const when = pin.sandbox === "reaped" ? "" : " when the sandbox stopped";
+    return `Your last turn was cut off${when}, and you don't remember it.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
       + "The files of the turn that was cut off are in your folder and may be half done, and it may already have acted elsewhere: comments, pull requests, messages. Check both before you do any of it again.";
   }
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
@@ -112,8 +114,11 @@ export function lastSavedTurnPersonNotice({ answers, sandbox, cutOff }: Pick<Las
   if (sandbox === "unconfirmed") return "The last start didn’t confirm receipt of the request. Your agent continues from the save before that start.";
   if (cutOff) return "The connection to the agent’s computer broke in the middle of the last answer. Your agent continues on another computer, but doesn’t remember what it did there"
     + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. Some of its last files may be missing.`;
-  if (sandbox === "restarted") return "The agent’s computer stopped in the middle of the last answer. Your agent goes on, but doesn’t remember what it did there"
-    + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. The files are still in place, but some may be half done.`;
+  if (sandbox === "restarted" || sandbox === "reaped") {
+    const why = sandbox === "reaped" ? "The last answer was cut off." : "The agent’s computer stopped in the middle of the last answer.";
+    return `${why} Your agent goes on, but doesn’t remember what it did there`
+      + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. The files are still in place, but some may be half done.`;
+  }
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
 }

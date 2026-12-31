@@ -204,10 +204,11 @@ async function currentBoot(runner: CommandManagedRuntimeRunner) {
  * (`linux:<boot id>:<start ticks>` in its identity), and the sandbox's current boot. Null when the
  * record cannot be read whole, names no Runner (unless allowed), or names one whose start it does not carry.
  */
-async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string, allowEmpty = false): Promise<{ starts: RunnerStart[]; current: string } | null> {
+async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string, allowEmpty = false,
+  script = SANDBOX_RUNNER_HOLDER_LIST_SCRIPT) {
   const listed = await runner.execute({
     command: "sh",
-    args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-boot-proof", runtimeRoot, ""],
+    args: ["-c", script, "paperclip-runner-boot-proof", runtimeRoot, ""],
     bypassSession: true,
     timeoutMs: 15_000,
   }).catch(() => null);
@@ -228,7 +229,7 @@ async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot
     if (!start) return null;
     starts.push(start);
   }
-  return { starts, current };
+  return { starts, current, digest: end[2]! };
 }
 
 /**
@@ -265,6 +266,58 @@ export type CheckedIdleRunner = Omit<SandboxRunnerHolder, "idle" | "runId" | "pr
 
 const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 const LINEAGE_REAPED_ACTION = "native.runner_lineage_reaped";
+
+async function hasLineageReceipt(db: Db, companyId: string, holder: SandboxRunnerHolder, forTurn = false) {
+  const [earlier] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
+    eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
+    forTurn ? and(eq(activityLog.actorType, "system"), eq(activityLog.actorId, "workspace-recovery"), eq(activityLog.runId, holder.runId!)) : undefined,
+    sql`${activityLog.details}->>'runnerPid' = ${String(holder.pid)}`,
+    sql`${activityLog.details}->>'runnerInstanceId' = ${holder.runnerInstanceId}`,
+    sql`${activityLog.details}->>'runnerStartFingerprint' = ${holder.processStartFingerprint}`)).limit(1);
+  return Boolean(earlier);
+}
+
+// Port admission skips unsafe entries. A receipt cannot cover one it didn't see. Check the live
+// session directories (not the dotted archives), and refuse a journal still awaiting a reap.
+const RECHECK_REAPED_RUNNERS = [
+  'set -eu; boot=$(cat /proc/sys/kernel/random/boot_id)',
+  'for d in "$1" "$1/sessions"; do test -d "$d" && test ! -L "$d" && test -r "$d" && test -x "$d" || exit 1; done',
+  'for s in "$1"/sessions/*; do',
+  '  case "${s##*/}" in *.*) continue;; esac',
+  '  d="$s/runner"; f="$d/runner-process.identity"',
+  '  test ! -L "$s" && test ! -L "$d" && test -f "$f" && test ! -L "$f" || exit 1',
+  '  { read -r nonce && read -r pid && read -r at && read -r instance && read -r start && ! read -r extra; } < "$f" || exit 1',
+  '  case "$pid" in ""|0*|*[!0-9]*) exit 1;; esac',
+  '  case "$start" in linux:"$boot":*)',
+  '    j="$d/process-lineage"; test ! -L "$j" || exit 1',
+  '    if test -e "$j"; then',
+  '      test -d "$j" && test -r "$j" && test -x "$j" || exit 1',
+  '      for file in "$j/writer-$pid.json" "$j"/lineage-*.json; do test ! -e "$file" && test ! -L "$file" || exit 1; done',
+  '    fi;; esac',
+  'done',
+  SANDBOX_RUNNER_HOLDER_LIST_SCRIPT,
+].join("\n");
+
+/** Read only. A receipt is an alternative to a new boot only for the cut turn, never permission
+ * to stop a process or replay a journal. Look again after the probes in case the roster changed. */
+export async function sandboxRunnerEndForTurn(runner: CommandManagedRuntimeRunner, runtimeRoot: string,
+  cut?: { db: Db; companyId: string; runId: string; instance: string; sessionId: string }): Promise<"restarted" | "reaped" | false> {
+  const read = await readRunnerStarts(runner, runtimeRoot);
+  if (!read) return false;
+  const holders = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
+  if (!holders.length) return "restarted";
+  if (!cut) return false;
+  const session = createHash("sha256").update(cut.sessionId).digest("hex");
+  if (!holders.some(h => holderSessionDirectory(h) === session && h.runId === cut.runId && h.runnerInstanceId === cut.instance)) return false;
+  for (const holder of holders) {
+    if (holder.reaping || !holder.runId || !RUN_ID_PATTERN.test(holder.runId) || !await hasLineageReceipt(cut.db, cut.companyId, holder, true)) return false;
+  }
+  const probes = await probeHolders(runner, holders);
+  if (!probes?.every(probe => probe === "gone")) return false;
+  const checked = await readRunnerStarts(runner, runtimeRoot, false, RECHECK_REAPED_RUNNERS);
+  return checked?.current === read.current && checked.digest === read.digest ? "reaped" : false;
+}
 
 // A verified reap removes the journal it read. The journal is first copied beside it, so the proof can be shown
 // again when the reap's reply is lost; a copy that cannot be made stops the reap (exit 97).
@@ -413,13 +466,7 @@ async function runnerLineageRefusal(input: { db: Db; companyId: string; runner: 
   // The same Runner, gone on the same boot, whose lineage an earlier reap already proved gone.
   if (reaped.reason !== "journal_unavailable")
     return { step: "reap_refused", ...at, reason: reapReasonForLog(reaped.reason), remaining: reaped.remaining };
-  const [earlier] = await input.db.select({ id: activityLog.id }).from(activityLog).where(and(
-    eq(activityLog.companyId, input.companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
-    eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
-    sql`${activityLog.details}->>'runnerPid' = ${receipt.runnerPid}`,
-    sql`${activityLog.details}->>'runnerInstanceId' = ${receipt.runnerInstanceId}`,
-    sql`${activityLog.details}->>'runnerStartFingerprint' = ${receipt.runnerStartFingerprint}`)).limit(1);
-  if (earlier) return null;
+  if (await hasLineageReceipt(input.db, input.companyId, holder)) return null;
   // No receipt: that reap's reply may have been lost after it removed the journal. Show the proof again on its copy.
   const replayed = await reapLineage(input.runner, LINEAGE_REPLAY_SCRIPT, [binary, kept, String(holder.pid)]);
   if (!replayed?.verified)

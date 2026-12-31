@@ -4,7 +4,7 @@
 // Real processes and real files: a sandbox directory driven through the same command runner shape the
 // remote sandbox uses, and a real writer process that keeps writing while the proof is asked.
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -14,10 +14,12 @@ import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues,
+  nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { crashedTurn, goOnFromCrashedTurn } from "./last-saved-turn.fork.js";
 import { retireSandboxRunnerPortHolders, sandboxRunnerLineageEnded, sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 
 // The reap runs the built runnerd, as the existing fork suite for the relaunch-to-save proof does.
@@ -364,6 +366,68 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
         providerLeaseId: "resumed", retireInProcess });
       return { box, companyId, runId, state, admit };
     }
+
+    it("keeps the fresh start while a Runner or detached tool writes, and pins only under the sole lease", async () => {
+      vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "1");
+      try {
+        const { companyId, agentId, runId: cut } = await run("failed"), box = await sandbox("tool");
+        const sessionId = randomUUID(), issueId = randomUUID(), saved = randomUUID(), runId = randomUUID();
+        const session = createHash("sha256").update(sessionId).digest("hex");
+        await recordRunnerWithJournal(box, cut, true, session);
+        await db.insert(issues).values({ id: issueId, companyId, title: "Resume" });
+        const common = { companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, driverKind: "pi_rpc", runtimeMode: "native",
+          runnerInstanceId: box.runnerInstanceId, runnerProfileJson: { sessionCheckpoint: { providerSessionId: "thread" },
+            nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm" } } } } };
+        await db.update(heartbeatRuns).set({ ...common, startedAt: new Date() }).where(eq(heartbeatRuns.id, cut));
+        await db.insert(heartbeatRuns).values([{ ...common, id: saved, status: "succeeded", startedAt: new Date(Date.now() - 5000) },
+          { companyId, agentId, issueId, id: runId, status: "running" }]);
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: cut, seq: 1, eventType: "turn.started" });
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: cut, phase: "terminal_failure" });
+        await db.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId: saved, part: "header", material: {} });
+        await db.insert(nativeHarnessBackups).values({ companyId, issueId, runId: saved, status: "current", manifestSha256: randomUUID(), scopeDigest: randomUUID(), reference: {} });
+        const allocation = { companyId, issueId, provider: "sandbox", providerLeaseId: randomUUID() };
+        await db.insert(environmentLeases).values({ ...allocation, heartbeatRunId: cut, status: "expired" });
+        const [lease] = await db.insert(environmentLeases).values({ ...allocation, heartbeatRunId: runId }).returning();
+        const binding = { companyId, agentId, issueId, sessionId, runId };
+        const calls: string[] = [];
+        const readOnly: CommandManagedRuntimeRunner = { execute: async command => {
+          calls.push(command.args?.[2] ?? command.command, command.args?.at(-1) ?? "");
+          return sandboxRunner.execute(command);
+        } };
+        type Input = Parameters<typeof crashedTurn>[1];
+        const look = (files = "whole") => crashedTurn(db, { ...binding, context: { forceFreshSession: true, freshOnlyAfterUnfinishedRun: true },
+          lease: lease as Input["lease"], environment: {} as Input["environment"], target: { kind: "remote", transport: "sandbox", remoteCwd: root,
+            runner: readOnly, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: allocation.providerLeaseId } },
+          inspect: async () => ({ state: "active" as const, providerLeaseId: allocation.providerLeaseId, files }) });
+        // Contradictory evidence must not let a live process through. The decision may not stop it either.
+        await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "workspace-recovery", action: "native.runner_lineage_reaped",
+          entityType: "heartbeat_run", entityId: cut, runId: cut, details: { runnerPid: String(box.runner.pid), runnerInstanceId: box.runnerInstanceId,
+            runnerStartFingerprint: `linux:${await currentBoot()}:${box.runner.started}` } });
+        expect(await look()).toBeNull();
+        expect(alive(box.runner.pid)).toBe(true);
+        process.kill(box.runner.pid, "SIGKILL");
+        await vi.waitFor(() => expect(alive(box.runner.pid)).toBe(false));
+        expect(await look()).toBeNull(); // Still a live journal and writer despite the stale receipt.
+        await db.delete(activityLog).where(eq(activityLog.entityId, cut));
+        expect(await look()).toBeNull();
+        const notes = path.join(root, "notes.txt"), before = (await fs.stat(notes)).size;
+        await vi.waitFor(async () => expect((await fs.stat(notes)).size).toBeGreaterThan(before));
+        expect(await lineageEnded(companyId)).toBe(true);
+        expect(alive(box.tool!.pid)).toBe(false);
+        expect(await look("missing")).toBeNull();
+        const back = await look();
+        if (!back || typeof back === "string") throw new Error("the real receipt did not open the save");
+        expect(back.savedRunId).toBe(saved);
+        for (const action of ["TERM", "KILL", "paperclip-runner-lineage-reap"]) expect(calls).not.toContain(action);
+        // A second server acquired the same box after inspection but before the pin.
+        await db.insert(environmentLeases).values(allocation);
+        expect(await goOnFromCrashedTurn(db, binding, back)).toBe(false);
+        const broken = path.join(runtimeRoot, "sessions", "broken", "runner");
+        await fs.mkdir(broken, { recursive: true });
+        await fs.symlink("missing", path.join(broken, "runner-process.identity"));
+        expect(await look()).toBeNull();
+      } finally { vi.unstubAllEnvs(); }
+    });
 
     it("admits the next start on the same boot despite the failed turn's undelivered outbox", async () => {
       const { box, companyId, runId, state, admit } = await portHolder("failed", "idle");

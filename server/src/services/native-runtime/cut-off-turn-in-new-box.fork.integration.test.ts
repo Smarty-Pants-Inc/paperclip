@@ -3,12 +3,12 @@
 // is in no save; the turn before it is. What followed used to begin a new conversation. With the operator's switch on it goes on from there,
 // once the provider sees the old sandbox stopped. Real queue, worker, PostgreSQL, object store, executor
 // and Runner, and in one case a second server process; only the provider and the model are stand-ins.
-import { readdirSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, authUsers, companyMemberships, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companyMemberships, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/cut-line-refusing-sandbox-provider.fork.js";
@@ -38,9 +38,9 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
   /** One finished turn, saved; then a turn at work when the line breaks. The provider's own calls still work: it stops the sandbox and says so. */
   async function lineBreaks() {
     await t.say(FIRST);
-    const [first] = await t.drain();
-    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
+    const saved = await t.drain(), first = saved.at(-1)!;
+    expect(first.status, first.error ?? "first turn").toBe("succeeded");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first.id))).map(row => row.status), { timeout: 15_000 }).toContain("current");
     const old = [...t.boxes.keys()][0]!, box = t.boxes.get(old)!;
     let gone = false, lost = false, back = false;
     let broken = false;
@@ -56,7 +56,7 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     };
     await t.neverEnd(true);
     void t.say(CUT).catch(() => undefined);
-    const cut = async () => (await t.runs())[1];
+    const cut = async () => (await t.runs())[saved.length];
     await expect.poll(async () => { const run = await cut(); return run ? (await t.db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id))).some(event => event.type === "turn.started") : false; },
       { timeout: 60_000 }).toBe(true);
     broken = true;
@@ -75,7 +75,7 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
       if (gone && lost && t.boxes.delete(old)) return box.stop();
     }).catch(() => undefined); }, 100);
     t.provider.resume = id => id === old && gone && !lost && !back ? "refused" : undefined;
-    return { first: first!, cut: (await cut())!, old, end: () => clearInterval(watch), isAwake: (yes: () => boolean) => { awake = yes; }, loses: () => { lost = true; },
+    return { first, cut: (await cut())!, old, end: () => clearInterval(watch), isAwake: (yes: () => boolean) => { awake = yes; }, loses: () => { lost = true; },
       /** While true a start gets the old sandbox after all. */ comesBack: (yes: boolean) => { back = yes; } };
   }
 
@@ -137,6 +137,49 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     expect.soft(told.filter(body => body === PERSON), seen).toHaveLength(1);
     expect.soft([...t.boxes.keys()].some(id => id !== old), "in another sandbox").toBe(true);
     expect.soft(t.boxes.has(old), "the old one keeps the turn that was cut off, when it is there").toBe(!destroyed);
+  }, 600_000);
+
+  boxIt("opens both saved turns after file recovery reaped the cut turn on the same boot", async () => {
+    t.provider.files = () => "whole";
+    t.provider.upSince = () => new Date(0);
+    await t.say("Check February.");
+    expect((await t.drain())[0]?.status).toBe("succeeded");
+    const { first: saved, cut, old, comesBack, end } = await lineBreaks();
+    comesBack(true);
+    const receipts = async () => (await t.db.select().from(activityLog).where(eq(activityLog.entityId, cut.id)))
+      .filter(row => row.action === "native.runner_lineage_reaped");
+    const stops: string[] = [];
+    try {
+      const free = await joinsWaitingStart(cut.id, async () => {
+        expect(await receipts()).toMatchObject([{ details: { runnerInstanceId: cut.runnerInstanceId } }]);
+        await t.worksInFolder(); // Each execution from here appends one line, even if the answer is lost.
+        t.provider.beforeOrder = async ({ args }) => {
+          if (args && (args[2] === "paperclip-runner-lineage-reap" || args.includes("TERM") || args.includes("KILL"))) stops.push(args[2]!);
+        };
+        await t.say(NEXT);
+        const waiting = (await t.runs()).find(run => run.retryOfRunId === cut.id)!;
+        await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...waiting.contextSnapshot, forceFreshSession: true,
+          freshOnlyAfterUnfinishedRun: true } }).where(eq(heartbeatRuns.id, waiting.id));
+      });
+      await free();
+      await serverWorksUntil(t, async () => (await t.turns()).length > 3, 240_000);
+    } finally { end(); }
+    const { turns, last, said, told, seen } = await outcome();
+    expect([...t.boxes.keys()], seen).toEqual([old]);
+    expect(last, seen).toMatchObject({ status: "succeeded", nativeSessionId: saved.nativeSessionId,
+      runnerProfileJson: { lastSavedTurn: { sandbox: "reaped", savedRunId: saved.id, lostRunId: cut.id } } });
+    expect(turns.map(turn => turn.before)).toEqual([0, 1, 2, 2]);
+    expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
+    expect(said.text!.split(CUT)).toHaveLength(2);
+    expect(await t.heard(NEXT)).toBe(1);
+    const { remoteCwd } = last.runnerProfileJson!.remoteWorkspace as { remoteCwd: string };
+    expect(readFileSync(join(t.boxes.get(old)!.outside(remoteCwd), "ledger.txt"), "utf8")).toBe("turn 3\n");
+    expect(await t.answerCount()).toBe(3);
+    expect(said.text).toContain("Check both before you do any of it again");
+    expect(said.text).not.toContain("when the sandbox stopped");
+    expect(told.filter(body => body.includes("The last answer was cut off."))).toHaveLength(1);
+    expect(stops).toEqual([]);
+    expect(await receipts()).toHaveLength(1);
   }, 600_000);
 
   boxIt("goes on when an upload of the cut turn's save broke off and left its row behind", async () => {

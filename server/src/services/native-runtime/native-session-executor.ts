@@ -52,7 +52,7 @@ import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../enviro
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
-import { conversationsGoBack, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -26579,7 +26579,7 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   /**
-   * Fork: this sandbox stopped in the middle of the last turn, and this run goes on from a save (crashedTurn). Everything its
+   * Fork: the last turn was cut off, and this run goes on from a save (crashedTurn). Everything its
    * Runner left is moved as it is, never read and never deleted, so that the save goes beside it. From then on that folder,
    * `<session>.crashed-before-<run>`, holds the ONLY copy of the turn that was cut. Whoever clears this sandbox loses it. Once for each run: the folder
    * it was moved to says that it was done, and is made empty when an earlier try has moved everything. A later start of this run finds its own Runner's files here, and a provider can run
@@ -26971,7 +26971,7 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!backup) throw new Error("runner_harness_backup_unavailable");
     // Verification can fall back to another local slot. Do not pair a retry's journal with a different save.
     const back = conversationsGoBack() ? await readLastSavedTurnPin(input.db, input.execution.binding) : null;
-    restoringLastSavedTurn = back?.sandbox === "restarted" || back?.sandbox === "unconfirmed";
+    restoringLastSavedTurn = opensSameSandboxSave(back);
     if (back?.retry) {
       const state = readBoundedNativeFile(resolve(backup.root, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large");
       if (record(JSON.parse(state.toString("utf8"))).runId !== back.savedRunId || back.retry.manifestSha256 &&

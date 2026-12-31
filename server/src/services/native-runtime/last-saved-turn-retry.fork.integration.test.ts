@@ -1,9 +1,13 @@
 // Real queue, delivery, Runner, journal and object storage. Seed the interrupted turn at the point
 // where its sandbox has restarted. The provider and the model are the sandbox fixture's stand-ins.
-import { randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -21,13 +25,22 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
   let active: Awaited<ReturnType<typeof refusingSandboxTask>> | undefined;
-  afterEach(async () => { await active?.close(); active = undefined; });
+  let survivor: ChildProcess | undefined;
+  async function endSurvivor() {
+    if (survivor && survivor.exitCode === null && survivor.signalCode === null) {
+      const exited = once(survivor, "exit");
+      survivor.kill("SIGKILL");
+      await exited;
+    }
+    survivor = undefined;
+  }
+  afterEach(async () => { await endSurvivor(); await active?.close(); active = undefined; });
 
-  async function savedConversation(enabled = true) {
+  async function savedConversation(enabled = true, bootsAnew = true) {
     vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", enabled ? "1" : "0");
     const t = active = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
-    t.provider.bootsAnew = true;
+    t.provider.bootsAnew = bootsAnew;
     const { db, companyId, agentId, issueId, environmentId } = t;
     const current = async () => (await db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, issueId),
       eq(nativeHarnessBackups.status, "current"))))[0]!;
@@ -133,13 +146,14 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect((await t.turns()).at(-1)?.before).toBe(0);
   }, 300_000);
 
-  async function cutTurn() {
-    const t = await savedConversation(), { db, companyId, agentId, issueId, saved } = t;
+  async function cutTurn(sameBoot = false) {
+    const t = await savedConversation(true, !sameBoot), { db, companyId, agentId, issueId, saved } = t;
     const cut = randomUUID();
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: t.owner, body: CUT }).returning();
     await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", id: cut, responsibleUserId: t.owner,
       status: "failed", runtimeMode: "native", driverKind: "pi_rpc", nativeIssueId: issueId, nativeSessionId: saved.nativeSessionId,
+      ...(sameBoot ? { runnerInstanceId: saved.runnerInstanceId } : {}),
       runnerProfileJson: saved.runnerProfileJson, startedAt: new Date(), finishedAt: new Date(), resultJson: { firstTurnDispatchCommitted: true },
       contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id } });
     await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: cut, eventType: "turn.started", seq: 1 });
@@ -147,11 +161,75 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     const [providerLeaseId, box] = [...t.boxes][0]!;
     await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: cut, providerLeaseId, status: "released" });
     box.halt();
-    t.provider.rebootedAt = new Date().toISOString();
+    t.provider.rebootedAt = (sameBoot ? new Date(0) : new Date()).toISOString();
     const start = (context = {}) => t.heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
       contextSnapshot: { issueId, taskId: issueId, previousRunId: cut, ...context } });
     return { ...t, cut, box, start };
   }
+
+  boxIt.each(["complete", "one missing", "wrong start", "no cut Runner", "live Runner", "live tool", "off"])("same boot with receipts: %s", async which => {
+    const t = await cutTurn(true), { box, cut, saved, db, companyId } = t;
+    const { remoteCwd } = saved.runnerProfileJson!.remoteWorkspace as { remoteCwd: string };
+    const sessions = join(box.outside(remoteCwd), ".paperclip-runtime/paperclip-runner/sessions");
+    const boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+    // This fixture shares the host's PID namespace. Keep the writer alive through the choice
+    // of conversation, then release it at port admission, which is a separate stop policy.
+    const instance = saved.runnerInstanceId!;
+    let ticks = "123";
+    if (which.startsWith("live")) {
+      survivor = spawn(process.execPath, ["-e", "setInterval(()=>require('fs').appendFileSync('notes.txt','x'),50)",
+        "--", "--runner-id", instance], { cwd: box.outside(remoteCwd), detached: true, stdio: "ignore" });
+      const stat = await readFile(`/proc/${survivor.pid}/stat`, "utf8");
+      ticks = stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[19]!;
+    }
+    // Neither a free port nor a receipt for another start of the same instance suffices.
+    for (const [index, runId] of [which === "no cut Runner" ? saved.id : cut, saved.id].entries()) {
+      const name = createHash("sha256").update(index ? randomUUID() : saved.nativeSessionId!).digest("hex");
+      const dir = join(sessions, name, "runner"), live = !index && which === "live Runner";
+      const pid = String(live ? survivor!.pid : 8_000_000 + index), start = `linux:${boot}:${live ? ticks : 123}`;
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "runner-process.identity"), [randomUUID(), pid, new Date().toISOString(), instance, start, ""].join("\n"));
+      await writeFile(join(dir, "runner-state.json"), JSON.stringify({ runId, runnerInstanceId: instance, outbox: [{}] }));
+      if (!index && which === "live tool") {
+        await mkdir(join(dir, "process-lineage"), { recursive: true });
+        await writeFile(join(dir, "process-lineage/lineage-1.json"), JSON.stringify({ members: [[survivor!.pid, Number(ticks)]] }));
+        continue;
+      }
+      if (index && which === "one missing") continue;
+      await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "workspace-recovery", action: "native.runner_lineage_reaped",
+        entityType: "heartbeat_run", entityId: runId, runId, details: { runnerPid: pid, runnerInstanceId: instance,
+          runnerStartFingerprint: index && which === "wrong start" ? `linux:${boot}:124` : start } });
+    }
+    let inventories = 0, survived = false;
+    t.provider.needs = async command => {
+      if (command.includes("paperclip-runner-boot-proof")) inventories++;
+      if (survivor && inventories && command.includes("paperclip-runner-port-holders")) {
+        survived = survivor.exitCode === null && survivor.signalCode === null;
+        await endSurvivor();
+      }
+      return 0;
+    };
+    if (which === "off") vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "0");
+    await t.start({ forceFreshSession: true, freshOnlyAfterUnfinishedRun: true });
+    const next = (await t.drain()).at(-1)!, turns = await t.turns();
+    expect(next.status, next.error ?? "next start").toBe("succeeded");
+    expect(t.boxes.size).toBe(1);
+    expect(inventories > 0).toBe(which !== "off");
+    if (which.startsWith("live")) expect(survived).toBe(true);
+    if (which === "complete") {
+      expect(next.nativeSessionId).toBe(saved.nativeSessionId);
+      expect(next.runnerProfileJson?.lastSavedTurn).toMatchObject({ savedRunId: saved.id, lostRunId: cut, sandbox: "reaped" });
+      expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
+      expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
+      expect(told(turns[2]!.text, CUT)).toBe(1);
+      expect(await t.answerCount()).toBe(3);
+    } else {
+      expect(next.runnerProfileJson?.lastSavedTurn).toBeUndefined();
+      expect(next.nativeSessionId).not.toBe(saved.nativeSessionId);
+      expect(turns.map(turn => turn.before)).toEqual([0, 1, 0]);
+      expect(turns[2]!.thread).not.toBe(turns[0]!.thread);
+    }
+  }, 300_000);
 
   async function fallenOpening() {
     const t = await cutTurn(), { cut, saved } = t;

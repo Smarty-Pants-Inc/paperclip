@@ -18,10 +18,12 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
+import { lockLeaseAllocation } from "../environment-lease-handoff.js";
+import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { cutOffTurn, itsSandboxesStandStill } from "./cut-off-turn.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
-import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
+import { sandboxRunnerEndForTurn } from "./sandbox-runner-port-holders.js";
 import { conversationsGoBack, heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { refusedRunnerHasExited, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
@@ -188,7 +190,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   let retry: LastSavedTurnPin["retry"];
   if (opening) {
     const pin = record(opening.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin;
-    if (!opening.fellBeforeTurn || pin.schema !== "paperclip.last-saved-turn.v1" || (pin.sandbox !== "restarted" && !pin.cutOff)
+    if (!opening.fellBeforeTurn || pin.schema !== "paperclip.last-saved-turn.v1" || (pin.sandbox !== "restarted" && pin.sandbox !== "reaped" && !pin.cutOff)
       || !Array.isArray(pin.missingRunIds) || !pin.missingRunIds.includes(newest.id)) return null;
     // Its Runner can save a different journal, even a shorter transcript. Use the original pair or neither.
     const original = earlier.findIndex(run => run.id === pin.savedRunId);
@@ -237,6 +239,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
 }
 
 type Inspect = ReturnType<typeof environmentRuntimeService>["inspectRunLeaseAllocation"];
+type Allocation = Pick<EnvironmentLease, "id" | "provider" | "providerLeaseId">;
 
 /**
  * Called once by a start, when its sandbox is known and before it chooses the run it follows: the place for a conversation whose
@@ -304,7 +307,7 @@ export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId
  */
 export async function newestRealTurn(db: Db, { companyId, agentId, issueId, sessionId, runId }: Session & { runId: string }) {
   const earlier = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, driver: heartbeatRuns.driverKind,
-    actedFor: heartbeatRuns.responsibleUserId, heardNothing,
+    actedFor: heartbeatRuns.responsibleUserId, instance: heartbeatRuns.runnerInstanceId, heardNothing,
     turn: lastTurnEvent,
     // Not the run's own start: that can wake a sandbox that slept, and it is up only since then.
     turnBegan: sql<string | null>`(select extract(epoch from turn.created_at) * 1000 from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id
@@ -317,10 +320,10 @@ export async function newestRealTurn(db: Db, { companyId, agentId, issueId, sess
 }
 
 /**
- * The sandbox stopped in the middle of the newest turn and started again: its disk is whole and nothing runs in it. That turn
+ * The newest turn was cut off: the disk is whole and its Runner and tools have ended. That turn
  * never ended, it is in no save, and its Runner's files are cut off at any point, so nobody opens them. The run after it used to
  * ask for a new conversation, only because the turn before had not ended. This finds the last saved turn it can go on from
- * instead. Proof is the provider's own record of that restart, or the sandbox's own uptime, read against the moment when the turn itself began.
+ * instead. Proof is a restart since the turn began, a new boot, or a verified reap of every Runner on this boot.
  * Only for the person the cut turn acted for, and never with a save that the server has already refused.
  * No file may be missing on its disk.
  *
@@ -329,7 +332,7 @@ export async function newestRealTurn(db: Db, { companyId, agentId, issueId, sess
  * cut but answered and lost, a start went back behind it (goBackToLastSavedTurn), and the next one may do so once more.
  */
 export async function crashedTurn(db: Db, input: Session & { runId: string; context: Record<string, unknown>; lease: EnvironmentLease; environment: Environment;
-  target: AdapterExecutionTarget | null | undefined; inspect?: Inspect; signal?: AbortSignal }): Promise<Awaited<ReturnType<typeof lastSavedTurn>> & { cutRunId: string } | "given_up" | "again" | null> {
+  target: AdapterExecutionTarget | null | undefined; inspect?: Inspect; signal?: AbortSignal }): Promise<Awaited<ReturnType<typeof lastSavedTurn>> & { cutRunId: string; reapedOn?: Allocation } | "given_up" | "again" | null> {
   const { companyId, agentId, issueId, sessionId, runId, context, lease } = input;
   const kept = context.forceFreshSession !== true;
   // A watchdog delivery can repeat the step of its own failed opening, never request a different conversation.
@@ -351,7 +354,7 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
         || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask
         || target.sandboxLeaseAcquisition?.outcome !== "resumed" || target.sandboxLeaseAcquisition.providerLeaseId !== lease.providerLeaseId) return null;
       if (!await refusedRunnerHasExited(target, failedRunId, sessionId, prior.instance)
-        && !await restartedWithEveryFile(input, Number(prior.submittedAt))) return null;
+        && !await turnEndedWithEveryFile(input, Number(prior.submittedAt))) return null;
       return { savedRunId, cutRunId: failedRunId, missingRunIds: [failedRunId], answers: 0, from: "store",
         retry: { failedRunId, manifestSha256 } };
     }
@@ -382,7 +385,11 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   if (!leases.length || leases.some(held => held.providerLeaseId !== lease.providerLeaseId)) return no();
   const found = await lastSavedTurn(db, { companyId, agentId, issueId, sessionId, currentRunId: runId, newestRunId: cut.id, cut: true });
   if (!found || crash && found.retry?.failedRunId !== crash.sourceRunId) return no();
-  return await restartedWithEveryFile(input, Number(cut.turnBegan ?? Number.NaN)) ? { ...found, cutRunId: cut.id } : no();
+  const ended = await turnEndedWithEveryFile(input, Number(cut.turnBegan ?? Number.NaN),
+    cut.instance ? { db, companyId, sessionId, runId: cut.id, instance: cut.instance } : undefined);
+  if (!ended) return no();
+  const { id, provider, providerLeaseId } = lease;
+  return { ...found, cutRunId: cut.id, ...(ended === "reaped" ? { reapedOn: { id, provider, providerLeaseId } } : {}) };
 }
 
 const OPENING_REFUSED = ["native_continuation_requires_reconciliation", "native_checkpoint_resume_refused", "runner_harness_state_mismatch"], MOST_TRIES = 2;
@@ -403,24 +410,18 @@ async function upSince(target: AdapterExecutionTarget | null | undefined): Promi
   return uptime?.exitCode === 0 && !uptime.timedOut && /^\d+(\.\d+)?\s/.test(uptime.stdout) ? asked - Number.parseFloat(uptime.stdout) * 1000 : Number.NaN;
 }
 
-/** Every Runner recorded in this sandbox was started on another boot than the present one, so all of them and what they started have ended. */
-async function onAnotherBoot(target: AdapterExecutionTarget | null | undefined): Promise<boolean> {
-  if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return false;
-  return sandboxRunnersEndedByNewBoot(target.runner, posix.join(target.remoteCwd, ".paperclip-runtime", "paperclip-runner"));
-}
-
 /** How long a start waits until the disk is whole, and how often it asks. */
 const DISK_WAIT_MS = 60_000, DISK_LOOK_EVERY_MS = 3_000;
 /** The provider names no restart, and "loading" can't be believed then: while the sandbox answers, it has this long to load its files. 5.8 GB took 67 s (December 30, 2026). */
 const UNNAMED_DISK_WAIT_MS = 300_000;
 
 /**
- * The provider's own look: this sandbox started again after the turn began, and every file is there. One that stopped while its
+ * The sandbox restarted or its Runners were reaped, and every file is there. One that stopped while its
  * disk was still being loaded comes back without most of its files and without an error. Said nothing about them: nobody knows.
  * "loading": every file reads right, only slowly, and a program that starts now can fall. That is worth a short wait, not more.
  */
-async function restartedWithEveryFile({ lease, environment, target, inspect, signal }: Pick<Parameters<typeof crashedTurn>[1], "lease" | "environment" | "target" | "inspect" | "signal">,
-  turnBegan: number): Promise<boolean> {
+async function turnEndedWithEveryFile({ lease, environment, target, inspect, signal }: Pick<Parameters<typeof crashedTurn>[1], "lease" | "environment" | "target" | "inspect" | "signal">,
+  turnBegan: number, cut?: Parameters<typeof sandboxRunnerEndForTurn>[2]): Promise<boolean | "reaped"> {
   // The provider's record does not name every restart: it misses those in the first seconds after a wake. It then says "loading"
   // for files that are gone for good. "whole" is right either way.
   let named = false, restarted = false, silent = 0, unseen = 0;
@@ -437,7 +438,16 @@ async function restartedWithEveryFile({ lease, environment, target, inspect, sig
       const up = await upSince(target);
       if (Number.isNaN(up) && ++unseen < 3) { await delay(DISK_LOOK_EVERY_MS, undefined, { signal }); continue; }
       // A provider can hand out a machine that already ran before the turn began. Then the boot's own ID says whether it is a new one.
-      if (!(up > turnBegan) && !await onAnotherBoot(target)) return false;
+      if (!(up > turnBegan)) {
+        if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) return false;
+        // No submission-only retries, loading disks or different allocations on a reap receipt.
+        const resumed = !target.runnerTask && lease.providerLeaseId && (!target.leaseId || target.leaseId === lease.id)
+          && target.sandboxLeaseAcquisition?.outcome === "resumed"
+          && target.sandboxLeaseAcquisition.providerLeaseId === lease.providerLeaseId;
+        const proof = await sandboxRunnerEndForTurn(target.runner, posix.join(target.remoteCwd, ".paperclip-runtime", "paperclip-runner"),
+          resumed && files === "whole" ? cut : undefined);
+        if (proof !== "restarted") return proof;
+      }
       restarted = true;
     }
     unseen = 0;
@@ -462,21 +472,35 @@ export async function actsForTheSamePerson(db: Db, input: { companyId: string; r
 
 /** The decision of `crashedTurn`, once the start has found nothing else that asks for a new conversation. */
 export async function goOnFromCrashedTurn(db: Db, input: Session & { runId: string }, found: Exclude<Awaited<ReturnType<typeof crashedTurn>>, "given_up" | "again" | null>): Promise<boolean> {
-  const { from, cutRunId, ...turns } = found;
-  const sandbox = turns.retry?.failedRunId === cutRunId ? "unconfirmed" : "restarted";
-  return bindLastSavedTurn(db, { ...input, lostRunId: cutRunId }, { ...turns, sandbox }, from);
+  const { from, cutRunId, reapedOn, ...turns } = found;
+  const sandbox = reapedOn ? "reaped" : turns.retry?.failedRunId === cutRunId ? "unconfirmed" : "restarted";
+  return bindLastSavedTurn(db, { ...input, lostRunId: cutRunId }, { ...turns, sandbox }, from, reapedOn);
 }
 
 /** Writes the decision into the run that goes on. It is said once the conversation has opened (missing-turns-handoff.fork.ts). */
 async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; /** The newest turn that is lost. */ lostRunId: string },
-  turns: Omit<LastSavedTurnPin, "schema" | "lostRunId">, from: "store" | "server"): Promise<boolean> {
+  turns: Omit<LastSavedTurnPin, "schema" | "lostRunId">, from: "store" | "server", reapedOn?: Allocation): Promise<boolean> {
   const { companyId, agentId, runId } = input, pin: LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1", lostRunId: input.lostRunId, ...turns };
-  const [bound] = await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ [LAST_SAVED_TURN_KEY]: pin })}::jsonb` })
+  const bind = (writer: Pick<Db, "update">) => writer.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ [LAST_SAVED_TURN_KEY]: pin })}::jsonb` })
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]))).returning({ id: heartbeatRuns.id });
+  // Another server needs a lease before launch. Serialize the final holder check and pin with
+  // acquisitions, not the remote probes. A handoff or another holder invalidates the inventory.
+  const [bound] = reapedOn ? await db.transaction(async tx => {
+    const { provider, providerLeaseId } = reapedOn;
+    if (!provider || !providerLeaseId || !await lockLeaseAllocation(tx, { companyId, provider, providerLeaseId }, "try")) return [];
+    const [own, other] = await tx.select({ id: environmentLeases.id, run: environmentLeases.heartbeatRunId,
+      active: sql<boolean>`${environmentLeases.status} = 'active' and ${environmentLeases.releasedAt} is null
+        and (${environmentLeases.expiresAt} is null or ${environmentLeases.expiresAt} > clock_timestamp())` }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), eq(environmentLeases.provider, provider), eq(environmentLeases.providerLeaseId, providerLeaseId),
+      inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]))).limit(2).for("share");
+    if (other || !own?.active || own.id !== reapedOn.id || own.run !== runId) return [];
+    return bind(tx);
+  }) : await bind(db);
   if (!bound) return false;
   await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: "native.last_saved_turn.selected", stream: "system", level: "warn",
     message: pin.sandbox === "unconfirmed" ? "The last submission was not confirmed. The conversation goes on from the save before it."
       : pin.cutOff ? "The line to the last turn's sandbox broke in the middle of it, and it is in no save. The conversation goes on from the last saved turn."
+      : pin.sandbox === "reaped" ? "The last turn was cut off and its processes have ended. The conversation goes on from the last saved turn."
       : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
       : "The last turn was not saved and its sandbox can't be used any more. The conversation goes on from the last saved turn.",
     payload: { ...turns, from } });
