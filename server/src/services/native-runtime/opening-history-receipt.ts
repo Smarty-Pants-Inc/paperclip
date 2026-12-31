@@ -1,4 +1,5 @@
 import type { ExecutionContinuationEnvelope, SourceTrustMetadata } from "@paperclipai/shared";
+import { saysTakenBack } from "../person-stop-result.js";
 import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 
 /**
@@ -62,6 +63,10 @@ export const answerUnknown = ({ messages, answeredBy }: Pick<ExecutionContinuati
 export const isHeldBack = (message: Pick<Message, "body" | "deleted" | "sourceTrust">) => !message.deleted
   && message.body === LOW_TRUST_QUARANTINED_BODY && isLowTrustQuarantined(message.sourceTrust as SourceTrustMetadata | null);
 
+/** A message that its sender took back with a Stop: its list entry begins with the note that says so, and a call that
+ * reads it does not. */
+export const isTakenBack = (message: Pick<Message, "body" | "deleted">) => !message.deleted && saysTakenBack(message.body);
+
 /** The messages this turn must not only name: those the run was woken for, and those by others the conversation was never told of. */
 const mustTellIds = (continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) =>
   new Set([...(continuation.originCommentIds ?? []), ...(continuation.resumeDelta?.owedMessageIds ?? [])]);
@@ -78,8 +83,8 @@ function unansweredMessages(history: readonly Message[], answeredBy: ExecutionCo
 
 /**
  * The others' messages that an opening of the whole history leaves out and that this agent has not answered: the newest
- * follow whole in later turns, a person's first, as many as short turns can bring (owing more would bring the long form
- * back at every wake).
+ * follow whole in later turns, those taken back first and then a person's, as many as short turns can bring (owing more
+ * would bring the long form back at every wake).
  * No later turn brings the older ones: the opening says how to read them (native-continuation.ts leftOutMessagesNote),
  * except those that are held back from this agent.
  */
@@ -87,7 +92,8 @@ export function leftOutUnanswered(continuation: Pick<ExecutionContinuationEnvelo
   shown: readonly Message[], newestInShortTurn: (messages: Message[]) => Message[]) {
   const shownIds = new Set(shown.map(message => message.id)), mustTell = mustTellIds(continuation);
   const leftOut = unansweredMessages(continuation.messages, continuation.answeredBy).filter(message => !shownIds.has(message.id));
-  const follow = newestInShortTurn([...leftOut.filter(message => !isPersonMessage(message)), ...leftOut.filter(isPersonMessage)]);
+  const importance = (message: Message) => isTakenBack(message) ? 2 : isPersonMessage(message) ? 1 : 0;
+  const follow = newestInShortTurn(leftOut.toSorted((one, other) => importance(one) - importance(other)));
   return { follow, toRead: leftOut.filter(message => !follow.includes(message) && !mustTell.has(message.id) && !isHeldBack(message)) };
 }
 
