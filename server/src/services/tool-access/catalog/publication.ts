@@ -37,6 +37,7 @@ import type { ToolAccessAudit } from "../audit.js";
 import type { ConnectionCredentialAccess } from "../credential-access.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import type { CatalogDefaultAccess } from "./default-access.js";
+import { reconnectKeepsAccess } from "../profiles/taken-away-access.fork.js";
 import type { ConnectionHealth } from "./health.js";
 import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
 import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./descriptors.js";
@@ -414,6 +415,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)
         || (connection.transport === "mcp_remote" && !connection.config.sourceTemplateKey)
       );
+    // Fork: a saved mcpPreserveAccess restores defaults only while the app is being added again: not at every later
+    // refresh, and not when a sign-in that ended is being renewed.
+    const restoreForSetup = preserveMcpAccess && connection.status === "draft" && !(await reconnectKeepsAccess(db, connection));
     if (!refreshOptions.skipDefaultProfileSync || preserveMcpAccess) {
       await publish(tx => enableCatalogEntriesByDefault({
         connection: updatedConnection,
@@ -423,7 +427,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           .filter((entry) => newCatalogEntryIds.has(entry.id))
           .map((entry) => entry.id),
         activeCatalogEntryIds: activeEntries.map((entry) => entry.id),
-        restoreDraftDefaults: refreshOptions.restoreDraftDefaults || preserveMcpAccess,
+        restoreDraftDefaults: refreshOptions.restoreDraftDefaults || restoreForSetup,
         actor,
       }, tx));
     }

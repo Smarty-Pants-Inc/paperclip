@@ -373,6 +373,31 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(server.count("tools/call")).toBe(1);
   });
 
+  it("never does an order twice when collecting it failed before the app was reached and the order is gone afterwards", async () => {
+    const server = taskServer();
+    let away = false;
+    const handle = server.handle;
+    server.handle = async (url, init) => {
+      if (away) throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED", syscall: "connect" }) });
+      return handle(url, init);
+    };
+    const ctx = await setup(server);
+    await expect(ctx.call("build", { timeoutMs: 400, idempotencyKey: "deploy-44" })).rejects.toMatchObject({ reasonCode: "provider_task_pending" });
+    // The app is reached with a session again: opening it is what fails.
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, ctx.connected.connectionId));
+    await db.update(toolConnections).set({ config: { ...connection!.config, mcpSessionRequired: true, mcpProtocolVersion: "2025-06-18" } })
+      .where(eq(toolConnections.id, ctx.connected.connectionId));
+    ctx.restart();
+    away = true;
+    await expect(ctx.call("build", { timeoutMs: 2_000, idempotencyKey: "deploy-44" })).rejects.toMatchObject({
+      reasonCode: "mcp_remote_fetch_failed", message: expect.not.stringContaining("before it was sent") });
+    away = false;
+    // Finished and collected or forgotten long ago: nothing is left to attach to.
+    await db.delete(toolMcpTasks).where(eq(toolMcpTasks.companyId, ctx.org.id));
+    await expect(ctx.call("build", { timeoutMs: 2_000, idempotencyKey: "deploy-44" })).rejects.toMatchObject({ reasonCode: "failed_call_not_repeated" });
+    expect(server.count("tools/call")).toBe(1);
+  });
+
   it("resumes after a restart and delivers the result once, with no second tools/call", async () => {
     const server = taskServer();
     const ctx = await setup(server);

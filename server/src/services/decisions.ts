@@ -335,10 +335,12 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
     return { ...decisionResult.value, executions: executionsResult.value };
   }
 
-  async function list(companyId: string, filter: { status?: string; bundleId?: string; targetIssueId?: string; originAgentId?: string; limit?: number } = {}) {
+  async function list(companyId: string, filter: { status?: string; bundleId?: string; targetIssueId?: string; originAgentId?: string; limit?: number;
+    readCondition?: SQL<boolean> /* Fork: the tasks the reader may open. */ } = {}) {
     if (filter.limit !== undefined && filter.limit <= 0) return [];
     const conditions: SQL[] = [sql`d.company_id = ${companyId}`];
     if (filter.status) conditions.push(statusFilterSql(filter.status));
+    if (filter.readCondition) conditions.push(sql`EXISTS (SELECT 1 FROM ${issues} WHERE ${issues.id} = d.origin_issue_id AND ${filter.readCondition})`);
     if (filter.bundleId) conditions.push(sql`d.bundle_id = ${filter.bundleId}`);
     if (filter.originAgentId) conditions.push(sql`d.origin_agent_id = ${filter.originAgentId}`);
     if (filter.targetIssueId) {

@@ -10,7 +10,7 @@ import { and, eq, gt, sql } from "drizzle-orm";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { hasUnansweredInputSinceStart } from "../native-runtime/native-response-wake-wait.js";
 import { personStopOutcome } from "../person-stop-result.js";
-import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
+import { recoveryRunContextColumn, recoveryRunProfileColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 
 export const issueRunColumns = {
@@ -19,7 +19,7 @@ export const issueRunColumns = {
   rowVersion: recoveryRunVersionColumn, livenessState: heartbeatRuns.livenessState, resultJson: recoveryRunResultColumn,
   startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, finishedAt: heartbeatRuns.finishedAt,
   retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-  runnerProfileJson: heartbeatRuns.runnerProfileJson, runtimeMode: heartbeatRuns.runtimeMode, controllerBootId: heartbeatRuns.controllerBootId,
+  runnerProfileJson: recoveryRunProfileColumn, runtimeMode: heartbeatRuns.runtimeMode, controllerBootId: heartbeatRuns.controllerBootId,
 };
 
 export function staleWorkspaceHolderId(gap: unknown) {

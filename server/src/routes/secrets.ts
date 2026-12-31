@@ -18,6 +18,7 @@ import {
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource } from "./authz.js";
+import { readableTaskIds, withoutUnreadableTasks } from "./task-reader-gate.fork.js";
 import { logActivity, secretService } from "../services/index.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
@@ -255,7 +256,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     });
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);
-    res.json(await Promise.all(rows.slice(0, page.limit).map((proposal) => boardProposalView(req, proposal))));
+    res.json(await withoutUnreadableTasks(db, req, await Promise.all(rows.slice(0, page.limit).map((proposal) => boardProposalView(req, proposal)))));
   });
 
   router.post("/companies/:companyId/secret-proposals/:id/approve", async (req, res) => {
@@ -1116,7 +1117,10 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     );
     if (!existing) return;
     const bindings = await svc.listBindingReferences(existing.companyId, existing.id);
-    res.json({ secretId: existing.id, bindings });
+    const readable = await readableTaskIds(db, req, bindings.map((binding) => binding.target.type === "issue" ? binding.target.id : null));
+    // Fork: a task the reader may not open stays counted, without its title.
+    res.json({ secretId: existing.id, bindings: bindings.map((binding) => binding.target.type !== "issue" || readable.has(binding.target.id) ? binding
+      : { ...binding, target: { ...binding.target, label: "Private task", href: null } }) });
   });
 
   router.get("/secrets/:id/access-events", async (req, res) => {

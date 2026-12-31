@@ -233,18 +233,22 @@ export function statusCardRoutes(db: Db, opts: { heartbeat?: IssueAssignmentWake
     res.status(204).send();
   });
 
+  /** Fork: a card's history is shown to whom its summary is shown: those who may read every task it watches. */
+  const summaryShown = async (req: Request, card: Parameters<typeof service.hydrate>[0]) =>
+    (await service.hydrate(card, { issueReadCondition: await issueReadSqlCondition(db, req.actor) })).privacyRedacted === false;
+
   router.get("/status-cards/:id/updates", async (req, res) => {
     await assertStatusCardsEnabled();
     const card = await getAccessibleResource(req, res, service.getById(req.params.id as string), "Status card not found");
     if (!card) return;
-    res.json(await service.listUpdates(card.id));
+    res.json(await summaryShown(req, card) ? await service.listUpdates(card.id) : []);
   });
 
   router.get("/status-cards/:id/summary-revisions", async (req, res) => {
     await assertStatusCardsEnabled();
     const card = await getAccessibleResource(req, res, service.getById(req.params.id as string), "Status card not found");
     if (!card) return;
-    res.json(await service.listSummaryRevisions(card));
+    res.json(await summaryShown(req, card) ? await service.listSummaryRevisions(card) : []);
   });
 
   router.post("/status-cards/:id/recompile", async (req, res) => {

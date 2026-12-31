@@ -17,7 +17,9 @@ export class RunnerApiResponseLimitError extends Error {
 }
 
 export const RUNNER_API_CAPTURE_BUSY = "api_response_capture_busy";
-export const RUNNER_API_CAPTURE_WAIT_MS = 2_000;
+/** Fork: a read waits as long as a finished action's result does. A refused one only comes back as the next try. */
+export const RUNNER_API_CAPTURE_WAIT_MS = 30_000;
+export const RUNNER_API_COMPANY_CAPTURE_WAITERS = 16;
 export const RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS = "2";
 /**
  * Fork: the result of a completed action waits for a slot, because the action cannot be repeated to get it. The result
@@ -25,7 +27,7 @@ export const RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS = "2";
  */
 export const RUNNER_COMPLETED_RESULT_LIMITS = {
   waitMs: 30_000,
-  // Two are saved at once and a slow save takes about 3 s, so the 16th still gets its slot within waitMs.
+  // Three are saved at once and a slow save takes about 3 s, so the 16th still gets its slot within waitMs.
   companyResults: 16,
   // Twice a company's share, like the slots: the burst of one company leaves room for another.
   processResults: 32,
@@ -35,10 +37,16 @@ export const RUNNER_COMPLETED_RESULT_LIMITS = {
   processBytes: 48 * 1024 * 1024,
 };
 
-const PROCESS_CAPTURE_SLOTS = 4;
-const COMPANY_CAPTURE_SLOTS = 2;
-const PROCESS_CAPTURE_WAITERS = 8;
-const COMPANY_CAPTURE_WAITERS = 2;
+// Fork: a read holds its response while it waits, so its bytes are bounded like a completed result's. It has a queue of
+// its own and never displaces a completed result.
+export const RUNNER_READ_CAPTURE_LIMITS = {
+  ...RUNNER_COMPLETED_RESULT_LIMITS, waitMs: RUNNER_API_CAPTURE_WAIT_MS, companyResults: RUNNER_API_COMPANY_CAPTURE_WAITERS,
+};
+// One company never takes all of them: three are left for the others. Each active capture reserves 1 GiB of its run's
+// 4 GiB. With four at once, a run that has saved anything before would have its fourth read refused for good.
+const PROCESS_CAPTURE_SLOTS = 6;
+export const RUNNER_API_COMPANY_CAPTURE_SLOTS = 3;
+const PROCESS_CAPTURE_WAITERS = 2 * RUNNER_API_COMPANY_CAPTURE_WAITERS;
 
 function captureBusy() {
   return new RunnerApiResponseLimitError(RUNNER_API_CAPTURE_BUSY, "Large API response capture is busy. Wait for another capture to finish before retrying a read.");
@@ -47,11 +55,13 @@ function captureBusy() {
 // Hold a slot until the temporary file is removed, including storage upload.
 // These limits are per server process; the run byte budget is database-backed.
 const activeByCompany = new Map<string, number>();
-const waiters = new Set<{ companyId: string; completedBytes?: number; admit: () => boolean }>();
+type CaptureWaiter = { companyId: string; bytes: number; admit: () => boolean };
+const completedWaiters = new Set<CaptureWaiter>();
+const readWaiters = new Set<CaptureWaiter>();
 let active = 0;
 function tryAcquireSlot(companyId: string): (() => void) | undefined {
   const companyActive = activeByCompany.get(companyId) ?? 0;
-  if (active >= PROCESS_CAPTURE_SLOTS || companyActive >= COMPANY_CAPTURE_SLOTS) return;
+  if (active >= PROCESS_CAPTURE_SLOTS || companyActive >= RUNNER_API_COMPANY_CAPTURE_SLOTS) return;
   active++;
   activeByCompany.set(companyId, companyActive + 1);
   let released = false;
@@ -62,8 +72,9 @@ function tryAcquireSlot(companyId: string): (() => void) | undefined {
     const remaining = activeByCompany.get(companyId)! - 1;
     if (remaining) activeByCompany.set(companyId, remaining);
     else activeByCompany.delete(companyId);
-    for (const waiter of waiters) {
-      if (waiter.admit()) break;
+    // FIFO within each class. Skip a company already using all its slots.
+    for (const queue of [completedWaiters, readWaiters]) {
+      for (const waiter of queue) if (waiter.admit()) return;
     }
   };
 }
@@ -74,24 +85,30 @@ export function acquireRunnerApiResponseSlot(companyId: string): () => void {
   return release;
 }
 
-// Fork: a completed action's result (completedBytes) waits longer than a read, which can be sent again. The two have
-// separate bounds. Beyond them the caller answers at once.
-export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void, completedBytes?: number): Promise<() => void> {
+// Fork: a completed action's result (completedBytes) and a read, which can be sent again, have separate bounds.
+// Beyond them the caller answers at once.
+export async function waitForRunnerApiResponseSlot(
+  companyId: string, signal: AbortSignal, onWait?: () => void, completedBytes?: number,
+  read?: { limits: typeof RUNNER_READ_CAPTURE_LIMITS; bytes?: number; minimumBytes?: number },
+): Promise<() => void> {
   signal.throwIfAborted();
   const release = tryAcquireSlot(companyId);
   if (release) return release;
-  const limits = RUNNER_COMPLETED_RESULT_LIMITS;
-  const completedAction = completedBytes !== undefined;
-  const alike = [...waiters].filter(waiter => (waiter.completedBytes !== undefined) === completedAction);
+  const waiters = completedBytes === undefined ? readWaiters : completedWaiters;
+  const limits = completedBytes === undefined ? read?.limits : RUNNER_COMPLETED_RESULT_LIMITS;
+  const alike = [...waiters];
   const ofCompany = alike.filter(waiter => waiter.companyId === companyId);
-  const bytesWith = (others: typeof alike) => others.reduce((sum, waiter) => sum + (waiter.completedBytes ?? 0), completedBytes ?? 0);
-  if (completedAction
-    ? alike.length >= limits.processResults || ofCompany.length >= limits.companyResults
-      || bytesWith(alike) > limits.processBytes || bytesWith(ofCompany) > limits.companyBytes
-    : alike.length >= PROCESS_CAPTURE_WAITERS || ofCompany.length >= COMPANY_CAPTURE_WAITERS) throw captureBusy();
+  // A stream without a decoded length gets one equal share, never less than the wire length or bytes already held.
+  const share = limits ? limits.companyBytes / limits.companyResults : 0;
+  const bytes = completedBytes ?? Math.max(read?.minimumBytes ?? 0, read?.bytes ?? share);
+  const bytesWith = (others: CaptureWaiter[]) => others.reduce((sum, waiter) => sum + waiter.bytes, bytes);
+  if (alike.length >= (limits?.processResults ?? PROCESS_CAPTURE_WAITERS)
+    || ofCompany.length >= (limits?.companyResults ?? RUNNER_API_COMPANY_CAPTURE_WAITERS)
+    || (limits && (bytesWith(alike) > limits.processBytes || bytesWith(ofCompany) > limits.companyBytes))) throw captureBusy();
   onWait?.();
+  signal.throwIfAborted();
 
-  const waitMs = completedAction ? limits.waitMs : RUNNER_API_CAPTURE_WAIT_MS;
+  const waitMs = limits?.waitMs ?? RUNNER_API_CAPTURE_WAIT_MS;
   const expiresAt = performance.now() + waitMs;
   return new Promise((resolve, reject) => {
     const finish = () => {
@@ -103,7 +120,7 @@ export async function waitForRunnerApiResponseSlot(companyId: string, signal: Ab
     const expire = () => { finish(); reject(captureBusy()); };
     const waiter = {
       companyId,
-      completedBytes,
+      bytes,
       admit: () => {
         if (performance.now() >= expiresAt) { expire(); return false; }
         const release = tryAcquireSlot(companyId);

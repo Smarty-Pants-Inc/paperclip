@@ -1837,6 +1837,8 @@ describe("agent live run routes", () => {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
       agentId: "agent-1",
+      scopeKind: "company",
+      issueId: null,
       status: "running",
       runtimeMode: "native",
     });
@@ -1885,6 +1887,8 @@ describe("agent live run routes", () => {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       companyId: "company-1",
       agentId: "agent-1",
+      scopeKind: "company",
+      issueId: null,
       status: "running",
       runtimeMode: "native",
     });

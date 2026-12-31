@@ -16,7 +16,7 @@ import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
 beforeAll(async () => { server = await startRunnerApiTestServer(); }, 60_000);
 afterAll(async () => { await server?.close(); });
-beforeEach(() => { vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID()); });
+beforeEach(() => { vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID()); vi.stubEnv("PAPERCLIP_RUNNER_API_CAPTURE_EVICTION", "on"); });
 afterEach(() => vi.unstubAllEnvs());
 
 it("stores a mutation's response under keep and an ordinary read outside it", async () => {

@@ -176,7 +176,7 @@ describe("LiveUpdatesProvider @task mention pool", () => {
 
   it("refetches active compact index mention-pool observers even when inactive base mention-pool cache exists", async () => {
     const basePool = mountQuery(client, POOL_KEY, POOL);
-    const indexKey = [...POOL_KEY, "index"] as const;
+    const indexKey = queryKeys.issues.mentionPoolIndex(COMPANY);
     const indexPool = mountQuery(client, indexKey, POOL);
     await settle();
     expect(basePool.queryFn).toHaveBeenCalledTimes(1);

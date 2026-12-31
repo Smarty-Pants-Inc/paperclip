@@ -58,7 +58,7 @@ export type GatedConversationIssue = {
   conversationUserId: string | null;
 };
 
-const gatedConversationColumns = {
+export const gatedConversationColumns = {
   id: issues.id,
   companyId: issues.companyId,
   projectId: issues.projectId,
@@ -191,11 +191,11 @@ function narrowsOwnConversation(req: Request, issue: GatedConversationIssue): bo
  */
 export function primaryConversationWriteGate(db: Db) {
   const router = Router();
-  router.use("/issues/:id", async (req, _res, next) => {
+  router.use("/issues/:id", async (req, res, next) => {
     if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return next();
     if (READ_OR_OWN_STATE_PATHS.test(req.path)) return next();
     if (primaryAgentRuleAlwaysAllows(req.actor)) return next();
-    const issue = await gatedIssueByReference(db, req.params.id as string);
+    const issue: GatedConversationIssue | null = res.locals.gatedIssue ?? await gatedIssueByReference(db, req.params.id as string); // Fork: taskReaderGate has read it.
     if (issue && narrowsOwnConversation(req, issue)) return next();
     // The grant routes still verify the issue and the grant subject under company scope.
     if (issue && req.method === "POST" && /^\/access-grants(?:\/[^/]+\/revoke)?\/?$/i.test(req.path)

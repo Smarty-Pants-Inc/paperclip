@@ -30,7 +30,7 @@ export function piControlFixture(target = "target.txt") {
     // Exercise the real Product terminal mapper and callback cancellation, not
     // just a fabricated terminal whose payload mirrors the matcher.
     const session = {
-      terminalTurns: new Map(), workspaceChangesByTurn: new Map(), result: null, conversationMode: "direct", activeTurnId: "turn", turnStarted: true,
+      terminalTurns: new Map(), terminalTurnSourceSeqs: new Map(), workspaceChangesByTurn: new Map(), result: null, conversationMode: "direct", activeTurnId: "turn", turnStarted: true,
       pendingRuntimeRequestMap: new Map([[request.requestId, { request, settle: (value: unknown) => responses.push(value) }]]),
       cancelPendingRequests: CodexSessionState.prototype.cancelPendingRequests,
       emit: (eventType: string, payload: Row) => append(eventType, payload),

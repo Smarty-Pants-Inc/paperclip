@@ -3,17 +3,24 @@
 // providerWorkStarted false). They sit beside the upstream suite, which stays as
 // upstream ships it. The fixtures below are copied from that suite unchanged.
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issueRecoveryActions,
-  issues, nativeRunFinalizations,
+  activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals,
+  issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions } from "./execution-recovery-resolution.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
-import { ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
+import { continueHeldExecutions, ensureFreshContinuation, recordFreshContinuationCheck, resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
+import { approvalService } from "./approvals.js";
+import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { heartbeatService } from "./heartbeat.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { approvalRoutes } from "../routes/approvals.js";
+import { issueRoutes } from "../routes/issues.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -149,6 +156,167 @@ suite("fresh-continuation fallback in the production shape", () => {
     expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
   }, 60_000);
 
+  it("expedites a held task's question_pending check when its question is answered", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    const before = (check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt;
+    expect(before).toBeGreaterThan(Date.now() + 55 * 60_000);
+    // While the question is pending, the check stays an hour out and the task stays held.
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((after!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeLessThanOrEqual(Date.now());
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
+  }, 60_000);
+
+  it("expedites a held task's approval_pending check when its approval is granted", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending",
+      payload: {} } as typeof approvals.$inferInsert).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "approval_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+    await approvalService(db).approve(approval!.id, userId);
+    const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((after!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeLessThanOrEqual(Date.now());
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
+  }, 60_000);
+
+  it("does not expedite an approval_pending check while a question is still pending", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert);
+    const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending",
+      payload: {} } as typeof approvals.$inferInsert).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "approval_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    await approvalService(db).approve(approval!.id, userId);
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  it("does not expedite a question_pending check while an approval is still pending", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending",
+      payload: {} } as typeof approvals.$inferInsert).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  // The check names the wait it read first. What counts is that no decision is open any more, whichever closed last.
+  it.each([
+    { held: "approval_pending", closes: "the approval, then the question" }, { held: "approval_pending", closes: "the question, then the approval" },
+    { held: "question_pending", closes: "the approval, then the question" }, { held: "question_pending", closes: "the question, then the approval" },
+  ] as const)("brings a $held check forward when $closes closes", async ({ held: reason, closes }) => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const ask = async () => (await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning())[0]!.id;
+    const request = async () => {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending", payload: {} } as typeof approvals.$inferInsert).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
+      return approval!.id;
+    };
+    const question = await ask();
+    let approval = reason === "approval_pending" ? await request() : null;
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    approval ??= await request();
+    const answer = () => issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const approve = () => approvalService(db).approve(approval!, userId);
+    const [first, last] = closes.startsWith("the approval") ? [approve, answer] : [answer, approve];
+    await first();
+    expect(await nextCheckAt(f.actionId!)).toBeGreaterThan(Date.now() + 55 * 60_000);
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+    await last();
+    expect(await nextCheckAt(f.actionId!)).toBeLessThanOrEqual(Date.now());
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
+  }, 60_000);
+
+  it("does not expedite a held task's question_pending check when a board question with no source run is answered", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: null, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  it("does not expedite a question_pending check for an answer to a different question", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert);
+    const [second] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, second!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  it("does not expedite a question_pending check for a question from a different source run", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const other = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: other.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+  }, 60_000);
+
+  it("does not expedite a different task's question_pending check", async () => {
+    const held = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    await db.insert(issueThreadInteractions).values({ companyId, issueId: held.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: held.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert);
+    const other = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const [otherQuestion] = await db.insert(issueThreadInteractions).values({ companyId, issueId: other.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: other.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    const decision = await ensureFreshContinuation(db, { companyId, runId: held.runId, trigger: "recovery_refused" });
+    expect(decision).toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: held.actionId! }, decision);
+    await issueThreadInteractionService(db).answerQuestions({ id: other.issueId, companyId, status: "blocked" }, otherQuestion!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, held.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+  }, 60_000);
+
   it("still counts a later run that did provider work as the task's successor", async () => {
     const f = await strandedBehindWorkspaceWait({ hold: "active", busy: "provider_work" });
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
@@ -225,6 +393,99 @@ suite("fresh-continuation fallback in the production shape", () => {
       inArray(heartbeatRuns.status, ["queued", "running"])));
     expect(delivered).toHaveLength(1);
     expect(record!.evidence).toMatchObject({ continuationDelivery: "delivered", continuationRunId: delivered[0]!.id });
+  }, 60_000);
+
+  /** The database itself refuses to move a check's next time: the 'check sooner' write fails, nothing else does. */
+  async function withFailingExpedite(work: () => Promise<void>) {
+    await db.execute(sql.raw(`create function refuse_check_move() returns trigger language plpgsql as
+      $$ begin raise exception 'check move refused'; end $$`));
+    await db.execute(sql.raw(`create trigger refuse_check_move before update on issue_recovery_actions for each row
+      when (old.evidence#>>'{freshContinuationCheck,nextCheckAt}' is distinct from new.evidence#>>'{freshContinuationCheck,nextCheckAt}')
+      execute function refuse_check_move()`));
+    try { await work(); } finally {
+      await db.execute(sql.raw("drop trigger refuse_check_move on issue_recovery_actions"));
+      await db.execute(sql.raw("drop function refuse_check_move()"));
+    }
+  }
+  function boardApp() {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", userId, companyIds: [companyId], source: "local_implicit", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", approvalRoutes(db));
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    return app;
+  }
+  async function heldOn(reason: "approval_pending" | "question_pending", raise: (f: { issueId: string; runId: string }) => Promise<string>) {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const decisionId = await raise(f);
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    return { ...f, decisionId };
+  }
+  const nextCheckAt = async (actionId: string) => ((await db.select().from(issueRecoveryActions)
+    .where(eq(issueRecoveryActions.id, actionId)))[0]!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt;
+  const actions = async (entityId: string) => (await db.select().from(activityLog).where(eq(activityLog.entityId, entityId)))
+    .map(row => row.action);
+
+  it("answers an approval and runs its follow-up when the check-sooner write fails", async () => {
+    await occupySlot();
+    const f = await heldOn("approval_pending", async ({ issueId }) => {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending",
+        requestedByAgentId: agentId, payload: {} } as typeof approvals.$inferInsert).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
+      return approval!.id;
+    });
+    const hourly = await nextCheckAt(f.actionId!);
+    await withFailingExpedite(async () => {
+      const response = await request(boardApp()).post(`/api/approvals/${f.decisionId}/approve`).send({});
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ status: "approved" });
+    });
+    // The route runs this follow-up only for a decision that answered 'applied'.
+    expect(await actions(f.decisionId)).toEqual(expect.arrayContaining(["approval.approved", "approval.requester_wakeup_queued"]));
+    expect(await nextCheckAt(f.actionId!)).toBe(hourly);
+  }, 60_000);
+
+  // A hire is decided inside an outer transaction, so the failed step must not spoil it.
+  it("answers a hire approval 'applied' and activates the agent when the check-sooner write fails", async () => {
+    const hireId = randomUUID();
+    await db.insert(agents).values({ id: hireId, companyId, name: `Hire ${hireId}`, role: "engineer", status: "pending_approval",
+      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    const f = await heldOn("approval_pending", async ({ issueId }) => {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "hire_agent", status: "pending",
+        payload: { agentId: hireId, adapterType: "process" } } as typeof approvals.$inferInsert).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
+      return approval!.id;
+    });
+    await withFailingExpedite(async () => {
+      await expect(approvalService(db).approve(f.decisionId, userId)).resolves.toMatchObject({ applied: true });
+    });
+    // Activation is the follow-up: the agent leaves pending_approval and its setup starts.
+    expect((await db.select().from(agents).where(eq(agents.id, hireId)))[0]!).toMatchObject({ status: "paused", lifecycleState: "preparing" });
+    expect((await db.select().from(approvals).where(eq(approvals.id, f.decisionId)))[0]!.status).toBe("approved");
+  }, 60_000);
+
+  it("answers a question and runs its follow-up when the check-sooner write fails", async () => {
+    await occupySlot();
+    const f = await heldOn("question_pending", async ({ issueId, runId }) => {
+      const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions",
+        status: "pending", sourceRunId: runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+      return question!.id;
+    });
+    const hourly = await nextCheckAt(f.actionId!);
+    await withFailingExpedite(async () => {
+      const response = await request(boardApp()).post(`/api/issues/${f.issueId}/interactions/${f.decisionId}/respond`)
+        .send({ answers: [{ questionId: "q", optionIds: ["yes"] }] });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ status: "answered" });
+    });
+    expect(await actions(f.issueId)).toContain("issue.thread_interaction_answered");
+    expect(await nextCheckAt(f.actionId!)).toBe(hourly);
   }, 60_000);
 
 });

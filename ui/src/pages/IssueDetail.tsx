@@ -460,7 +460,7 @@ import {
   type ExecutionAgentQueue,
 } from "@paperclipai/shared";
 import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
-import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
+import { agentQueueWaitOf, isWaitingToStart, modelWaitOf } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
 import { announceSameTaskRoute } from "@/lib/open-route.fork";
@@ -742,6 +742,8 @@ const FEEDBACK_TERMS_URL =
   import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() ||
   "https://paperclip.ing/tos";
 const ISSUE_COMMENT_AUTOLOAD_LIMIT = ISSUE_COMMENT_PAGE_SIZE * 3;
+/** Fork: how often an open page reads a run again while it says its files are being saved. */
+const RUN_SAVING_REREAD_MS = 10_000;
 const JUMP_TO_LATEST_MAX_COMMENT_PAGES = 10;
 function treeControlPreviewErrorCopy(error: unknown): string {
   if (error instanceof ApiError) {
@@ -770,8 +772,8 @@ export function shouldScrollIssueDetailToTopOnNavigation(input: {
   return input.previousIssueId !== input.nextIssueId;
 }
 
-type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null };
-const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null };
+type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null; modelWait: string | null };
+const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null, modelWait: null };
 
 function summarizeLiveRuns(
   runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution">>,
@@ -781,6 +783,7 @@ function summarizeLiveRuns(
     count: runs.length,
     waitingOnly: runs.every(run => isWaitingToStart(run)),
     agentQueue: runs.map(run => agentQueueWaitOf(run.execution)).find(Boolean) ?? null,
+    modelWait: runs.map(run => modelWaitOf(run.execution)).find(Boolean) ?? null,
   };
 }
 
@@ -1953,6 +1956,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
     ...(historyExpanded ? {} : { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS }),
+    // Fork: a server that dies while it saves a turn's files tells nobody. Ask again while a run says it is saving.
+    refetchInterval: ({ state: { data } }) => (Array.isArray(data) ? data : data?.runs)?.some(run => run.execution?.saving)
+      ? RUN_SAVING_REREAD_MS : false,
     placeholderData: historyExpanded ? queryClient.getQueryData<RecentIssueRunWindow>([...queryKeys.issues.runs(issueQueryRef), "recent-window"])?.runs : undefined,
   });
   // Polling stops once the task leaves in_progress, so this window can keep a
@@ -3317,6 +3323,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             queuedMessageAutoSteerDelayMs={queuedMessageAutoSteerDelayMs}
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
+              chatOwnerUserId: conversationUserId,
               secondaryQueriesReady: conversationMode ? secondaryQueriesReady : true,
               onStopDeferredRun: onStopResponse && issueAssigneeAgentId ? async (runId: string) => {
                 const agent = agentMap.get(issueAssigneeAgentId);
@@ -4634,6 +4641,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     && (liveRunCount === 0 || liveRunSummary.waitingOnly)
     && (!resolvedHasActiveRun || activeRunSummary.waitingOnly);
   const headerAgentQueue = liveRunSummary.agentQueue ?? (resolvedHasActiveRun ? activeRunSummary.agentQueue : null);
+  const headerModelWait = liveRunSummary.modelWait ?? (resolvedHasActiveRun ? activeRunSummary.modelWait : null);
   useEffect(() => {
     if (!hasLiveRuns && locallyQueuedCommentRunIds.size > 0) {
       setLocallyQueuedCommentRunIds(new Map());
@@ -6062,8 +6070,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         return { ...window, runs: prior ? window.runs.map(run => run.runId === row.runId ? row : run) : [row, ...window.runs] }; });
       // The server has recorded the Stop and what it hands back. A queued run stops at once and nothing else reads the chat's run history again: read it now.
       for (const ref of issueCacheRefs) void rereadRunHistory(queryClient, ref);
-      // A cold Pi start can take 330 s (0234): keep Stop pending through the server hold and settlement.
-      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000 });
+      // A cold Pi start can take 330 s (0234). Wait for the reply to stop, not for its machine: that proof is hours late or never comes.
+      await waitForStoppedRuns([runId], { initialRuns: [stoppedRun], timeoutMs: 400_000, replyOnly: true });
     },
     onSettled: () => Promise.all(
       issueCacheRefs.flatMap((ref) => [
@@ -9305,7 +9313,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ) : null}
         {headerWaiting ? (
           <span className="shrink-0" data-testid="issue-header-waiting">
-            <AgentQueueWaitChip queue={headerAgentQueue} />
+            <AgentQueueWaitChip queue={headerAgentQueue} modelWait={headerModelWait} />
           </span>
         ) : hasLiveRuns && (
           <Badge
@@ -9693,10 +9701,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     </>
   );
 
-  const monitorBanner = hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+  // Check only whether to mount here. The surfaces need their own clocks running
+  // even while a recent message (including an optimistic send) hides them.
+  const mountMonitorSurfaces = hasVisibleMonitorSurface(issue, hasLiveRuns);
+  const monitorBanner = mountMonitorSurfaces ? (
     <Suspense fallback={null}>
       <LazyIssueMonitorBanner
         key={`monitor:${issue.id}`}
+        comments={threadComments}
         hasActiveRun={hasLiveRuns}
         onCancelMonitor={() => cancelIssueMonitor.mutateAsync()}
         issue={issue}
@@ -9967,7 +9979,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               <TaskStatusBoundary>
                 <PageRetryDrawn runId={verifiedRetry.state === "waiting" && !rejectedChatModel ? verifiedRetry.runId : null} onDrawn={verifiedRetry.onDrawn} />
                 <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy} conversationMode={!!issue.conversationAgentId}
-                  queuedMessageWait={queuedMessageWait}
+                  scheduledRetry={taskChatShellEnabled ? undefined : issue.scheduledRetry} queuedMessageWait={queuedMessageWait}
                   observedStatus={interruptionRun?.status} observedResultJson={interruptionRun?.resultJson} observedErrorCode={interruptionRun?.errorCode}
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
@@ -10511,10 +10523,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
-                      {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
+                      {mountMonitorSurfaces ? (
                         <Suspense fallback={null}>
                           <LazyIssueMonitorComposerStrip
                             issue={issue}
+                            comments={threadComments}
                             hasActiveRun={hasLiveRuns}
                             workProducts={workProducts}
                             checkError={checkIssueMonitorNow.error ? describeError(checkIssueMonitorNow.error, { action: "check the monitor" }).body : null}
@@ -10548,7 +10561,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   suggestedAssigneeValue={suggestedAssigneeValue}
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
-                  conversationUserId={issue.conversationUserId ?? null}
+                  conversationUserId={agentChatOwnerId(issue) ?? null}
                   chatViewer={chatViewer}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"

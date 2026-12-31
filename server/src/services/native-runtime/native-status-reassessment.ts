@@ -19,6 +19,7 @@ import { isNativeWorkspaceFinalizationDeferral } from "./native-workspace-finali
 
 // Later chat admissions and replies advance the shared issue's status/version.
 export function answeredConversationStatusCondition() {
+  // OFFSET 0 probes the one reply before checking its author, not the author's entire history.
   const replyId = sql`${heartbeatRuns.resultJson} #>> '{presentationDecision,commentId}'`;
   return sql<boolean>`coalesce(
     ${nativeRunFinalizations.phase} = 'committed' and ${heartbeatRuns.status} = 'succeeded'
@@ -34,10 +35,10 @@ export function answeredConversationStatusCondition() {
         where finished.company_id = ${heartbeatRuns.companyId} and finished.issue_id = ${issues.id}
           and finished.run_id = ${heartbeatRuns.id} and finished.reason_code = 'conversation_turn_finished'
           and finished.application_state = 'applied' and finished.decision_json->>'statusAction' = 'preserve')))
-    and exists (select 1 from ${issueComments} reply
-      where reply.id = case when ${replyId} ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then (${replyId})::uuid end
-        and reply.company_id = ${heartbeatRuns.companyId} and reply.issue_id = ${issues.id} and reply.created_by_run_id = ${heartbeatRuns.id}
-        and reply.author_agent_id = ${issues.conversationAgentId} and reply.origin = 'comment' and reply.deleted_at is null),
+    and exists (select 1 from (select * from ${issueComments}
+      where id = case when ${replyId} ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then (${replyId})::uuid end offset 0) r
+      where r.company_id = ${heartbeatRuns.companyId} and r.issue_id = ${issues.id} and r.created_by_run_id = ${heartbeatRuns.id}
+        and r.author_agent_id = ${issues.conversationAgentId} and r.origin = 'comment' and r.deleted_at is null),
     false)`;
 }
 
@@ -285,7 +286,7 @@ export async function reassessNativeStatusFromSource(
           governanceGate,
           completionClaimPolicyAccepted: contractRow.risk === "low" && contractRow.completionAuthority === "agent_claim_policy",
           hasUnresolvedIssueBlockers,
-          reviewOwnerUserId: currentIssue.responsibleUserId ?? currentIssue.createdByUserId,
+          reviewOwnerUserId: currentIssue.responsibleUserId,
           priorIssueStatus: row.issueStatus as NativeAuthoritativeIssueStatus, agentId: row.agentId,
         })
       : resolveNativeReconciliationStatus({
@@ -328,7 +329,7 @@ export async function reassessNativeStatusFromSource(
           hasPendingChildCompletion, hasUnresolvedIssueBlockers: dependency.unresolvedBlockerCount > 0,
           allowIncompleteContinuation: record(wake?.payload).continuationIdempotencyKey !== "native-completion-incomplete",
           priorIssueStatus: row.issueStatus as NativeAuthoritativeIssueStatus, agentId: row.agentId,
-          reviewOwnerUserId: currentIssue.responsibleUserId ?? currentIssue.createdByUserId,
+          reviewOwnerUserId: currentIssue.responsibleUserId,
         });
         decision = { ...incomplete, effects: incomplete.effects.map(effect => effect.kind === "enqueue_continuation"
           ? { ...effect, summary: error.message } : effect.kind === "record_finalization_error"
@@ -364,9 +365,9 @@ export async function reassessNativeStatusFromSource(
     return { kind: "committed", result: {
       runId: row.runId,
       phase: "committed",
-      reconciliationAction: decision.reasonCode,
+      reconciliationAction: committed.appliedDecision.reasonCode,
       decisionId: committed.decision.id,
-      reconciliationDecision: decision,
+      reconciliationDecision: committed.appliedDecision,
     } };
   }
   return { kind: "unchanged" };
