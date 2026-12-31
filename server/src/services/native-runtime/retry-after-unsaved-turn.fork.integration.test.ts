@@ -7,12 +7,13 @@ import { eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, environments, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -75,19 +76,21 @@ describeEmbeddedPostgres("a turn whose files never left its computer", () => {
     expect(answer.status, JSON.stringify(answer.body)).toBeLessThan(300);
   }
 
-  // Right after that start fell, its folder is still being let go. The next one waits for that and goes on by itself: nobody presses twice.
-  boxIt.each([[false, "Retry"], [true, "Retry"], [false, "a message"], [true, "a message"]] as const)(
-  "is left behind, and the task goes on after its next start fell (chat: %s, %s)", async (chat, how) => {
-    if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
+  /** The first turn is saved. The second one's files never leave its computer, and the start after it falls while its own computer is set up.
+   * `settings`: somebody changes the environment in between. `noStop`: nobody confirms that the fallen start's computer has stopped. */
+  async function untilNextStartFell(other: { settings?: boolean; noStop?: boolean } = {}) {
     await t.worksInFolder();
     await t.wake();
     const first = await ended();
     expect(first.status, first.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 60_000 }).toContain("current");
-    const [old] = [...t.boxes.keys()], refuses = { transfers: true, setup: false };
+    const [old] = [...t.boxes.keys()], refuses = { transfers: true, setup: false }; let fell: string | undefined;
     const manager = t.pluginWorkerManager as unknown as { call(plugin: string, method: string, params: Record<string, any>, ...rest: unknown[]): Promise<unknown> }, call = manager.call;
     manager.call = async (plugin, method, params, ...rest) => {
       if (refuses.transfers && (params.lease?.providerLeaseId ?? params.providerLeaseId) === old && /^environmentSync(In|Out)$/.test(method)) throw new JsonRpcCallError({ code: -32000, message: "The transfer was refused" });
+      const box = params.lease?.providerLeaseId ?? params.providerLeaseId;
+      if (other.noStop && box && box === fell && /Stop|Destroy|Release/.test(method)) throw new JsonRpcCallError({ code: -32000, message: "The provider did not answer in time" });
+      if (refuses.setup && method === "environmentExecute" && params.args?.[1] === "exec sh -s" && box !== old) fell = box;
       if (refuses.setup && method === "environmentExecute" && params.args?.[1] === "exec sh -s") throw new JsonRpcCallError({ code: -32000, message: "The command was refused" });
       // A real provider stops the box when it is released.
       return call(plugin, method === "environmentReleaseLease" ? "environmentStopLease" : method, params, ...rest);
@@ -99,12 +102,21 @@ describeEmbeddedPostgres("a turn whose files never left its computer", () => {
     }
     expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "failed", errorCode: "native_workspace_sync_out_retry_exhausted" });
     refuses.setup = true;
+    if (other.settings) await t.db.update(environments).set({ description: "Changed by a person", updatedAt: new Date() }).where(eq(environments.id, t.environmentId));
     await t.say(WORDS);
     await ended();
     for (let n = 0; n < 24 && (await t.runs()).length < 3; n++) await pass(3);
     expect(await t.runs(), "the next start fell").not.toHaveLength(2);
     expect(await t.heard(WORDS)).toBe(0);
     refuses.setup = false;
+    return first;
+  }
+
+  // Right after that start fell, its folder is still being let go. The next one waits for that and goes on by itself: nobody presses twice.
+  boxIt.each([[false, "Retry"], [true, "Retry"], [false, "a message"], [true, "a message"]] as const)(
+  "is left behind, and the task goes on after its next start fell (chat: %s, %s)", async (chat, how) => {
+    if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
+    const first = await untilNextStartFell();
     if (how === "Retry") await press(); else await t.say(MORE);
     await new Promise(resolve => setTimeout(resolve, 500));
     await ended();
@@ -118,5 +130,19 @@ describeEmbeddedPostgres("a turn whose files never left its computer", () => {
     const box = [...t.boxes.values()].at(-1)!, ledger = (await readdir(box.outside("/box"), { recursive: true })).find(name => name.endsWith("ledger.txt"));
     expect((await readFile(join(box.outside("/box"), ledger!), "utf8")).split("\n").filter(Boolean), "the first turn's line from the last save, and this turn's").toHaveLength(2);
     expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.authorType === "system" && comment.body.startsWith("New session"))).toHaveLength(1);
+  }, 400_000);
+
+  // Such a start notes that the settings have changed. That note is no work on the files, so the folder is free at once.
+  boxIt.each([[false], [true]] as const)("answers both messages in one turn when the settings had changed and nobody confirms the stop (chat: %s)", async chat => {
+    if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
+    await untilNextStartFell({ settings: true, noStop: true });
+    await t.say(MORE);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    await ended();
+    for (let n = 0; n < 5 && !await t.heard(MORE); n++) await pass(1);
+    const last = (await t.runs()).at(-1)!, runs = await seen(), written = await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId));
+    expect(last.status, runs).toBe("succeeded");
+    expect(queuedCommentIdsFromRunContext(last.contextSnapshot).map(id => written.find(comment => comment.id === id)?.body), runs).toEqual([WORDS, MORE]);
+    expect([await t.heard(WORDS), await t.heard(MORE)], runs).toEqual([1, 1]);
   }, 400_000);
 });
