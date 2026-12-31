@@ -2522,9 +2522,11 @@ export function heartbeatService(
     // A person's Stop records its request first and ends the run a moment later. When preparation fails in between,
     // the failure is not written (yieldToRecordedUserStop) and the Stop is settled here. A failure in its place would
     // lose the Stop, and recovery would continue the work the person stopped.
+    // Fork: the same holds for a run that only waited. Its executor was entered, but it began no turn, and the Stop can come at any moment.
+    const stopDecidesEnd = () => stillPreparing() || endingWaiter !== undefined;
     const settleRecordedUserStop = async () => {
       // The plain read drops the Stop's record on SQL_ASCII and when the saved result is oversized.
-      const stopped = stillPreparing() ? await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null) : null;
+      const stopped = stopDecidesEnd() ? await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null) : null;
       if (stopped?.status !== "running" || !hasRecordedUserStopRequest(stopped)) return;
       const request = recordedStopRequest(stopped);
       await cancelRunInternal(run.id, request?.reason ?? "Cancelled by a user", { ...request,
@@ -5515,7 +5517,7 @@ export function heartbeatService(
           nativeResumeClaim: runOptions.nativeResumeClaim,
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
           deferRetirementRetry: finish => { retirementRetry.finish = finish; }, waiterEnd: endingWaiter,
-          yieldToRecordedUserStop: stillPreparing(),
+          yieldToRecordedUserStop: stopDecidesEnd(),
         });
         await settleRecordedUserStop();
         // The failed run's workspace could not be proven unchanged: keep it as today.
@@ -5667,7 +5669,7 @@ export function heartbeatService(
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets, waiterEnd: endingWaiter,
               refusedLogLines: attemptOutput?.refusedLogLines,
-              yieldToRecordedUserStop: stillPreparing(),
+              yieldToRecordedUserStop: stopDecidesEnd(),
             });
             await settleRecordedUserStop();
             if (endingWaiter?.committed && !endingWaiter.ended) { endingWaiter = undefined; await preserveNativeWorkspaceOnFailure(); } // Fork: as above.
