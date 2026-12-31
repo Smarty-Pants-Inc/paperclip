@@ -47,6 +47,9 @@ export interface InstanceGeneralSettings {
    * this server in both directions while it is set; absent or `false` means off.
    */
   primaryAgentLinksStopped?: boolean;
+  /** Server update preferences, returned on settings reads and stored outside the General JSON. */
+  automaticUpdates?: boolean;
+  updateChannel?: "nightly" | "beta" | "stable";
 }
 
 export interface InstanceExperimentalSettings {

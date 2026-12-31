@@ -8,6 +8,8 @@ import {
   DEFAULT_BACKUP_RETENTION,
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
+import { accessApi } from "@/api/access";
+import { RadioCardGroup } from "@/components/ui/radio-card";
 import { describeError } from "@/api/errors";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -20,6 +22,12 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+
+const UPDATE_CHANNELS = [
+  { value: "nightly", title: "Nightly", description: "every new version, the night it's made" },
+  { value: "beta", title: "Beta", description: "once it has run well on Nightly" },
+  { value: "stable", title: "Stable", description: "only versions that have proven themselves" },
+] satisfies { value: NonNullable<PatchInstanceGeneralSettings["updateChannel"]>; title: string; description: string }[];
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -48,6 +56,12 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryFn: () => healthApi.get(),
   });
   const healthView = useQueryView(healthQuery);
+  const access = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    staleTime: 30_000,
+    enabled: generalQuery.data?.automaticUpdates !== undefined,
+  });
   const isWaitingForSettings =
     generalQuery.isLoading ||
     !isQueryViewSettled(generalView.kind) ||
@@ -91,12 +105,18 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
+  const { automaticUpdates, updateChannel } = generalQuery.data ?? {};
+  const showAutomaticUpdates = automaticUpdates !== undefined && !hiddenSettings.has("instance.general.automaticUpdates");
+  const showUpdateChannel = updateChannel !== undefined && !hiddenSettings.has("instance.general.updateChannel");
+  const canUpdate = access.data?.source === "local_implicit" || access.data?.isInstanceAdmin === true;
+  const updatesDisabled = !canUpdate || updateGeneralMutation.isPending || signOutMutation.isPending;
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
+    ...(showAutomaticUpdates || showUpdateChannel ? ["updates"] : []),
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
@@ -162,6 +182,57 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
           </div>
         </div>
       </section>
+      )}
+
+      {(showAutomaticUpdates || showUpdateChannel) && (
+        <section aria-labelledby="updates-heading" className="space-y-4">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 id="updates-heading" className="text-sm font-semibold">Updates</h2>
+            <p className="text-sm text-muted-foreground">
+              Current version: <span className="font-mono break-all">{healthQuery.data?.version ?? "Unavailable"}</span>
+            </p>
+          </div>
+          {showAutomaticUpdates && (
+            <div className="flex items-start justify-between gap-4">
+              <div className="space-y-1.5">
+                <label htmlFor="automatic-updates" className="text-sm font-medium">Update automatically</label>
+                <p id="automatic-updates-description" className="max-w-2xl text-sm text-muted-foreground">
+                  {automaticUpdates
+                    ? "New versions go in by themselves when nobody is chatting. If one doesn't work, the last good one comes back."
+                    : "This server stays on its version until you switch this on again."}
+                </p>
+              </div>
+              <ToggleSwitch
+                id="automatic-updates"
+                aria-describedby="automatic-updates-description"
+                checked={automaticUpdates}
+                onCheckedChange={(checked) => updateGeneralMutation.mutate({ automaticUpdates: checked })}
+                disabled={updatesDisabled}
+              />
+            </div>
+          )}
+          {showUpdateChannel && (
+            <div className="space-y-2">
+              <h3 className="text-sm font-medium">Channel</h3>
+              <RadioCardGroup
+                ariaLabel="Channel"
+                className="md:grid-cols-3"
+                options={UPDATE_CHANNELS}
+                value={updateChannel}
+                disabled={updatesDisabled}
+                onValueChange={(value) => {
+                  const selected = UPDATE_CHANNELS.find((option) => option.value === value);
+                  if (selected && value !== updateChannel) updateGeneralMutation.mutate({ updateChannel: selected.value });
+                }}
+              />
+            </div>
+          )}
+          {access.isError ? (
+            <p role="alert" className="text-sm text-destructive">Could not check your permissions. Reload to try again.</p>
+          ) : access.isSuccess && !canUpdate ? (
+            <p className="text-sm text-muted-foreground">Only an instance admin can change these settings.</p>
+          ) : null}
+        </section>
       )}
 
       {showCensorUsernameInLogs && (
