@@ -109,9 +109,10 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         const [row] = await other.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         return row!.resultJson!;
       },
+      /** The request that brings LEEKS: its own, or the one it came back on with PEAS. */
       async leeks() {
         const [wake] = await other.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-          eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${names.get("leeks")}`)));
+          sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${names.get("leeks")!}`)).orderBy(sql`${agentWakeupRequests.status} = 'cancelled'`).limit(1);
         return wake!;
       },
       serverDies: () => db.update(controllerInstances).set({ stoppedAt: new Date() }).where(eq(controllerInstances.bootId, server)),
@@ -125,11 +126,12 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         for (;;) {
           const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"))).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
           if (!run) return order;
-          const name = names.get(String(run.contextSnapshot?.wakeCommentId))!;
-          order.push(name);
+          // What one person said into a turn comes back on one request: count every message it brings, not only the one it is named after.
+          const context = run.contextSnapshot ?? {}, brought = ((context.wakeCommentIds as string[] | undefined) ?? [String(context.wakeCommentId)]).map(id => names.get(id)!);
+          order.push(...brought);
           await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date(), nativeIssueId: issueId, runtimeMode: "native", contextSnapshot: {
             ...run.contextSnapshot, conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, run.id));
-          await saves(run.id, [name]);
+          await saves(run.id, brought);
           await release(db, run.id);
         }
       } };
