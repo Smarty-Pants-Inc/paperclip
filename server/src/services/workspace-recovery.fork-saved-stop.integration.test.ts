@@ -108,6 +108,25 @@ describe("a saved remote workspace waiting only for its stop", () => {
     expect(f.downloads).toHaveLength(1);
   }, 30_000);
 
+  it("settles the save although the task's next start waits, when the stop answers only later", async () => {
+    const f = await scene();
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: (await run(f.runId)).agentId,
+      status: "queued", contextSnapshot: { issueId: f.issueId } }).returning();
+    await f.start();
+    expect(await f.state()).toMatchObject({ state: "awaiting_evidence", failure: { code: "effect_unresolved" } });
+    // The files are saved, but the turn's result isn't handed back yet: the hold still keeps the start.
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
+    vi.setSystemTime(f.now + 17_000);
+    // The confirmed stop looks through the queue. The start stays behind the hold and says why.
+    await f.confirm();
+    expect(await run(waiting!.id)).toMatchObject({ startedAt: null, resultJson: { executionWait: { recoveryActionId: f.actionId } },
+      error: expect.stringContaining("Waiting for confirmation that the computer stopped") });
+    await f.pass();
+    expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    expect(f.downloads).toHaveLength(1);
+  }, 30_000);
+
   it("keeps the stop-only obligation but gives the task back to the board after five minutes", async () => {
     const f = await scene();
     f.runtime.retryPendingSandboxTeardown.mockResolvedValue({ providerLeaseId: f.providerLeaseId, state: "unknown" });

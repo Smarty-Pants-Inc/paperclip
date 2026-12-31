@@ -41,7 +41,11 @@ export function unreconciledNativeExportPredicate() {
       and ${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'runId'
       and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
       and (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
-        or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'))`,
+        or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'
+        -- Fork: saved, but the sandbox's stop is still open. A start now would count as a writer and keep the result from being handed back.
+        or (${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'saved'
+          and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'awaiting_evidence'
+          and ${issueRecoveryActions.evidence}->'systemRecovery' ? 'savedStop')))`,
   );
 }
 
