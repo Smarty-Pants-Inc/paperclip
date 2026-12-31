@@ -106,6 +106,7 @@ import {
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
+import { onlyAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
@@ -2564,7 +2565,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-            && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
+            && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false))
+            // Fork: nobody asked for the new conversation, and this start opened none. The next start may still go back to the last saved turn.
+            || Boolean(taskKey && !goalCheckpointSession.current && onlyAfterUnfinishedRun(parseObject(livenessRun.contextSnapshot))
+              && !openedNativeSession(livenessRun, agent));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
           // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was

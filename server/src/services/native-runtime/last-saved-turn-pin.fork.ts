@@ -6,14 +6,34 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
   /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted";
+  /** Those of missingRunIds that were made after the saved run but ran before it. The conversation knows them: they are only passed over. */ rememberedRunIds?: string[];
   /** Somebody ended the newest turn, and this server stopped its sandbox (ended-turn-unsaved.fork.ts). `tools`: one had run to its end in it. */ ended?: { person: boolean; tools: boolean; /** Nobody ended it: it failed. */ failed?: boolean } };
 
 type Run = { companyId: string; runId: string };
+
+/**
+ * For a query on heartbeat_runs: the history store refused the first request of this run, so the agent heard nothing. The same reason also
+ * comes before a later request of a turn that worked. So nothing may stand beside it but the two items that every opening writes.
+ * "turn.started" and a result are there in both cases.
+ */
+export const heardNothing = sql<boolean>`(exists (select 1 from heartbeat_run_events refused where refused.company_id = heartbeat_runs.company_id
+  and refused.run_id = heartbeat_runs.id and refused.event_type = 'turn.failed'
+  and coalesce(refused.payload#>>'{error,why}', refused.payload#>>'{prpEvent,payload,error,why}') like 'seal_before_provider_request%')
+  and not exists (select 1 from heartbeat_run_events work where work.company_id = heartbeat_runs.company_id and work.run_id = heartbeat_runs.id
+    and (work.event_type like 'tool.%' or work.event_type like 'semantic_tool.%'
+      or work.event_type like 'item.%' and coalesce(work.payload#>>'{prpEvent,payload,kind}', '') not in ('model', 'thread_lineage'))))`;
 
 export async function readLastSavedTurnPin(db: Pick<Db, "select">, { companyId, runId }: Run): Promise<LastSavedTurnPin | null> {
   const [run] = await db.select({ pin: sql<LastSavedTurnPin | null>`${heartbeatRuns.runnerProfileJson}->${LAST_SAVED_TURN_KEY}` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   return run?.pin?.schema === "paperclip.last-saved-turn.v1" ? run.pin : null;
+}
+
+/** A start that went back and in which the agent heard nothing. It doesn't use up the one automatic start after a failed turn: at most two go back behind the same turn, and the third begins a new conversation. */
+export async function wentBackUnheard(db: Pick<Db, "select">, run: Run): Promise<boolean> {
+  if (!await readLastSavedTurnPin(db, run)) return false;
+  const [row] = await db.select({ heardNothing }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
+  return row?.heardNothing === true;
 }
 
 const ONLY_AFTER_UNFINISHED_RUN = "freshOnlyAfterUnfinishedRun";

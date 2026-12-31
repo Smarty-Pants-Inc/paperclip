@@ -49,6 +49,7 @@ import { hasPendingNativeChildCompletion } from "./native-child-completion-deliv
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
+import { wentBackUnheard } from "./last-saved-turn-pin.fork.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { readRefusedTurn, refusalRuleCovers } from "./model-after-refusal.fork.js";
@@ -2200,6 +2201,7 @@ export async function finalizeNativeRun(input: {
         : Promise.resolve(false),
       terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
         ? isFailedTurnContinuationRun(input.db, run, authoritativeIssue.id)
+          .then(async used => used && !await wentBackUnheard(input.db, { companyId: run.companyId, runId: run.id })) // Fork
         : Promise.resolve(false),
       assessment.reportedDisposition === "yielded" &&
         (externalChatResponseWaitAuthorization === "authorized" || monitorWaitAt !== null)
