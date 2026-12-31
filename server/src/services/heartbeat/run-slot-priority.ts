@@ -1,35 +1,15 @@
 import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq, gte, or, sql } from "drizzle-orm";
-import { logger } from "../../middleware/logger.js";
-import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { canonicalExecutionUuid } from "../execution-identity.js";
 import { askedByPersonSql } from "./queued-run-line.js";
-import { reservedRunSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { runModelMakerSql } from "./run-model.js";
+import { modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { modelLimitsSql, runSlotShare, type ModelMaker } from "./run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 /** How long the line waits for the answer of a run it gave a place to. */
 export const RUN_SLOT_ANSWER_MS = 2_000;
 
-let wrongValue: string | undefined;
-/** PAPERCLIP_RUN_SLOTS_BY_PRIORITY: every how many places one goes to the run that has waited longest. Null, and places go
- * as they do without the setting, for anything but a whole number from 1. */
-export function runSlotsByPriority(): number | null {
-  const value = process.env.PAPERCLIP_RUN_SLOTS_BY_PRIORITY?.trim() ?? "";
-  if (/^[1-9]\d{0,5}$/.test(value)) return Number(value);
-  if (!["", "off", wrongValue].includes(value)) {
-    wrongValue = value;
-    logger.warn("PAPERCLIP_RUN_SLOTS_BY_PRIORITY is not a whole number from 1; free run slots do not go by priority");
-  }
-  return null;
-}
-
-/** The same in a process that starts runs; null, too, while nothing limits its places. */
-export function runSlotShare(): number | null {
-  const share = runSlotsByPriority();
-  const limited = serverRunLimit() !== null
-    || (crossProcessWorkEnabled() && process.env.PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS !== undefined);
-  return limited ? share : null;
-}
+export { runSlotShare, runSlotsByPriority } from "./run-slot-settings.js";
 
 /** Who asks for a look at the line: an agent whose turn ended or that got a new run, or everybody (`all`); `among`: only for
  * runs of these agents. */
@@ -53,16 +33,13 @@ export function runSlotMemory(db: Db): RunSlotMemory {
 /** How many starts may be without an answer while the line goes on: each holds a connection that the pages need, too. */
 export const RUN_SLOT_OPEN_STARTS = 4;
 
-const itsTask = () => and(eq(issues.companyId, heartbeatRuns.companyId), eq(issues.id, sql`coalesce(${heartbeatRuns.issueId},
-  ${heartbeatRuns.nativeIssueId}, ${canonicalExecutionUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)})`));
-
 /** Whether a claim of this run would get an answer now: "gone" when it no longer waits for a place (another look at the line
  * has just started it, or has filled its agent with another run), "held" while another transaction holds the run, its task,
  * its requests or its agent's admission. A claim would hang behind that, on every server that tries, and take a place on
  * each. */
 export async function readRunForSlot(db: Db, runId: string): Promise<"free" | "held" | "gone"> {
   const r = heartbeatRuns, ofRun = sql`${r.id} = ${runId} and ${r.status} = 'queued'`;
-  const task = sql`select issues.id from ${r} join ${issues} on ${itsTask()} where ${ofRun}`;
+  const task = sql`select issues.id from ${r} join ${issues} on ${runTaskSql()} where ${ofRun}`;
   const requests = sql`select wake.id from ${r} join agent_wakeup_requests wake on wake.company_id = ${r.companyId} and wake.run_id = ${r.id} where ${ofRun}`;
   const [row] = await db.execute<{ state: "free" | "held" | "gone" }>(sql`with
     free_run as materialized (select ${r.id} from ${r} where ${ofRun} for update skip locked),
@@ -84,7 +61,11 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
   const r = heartbeatRuns, i = issues, limit = serverRunLimit();
   // What each agent has at work, counted once an agent, not anew for every run of it that waits.
   const work = db.select({ agentId: r.agentId, runs: sql<number>`count(*)`.as("runs") }).from(r).where(sql`${r.status} = 'running'`).groupBy(r.agentId).as("work");
-  return db.select({
+  const rows = await db.select({
+    ...(runSlotShare() === null ? {} : {
+      maker: sql<ModelMaker | null>`case when ${modelLimitsSql()} is not null then ${runModelMakerSql()} end`,
+      room: modelRoomSql(),
+    }),
     id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
     reserved: reservedRunSql(), person: askedByPersonSql(sql`${r.companyId}`, sql`${r.id}`),
     // How many more runs its agent can take now; none while the agent may not work.
@@ -94,11 +75,13 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
-    .leftJoin(i, itsTask())
+    .leftJoin(i, runTaskSql())
     .leftJoin(work, eq(work.agentId, r.agentId))
     .where(and(sql`${r.status} = 'queued'`, eq(companies.status, "active"), cutoff ? gte(r.createdAt, cutoff) : undefined,
       limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
     .orderBy(r.createdAt, r.id);
+  // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
+  return rows.filter(run => run.reserved || run.person || !run.maker || (run.room?.[run.maker] ?? Infinity) > 0);
 }
 type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
 
@@ -119,6 +102,18 @@ export function takeNextForSlot(line: SlotLine, memory: RunSlotMemory, share: nu
   const next = longestWait ? line.reduce((oldest, run) => run.age < oldest.age ? run : oldest) : line[0]!;
   line.splice(line.indexOf(next), 1);
   return { ...next, longestWait };
+}
+
+/** Keep the snapshot current within this look. Another server can also take the last place between read and claim. */
+export function usedModelSlot(line: SlotLine, started: Map<ModelMaker, number>, run: RunWaitingForSlot, full: boolean) {
+  if (!run.maker || run.person) return;
+  const count = (started.get(run.maker) ?? 0) + 1;
+  started.set(run.maker, count);
+  if (!full && count < (run.room?.[run.maker] ?? Infinity)) return;
+  for (let i = line.length - 1; i >= 0; i--) {
+    const other = line[i]!;
+    if (other.maker === run.maker && !other.person) line.splice(i, 1);
+  }
 }
 
 export function gaveSlot(memory: RunSlotMemory, run: ReturnType<typeof takeNextForSlot>) {
