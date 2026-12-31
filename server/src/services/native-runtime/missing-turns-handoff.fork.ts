@@ -53,8 +53,14 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
   if (!pin) return null;
   const [run] = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId,
     delivered: sql<Record<string, string> | null>`${heartbeatRuns.runnerProfileJson}->'nativeDeliveredContinuationMessages'`,
-    context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt,
+    fromStore: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'historyRecovery' = 'store'` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  // Don't replay the cut turn as missing, or tell the person that the agent forgot it.
+  if (run?.fromStore) {
+    return "The connection broke during your last turn. You remember that turn, but your files may be older than what you remember. "
+      + "The last command without a result may have run. Check your files and what was sent, pushed or posted before you repeat anything. Redo only what's missing.";
+  }
   const runIds = pin.missingRunIds.filter(id => !pin.rememberedRunIds?.includes(id));
   const missing = run?.issueId && runIds.length ? await db.select({ context: heartbeatRuns.contextSnapshot, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), inArray(heartbeatRuns.id, runIds))) : [];

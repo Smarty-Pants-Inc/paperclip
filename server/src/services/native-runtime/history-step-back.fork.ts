@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { and, desc, eq, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, environments, heartbeatRuns, type Db } from "@paperclipai/db";
 import { readLastSavedTurnPin, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import type { RestoredHistory } from "./history-from-store.fork.js";
 
 export const HISTORY_CONTINUE_AFTER_KEY = "historyContinueAfter";
 
@@ -41,15 +42,24 @@ async function leftBox(db: Db, companyId: string, { sandbox, missingRunIds }: La
  * Runner is closed and it is kept. A save without a stamp can't be gone back to: it counts as one that can't be opened. The writer
  * goes back only for a run that started after every run it leaves behind, and this server says so before that run's Runner asks.
  */
-export async function continueHistoryAfterSave(db: Db, input: { companyId: string; runId: string; normalizedSessionId: string; backupRoot: string }): Promise<void> {
+export async function continueHistoryAfterSave(db: Db, input: { companyId: string; runId: string; normalizedSessionId: string; backupRoot: string;
+  restored?: RestoredHistory }): Promise<void> {
   const pin = await readLastSavedTurnPin(db, input);
   if (!pin || !await historyStoreIsOn(db, and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId)))) return;
   const place = await stampOf(input.backupRoot, input.normalizedSessionId);
   if (!place) throw new Error("runner_harness_state_mismatch: the save does not say where it ends in the history store");
-  const field = { [HISTORY_CONTINUE_AFTER_KEY]: { ...place, ...await leftBox(db, input.companyId, pin) } };
+  // Bind the ordinary fallback first. Only an intact, still-owned save can be upgraded.
+  const enabled = process.env.PAPERCLIP_PI_HISTORY_FROM_STORE === "1";
+  const save = { ...place, ...await leftBox(db, input.companyId, pin) };
+  const field = { [HISTORY_CONTINUE_AFTER_KEY]: save, ...(enabled ? { historyRecovery: "save" } : {}) };
   const [written] = await db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify(field)}::jsonb` })
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "running"),
+      sql`${heartbeatRuns.runnerProfileJson}->>'historyRecovery' is distinct from 'store'`,
       sql`${heartbeatRuns.startedAt} > all (select left_behind.started_at from ${heartbeatRuns} left_behind where left_behind.company_id = ${input.companyId}
         and left_behind.id in (${sql.join(pin.missingRunIds.map(id => sql`${id}::uuid`), sql`, `)}) and left_behind.started_at is not null)`)).returning({ id: heartbeatRuns.id });
   if (!written) throw new Error("runner_harness_state_mismatch: the run is over, or not known to have started after the turns that it leaves behind");
+  if (enabled && input.restored) {
+    const { continueFromStore } = await import("./history-from-store.fork.js");
+    await continueFromStore(db, { ...input, ...input.restored, save, pin });
+  }
 }
