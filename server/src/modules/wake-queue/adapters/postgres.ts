@@ -84,7 +84,7 @@ import {
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { answerGoesOnWhileBlocked } from "../../../services/question-answer-reopens.fork.js";
-import { heardBlockedQuestion, scopeWaitingAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
+import { heardBlockedQuestion, scopeWaitingAnswer, turnThatHeardAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -765,6 +765,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     async hasConsumedInteractionResponse(input) {
       return await hasConsumedInteractionResponse(tx, input) ||
         (task?.status === "blocked" && !input.parkedSource && await heardBlockedQuestion(tx, input));
+    },
+
+    async turnThatHeardAnswer(input) {
+      return (await turnThatHeardAnswer(tx, input))?.id ?? null;
     },
 
     async owedInteractionAnswer({ companyId, issueId, wakeId, actorId, payload }) {
