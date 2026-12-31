@@ -2,8 +2,8 @@ import { Writable } from "node:stream";
 import { eq, getTableColumns, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRunEventShortenings, type Db } from "@paperclipai/db";
 import { inSnapshot, uncompress } from "./file.js";
-import { readRunEventLines, restoreRunEventLines, RunEventCopyError, writeRunEventLines,
-  type RunEventCopyRun, type Tx } from "./lines.js";
+import { fileColumns, readRunEventLines, restoreRunEventLines, RunEventCopyError, runEventColumns, runEventRowSql,
+  writeRunEventLines, type RunEventCopyColumn, type RunEventCopyRun, type Tx } from "./lines.js";
 import { openCopyStore, type CopyStore } from "./store.js";
 
 type Mark = typeof heartbeatRunEventShortenings.$inferSelect;
@@ -28,25 +28,30 @@ export async function markFor(db: Pick<Db, "select">, runId: string) {
 
 // Use the same column order, driver codecs (notably NUL payloads), and
 // downstream redaction as a normal page. Never return a prefix before EOF.
-export async function originalPage(mark: Mark, after: number, limit: number) {
+export async function originalPage(db: Db, mark: Mark, after: number, limit: number) {
   const store = openCopyStore();
   try {
     const file = await downloadOriginal(store, mark, 10_000);
     try {
       const page: Event[] = [];
       const columns = Object.entries(getTableColumns(heartbeatRunEvents));
-      let indices: number[] = [];
+      let fields: { key: string; column: (typeof columns)[number][1]; index: number }[] = [];
       let seq = -1;
       for await (const { head, row } of readRunEventLines(uncompress(file.body()), mark, mark.contentSha256)) {
         if (row === undefined) {
-          indices = columns.map(([, c]) => head.columns.findIndex(({ name }) => name === c.name));
-          seq = head.columns.findIndex(({ name }) => name === "seq");
-          if (indices.includes(-1)) throw new RunEventCopyError("file_columns_differ");
+          const projection = fileColumns(await runEventColumns(db), head.columns);
+          seq = projection.findIndex(({ name }) => name === "seq");
+          // Only decode fields the file contains, not fields added by a
+          // later server. Defaults belong to the actual INSERT on restore.
+          fields = columns.flatMap(([key, column]) => {
+            const index = projection.findIndex(c => c.name === column.name);
+            return index < 0 ? [] : [{ key, column, index }];
+          });
         } else if (page.length < limit) {
           const values = JSON.parse(row) as (string | null)[];
           if (Number(values[seq]) <= after) continue;
-          const event = Object.fromEntries(columns.map(([key, column], index) => {
-            const value = values[indices[index]!]!;
+          const event = Object.fromEntries(fields.map(({ key, column, index }) => {
+            const value = values[index]!;
             return [key, value === null ? null : column.dataType === "date" ? new Date(value)
               : column.dataType === "number" ? Number(value) : column.mapFromDriverValue(value)];
           })) as Event;
@@ -59,8 +64,9 @@ export async function originalPage(mark: Mark, after: number, limit: number) {
   } finally { store.close(); }
 }
 
-export async function rowSum(tx: Tx, run: RunEventCopyRun, beforeSeq?: number) {
-  return writeRunEventLines(tx, run, new Writable({ write(_chunk, _encoding, done) { done(); } }), AbortSignal.timeout(600_000), beforeSeq);
+export async function rowSum(tx: Tx, run: RunEventCopyRun, columns: RunEventCopyColumn[], beforeSeq?: number) {
+  return writeRunEventLines(tx, run, new Writable({ write(_chunk, _encoding, done) { done(); } }),
+    AbortSignal.timeout(600_000), beforeSeq, columns);
 }
 
 // Lock the parent (also blocking new foreign-key references) and every
@@ -74,9 +80,9 @@ export async function lockRows(tx: Tx, run: RunEventCopyRun) {
 }
 
 // A recheck may renew the note but never upload from the reduced table.
-// A restore touches only missing rows and the one column that can be cut.
+// A restore also reconciles exact replays of removed events.
 export async function withOriginal<T>(db: Db, store: CopyStore, mark: Mark,
-  apply: (tx: Tx, file: { count: number; bytes: number; contentBytes: number }) => Promise<T>) {
+  apply: (tx: Tx, file: { count: number; bytes: number; contentBytes: number; columns: RunEventCopyColumn[] }) => Promise<T>) {
   const file = await downloadOriginal(store, mark, 600_000);
   try {
     return await inSnapshot(db, async tx => {
@@ -86,8 +92,9 @@ export async function withOriginal<T>(db: Db, store: CopyStore, mark: Mark,
         where s.run_id=${mark.runId} and s.company_id=${mark.companyId} and s.store_id=${mark.storeId}
           and s.object_key=${mark.objectKey} and s.content_sha256=${mark.contentSha256} and s.kept_sha256=${mark.keptSha256}
           and r.next_event_seq>=s.next_event_seq and r.finished_at=s.run_finished_at for update of s`);
-      if (!current || (await rowSum(tx, mark, mark.nextEventSeq)).sha256 !== mark.keptSha256) throw new RunEventCopyError("remaining_rows_changed");
-      await tx.execute(sql`create temporary table run_event_copy_check (like heartbeat_run_events) on commit drop`);
+      if (!current) throw new RunEventCopyError("remaining_rows_changed");
+      await tx.execute(sql`create temporary table run_event_copy_check on commit drop
+        as select * from heartbeat_run_events with no data`);
       let contentBytes = 0;
       async function* bytes() {
         for await (const part of uncompress(file.body())) { contentBytes += part.length; yield part; }
@@ -96,7 +103,9 @@ export async function withOriginal<T>(db: Db, store: CopyStore, mark: Mark,
       const [foreign] = await tx.execute(sql`select 1 from pg_temp.run_event_copy_check
         where company_id<>${mark.companyId} or run_id<>${mark.runId} or seq>=${mark.nextEventSeq} limit 1`);
       if (foreign) throw new RunEventCopyError("file_of_another_run");
-      return apply(tx, { count: checked.rowsInFile, bytes: file.bytes, contentBytes });
+      const kept = await rowSum(tx, mark, checked.columns, mark.nextEventSeq);
+      if (kept.sha256 !== mark.keptSha256) throw new RunEventCopyError("remaining_rows_changed");
+      return apply(tx, { count: checked.rowsInFile, bytes: file.bytes, contentBytes, columns: checked.columns });
     }, "locked");
   } finally { await file.close(); }
 }
@@ -105,10 +114,28 @@ export async function putBack(db: Db, store: CopyStore, run: RunEventCopyRun) {
   const mark = await markFor(db, run.runId);
   if (!mark || mark.companyId !== run.companyId) throw new RunEventCopyError("not_shortened");
   return withOriginal(db, store, mark, async (tx, file) => {
-    await tx.execute(sql`insert into heartbeat_run_events as e select * from pg_temp.run_event_copy_check
-      on conflict (run_id, seq) do update set payload=excluded.payload
-      where e.payload is distinct from excluded.payload`);
-    if ((await rowSum(tx, run, mark.nextEventSeq)).sha256 !== mark.contentSha256) throw new RunEventCopyError("restore_differs");
+    // Only database receipt metadata can change on a retransmission. A
+    // collision on either source key must agree on every other file field,
+    // including the actual payload, not just a supplied payload digest.
+    const content = file.columns.filter(c => !["id", "seq", "created_at"].includes(c.name));
+    const replay = sql`e.company_id=${run.companyId} and e.run_id=${run.runId} and e.seq>=${mark.nextEventSeq}
+      and (e.source_event_id=s.source_event_id or
+           (e.source_instance_id=s.source_instance_id and e.source_seq=s.source_seq))`;
+    const [conflict] = await tx.execute(sql`select 1 from heartbeat_run_events e join pg_temp.run_event_copy_check s
+      on ${replay} where ${runEventRowSql("e", content)} is distinct from ${runEventRowSql("s", content)} limit 1`);
+    if (conflict) throw new RunEventCopyError("replay_conflict");
+    await tx.execute(sql`delete from heartbeat_run_events e using pg_temp.run_event_copy_check s where ${replay}`);
+
+    // Omit new columns on INSERT so the table chooses their defaults.
+    // On retained rows, never replace those columns or evaluate defaults.
+    const fields = sql.join(file.columns.map(c => sql.identifier(c.name)), sql`, `);
+    await tx.execute(sql`update heartbeat_run_events e set payload=s.payload from pg_temp.run_event_copy_check s
+      where e.run_id=${run.runId} and e.seq=s.seq and e.payload is distinct from s.payload`);
+    await tx.execute(sql`insert into heartbeat_run_events (${fields})
+      select ${fields} from pg_temp.run_event_copy_check s where not exists
+        (select from heartbeat_run_events e where e.run_id=${run.runId} and e.seq=s.seq)`);
+    if ((await rowSum(tx, run, file.columns, mark.nextEventSeq)).sha256 !== mark.contentSha256)
+      throw new RunEventCopyError("restore_differs");
     await tx.execute(sql`delete from heartbeat_run_event_shortenings where run_id=${run.runId}`);
     return { restored: file.count };
   });

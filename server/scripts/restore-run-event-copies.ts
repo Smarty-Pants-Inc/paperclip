@@ -13,7 +13,7 @@ import { sql } from "drizzle-orm";
 import { createDb, heartbeatRunEventCopies, heartbeatRuns, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { runEventCopyCountsSql } from "../src/services/run-event-copies/copies.js";
 import { privateCopy, inSnapshot, uncompress } from "../src/services/run-event-copies/file.js";
-import { restoreRunEventLines, RunEventCopyError } from "../src/services/run-event-copies/lines.js";
+import { createCopyCheck, restoreRunEventLines, RunEventCopyError } from "../src/services/run-event-copies/lines.js";
 import { getStorageService } from "../src/storage/index.js";
 
 const runIds = process.argv.slice(2);
@@ -35,14 +35,16 @@ async function checkRun(db: Db, runId: string) {
     const object = await storage.getObject(note.companyId, note.objectKey, note.objectVersion ? { versionId: note.objectVersion } : {});
     await pipeline(object.stream, file.sink);
     const size = await file.size();
-    return await inSnapshot(db, tx => restoreRunEventLines(tx, { companyId: note.companyId, runId }, uncompress(file.body(size))));
+    const { columns: _columns, ...comparison } = await inSnapshot(db, tx =>
+      restoreRunEventLines(tx, { companyId: note.companyId, runId }, uncompress(file.body(size))));
+    return comparison;
   } finally { await file.close(); }
 }
 
 const db = createDb(process.env.DATABASE_URL);
 try {
   await withDedicatedDbConnection(db, async session => {
-    await session.execute(sql`create temporary table run_event_copy_check (like heartbeat_run_events) on commit delete rows`);
+    await session.execute(createCopyCheck);
     for (const runId of runIds) {
       const result = await checkRun(session, runId).catch((error: unknown) => {
         // Only a code of its own: another error's text may carry content.
