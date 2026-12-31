@@ -293,6 +293,38 @@ export async function queuedMessageFiles(executor: Pick<Db, "select">, input: { 
   return messages;
 }
 
+/** On a task, keep a person's later words with a file that still needs its own turn. Use only the
+ * current queue, not attachment history: a discard, claim or delivery must lift the hold immediately.
+ * The seal, its preview and live steering all leave the original wake intact for normal promotion. */
+export async function taskFileFollowers(tx: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; commentIds: string[];
+}, files: ReadonlySet<string>, delivered?: ReadonlySet<string>) {
+  const followers = new Set<string>();
+  const fileIds = input.commentIds.filter(id => files.has(id));
+  if (!fileIds.length || fileIds.length === input.commentIds.length) return followers;
+  const read = delivered ?? await deliveredQueuedCommentIds(tx, { ...input, commentIds: fileIds });
+  if (fileIds.every(id => read.has(id))) return followers;
+  const c = issueComments, run = heartbeatRuns;
+  const rows = await tx.select({ id: c.id, person: c.authorUserId }).from(c)
+    .innerJoin(run, and(eq(run.id, input.runId), eq(run.companyId, input.companyId), eq(run.agentId, input.agentId)))
+    .where(and(eq(c.companyId, input.companyId), eq(c.issueId, input.issueId), inArray(c.id, input.commentIds),
+      isNull(c.deletedAt), isNull(c.authorAgentId), isNull(c.createdByRunId), sql`coalesce(${c.authorType}, 'user') = 'user'`,
+      sql`${c.chatDeliveryIntent}->>'state' is distinct from 'withdrawn'`,
+      // A stale queue reference can also name input already in this live turn.
+      sql`${run.contextSnapshot}->>'wakeCommentId' is distinct from ${c.id}::text`,
+      sql`not coalesce(${run.contextSnapshot}->'wakeCommentIds' ? ${c.id}::text, false)`,
+      sql`${run.resultJson}->'queuedSteeringAcknowledgements'->(${c.id}::text)->>'status' is distinct from 'acknowledged'`))
+    // Use queue order only to break ties; editing a message doesn't change when it was sent.
+    .orderBy(asc(c.createdAt), sql`array_position(string_to_array(${input.commentIds.join(",")}, ','), ${c.id}::text)`);
+  const waiting = new Set<string>();
+  for (const { id, person } of rows) {
+    if (!person || read.has(id)) continue;
+    if (files.has(id)) waiting.add(person);
+    else if (waiting.has(person)) followers.add(id);
+  }
+  return followers;
+}
+
 /**
  * What the agent is told about each file, on one line. The turn may have been told at its start not to fetch private content (task-markdown.ts).
  * The tool never overwrites, so each file has its own place. A name is a person's text: only letters, digits and a few signs of it stay.
@@ -379,10 +411,13 @@ async function readQueuedMessages(
     : new Set<string>();
   const byId = new Map(rows.map(row => [row.id, row]));
   const files = await queuedMessageFiles(tx, input);
+  const behind = input.excludeDelivered && !input.chat && files.size
+    ? await taskFileFollowers(tx, input, new Set(input.commentIds.filter(id => files.get(id) === null)), delivered) : null;
   return input.commentIds.flatMap((id) => {
     const row = byId.get(id);
     // What the run already sealed is handed over again; only a message it hasn't taken yet can still wait.
-    if (!row || delivered.has(id) || (input.chat && isConversationReset(row.body)) || (input.excludeDelivered && files.get(id) === null)) return [];
+    if (!row || delivered.has(id) || behind?.has(id) || (input.chat && isConversationReset(row.body)) ||
+        (input.excludeDelivered && files.get(id) === null)) return [];
     const safe = sanitizeQuarantinedCommentForHigherTrust({ ...row, sourceTrust: row.sourceTrust as SourceTrustMetadata | null });
     return [{ id, body: safe.body, createdAt: row.createdAt, files: files.get(id) }];
   });
@@ -653,7 +688,10 @@ export async function firstTurnQueuedCommentIds(
     firstTurnEligibleComment({ companyId: input.companyId, issueId: input.issueId, responsibleUserId: run.responsibleUserId,
       chat: Boolean(row.conversationAgentId) })));
   const files = await queuedMessageFiles(tx, { companyId: input.companyId, runId: input.runId, commentIds: wakeIds });
-  const ids = new Set(eligible.filter(comment => files.get(comment.id) !== null && (!comment.body || !isConversationReset(comment.body))).map(comment => comment.id));
+  const behind = !row.conversationAgentId && files.size
+    ? await taskFileFollowers(tx, { ...input, agentId: row.agentId, commentIds: wakeIds }, new Set(wakeIds.filter(id => files.get(id) === null))) : null;
+  const ids = new Set(eligible.filter(comment => files.get(comment.id) !== null && !behind?.has(comment.id) &&
+    (!comment.body || !isConversationReset(comment.body))).map(comment => comment.id));
   return wakeIds.filter(id => ids.has(id));
 }
 

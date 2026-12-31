@@ -360,6 +360,7 @@ import {
   wakeDispatchOrder,
   QueuedCommentMutationError,
   QueuedCommentMutationForbiddenError,
+  type DiscardQueuedCommentResult,
   type QueuedCommentIssueContext,
 } from "../modules/wake-queue/index.js";
 import { artifactReviewDocumentService } from "../services/artifact-review-documents.js";
@@ -20220,6 +20221,15 @@ export function issueRoutes(
     }
   }
 
+  // Taking back a file can free the texts behind it. Ask the normal drain after commit rather
+  // than waiting for another Send or tool call; it rechecks the live run, Stop and delivery choices.
+  function reconsiderAfterDiscard(issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>, { deleted, queue }: DiscardQueuedCommentResult) {
+    if (!issue.conversationAgentId && issue.assigneeAgentId && queue.targetRunId && deleted.authorUserId &&
+        queue.entries.some(({ comment }) => comment.authorUserId === deleted.authorUserId && comment.createdAt >= deleted.createdAt)) {
+      void reconsiderQueuedCommentSteering(db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId });
+    }
+  }
+
   type QueuedInterruptContext = {
     issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>;
     actor: ReturnType<typeof getActorInfo>;
@@ -20763,6 +20773,7 @@ export function issueRoutes(
         }),
       );
       publishActivity(result.activityPublication as ActivityPublication);
+      reconsiderAfterDiscard(issue, result);
       // Telemetry is best-effort background work; it must not delay the
       // response with a slow lookup, so fire it and do not await it.
       if (result.cancelledRun) {
@@ -22301,17 +22312,17 @@ export function issueRoutes(
       let removed: IssueComment | null;
       if (queueWakeForCancellation) {
         const edits = commentQueue(await externalObjectsSvc.prepareCommentSync());
-        removed = (
-          await runQueuedCommentMutation(() =>
-            edits.discardQueuedComment({
-              issue: buildQueuedCommentIssueContext(issue),
-              actor,
-              commentId,
-              queueId: queueWakeForCancellation.id,
-              now: new Date(),
-            }),
-          )
-        ).deleted;
+        const result = await runQueuedCommentMutation(() =>
+          edits.discardQueuedComment({
+            issue: buildQueuedCommentIssueContext(issue),
+            actor,
+            commentId,
+            queueId: queueWakeForCancellation.id,
+            now: new Date(),
+          }),
+        );
+        removed = result.deleted;
+        reconsiderAfterDiscard(issue, result);
       } else {
         removed = activeRun && isLegacyQueuedComment ? await svc.removeComment(commentId) : null;
       }

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, agentWakeupRequests, assets, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createWakeQueue, handOverWaitingStarts, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, readBoardQueuedComments, type WakeQueueDeps } from "../modules/wake-queue/index.js";
@@ -16,7 +16,8 @@ import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/ru
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
-import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // An older server could take a picture into a task's first turn or steer it into the running turn.
@@ -111,6 +112,89 @@ const support = await getEmbeddedPostgresTestSupport();
     const { captureTransactionQueries } = await import("./helpers/query-plan.js");
     return captureTransactionQueries(db, tx => releaseUncoveredSteeredWakes(tx, { companyId: f.companyId, runId: f.first }));
   }
+
+  async function pictureAndTexts() {
+    const f = await lost({ owner: "sam", beside: "text", running: true, steered: true });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId));
+    const before = f.messageIds[0]!, later = randomUUID(), last = randomUUID(), other = randomUUID();
+    const ids = [...f.messageIds, later, last, other];
+    for (const [i, id] of [later, last, other].entries()) {
+      const at = new Date(+wake!.requestedAt + 200 * (i + 1));
+      await db.insert(issueComments).values({ id, companyId: f.companyId, issueId: f.taskId, authorType: "user",
+        authorUserId: id === other ? "pat" : "sam", body: `And text ${i + 1}.`, createdAt: at, updatedAt: at });
+    }
+    const save = (order: string[]) => db.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake!.payload, order) })
+      .where(eq(agentWakeupRequests.id, f.wakeId));
+    await save(ids);
+    const snapshot = async (runId = f.first, steeringDisposition: "available" | "temporarily_unavailable" = "available") => {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.taskId));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const board = await readBoardQueuedComments({ executor: db, issue: issue!, activeRun: run!, steeringDisposition,
+        actor: { actorType: "user", actorId: "sam", agentId: null, runId: null, agentApiKeyId: null } });
+      const head = (skip: string[] = []) => findAutomaticSteeringHead(db, issue!, run!, false, "automatic", new Set(skip));
+      return { board, head };
+    };
+    return { ...f, before, later, last, other, save, snapshot };
+  }
+
+  it("keeps only the picture sender's later texts out of the working turn and its countdown", async () => {
+    const f = await pictureAndTexts();
+    const { board, head } = await f.snapshot();
+    expect(await head()).toMatchObject({ commentId: f.before });
+    expect(await head([f.before])).toMatchObject({ commentId: f.other });
+    expect(await head([f.before, f.other])).toBeNull();
+    expect(board.entries.map(e => e.automaticHold)).toEqual([undefined, "behind_held", "behind_held", "behind_held", undefined]);
+  });
+
+  it("promotes the picture and both texts in order on the first close", async () => {
+    const f = await pictureAndTexts();
+    const ids = [f.messageId, f.later, f.last];
+    await f.save(ids);
+    const { head } = await f.snapshot();
+    expect(await head()).toBeNull();
+    await f.ends(f.first, "succeeded");
+    await f.close(f.first);
+    const runs = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), ne(heartbeatRuns.id, f.first)));
+    expect(runs.map(row => row.context?.wakeCommentIds)).toEqual([ids]);
+  });
+
+  it("still checks Interrupt before skipping a file and honors Queue after it is removed", async () => {
+    const f = await pictureAndTexts();
+    const intent = { state: "pending" as const, runId: f.first, revision: randomUUID() };
+    await db.update(issueComments).set({ chatDeliveryIntent: { ...intent, mode: "interrupt" } }).where(eq(issueComments.id, f.messageId));
+    expect(await (await f.snapshot()).head()).toBeNull();
+    await f.save([f.later, f.last]);
+    await db.update(issueComments).set({ chatDeliveryIntent: { ...intent, mode: "queue" } }).where(eq(issueComments.id, f.later));
+    expect(await (await f.snapshot()).head()).toMatchObject({ commentId: f.last });
+  });
+
+  it.each(["removed", "deleted", "withdrawn", "claimed", "delivered", "acknowledged"])("lets the texts through once the picture is %s", async state => {
+    const f = await pictureAndTexts();
+    if (state === "removed") await f.save([f.before, f.later, f.last, f.other]);
+    if (state === "deleted") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.messageId));
+    if (state === "withdrawn") await db.update(issueComments).set({ chatDeliveryIntent: {
+      mode: "interrupt", state: "withdrawn", runId: f.first, revision: randomUUID() } }).where(eq(issueComments.id, f.messageId));
+    if (state === "claimed" || state === "delivered") await f.oldSeal(f.first);
+    if (state === "delivered") await f.ends(f.first, "succeeded");
+    if (state === "acknowledged") await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+      [f.messageId]: { status: "acknowledged", queueId: f.wakeId } } } }).where(eq(heartbeatRuns.id, f.first));
+    const { board, head } = await f.snapshot(state === "delivered" ? await f.run(300) : f.first);
+    expect(await head([f.before])).toMatchObject({ commentId: f.later });
+    expect(board.entries.find(e => e.comment.id === f.later)?.automaticHold).toBeUndefined();
+  });
+
+  it("does not show or seal later texts as sent while the task is starting", async () => {
+    const f = await pictureAndTexts();
+    await f.ends(f.first, "failed");
+    const starting = await f.run(1);
+    const { board } = await f.snapshot(starting, "temporarily_unavailable");
+    expect(board.firstTurnCommentIds).toEqual([f.before]);
+    expect(board.entries.find(e => e.comment.id === f.later)?.automaticHold).toBe("next_run");
+    const joined = await f.claim(starting);
+    expect(joined).toContain("Compare with February.");
+    expect(joined).not.toContain("And text");
+  });
 
   it.each(["older", "tied", "missing", "null"])("only a matching acknowledgement at or after the lost run takes the file: %s", async which => {
     const f = await lost();

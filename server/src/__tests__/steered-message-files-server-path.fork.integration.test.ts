@@ -319,28 +319,50 @@ describe("a message with a file while the agent works, on the real server (fork)
       : { joined: true, runsOfFirst: 1, steers: 1, opened: 1, again: 0 });
   }, 600_000);
 
-  realProcessIt("on a task the picture waits for one turn of its own while the text after it joins the running turn", async () => {
+  async function waitingTogether(t: Awaited<ReturnType<typeof atWork>>, ids: string[], text: string) {
+    const queue = await until("the messages queued or the text already sent", async () => {
+      const current = await t.queue();
+      return (t.steers(text).length || (current.entries.length === ids.length && current.steeringDisposition === "available")) && current;
+    }, 30_000);
+    expect(t.steers(text)).toHaveLength(0);
+    expect(queue.entries).toMatchObject(ids.map(id => ({ comment: { id }, automaticHold: "behind_held" })));
+    return queue;
+  }
+
+  realProcessIt("on a task the picture and the text after it open the next turn together", async () => {
     const t = await atWork("task"), shot = picture(), caption = "Check this total.", text = "Use February too.";
     const run = await t.began();
     const id = await t.say(sam, caption, [shot]);
-    await t.say(sam, text);
-    await until("the text in the running turn", () => t.steers(text).length);
-    // The model can see the text just before its receipt removes it from the queue.
-    expect(await t.waiting(id)).toMatchObject({ state: "deferred", targetRunId: run });
+    const later = await t.say(sam, text);
+    expect(await waitingTogether(t, [id, later], text)).toMatchObject({ state: "deferred", targetRunId: run });
     expect(await t.runs()).toMatchObject([{ runId: run, status: "running" }]);
     expect(t.steers(caption)).toHaveLength(0);
     expect(t.opened(shot)).toBe(0);
 
     const runs = await t.ends();
     expect(runs.map(row => row.status)).toEqual(["succeeded", "succeeded"]);
-    expect(t.steers(text)).toHaveLength(1);
+    expect(t.steers(text)).toHaveLength(0);
     expect(t.steers(caption)).toHaveLength(0);
     expect(t.turns(caption)).toHaveLength(1);
+    expect(t.turns(text)).toEqual(t.turns(caption));
     const opened = t.mine().filter(entry => entry.event === "opened" && entry.sha256 === sha(shot.bytes));
     expect(opened.map(entry => entry.pid)).toEqual([t.turns(caption)[0]!.pid]);
-    // History can mention either message. Only the picture should open the second run.
+    // A mention in history alone doesn't make the text part of the request.
     expect(await rows(sql`select context_snapshot->'wakeCommentIds' as requests from heartbeat_runs
-      where native_issue_id = ${t.taskId}::uuid and id <> ${run}::uuid`)).toEqual([{ requests: [id] }]);
+      where native_issue_id = ${t.taskId}::uuid and id <> ${run}::uuid`)).toEqual([{ requests: [id, later] }]);
+  }, 600_000);
+
+  realProcessIt("taking the picture back lets the text join without another send", async () => {
+    const t = await atWork("task"), shot = picture(), text = "Use February instead.";
+    await t.began();
+    const id = await t.say(sam, "Check the total.", [shot]);
+    const later = await t.say(sam, text);
+    const queue = await waitingTogether(t, [id, later], text);
+    await sam.req("DELETE", `/api/issues/${t.taskId}/queued-comments/${id}`, { queueId: queue.queueId, revision: queue.revision });
+    await until("the text in the running turn", () => t.steers(text).length, 30_000);
+    expect(await t.ends()).toHaveLength(1);
+    expect(t.steers(text)).toHaveLength(1);
+    expect(t.opened(shot)).toBe(0);
   }, 600_000);
 
   /** The Runner is lost with its model, as when its computer goes. */
@@ -400,19 +422,30 @@ describe("a message with a file while the agent works, on the real server (fork)
     expect((await warnings()).length).toBe(1);
   }, 600_000);
 
-  realProcessIt.each(["task", "chat"] as const)("later texts steer in order, behind a picture only in chat: %s", async where => {
+  realProcessIt.each(["task", "chat"] as const)("a picture comes before both later texts: %s", async where => {
     const t = await atWork(where), shot = picture();
-    await t.began();
-    await t.say(sam, "First, the picture.", [shot]);
-    await t.say(sam, "Second, a text.");
-    await t.say(sam, "Third, a text.");
-    await until("the last one in the running turn", () => t.steers("Third, a text.").length, 60_000);
-    if (where === "chat") await until("the picture opened", () => t.opened(shot), 15_000);
-    else expect(t.opened(shot)).toBe(0);
-    const order = t.mine().filter(entry => entry.event === "steer").map(entry => entry.text!.split(",")[0]);
+    const run = await t.began();
+    const words = ["First, the picture.", "Second, a text.", "Third, a text."];
+    const ids: string[] = [];
+    for (const [i, text] of words.entries()) ids.push(await t.say(sam, text, i === 0 ? [shot] : []));
+    if (where === "chat") {
+      await until("the last one in the running turn", () => t.steers(words[2]!).length, 60_000);
+      await until("the picture opened", () => t.opened(shot), 15_000);
+    } else {
+      await waitingTogether(t, ids, words[1]!);
+      expect(t.opened(shot)).toBe(0);
+    }
     await t.ends();
-    console.log("OBS order", where, JSON.stringify(order), t.opened(shot));
-    expect(order).toEqual(where === "chat" ? ["First", "Second", "Third"] : ["Second", "Third"]);
+    const order = t.mine().filter(entry => entry.event === "steer").map(entry => entry.text!.split(",")[0]);
+    expect(order).toEqual(where === "chat" ? ["First", "Second", "Third"] : []);
+    if (where === "task") {
+      expect(await rows(sql`select context_snapshot->'wakeCommentIds' as requests from heartbeat_runs
+        where native_issue_id = ${t.taskId}::uuid and id <> ${run}::uuid`)).toEqual([{ requests: ids }]);
+      const turns = t.turns(words[0]!);
+      expect(turns).toHaveLength(1);
+      for (const text of words) expect(t.turns(text)).toEqual(turns);
+      expect(turns[0]!.text).toMatch(/First, the picture\.[\s\S]*Second, a text\.[\s\S]*Third, a text\./);
+    }
     expect(t.opened(shot)).toBe(1);
   }, 600_000);
 
@@ -426,10 +459,14 @@ describe("a message with a file while the agent works, on the real server (fork)
     if (where === "chat") await until("the three opened", () => three.every(file => t.opened(file)), 30_000);
     await t.say(sam, "A large one.", [large]);
     await t.say(sam, "A text after it.");
-    await until("the text after it", () => t.steers("A text after it.").length, 30_000);
-    // The model has the text a moment before its receipt takes it off the queue.
-    const waiting = where === "chat" ? ["A large one."] : ["A table.", "Three of them.", "A large one."];
-    const queue = await until("only files to wait", async () => { const queue = await t.queue(); return queue.entries.length === waiting.length && queue; }, 30_000);
+    if (where === "chat") await until("the text after it", () => t.steers("A text after it.").length, 30_000);
+    const waiting = where === "chat" ? ["A large one."] : ["A table.", "Three of them.", "A large one.", "A text after it."];
+    const queue = await until("the waiting messages", async () => {
+      const current = await t.queue();
+      if (where === "task" && t.steers("A text after it.").length) return current;
+      return current.entries.length === waiting.length && (where === "chat" || current.steeringDisposition === "available") && current;
+    }, 30_000);
+    if (where === "task") expect(queue.entries.at(-1)?.automaticHold).toBe("behind_held");
     console.log("QUEUE large", where, JSON.stringify({ wait: queue.executionWait, entries: queue.entries.map((entry: any) => [entry.comment.body, entry.automaticHold]) }));
     for (const words of waiting) expect(t.steers(words)).toHaveLength(0);
     expect(queue.entries.map((entry: any) => entry.comment.body)).toEqual(waiting);

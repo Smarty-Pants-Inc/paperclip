@@ -40,6 +40,7 @@ import {
   readFirstTurnQueuedInputReceipt,
   firstTurnQueuedCommentIds,
   queuedMessageFiles,
+  taskFileFollowers,
   firstTurnWakeColumns,
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
@@ -422,9 +423,9 @@ async function waitingFileCommentIds(executor: IssueQueueDb, issue: Pick<IssueRo
 }
 
 /**
- * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
- * including texts behind an earlier deliberate hold.
- * A person's Steer is still offered except during a multi-input opening, and for a message whose files this turn can't take, also on a task.
+ * Marks the entries automatic delivery will not send into the live reply (findAutomaticSteeringHead).
+ * A person's Steer is still offered except during a multi-input opening, for a file this turn can't take,
+ * and for the texts waiting with it on a task.
  */
 export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
@@ -437,12 +438,18 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
   if (!conversationAgentId) {
     // Keep the page's automatic countdown off for the same messages the worker leaves for the next run.
-    if (queue.steeringDisposition !== "available") return;
-    const [retry] = await executor.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, activeRunId), isNotNull(heartbeatRuns.retryOfRunId)));
-    const files = await waitingFileCommentIds(executor, issue, activeRunId, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
+    const steers = queue.steeringDisposition === "available";
+    const commentIds = queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id);
+    if (!steers && (queue.steeringDisposition === "unsupported" || commentIds.length < 2)) return;
+    const [retry] = steers ? await executor.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, activeRunId), isNotNull(heartbeatRuns.retryOfRunId))) : [];
+    const files = await waitingFileCommentIds(executor, issue, activeRunId, commentIds);
+    const behind = files.size && issue.assigneeAgentId ? await taskFileFollowers(executor, {
+      companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId, runId: activeRunId, commentIds,
+    }, files) : null;
     for (const entry of queue.entries) {
-      if (files.has(entry.comment.id)) entry.automaticHold = "behind_held";
+      // While steering isn't ready, next_run keeps the existing Interrupt action.
+      if (files.has(entry.comment.id) || behind?.has(entry.comment.id)) entry.automaticHold = steers ? "behind_held" : "next_run";
       else if (retry && !entry.source && entry.comment.authorUserId && entry.comment.authorUserId !== retry.person) entry.automaticHold = "next_run";
     }
     return;
@@ -534,6 +541,14 @@ export async function findAutomaticSteeringHead(
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
   let chatBoundary: number | undefined;
   const files = await waitingFileCommentIds(executor, issue, activeRun.id, wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+  // A task can have several deferred wakes. Only ordinary, still waiting messages take part;
+  // parked input has no next run of its own, and an interaction's source isn't a waiting message.
+  const behind = files.size && !issue.conversationAgentId ? await taskFileFollowers(executor, {
+    companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId, runId: activeRun.id,
+    commentIds: wakes.filter(wake => !isInteractionWake(wake) && wake.payload?.preDispatchInputOnly !== true &&
+      isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source))
+      .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !claimed.has(id) && !skip?.has(id)),
+  }, files) : null;
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
@@ -577,8 +592,8 @@ export async function findAutomaticSteeringHead(
     if (wake.payload?.queuedCommentInterrupt) return null;
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
     for (const comment of ordered) {
-      // Skip only this message, after checking the wake's reset, pause and interrupt barriers.
-      if (files.has(comment.id) || heldForOwnRun.has(comment.id)) continue;
+      // Check the wake's reset, pause and interrupt barriers before skipping held messages.
+      if (files.has(comment.id) || heldForOwnRun.has(comment.id) || (!parked && behind?.has(comment.id))) continue;
       // Admission left this task message for its own author. Starting the retry or finishing a tool
       // must not steer it back in. A deliberate Steer and parked input still have their usual routes.
       if (mode === "automatic" && !issue.conversationAgentId && !parked && comment.authorUserId &&
