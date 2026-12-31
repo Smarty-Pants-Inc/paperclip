@@ -23,6 +23,7 @@ export { joinRequests } from "./join_requests.js";
 export { budgetPolicies } from "./budget_policies.js";
 export { budgetIncidents } from "./budget_incidents.js";
 export { budgetResumeClaims } from "./budget_resume_claims.js";
+export { budgetRunAttempts } from "./budget_run_attempts.js";
 export { agentConfigRevisions } from "./agent_config_revisions.js";
 export { agentApiKeys } from "./agent_api_keys.js";
 export { agentRuntimeState } from "./agent_runtime_state.js";
@@ -222,7 +223,7 @@ export {
   companySkillTestRunTemplates,
   companySkillTestRuns,
 } from "./company_skills.js";
-export type { SkillPackageStorageReceipt, SkillPackageUpload, SkillPackageRestoreRecipe, SkillPackageFileMapping } from "./company_skills.js";
+export type { SkillPackageStorageReceipt, SkillPackageUpload, SkillPackageUploadOwnerStamp, SkillPackageRestoreRecipe, SkillPackageFileMapping } from "./company_skills.js";
 export { plugins } from "./plugins.js";
 export { pluginConfig } from "./plugin_config.js";
 export { pluginCompanySettings } from "./plugin_company_settings.js";
@@ -245,6 +246,15 @@ export { chatDiscordCommandOwners } from "./chat_discord_command_owners.js";
 export { chatTelegramDraftIds } from "./chat_telegram_draft_ids.js";
 export { chatVoiceSessions, chatVoiceToolCalls, chatVoiceReplies } from "./chat_voice_sessions.js";
 export { chatGitHubConfigurations, chatGitHubRegistrations, chatGitHubReviews } from "./chat_github.js";
+export {
+  chatGitHubReleases,
+  chatGitHubReleaseIntents,
+  chatGitHubReleaseEdges,
+  chatGitHubReleaseHeadClaims,
+  chatGitHubReleasePolicyApplications,
+  chatGitHubReleaseTransfers,
+  chatGitHubReleaseAlarms,
+} from "./chat_github_release.js";
 
 export { aiConnectionDefaults } from "./ai_connection_defaults.js";
 export { aiProviderDefaults } from "./ai_provider_defaults.js";
@@ -267,11 +277,27 @@ export * from "./accounting.js";
 export * from "./ai_connection_routing.js";
 export { toolConnectionAppSnapshots } from "./tool_connection_app_snapshots.js";
 export { toolConnectionAppSyncs } from "./tool_connection_app_syncs.js";
+export { personalCredentialHolders } from "./personal_credential_holders.js";
+export { personScopedReads } from "./person_scoped_reads.js";
+export { personReadTrackedRuns } from "./person_read_tracked_runs.js";
+export { taskContentWithdrawals } from "./task_content_withdrawals.js";
 export { agentCommentary } from "./agent_commentary.js";
 
 
 export { agentIdentityKeys } from "./agent_identity_keys.js";
 export { companyWorkloadIdentityKeys, type CompanyWorkloadIdentityKeyStatus } from "./company_workload_identity_keys.js";
+export {
+  primaryAgentLinks,
+  primaryAgentLinkAuditEvents,
+  primaryAgentLinkSigningKeys,
+  primaryAgentLinkSeenStatements,
+  type PrimaryAgentLinkSigningKeyStatus,
+  type PrimaryAgentLinkEndedReason,
+  type PrimaryAgentLinkMadeByKind,
+  type PrimaryAgentLinkPeerRefusal,
+} from "./primary_agent_links.js";
+export { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
+export { primaryAgentLinkMessages } from "./primary_agent_link_messages.js";
 
 export { chatVoiceReports } from "./chat_voice_reports.js";
 
@@ -317,3 +343,68 @@ export {
 export { channels, channelAccessMembers } from "./channels.js";
 export { companySchemas } from "./company_schemas.js";
 export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";
+export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
+export {
+  recordDatabases,
+  recordColumns,
+  records,
+  recordRelations,
+  recordIssueLinks,
+  recordViews,
+  recordDatabasePermissions,
+  recordAttachments,
+  recordChanges,
+  type RecordDatabaseRow,
+  type NewRecordDatabaseRow,
+  type RecordColumnRow,
+  type NewRecordColumnRow,
+  type CompanyRecordRow,
+  type NewCompanyRecordRow,
+  type RecordRelationRow,
+  type NewRecordRelationRow,
+  type RecordIssueLinkRow,
+  type NewRecordIssueLinkRow,
+  type RecordViewRow,
+  type NewRecordViewRow,
+  type RecordDatabasePermissionRow,
+  type NewRecordDatabasePermissionRow,
+  type RecordAttachmentRow,
+  type NewRecordAttachmentRow,
+  type RecordChangeRow,
+  type NewRecordChangeRow,
+} from "./records.js";
+export {
+  userDecisionProfiles,
+  userAttentionScores,
+  userDecisionBehaviorEvents,
+} from "./decision_prioritization.js";
+export {
+  requirements,
+  databaseRequirementRules,
+  recordRequirements,
+  coordinationDependencyEdges,
+  issueRequirementLinks,
+  responsibilityDatabaseLinks,
+  responsibilityPermissions,
+  routineEventTriggers,
+  routineTriggerEventBuffer,
+  type StoredRecordReviewPhase,
+  type RequirementRow,
+  type NewRequirementRow,
+  type DatabaseRequirementRuleRow,
+  type NewDatabaseRequirementRuleRow,
+  type RecordRequirementRow,
+  type NewRecordRequirementRow,
+  type CoordinationDependencyEdgeRow,
+  type NewCoordinationDependencyEdgeRow,
+  type IssueRequirementLinkRow,
+  type NewIssueRequirementLinkRow,
+  type ResponsibilityDatabaseLinkRow,
+  type NewResponsibilityDatabaseLinkRow,
+  type ResponsibilityPermissionRow,
+  type NewResponsibilityPermissionRow,
+  type RoutineEventTriggerRow,
+  type NewRoutineEventTriggerRow,
+  type RoutineTriggerEventBufferRow,
+  type NewRoutineTriggerEventBufferRow,
+} from "./coordination.js";

@@ -1,9 +1,9 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { companies, environmentLeases, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxNotKeptAfterReplacementSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 import {
   ABANDONED_WORKSPACE_FILES_RETENTION_DAYS, ABANDONED_WORKSPACE_FILES_RETENTION_MS, REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA,
 } from "./remote-workspace-epoch-abandonment.js";
@@ -87,9 +87,9 @@ function receiptDueAt(receipt: Receipt): number {
 
 function receiptRetainUntil(receipt: Receipt): number {
   const explicit = typeof receipt.retainUntil === "string" ? Date.parse(receipt.retainUntil) : Number.NaN;
-  if (Number.isFinite(explicit)) return explicit;
   const abandonedAt = typeof receipt.abandonedAt === "string" ? Date.parse(receipt.abandonedAt) : Number.NaN;
-  return (Number.isFinite(abandonedAt) ? abandonedAt : 0) + ABANDONED_WORKSPACE_FILES_RETENTION_MS;
+  return Math.max(Number.isFinite(explicit) ? explicit : 0,
+    (Number.isFinite(abandonedAt) ? abandonedAt : 0) + ABANDONED_WORKSPACE_FILES_RETENTION_MS);
 }
 
 function unreleased(receipt: unknown): receipt is Receipt {
@@ -130,7 +130,9 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
         || ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_RELEASE_KEY]: marker })}::jsonb`,
     }).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.providerLeaseId, providerLeaseId),
       eq(environmentLeases.status, "retained"), sql`${environmentLeases.metadata} ? ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}`,
-      sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`, reusableSandboxNotKeptAfterReplacementSql())).returning({ id: environmentLeases.id }),
+      // Fork: a sandbox parked while it was replaced goes too. This hold was all that kept it.
+      sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`,
+      or(reusableSandboxNotKeptAfterReplacementSql(), reusableSandboxRetiredSql()))).returning({ id: environmentLeases.id }),
     { companyId: input.companyId });
     const scheduled = unparked.length > 0;
     const summary = input.reason === "retention_expired"
@@ -152,7 +154,8 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
 export async function expireAbandonedWorkspaceFileHolds(db: Db, now = new Date()): Promise<{ expired: number }> {
   const rows = await db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
     receipts: sql<unknown>`${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs'` }).from(executionWorkspaces)
-    .where(sql`jsonb_typeof(${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs') = 'array'
+    .where(sql`${executionWorkspaces.metadata} ? 'remoteWorkspaceAbandonedEpochs'
+      and jsonb_typeof(${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs') = 'array'
       and exists (select 1 from jsonb_array_elements(${executionWorkspaces.metadata}->'remoteWorkspaceAbandonedEpochs') receipt
         where receipt->>'schema' = ${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA}
           and coalesce(jsonb_typeof(receipt->'released'), 'null') = 'null')`);
@@ -213,9 +216,9 @@ async function deferAbandonedWorkspaceFilesExpiry(db: Db, companyId: string, wor
 }
 
 function receiptExpirySql() {
-  return sql`coalesce(case when receipt->>'retainUntil' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' then (receipt->>'retainUntil')::timestamptz end,
+  return sql`greatest(case when receipt->>'retainUntil' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' then (receipt->>'retainUntil')::timestamptz end,
     case when receipt->>'abandonedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
-      then (receipt->>'abandonedAt')::timestamptz + ${`${ABANDONED_WORKSPACE_FILES_RETENTION_DAYS} days`}::interval end,
+      then (receipt->>'abandonedAt')::timestamptz + ${`${ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24} hours`}::interval end,
     'epoch'::timestamptz)`;
 }
 

@@ -358,7 +358,18 @@ export function clearDraft(draftKey: string, attemptId?: string) {
 }
 
 export type ChatSendMode = "steer" | "queue" | "interrupt";
-export type ChatSendDelivery = { mode: ChatSendMode; runId: string };
+export type ChatSendDelivery = { mode: ChatSendMode; runId: string;
+  /**
+   * The server receives this mode: the person picked it (menu or shortcut) and it differs from what the server would do
+   * anyway. A plain Send leaves it unset so the server applies the agent's own default. Requests saved before this
+   * field fall back to sending Queue and Interrupt only.
+   */
+  posted?: boolean };
+
+/** Whether a send's delivery choice goes to the server (see ChatSendDelivery.posted). */
+export function postedChatDelivery(delivery: ChatSendDelivery | undefined): { mode: ChatSendMode; runId: string } | undefined {
+  return delivery && (delivery.posted ?? delivery.mode !== "steer") ? { mode: delivery.mode, runId: delivery.runId } : undefined;
+}
 
 /**
  * The exact comment request, kept so a send that failed transiently or lost
@@ -414,7 +425,8 @@ export function isComposerSendRequest(value: unknown): value is ComposerSendRequ
   if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand", "chatDelivery"].includes(key))) return false;
   if (row.chatDelivery !== undefined) {
     const delivery = row.chatDelivery as Partial<ChatSendDelivery> | null;
-    if (!delivery || typeof delivery.runId !== "string" || !["steer", "queue", "interrupt"].some(mode => mode === delivery.mode)) return false;
+    if (!delivery || typeof delivery.runId !== "string" || !["steer", "queue", "interrupt"].some(mode => mode === delivery.mode)
+      || (delivery.posted !== undefined && typeof delivery.posted !== "boolean")) return false;
   }
   if (typeof row.body !== "string") return false;
   if (row.nativeCommand !== undefined && row.nativeCommand !== "swarm") return false;

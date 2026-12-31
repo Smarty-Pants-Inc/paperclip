@@ -5,6 +5,7 @@ import { createNativeControllerRecovery, readNativeControllerRecovery } from "./
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
+import { workedAfter } from "./native-run-order.fork.js";
 import type { DurablePrpCheckpoint, PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -44,14 +45,14 @@ function onlyRestoredSessionAttach(journal: DurablePrpCheckpoint): boolean {
  */
 export async function importStoppedFollowerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string;
-  configDigestOf: (admittedInput: unknown) => string | null;
+  configDigestOf: (admittedInput: unknown, recordedToolContractFingerprint?: unknown) => string | null;
 }): Promise<boolean> {
   try {
     const [current] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.currentRunId))).limit(1);
     if (!current) return false;
     const source = await findNativeSessionResumeRun(db, { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true });
-    if (!source) return false;
+    if (!source || source.blockedByOpenPeer) return false;
     const follower = await stoppedFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: source.id });
     if (!follower || follower.issueId !== input.issueId) return false;
     const written = await db.transaction(async tx => {
@@ -65,7 +66,9 @@ export async function importStoppedFollowerRecovery(db: Db, input: {
         eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
         inArray(heartbeatRuns.id, [source.id, follower.inheritedFromRunId]))).for("update");
       const run = runs.find(row => row.id === source.id), prior = runs.find(row => row.id === follower.inheritedFromRunId);
-      if (!run || !prior || prior.status !== "succeeded" || prior.createdAt >= run.createdAt) return false;
+      // It was the follower's claim, not its place in the queue, that took over the completed writer.
+      if (!run || !prior?.finishedAt || prior.status !== "succeeded"
+        || !await workedAfter(tx, { companyId: input.companyId, runId: prior.id, otherRunId: run.id })) return false;
       const profile = object(run.runnerProfileJson), priorProfile = object(prior.runnerProfileJson);
       if (profile.nativeControllerRecovery != null) return false;
       const priorRecord = readNativeControllerRecovery(priorProfile.nativeControllerRecovery, priorProfile.sessionCheckpoint);
@@ -81,7 +84,7 @@ export async function importStoppedFollowerRecovery(db: Db, input: {
         || identity.issueId !== input.issueId || identity.sessionId !== input.normalizedSessionId
         || typeof snapshot.providerSessionId !== "string"
         || snapshot.providerSessionId !== object(priorProfile.sessionCheckpoint).providerSessionId) return false;
-      if (input.configDigestOf(profile.nativeExecutionInput) !== priorRecord.configDigest) return false;
+      if (input.configDigestOf(profile.nativeExecutionInput, profile.nativeToolContractFingerprint) !== priorRecord.configDigest) return false;
       const record = createNativeControllerRecovery(snapshot as unknown as PersistedNativeSession, {
         configDigest: priorRecord.configDigest, processConfigDigest: priorRecord.processConfigDigest ?? null,
       }, { runId: run.id, runnerInstanceId: journal.recoveryEvidence.runnerInstanceId, normalizedSessionId: input.normalizedSessionId });

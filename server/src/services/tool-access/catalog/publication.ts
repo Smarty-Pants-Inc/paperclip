@@ -5,6 +5,7 @@ function pluginDeclaredRisk(descriptor: { annotations?: Record<string, unknown> 
   const declared = descriptor.annotations?.paperclipRisk;
   return declared === "read" || declared === "write" || declared === "destructive" ? declared : "write";
 }
+import { ADD_APP_URL, CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { createToolRuntimeSlots } from "../runtime/slots.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
@@ -17,7 +18,7 @@ import {
   paperclipDefinedTool,
   shippedPaperclipSchemaHashes,
 } from "../../connectors/paperclip-defined-tools.js";
-import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted } from "@paperclipai/shared";
+import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { retainMcpConnectionFailure } from "../../mcp-connection-failure.js";
 import { isRemoteMcpConnectorMethod } from "@paperclipai/shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -41,6 +42,7 @@ import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js
 import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./descriptors.js";
 import { toConnection } from "../connections/projection.js";
 import { toCatalogEntry } from "./projection.js";
+import { NEW_WRITE_TOOL_REASON } from "./new-write-tool.fork.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation } from "./failures.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
@@ -129,7 +131,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       });
       throw retainMcpConnectionFailure(error, new HttpError(healthFailureHttpStatus(failure), failure.message, {
         code: failure.code,
-        setupUrl: connectionSetupUrl(connection),
+        setupUrl: failure.code === CREDENTIAL_DESTINATION_CHANGED ? ADD_APP_URL : connectionSetupUrl(connection),
         reconnectUrl: connectionReconnectUrl(connection),
         ...unreachableServerRemediation(error, actor),
       }));
@@ -153,7 +155,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       existingRows.map((entry) => [entry.toolName, entry]),
     );
     const nativeProvider = Boolean(nativeProviderCatalogFor(connection) || restConnectorFor(connection));
-    if (connection.config.sourceTemplateKey === "google-workspace" || connection.transport === "plugin"
+    if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey) || connection.transport === "plugin"
       || nativeProvider || isRemoteMcpConnectorMethod(connection.config.sourceTemplateKey, connection.config.connectionMethodKey)) {
       const discoveredNames = new Set(descriptors.map((descriptor) => descriptor.name));
       // The catalog is shared, but discovery uses only the caller's grant. A
@@ -161,7 +163,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       // still supports. Never combine scopes from different grants into authority.
       let otherWorkspaceGrants: string[][] = [];
       let selectedWorkspaceScopes: string[] = [];
-      if (connection.config.sourceTemplateKey === "google-workspace") {
+      if (isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey)) {
         const selected = await vaultGrantForConnection(connection, actor);
         selectedWorkspaceScopes = googleWorkspaceGrantedScopes(selected);
         const grants = await db.select().from(connectionGrants).where(and(
@@ -220,12 +222,13 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const preserveReviewedCatalog = connectorPolicy.quarantineNewEntries && existingRows.length > 0;
     const quarantineOnRefresh =
       (!refreshOptions.enableAllByDefault || preserveReviewedCatalog) &&
-      shouldQuarantineNewEntries(connection) &&
+      (connectorPolicy.quarantineNewEntries || shouldQuarantineNewEntries(connection)) &&
       (connection.status === "active" ||
         preserveReviewedCatalog ||
         sourceTemplateKey === "posthog" ||
         refreshOptions.quarantineManagedOAuthDraft === true);
     const safeDefault = asRecord(connection.config).safeDefault === true;
+    const ordinaryHoldNames = new Set<string>();
     for (const descriptor of descriptors) {
       // A plugin-served connection's tools carry the risk its plugin declared
       // (statically, or per connection from its worker). Other transports keep
@@ -248,21 +251,34 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           (priorTitle) => descriptorHash({ ...descriptor, title: priorTitle }, riskLevel) === existing.versionHash,
         ),
       );
+      const previousRisk = connectorPolicy.previousRiskForRefresh?.(descriptor.name, riskLevel);
+      const reviewedRiskOnlyChange = previousRisk !== undefined
+        && existing?.riskLevel === previousRisk
+        && existing.schemaHash === schemaHash
+        && existing.versionHash === descriptorHash(descriptor, previousRisk);
       const changed =
         existing &&
         (existing.versionHash !== hash || existing.schemaHash !== schemaHash) &&
-        !paperclipTitleOnlyChange;
+        !paperclipTitleOnlyChange &&
+        !reviewedRiskOnlyChange;
       const paperclipDefined = paperclipDefinedTool(connection, descriptor.name) !== null;
       if (paperclipDefined && existing?.status === "quarantined") releasedNames.add(descriptor.name);
       const leavingPaperclipDefinition = Boolean(!paperclipDefined && existing?.schemaHash
         && shippedPaperclipSchemaHashes(connection, descriptor.name).includes(existing.schemaHash));
-      const shouldQuarantine =
+      // Fork: a NEW write or destructive tool published into a catalog that already exists is never admitted active by itself, whatever
+      // the template's quarantineNewEntries says: its risk is known at discovery, and a connection approved for reading must not gain a
+      // write tool without a person's review. Reads, existing entries (changed or not) and a connection's first discovery keep their rule.
+      const newRiskyTool = !existing && existingRows.length > 0 && (riskLevel === "write" || riskLevel === "destructive")
+        && !paperclipDefined && !leavingPaperclipDefinition;
+      const ordinaryQuarantine = Boolean(
         quarantineOnRefresh &&
         !paperclipDefined &&
         !leavingPaperclipDefinition &&
         (!existing || changed) &&
         existing?.status !== "disabled" &&
-        (!safeDefault || riskLevel !== "read" || nativeProvider);
+        (!safeDefault || riskLevel !== "read" || nativeProvider));
+      const shouldQuarantine = newRiskyTool || ordinaryQuarantine;
+      if (ordinaryQuarantine) ordinaryHoldNames.add(descriptor.name);
       const providerPermanentlyBlocked = Boolean(
         googleProfile &&
         !isGoogleWorkspaceToolAllowed(googleProfile, descriptor),
@@ -275,7 +291,11 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
             ? "disabled"
             : quarantineOnRefresh && existing?.status === "quarantined" && !paperclipDefined
               ? "quarantined"
-              : "active";
+              // Fork: a new write or destructive tool awaiting review stays quarantined at the next refresh, whatever the template's
+              // quarantineNewEntries says: a refresh or a reconnect never admits it, only a person's review does.
+              : existing?.status === "quarantined" && existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined
+                ? "quarantined"
+                : "active";
       if (shouldQuarantine && !providerPermanentlyBlocked) quarantinedCount += 1;
 
       catalogValues.push({
@@ -289,8 +309,10 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           ? status === "quarantined" ? shouldQuarantine ? refreshedAt : existing.quarantinedAt : null
           : shouldQuarantine ? refreshedAt : null,
         quarantineReason: existing
-          ? status === "quarantined" ? shouldQuarantine ? "pending_review" : existing.quarantineReason : null
-          : shouldQuarantine ? "pending_review" : null,
+          // Fork: a new write tool keeps its reason when an ordinary rule holds it too (a managed reconnect's draft quarantine, or changed metadata at
+          // a later refresh): the bulk activation of a setup hold must never reach it.
+          ? status === "quarantined" ? shouldQuarantine ? (existing.quarantineReason === NEW_WRITE_TOOL_REASON && !paperclipDefined ? NEW_WRITE_TOOL_REASON : "pending_review") : existing.quarantineReason : null
+          : shouldQuarantine ? (newRiskyTool ? NEW_WRITE_TOOL_REASON : "pending_review") : null,
         updatedAt: existing ? refreshedAt : new Date(),
       });
     }
@@ -302,6 +324,16 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         const current = await tx.select({ name: toolCatalogEntries.name, status: toolCatalogEntries.status })
           .from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connection.id), inArray(toolCatalogEntries.name, chunk.map(entry => entry.name))));
         const existingNonQuarantinedNames = new Set(current.filter(entry => entry.status !== "quarantined").map(entry => entry.name));
+        // Fork: the values above were computed from rows read before this lock. A new write tool that was held then and has been reviewed since
+        // (the finish step commits in between) must not be written back as the old hold: reconcile it as the base does for a released entry
+        // (active, unless the ordinary rule holds a changed entry).
+        const releasedSinceRead = new Set(current.filter(entry => entry.status !== "quarantined"
+          && existingByName.get(entry.name)?.status === "quarantined" && existingByName.get(entry.name)?.quarantineReason === NEW_WRITE_TOOL_REASON).map(entry => entry.name));
+        for (const value of chunk) {
+          if (!releasedSinceRead.has(value.name) || value.status !== "quarantined") continue;
+          if (ordinaryHoldNames.has(value.name)) { value.quarantineReason = "pending_review"; continue; }
+          value.status = "active"; value.quarantinedAt = null; value.quarantineReason = null;
+        }
         const rows = await tx.insert(toolCatalogEntries).values(chunk)
           .onConflictDoUpdate({ target: [toolCatalogEntries.connectionId, toolCatalogEntries.name], set: {
             title: sql`excluded.title`, description: sql`excluded.description`, inputSchema: sql`excluded.input_schema`,
@@ -318,25 +350,34 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const catalogByName = new Map(catalogRows.map(row => [row.toolName, row]));
     const updatedEntries = descriptors.map(descriptor => toCatalogEntry(catalogByName.get(descriptor.name)!));
 
-    const preserveQuarantine = connectorPolicy.quarantineNewEntries;
-    const normalizedConfig = preserveQuarantine
-      ? { ...connection.config, quarantineNewEntries: true }
+    const desiredQuarantine = connectorPolicy.quarantineNewEntries
+      ? true
       : refreshOptions.enableAllByDefault
-      ? { ...connection.config, quarantineNewEntries: false }
-      : connection.config;
-    const normalizedTransportConfig = preserveQuarantine
-      ? { ...connection.transportConfig, quarantineNewEntries: true }
-      : refreshOptions.enableAllByDefault
-      ? { ...connection.transportConfig, quarantineNewEntries: false }
-      : connection.transportConfig;
+      ? false
+      : undefined;
     const [updatedConnection] = await writeToolConnectionHealthChange(db, connection, async tx => {
       if (await isGoogleWorkspaceConnection(tx, connection)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.googleTechnicalInformation);
+      const [current] = await tx
+        .select({
+          healthStatus: toolConnections.healthStatus,
+          config: toolConnections.config,
+          transportConfig: toolConnections.transportConfig,
+        })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, connection.id))
+        .for("update")
+        .limit(1);
+      const healthStatusChanged = !current || current.healthStatus !== "ok";
+      const currentConfig = current?.config ?? connection.config;
+      const currentTransportConfig = current?.transportConfig ?? connection.transportConfig;
+      const configChanged = desiredQuarantine !== undefined && currentConfig.quarantineNewEntries !== desiredQuarantine;
+      const transportConfigChanged = desiredQuarantine !== undefined && currentTransportConfig.quarantineNewEntries !== desiredQuarantine;
       return tx
       .update(toolConnections)
       .set({
-        config: normalizedConfig,
-        transportConfig: normalizedTransportConfig,
-        healthStatus: "ok",
+        ...(configChanged ? { config: { ...currentConfig, quarantineNewEntries: desiredQuarantine } } : {}),
+        ...(transportConfigChanged ? { transportConfig: { ...currentTransportConfig, quarantineNewEntries: desiredQuarantine } } : {}),
+        ...(healthStatusChanged ? { healthStatus: "ok" } : {}),
         healthMessage: unavailableServices.length > 0
           ? `Actions refreshed. Google services unavailable: ${unavailableServices.join(", ")}. Other services remain available; retry refreshing actions.`
           : isAgentMailConnection(connection)

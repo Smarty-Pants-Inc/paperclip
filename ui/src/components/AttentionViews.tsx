@@ -20,6 +20,7 @@ import {
   unassignedBannerText,
 } from "@/lib/attention-views";
 import { Link } from "@/lib/router";
+import { NeedsYouAnchor } from "@/components/coordinator/NeedsYouCardKit";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
 
@@ -44,14 +45,14 @@ export function AttentionViewSwitch({
 }) {
   return (
     <Tabs value={value} onValueChange={(next) => onChange(next as AttentionPersonalView)} className={className}>
-      <TabsList variant="line" aria-label="Decision views" className="p-0">
+      <TabsList variant="line" aria-label="Decision views" className="max-w-full min-w-0 justify-start p-0 scrollbar-none max-sm:h-13! max-sm:overflow-x-auto max-sm:pb-2!">
         {attentionViewsFor(everyone).map((view) => (
           <TabsTrigger key={view} value={view} data-attention-view={view}>
             {ATTENTION_VIEW_LABELS[view]}
             {view === "mine" ? (
-              counts.mine > 0 ? <Badge data-attention-view-count={view}>{counts.mine > 99 ? "99+" : counts.mine}</Badge> : null
+              counts.mine > 0 ? <Badge className="count-unread" data-attention-view-count={view}>{counts.mine > 99 ? "99+" : counts.mine}</Badge> : null
             ) : (
-              <span data-attention-view-count={view} className="text-xs tabular-nums text-muted-foreground">{counts[view]}</span>
+              <span data-attention-view-count={view} className="count-badge text-xs tabular-nums text-muted-foreground">{counts[view]}</span>
             )}
           </TabsTrigger>
         ))}
@@ -209,10 +210,12 @@ export function AttentionReceiptList({
                 <time dateTime={receipt.createdAt}>{timeAgo(receipt.createdAt)}</time>
               </p>
             </div>
-            {href && onOpen ? (
-              <Button type="button" variant="ghost" size="xs" onClick={() => onOpen(href)}>
-                Open
-                <ArrowUpRight className="h-3 w-3" />
+            {href ? (
+              <Button asChild variant="ghost" size="xs">
+                <NeedsYouAnchor href={href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}>
+                  Open
+                  <ArrowUpRight className="h-3 w-3" />
+                </NeedsYouAnchor>
               </Button>
             ) : null}
             <Button

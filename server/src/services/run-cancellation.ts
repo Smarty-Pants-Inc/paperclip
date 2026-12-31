@@ -27,6 +27,12 @@ export function readRunCancellation(result: Run["resultJson"] | undefined): RunC
     reason: entry.reason.slice(0, 512), recordedAt: entry.recordedAt };
 }
 
+/** Fork: a run whose turn didn't end after a person's Stop is cancelled later. The Stop itself is what orders the messages around it. */
+function stopTime(result: Run["resultJson"]): Date {
+  const stopped = new Date(typeof result?.turnStoppedAt === "string" ? result.turnStoppedAt : Number.NaN), now = new Date();
+  return stopped < now ? stopped : now;
+}
+
 export function requestedRunCancellation(result: Run["resultJson"], reason: string): RunCancellation {
   const queued = typeof result?.queuedCommentInterruptQueueId === "string";
   const actorType = result?.cancelledByActorType ?? result?.interruptedByActorType;
@@ -37,7 +43,7 @@ export function requestedRunCancellation(result: Run["resultJson"], reason: stri
   return { source, expected: true, initiator: {
     type: user ? "user" : agent ? "agent" : "system",
     ...(typeof actorId === "string" ? { id: actorId } : {}),
-  }, reason: reason.slice(0, 512), recordedAt: new Date().toISOString() };
+  }, reason: reason.slice(0, 512), recordedAt: stopTime(result).toISOString() };
 }
 
 const LEGACY_CONTROLLER_LEASE_LOSS_CAUSES = ["renewal_rejected", "renewal_deadline", "renewal_error"] as const;
@@ -92,7 +98,11 @@ export function isQueuedDependencyWait(run: Pick<Run, "status" | "errorCode" | "
   const source = run.resultJson?.timeoutSource;
   const queueReceipt = (source === "dependency_gate" && run.runtimeMode === "legacy") ||
     (source === "stale_queued_run_gate" && (run.runtimeMode === "legacy" || run.runtimeMode === "native"));
-  return run.status === "cancelled" && queueReceipt && run.startedAt === null &&
+  // Preparation has a startedAt, even when the final gate never handed off
+  // to a provider. Only that gate records this expected system wait.
+  const cancellation = source === "dependency_handoff_gate" ? readRunCancellation(run.resultJson) : null;
+  const handoffWait = cancellation?.source === "control_plane" && cancellation.expected && cancellation.initiator.type === "system";
+  return run.status === "cancelled" && ((queueReceipt && run.startedAt === null) || handoffWait) &&
     run.errorCode === "issue_dependencies_blocked" && run.resultJson?.stopReason === run.errorCode &&
     run.resultJson?.timeoutFired !== true;
 }
@@ -158,13 +168,17 @@ export function confirmNeverStartedUserStop(result: Record<string, unknown>, at:
     acknowledgedAt: at.toISOString() } };
 }
 
+/** Proofs that a legacy Stop settled before or without provider work: the fork's settled
+ * preparation, and upstream's acknowledgement of a run cancelled before it started. */
+const LEGACY_USER_STOP_PROOFS = new Set(["preparation_settled", "cancelled_before_start"]);
+
 /** Presentation of a settled operator Stop; this does not grant replay authority. */
 export function isAcknowledgedLegacyUserStop(run: Pick<Run, "status" | "resultJson"> & Partial<Pick<Run, "runtimeMode" | "finishedAt">>): boolean {
   const cancellation = recordedUserStop(run);
   const receipt = run.resultJson?.executionCancellation as Record<string, unknown> | undefined;
   return run.status === "cancelled" && run.runtimeMode === "legacy" && Boolean(run.finishedAt)
     && cancellation?.source === "operator" && cancellation.expected
-    && receipt?.state === "acknowledged" && receipt.proof === "preparation_settled";
+    && receipt?.state === "acknowledged" && typeof receipt.proof === "string" && LEGACY_USER_STOP_PROOFS.has(receipt.proof);
 }
 
 /** The same bounded Stop evidence from already-extracted `cancellation` and `executionCancellation` fields. */

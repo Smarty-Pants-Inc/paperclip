@@ -1,15 +1,19 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { issueReadSqlCondition } from "./authorization.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import type { NativeRestartRecoveryClaim } from "./native-runtime/native-restart-recovery.js";
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
+import { FIRST_TURN_QUEUED_INPUT_KEY } from "./native-runtime/first-turn-queued-input.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
 import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
@@ -26,7 +30,15 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Connection = Db | Tx;
 const pending = ["pending", "queued"] as const;
 const activeRuns = ["queued", "scheduled_retry", "running"];
-function ids(run: Run): string[] {
+/** The columns existingChatCompletionReply and acknowledgeChatCompletionReply read. Fork: whether the turn was started with its
+ * reports, and which message joined it, too. A function: the key's own file may still be loading when this one is. */
+const completionReplyRunColumns = () => ({
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["chatCompletionDeliveryIds", "chatCompletionUpdates", FIRST_TURN_QUEUED_INPUT_KEY]),
+});
+function ids(run: { contextSnapshot: { chatCompletionDeliveryIds?: unknown } | null }): string[] {
   const value = run.contextSnapshot?.chatCompletionDeliveryIds;
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
@@ -148,10 +160,12 @@ async function loadAudience(tx: Connection, deliveryId: string) {
   const [source] = await tx.select().from(issues).where(and(eq(issues.id, row.handoff.conversationId), eq(issues.companyId, row.handoff.companyId)));
   return { ...row, source };
 }
-function current(row: NonNullable<Awaited<ReturnType<typeof loadAudience>>>) {
-  return row.task.status === "done" && !["superseded", "exhausted"].includes(row.delivery.status) &&
-    row.source?.conversationAgentId === row.handoff.agentId &&
+function sameConversation(row: NonNullable<Awaited<ReturnType<typeof loadAudience>>>) {
+  return row.source?.conversationAgentId === row.handoff.agentId &&
     row.source.conversationSessionGeneration === row.handoff.sessionGeneration;
+}
+function current(row: NonNullable<Awaited<ReturnType<typeof loadAudience>>>) {
+  return row.task.status === "done" && !["superseded", "exhausted"].includes(row.delivery.status) && sameConversation(row);
 }
 
 async function taskResult(tx: Connection, task: Issue) {
@@ -193,7 +207,7 @@ async function taskResult(tx: Connection, task: Issue) {
  * This permits a reporting turn without reopening Done or reviving cancellation. */
 export async function isCompletedOnboardingHandoffWake(db: Connection, input: {
   companyId: string; issueId: string; agentId: string; reason: string | null;
-  contextSnapshot: Record<string, unknown>;
+  contextSnapshot: { completedChildIssueId?: unknown };
 }) {
   if (input.reason !== "issue_children_completed" || typeof input.contextSnapshot.completedChildIssueId !== "string") return false;
   const [source] = await db.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));
@@ -204,26 +218,42 @@ export async function isCompletedOnboardingHandoffWake(db: Connection, input: {
     children.every(child => ["done", "cancelled"].includes(child.status));
 }
 
+type HandoffReader = { companyId: string; agentId: string; runId: string };
+type HandoffTask = { id: string; status: string; statusVersion?: number | null };
+
+/** A comment read counts only in the originating chat turn while this completion is still owed. */
+export async function recordHandoffCommentRead(db: Db, input: HandoffReader & { task: HandoffTask }) {
+  const { task } = input;
+  if (task.status !== "done" || typeof task.statusVersion !== "number") return;
+  const [owed] = await db.select({ taskId: handoffs.taskId }).from(handoffs)
+    .innerJoin(deliveries, and(eq(deliveries.companyId, handoffs.companyId), eq(deliveries.taskId, handoffs.taskId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, handoffs.companyId), eq(heartbeatRuns.agentId, handoffs.agentId),
+      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.status, "running"),
+      sql`${boundRunIssueIdSql()} = ${handoffs.conversationId}::text`,
+      sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${handoffs.sessionGeneration})`))
+    .where(and(eq(handoffs.taskId, task.id), eq(handoffs.companyId, input.companyId), eq(handoffs.agentId, input.agentId),
+      inArray(deliveries.status, [...pending]), lte(deliveries.statusVersion, task.statusVersion))).limit(1);
+  if (owed) await appendCompletedHandoffReads(db, input, [task]);
+}
+
 /** Records that the conversation agent read a handed-off task in its done state. The
  * completion turn uses this to recognize a completion that an earlier reply reported. */
-export async function recordCompletedHandoffRead(db: Db, input: {
-  companyId: string; agentId: string; runId: string;
-  task: { id: string; status: string; statusVersion?: number | null };
-}) {
+export async function recordCompletedHandoffRead(db: Db, input: HandoffReader & { task: HandoffTask }) {
   await recordCompletedHandoffReads(db, { ...input, tasks: [input.task] });
 }
 
 /** One lookup and one event append statement for a batch; payloads stay compatible with single reads. */
-export async function recordCompletedHandoffReads(db: Db, input: {
-  companyId: string; agentId: string; runId: string;
-  tasks: ReadonlyArray<{ id: string; status: string; statusVersion?: number | null }>;
-}) {
+export async function recordCompletedHandoffReads(db: Db, input: HandoffReader & { tasks: readonly HandoffTask[] }) {
   const completed = input.tasks.filter(task => task.status === "done" && typeof task.statusVersion === "number");
   if (!completed.length) return;
   const rows = await db.select({ taskId: handoffs.taskId }).from(handoffs)
     .where(and(inArray(handoffs.taskId, completed.map(task => task.id)), eq(handoffs.companyId, input.companyId), eq(handoffs.agentId, input.agentId)));
   const matching = new Set(rows.map(row => row.taskId));
-  await appendHeartbeatRunEventBatch(db, completed.filter(task => matching.has(task.id)).map(task => ({
+  await appendCompletedHandoffReads(db, input, completed.filter(task => matching.has(task.id)));
+}
+
+async function appendCompletedHandoffReads(db: Db, input: HandoffReader, tasks: readonly HandoffTask[]) {
+  await appendHeartbeatRunEventBatch(db, tasks.map(task => ({
     companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: COMPLETED_HANDOFF_READ_EVENT, stream: "system", level: "info",
     payload: { taskId: task.id, statusVersion: task.statusVersion },
@@ -239,10 +269,15 @@ async function earlierCompletionReply(tx: Connection, row: NonNullable<Awaited<R
   // version, so any done read at or after this version belongs to this completion,
   // including after an owner change that advanced the version while still done.
   const readThisCompletion = sql`exists (select 1 from ${heartbeatRunEvents} handoff_read
+    join ${heartbeatRuns} answer_run on answer_run.company_id = handoff_read.company_id and answer_run.id = handoff_read.run_id
     where handoff_read.company_id = ${handoff.companyId} and handoff_read.run_id = ${issueComments.createdByRunId}
       and handoff_read.event_type = ${COMPLETED_HANDOFF_READ_EVENT} and handoff_read.payload->>'taskId' = ${task.id}
       and (handoff_read.payload->>'statusVersion')::bigint >= ${delivery.statusVersion}
-      and handoff_read.created_at <= ${issueComments.createdAt})`;
+      and handoff_read.created_at <= ${issueComments.createdAt}
+      -- A progress link is not a report. A later reply from the same run can still report the task.
+      and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
+        then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
+        where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = ${issueComments.id}::text))`;
   const replies = await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
     eq(issueComments.companyId, handoff.companyId), eq(issueComments.issueId, handoff.conversationId),
     eq(issueComments.authorAgentId, handoff.agentId), isNull(issueComments.deletedAt),
@@ -371,37 +406,116 @@ export function chatCompletionInstruction(context: Record<string, unknown>) {
   return `\n\nDelegated work has completed. Tell the user in this conversation what finished and provide access using the supplied task links. Report completion only for the tasks listed in this update; other tasks receive their own completion updates. Use the recorded status and result locations; do not repeat a promise to do work that is already Done. Do not start more work, change these tasks, or create duplicate review requests. Reuse and link the task’s existing canonical review/decision; completion updates are notifications, not fresh quality-review authority. recordedOutputDecisions are human verdicts on the exact versions shown. Link them instead of re-requesting review of those versions; do not treat approval as permission to publish. A separate explicit user request may authorize a new review. Keep opaque IDs and hashes out of your visible reply. The following JSON contains server-recorded lifecycle facts and result locations:\n${JSON.stringify(context.chatCompletionUpdates)}`;
 }
 
-/** Called under the comment transaction, before insertion. An event can publish only once. */
+/** Called under the comment transaction, before insertion. An event can publish only once. Fork: a report the turn was
+ * started with stays its report when the task is opened again meanwhile. The answer is posted all the same, and
+ * acknowledgeChatCompletionReply returns the tasks whose news has changed. A report set aside before its turn stays unsaid. */
 export async function existingChatCompletionReply(tx: Connection, runId: string, issueId: string) {
-  const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const [run] = await tx.select(completionReplyRunColumns()).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   if (!run || ids(run).length === 0) return null;
   const rows = await tx.select().from(deliveries).where(and(eq(deliveries.companyId, run.companyId), inArray(deliveries.id, ids(run))));
+  const admitted = Array.isArray(run.contextSnapshot?.chatCompletionUpdates) && run.contextSnapshot.chatCompletionUpdates.length > 0;
+  let left = 0;
   for (const delivery of rows) {
     // Match the status writer's task-first lock order, then reload the outbox
     // row so a concurrent reopen cannot leave us with its pre-commit snapshot.
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, delivery.taskId), eq(issues.companyId, run.companyId))).for("update");
     const row = await loadAudience(tx, delivery.id);
-    if (!row || row.source?.id !== issueId || row.handoff.agentId !== run.agentId || !current(row)) throw new Error("chat_completion_superseded");
+    // A task that was deleted meanwhile took its report with it. The answer about the others stays.
+    if (!row && admitted) continue;
+    left += 1;
+    if (!row || row.source?.id !== issueId || row.handoff.agentId !== run.agentId || !sameConversation(row) ||
+      !admitted && !current(row)) throw new ChatCompletionSupersededError();
     if (row.delivery.responseCommentId) {
       const [comment] = await tx.select().from(issueComments).where(and(eq(issueComments.id, row.delivery.responseCommentId), eq(issueComments.issueId, issueId)));
       if (comment) return comment;
     }
-    if (row.delivery.status !== "queued" || row.delivery.targetRunId !== runId) throw new Error("chat_completion_superseded");
+    if (!["queued", "superseded"].includes(row.delivery.status) || row.delivery.targetRunId !== runId) throw new ChatCompletionSupersededError();
   }
-  if (rows.length !== ids(run).length) throw new Error("chat_completion_superseded");
+  if (!admitted && rows.length !== ids(run).length) throw new ChatCompletionSupersededError();
+  // Only a report's receipt says that this reply also answered the person's message that joined the turn. With no report left the
+  // message would be answered a second time, so this reply is refused and the message gets the one answer of its own.
+  const joined = run.contextSnapshot?.[FIRST_TURN_QUEUED_INPUT_KEY] as { runId?: unknown; commentIds?: unknown } | undefined;
+  if (!left && joined?.runId === run.id && Array.isArray(joined.commentIds) && joined.commentIds.length) throw new ChatCompletionSupersededError();
   return null;
 }
-/** The opening reply owns only the frozen input; later steering requires explicit attribution. */
+/** The opening reply owns only the frozen input; later steering requires explicit attribution.
+ * Returns the reported tasks that were opened again before this reply. */
 export async function acknowledgeChatCompletionReply(tx: Connection, runId: string, commentId: string, answers?: string[]) {
-  let reported = answers;
-  if (!reported) {
-    const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    reported = run ? ids(run) : [];
-  }
-  if (!reported.length) return;
+  const [run] = await tx.select(completionReplyRunColumns()).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+  const reported = answers ?? (run ? ids(run) : []);
+  if (!run || !reported.length) return [];
+  const mine = reportsOfRun(run, reported);
+  await setReopenedReportsAside(tx, mine);
+  const reopened = await reopenedTasksForReader(tx, run.companyId, mine);
   await tx.update(deliveries).set({ status: "delivered", responseCommentId: commentId, error: null })
-    .where(and(eq(deliveries.targetRunId, runId), eq(deliveries.status, "queued"),
-      inArray(sql<string>`${deliveries.id}::text`, reported)));
+    .where(and(mine, eq(deliveries.status, "queued")));
+  // A report that was set aside stays so. It only keeps the answer that told of it, which is posted once.
+  await tx.update(deliveries).set({ responseCommentId: commentId }).where(and(mine, eq(deliveries.status, "superseded")));
+  return reopened;
+}
+
+/** Fork: this run's own reports, in its own company. */
+const reportsOfRun = (run: Pick<Run, "id" | "companyId">, reported: string[]) => and(eq(deliveries.companyId, run.companyId),
+  eq(deliveries.targetRunId, run.id), inArray(sql<string>`${deliveries.id}::text`, reported))!;
+/** Fork: a task can be opened again just as its report joins the turn. The report then still says 'queued', though its news has changed. */
+async function setReopenedReportsAside(tx: Connection, mine: SQL) {
+  await tx.update(deliveries).set({ status: "superseded" }).where(and(mine, eq(deliveries.status, "queued"),
+    sql`exists (select 1 from ${issues} where ${issues.companyId} = ${deliveries.companyId} and ${issues.id} = ${deliveries.taskId} and ${issues.status} <> 'done')`));
+}
+
+/** Fork: how long after its end a run's answer about a task that was opened again may still be posted by the repair pass. */
+const REOPENED_ANSWER_WINDOW_MS = 24 * 60 * 60_000;
+const REOPENED_ANSWER_TOO_OLD = "reopened_report_answer_too_old";
+/** Fork: true when the repair pass finds such an answer too late: it would read as said today. The run keeps the reason, and the
+ * pass leaves it alone from then on. The page goes on showing the run as before. Ask only with an answer in hand that isn't
+ * posted yet: a run that has none left to post isn't refused anything. */
+export async function leavesOldReopenedAnswer(tx: Connection, run: Pick<Run, "id" | "companyId" | "agentId" | "contextSnapshot" | "resultJson" | "finishedAt">) {
+  const reported = ids(run as Run);
+  if (!reported.length || !run.finishedAt || run.finishedAt.getTime() > Date.now() - REOPENED_ANSWER_WINDOW_MS) return false;
+  const mine = reportsOfRun(run, reported);
+  await setReopenedReportsAside(tx, mine);
+  const found = await tx.select({ status: deliveries.status, responseCommentId: deliveries.responseCommentId }).from(deliveries)
+    .where(and(eq(deliveries.companyId, run.companyId), inArray(sql<string>`${deliveries.id}::text`, reported)));
+  // A report whose task was deleted is gone, and as outdated as one that was set aside.
+  if (found.length === reported.length && !found.some(report => report.status === "superseded" && !report.responseCommentId)) return false;
+  if ((run.resultJson?.responsePublication as { state?: unknown } | undefined)?.state === "failed") return true;
+  const now = new Date().toISOString();
+  await tx.update(heartbeatRuns).set({ updatedAt: new Date(), resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+    responsePublication: { schema: "paperclip.native_response_publication.v1", state: "failed", attempts: 0, firstAttemptAt: now, lastAttemptAt: now,
+      lastReason: "publication_refused", lastError: null, nextAttemptAt: null, reasonCode: REOPENED_ANSWER_TOO_OLD, failedAt: now } })}::jsonb` })
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+  await appendHeartbeatRunEventBatch(tx as Db, [{ companyId: run.companyId, runId: run.id, agentId: run.agentId, eventType: "lifecycle",
+    stream: "system", level: "warn", message: "The run's answer was not posted", payload: { reason: REOPENED_ANSWER_TOO_OLD } }]);
+  return true;
+}
+
+/** Fork: the reported tasks that were opened again, as far as the chat's own person may see them. */
+async function reopenedTasksForReader(tx: Connection, companyId: string, mine: SQL) {
+  const rows = await tx.select({ taskId: deliveries.taskId, conversationId: handoffs.conversationId }).from(deliveries)
+    .innerJoin(handoffs, and(eq(handoffs.taskId, deliveries.taskId), eq(handoffs.companyId, deliveries.companyId)))
+    // Told once: a report that already has its answer brings no second line.
+    .where(and(mine, eq(deliveries.status, "superseded"), isNull(deliveries.responseCommentId)))
+    .orderBy(asc(deliveries.createdAt), asc(deliveries.id));
+  if (!rows[0]) return [];
+  const { conversationId } = rows[0], taskIds = rows.map(row => row.taskId);
+  const [chat] = await tx.select({ person: issues.conversationUserId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, conversationId)));
+  if (!chat?.person) return [];
+  const tasks = await tx.select({ id: issues.id, identifier: issues.identifier }).from(issues).where(and(eq(issues.companyId, companyId),
+    inArray(issues.id, taskIds), ne(issues.status, "cancelled"), await issueReadSqlCondition(tx, { type: "board", userId: chat.person })));
+  return tasks.sort((a, b) => taskIds.indexOf(a.id) - taskIds.indexOf(b.id));
+}
+
+export const REOPENED_REPORT_NOTICE_KEY_PREFIX = "reopened-report-notice:";
+/** Fork: the server's fixed line under an answer whose tasks were opened again while the agent wrote it. Like the
+ * card-wait line (chat-card-wait-notice.ts) it names its run only in its key, so no reader takes it for the run's answer. */
+export function reopenedReportNotice(runId: string, tasks: { id: string; identifier: string | null }[], under: Date) {
+  const names = tasks.map(task => task.identifier ? `[${task.identifier}](/issues/${task.identifier})` : "The task");
+  const last = names.pop();
+  return { body: `${names.length ? `${names.join(", ")} and ${last} have` : `${last} has`} been opened again since.`,
+    options: { authorType: "system" as const, clientRequestId: `${REOPENED_REPORT_NOTICE_KEY_PREFIX}${runId}`,
+      createdAt: new Date(under.getTime() + 1),
+      presentation: { kind: "system_notice" as const, tone: "info" as const, title: "Opened again", detailsDefaultOpen: true,
+        density: "compact" as const } } };
 }
 
 export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentId: string, options: {

@@ -1,10 +1,11 @@
-import { and, asc, eq, exists, gt, not, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, exists, gt, isNotNull, not, or, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments, workspaceOperations,
   type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeResultCommitScope } from "../native-result-commit-notifications.js";
+import { preparedStatements } from "../prepared-statements.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
@@ -18,9 +19,14 @@ import { foreignNativeFinalizationControllerHeld, liveNativeFinalizationReserved
 const LIVE_HEARTBEAT_RECHECK_MS = 30_000;
 
 type Entry = { id: string; companyId: string; issueId: string; dueAt: number };
+type ResultCommitCandidateShape = `${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
+
+function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
 
 function recordedFinalizationErrorCondition(db: Db): SQL {
-  return and(eq(nativeRunFinalizations.phase, "retryable_failure"),
+  return and(sql`${nativeRunFinalizations.phase} = 'retryable_failure'`,
     sql`${nativeRunFinalizations.failureCode} is distinct from 'workspace_finalization_failed'`,
     exists(db.select({ id: statusDecisions.id }).from(statusDecisions)
       .innerJoin(workAssessments, and(eq(workAssessments.id, statusDecisions.assessmentId),
@@ -60,9 +66,75 @@ function recoveryContinuationCondition(): SQL {
 export type NativeResultCommittedRun = { id: string; companyId: string; agentId: string; status: string };
 const COMMITTED_RUN_OUTCOMES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 
+const nativeResultCommitCandidateStatements = preparedStatements((db: Db, shape: ResultCommitCandidateShape) => {
+  const [hasCompany, hasIssue, hasRun, hasAfter, scoped] = shape.split(":").map((flag) => flag === "1");
+  return db
+    .select({
+      id: nativeRunFinalizations.runId,
+      companyId: nativeRunFinalizations.companyId,
+      issueId: nativeRunFinalizations.issueId,
+      nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+      leaseOwner: nativeRunFinalizations.leaseOwner,
+      leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+      recorded: sql<boolean>`${recordedFinalizationErrorCondition(db)}`,
+      agentId: heartbeatRuns.agentId,
+      ...(scoped ? nativeFinalizationControllerColumns : {}),
+    })
+    .from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId),
+      eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+    ))
+    .innerJoin(issues, and(
+      eq(issues.id, nativeRunFinalizations.issueId),
+      eq(issues.companyId, nativeRunFinalizations.companyId),
+    ))
+    .innerJoin(nativeRunResults, and(
+      eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+      eq(nativeRunResults.runId, nativeRunFinalizations.runId),
+      eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
+      eq(nativeRunResults.issueId, nativeRunFinalizations.issueId),
+      sql`${nativeRunResults.schemaStatus} = 'accepted'`,
+    ))
+    .where(and(
+      sql`${heartbeatRuns.runtimeMode} = 'native'`,
+      nativeRunnerOwnershipNotHeldCondition(),
+      isNotNull(nativeRunFinalizations.resultId),
+      sql`${nativeRunFinalizations.phase} not in ('committed', 'terminal_failure')`,
+      not(pendingNativeStatusEffectsCondition(db)),
+      or(not(recordedFinalizationErrorCondition(db)), recoveryContinuationCondition()),
+      exists(db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+        eq(workspaceOperations.companyId, nativeRunFinalizations.companyId),
+        eq(workspaceOperations.issueId, nativeRunFinalizations.issueId),
+        eq(workspaceOperations.heartbeatRunId, nativeRunFinalizations.runId),
+        sql`${workspaceOperations.phase} = 'workspace_finalize'`,
+        sql`${workspaceOperations.status} = 'succeeded'`,
+      ))),
+      hasCompany ? eq(nativeRunFinalizations.companyId, sql.placeholder("companyId")) : undefined,
+      hasIssue ? eq(nativeRunFinalizations.issueId, sql.placeholder("issueId")) : undefined,
+      hasRun ? eq(nativeRunFinalizations.runId, sql.placeholder("runId")) : undefined,
+      hasAfter ? gt(nativeRunFinalizations.runId, sql.placeholder("after")) : undefined,
+    ))
+    .orderBy(asc(nativeRunFinalizations.runId))
+    .limit(100)
+    .prepare(`native_result_commit_candidates_${shape.replaceAll(":", "_")}`);
+});
+
 export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun,
   onCommitted?: (run: NativeResultCommittedRun) => Promise<void>) {
   function candidates(scope?: NativeResultCommitScope, after?: string) {
+    if (supportsPreparedStatements(db)) {
+      const shape: ResultCommitCandidateShape = `${scope ? 1 : 0}:${scope?.issueId ? 1 : 0}:${scope?.runId ? 1 : 0}:${after ? 1 : 0}:${crossProcessWorkEnabled() ? 1 : 0}`;
+      const params: Record<string, string> = {};
+      if (scope) {
+        params.companyId = scope.companyId;
+        if (scope.issueId) params.issueId = scope.issueId;
+        if (scope.runId) params.runId = scope.runId;
+      }
+      if (after) params.after = after;
+      return nativeResultCommitCandidateStatements(db, shape).execute(params);
+    }
     const projection = { id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
       issueId: nativeRunFinalizations.issueId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
       leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
@@ -75,15 +147,16 @@ export function nativeResultCommitWork(db: Db, finalize = finalizeNativeRun,
       .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
       .innerJoin(nativeRunResults, and(eq(nativeRunResults.id, nativeRunFinalizations.resultId),
         eq(nativeRunResults.runId, nativeRunFinalizations.runId), eq(nativeRunResults.companyId, nativeRunFinalizations.companyId),
-        eq(nativeRunResults.issueId, nativeRunFinalizations.issueId), eq(nativeRunResults.schemaStatus, "accepted")))
-      .where(and(eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
-        notInArray(nativeRunFinalizations.phase, ["committed", "terminal_failure"]),
+        eq(nativeRunResults.issueId, nativeRunFinalizations.issueId), sql`${nativeRunResults.schemaStatus} = 'accepted'`))
+      .where(and(sql`${heartbeatRuns.runtimeMode} = 'native'`, nativeRunnerOwnershipNotHeldCondition(),
+        isNotNull(nativeRunFinalizations.resultId),
+        sql`${nativeRunFinalizations.phase} not in ('committed', 'terminal_failure')`,
         not(pendingNativeStatusEffectsCondition(db)),
         or(not(recordedFinalizationErrorCondition(db)), recoveryContinuationCondition()),
         exists(db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
           eq(workspaceOperations.companyId, nativeRunFinalizations.companyId),
           eq(workspaceOperations.issueId, nativeRunFinalizations.issueId), eq(workspaceOperations.heartbeatRunId, nativeRunFinalizations.runId),
-          eq(workspaceOperations.phase, "workspace_finalize"), eq(workspaceOperations.status, "succeeded"),
+          sql`${workspaceOperations.phase} = 'workspace_finalize'`, sql`${workspaceOperations.status} = 'succeeded'`,
         ))),
         scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,

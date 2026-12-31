@@ -273,15 +273,33 @@ connections, including provider-native tools. Company permissions, approval
 gates, and workspace isolation still apply. Explicit restrictive modes remain
 restrictive; omitted settings use full auto.
 
-Assigned app tools can use `paperclip_search_assigned_tools` and
-`paperclip_call_assigned_tool` instead of direct tool definitions. Search with
-`{"query":"github"}` and call an exact returned tool name. Omitted, empty or
-whitespace-only `schemaTool` values perform normal discovery, including when
-`schemaOffset` is zero. To read a large schema, set `schemaTool` to the exact
-`inputSchemaRef` from discovery and follow `nextSchemaOffset`. A positive
-`schemaOffset` requires a nonblank reference. Unknown or revoked references
-return guidance to search again; discovery still checks current grants and work
-modes against the session's pinned catalog.
+New app-enabled runs advertise `paperclip_search_assigned_tools` and
+`paperclip_call_assigned_tool` alongside the direct actions that fit. Search
+with `{"query":"github"}`. Pass the same query and the returned `nextCursor`
+as `cursor` for the next page. Use `schemaTool` with the returned
+`inputSchemaRef` and an empty query for a large schema. Follow
+`nextSchemaOffset` as `schemaOffset`. Call with `name`, `ref` and `arguments`.
+Search and dispatch check current access. Search again if an operation
+changes. A new grant with mandatory instructions can require a continuation.
+The live contract uses a distinct checkpoint fingerprint. Legacy runs keep
+their original names and offsets. See the [Runner guide](../packages/paperclip-runner/README.md).
+
+For a live call that returns `run_tool_unavailable`, search again. Use the
+exact `name` and `ref` from one fresh result only if the action is still
+permitted. For an execution denial with a verified reference, the tool
+access audit records
+`referencedCatalogEntryId` and `denialCause` on the denied call. The public
+error omits both fields. Schema reads and read-only checks do not execute
+actions or create denied-call records.
+
+While a plugin describes its workspace, Core can fetch and authorize one
+batch of assigned app actions. This work runs during `tool_authority`.
+After the plugin reports its capabilities, `tool_selection` fits direct
+actions into the remaining count and byte limits in one pass. If the
+Runner rejects the initial catalog for capacity before a turn starts,
+Core can retry once with search and call after it confirms that the first
+attempt has stopped. The retry uses the replacement task's workspace tools.
+App permissions stay the same.
 
 Test questions, saved plan revisions, approval before task handoff, status
 lookups, and `/new` preserving chat history. Hiring additionally requires the
@@ -564,6 +582,11 @@ that classification finishes.
 - A verified live runner re-registers its existing PRP authority and reconnects
   with the same operating-system PID. Paperclip does not spawn a competing
   runner.
+- An SSH execution target carries `sshLeaseBinding` from its scoped saved lease:
+  the original provider lease ID and the host, port, user, and configured workspace.
+  Recovery checks that binding before verifying the remote runner and process.
+  The provider lease ID retains the remote shell's resolved workspace path;
+  recovery does not reconstruct it from the configured path's spelling.
 - For a running sandbox session, recovery checks the original provider lease,
   remote workspace, durable runner identity, and process marker inside that
   sandbox. The process marker must include the Linux boot ID and start ticks;
@@ -822,7 +845,12 @@ handler.
 
 ## Native task context delivery
 
-`get_task_context` includes a bounded child-task overview. Child titles and
+`get_task_context` returns the active task's `visibility` (`open` or `private`) and
+`originKind`, also in the short answer for an overview that is too large to deliver. A
+full view above its snapshot limit returns an error without them. The turn of a run on
+a private task says that the task is private.
+
+It includes a bounded child-task overview. Child titles and
 descriptions can be excerpts, marked by `titleTruncated` or
 `descriptionTruncated`. Use `get_task_context` with `view: "full"` to read
 the complete authorized context JSON in bounded text pages, including child

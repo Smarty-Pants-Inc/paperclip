@@ -146,7 +146,7 @@ export const chatGitHubReviews = pgTable(
     checkUrl: text("check_url"),
     summaryId: text("summary_id"),
     summaryUrl: text("summary_url"),
-    /** Unused. Kept for its stored values until a later cleanup. */
+    /** Publication order per pull request; null on unpublished and older rows. */
     publicationSequence: bigint("publication_sequence", { mode: "number" }),
     /** Receipts are also recovered from provider markers before retrying writes. */
     publicationReceipts: jsonb("publication_receipts")
@@ -184,6 +184,11 @@ export const chatGitHubReviews = pgTable(
       t.createdAt,
     ),
     index("chat_github_reviews_task_idx").on(t.companyId, t.issueId, t.runId),
+    // One review per sequence number on a pull request; legacy rows stay null.
+    uniqueIndex("chat_github_reviews_publication_sequence_uq")
+      .on(t.endpointId, t.repositoryId, t.pullNumber, t.publicationSequence)
+      .concurrently()
+      .where(sql`${t.publicationSequence} IS NOT NULL`),
     index("chat_github_reviews_company_endpoint_issue_latest_idx")
       .on(
         t.companyId,

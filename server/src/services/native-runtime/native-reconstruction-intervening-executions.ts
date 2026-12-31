@@ -3,6 +3,7 @@ import { environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinali
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import { hasAcknowledgedNativeStopIntent } from "../acknowledged-native-stop.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { readSystemRecovery } from "../system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
 import { nativeSha256 } from "./canonical.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
@@ -53,8 +54,14 @@ export async function reconciledInterveningExecutions(db: Db, source: typeof hea
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
     )).for("share");
     const repairs = actions.filter(action => {
-      const decision = action.evidence.executionReconciliation as ExecutionReconciliation | undefined;
-      return action.evidence.runId === run.id && action.kind === "active_run_watchdog" && action.ownerType === "board"
+      const decision = action.evidence.executionReconciliation as (ExecutionReconciliation & { actorId?: unknown; recordedAt?: unknown }) | undefined;
+      // Fork: adopting the Stop's file hold changes its owner, not the board's recorded repair.
+      const adoptedRepair = action.ownerType === "system" && action.fingerprint === `native-workspace:${run.id}`
+        && action.cause === "native_continuation_requires_reconciliation"
+        && readSystemRecovery(action.evidence)?.sourceRunId === run.id
+        && typeof decision?.actorId === "string" && decision.actorId.trim().length > 0
+        && typeof decision.recordedAt === "string" && Number.isFinite(Date.parse(decision.recordedAt));
+      return action.evidence.runId === run.id && action.kind === "active_run_watchdog" && (action.ownerType === "board" || adoptedRepair)
         && action.returnOwnerAgentId === null && hasRequiredWorkspaceRecovery(action.evidence)
         && action.evidence.continuationDelivery === "not_requested" && decision?.runId === run.id
         && decision.providerStopped === true && decision.actionOutcome === "not_performed"

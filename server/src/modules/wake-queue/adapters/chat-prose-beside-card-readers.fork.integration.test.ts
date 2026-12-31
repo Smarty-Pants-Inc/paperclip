@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issueThreadInteractions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createReleaseIssueExecution } from "../application/use-cases.js";
 import { ALREADY_REPORTED_WAKE_REASON, createPostgresWakeQueueAdapter } from "./postgres.js";
 import { recordDeclinedInteractionRead } from "../../../services/chat-interaction-outcome-report.js";
-import { recordInteractionResponseRead } from "../../../services/queued-interaction-response.js";
+import { recordInteractionResponseRead, resultRevisionSql } from "../../../services/queued-interaction-response.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -33,10 +33,14 @@ describe.skipIf(!support.supported)("prose shown beside a card is no reply to a 
     await database?.cleanup();
   });
 
-  const release = (promotion: () => never) => createReleaseIssueExecution({
-    issueLock: createPostgresWakeQueueAdapter(db, { resolveResponsibleUserId: promotion, getRoutineEnv: promotion, resolveSessionBeforeForWakeup: promotion } as never),
-    recovery: { escalateStrandedAssignedIssue: promotion, escalateStrandedRecoveryIssueInPlace: promotion } as never,
-  });
+  const release = (runId: string) => createReleaseIssueExecution({
+    issueLock: createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async () => "person",
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    }),
+    recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} } as never,
+  })({ companyId, runId, now: new Date() });
 
   // The person answers a card while the run is live; the run reads the answer, then saves one reply.
   async function midRunAnswer(replyKind: "ordinary" | "display") {
@@ -46,7 +50,10 @@ describe.skipIf(!support.supported)("prose shown beside a card is no reply to a 
     const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId: issue!.id, kind: "ask_user_questions", status: "answered",
       sourceRunId: run!.id, createdByAgentId: agentId, resolvedByUserId: "person", resolvedAt: new Date(),
       payload: { version: 1, questions: [{ id: "price", prompt: "Price?", selectionMode: "single", options: [{ id: "custom", label: "Price", freeText: true }] }] } as never,
-      result: { version: 1, answers: [{ questionId: "price", optionIds: [], otherText: "$90" }] } as never }).returning();
+      result: { version: 1, answers: [{ questionId: "price", optionIds: [], otherText: "$90" }] } as never }).returning({
+        id: issueThreadInteractions.id, kind: issueThreadInteractions.kind, status: issueThreadInteractions.status,
+        resolvedAt: issueThreadInteractions.resolvedAt, resultSha256: resultRevisionSql(sql`${issueThreadInteractions.result}`),
+      });
     const context = { issueId: issue!.id, taskId: issue!.id, interactionId: card!.id, interactionKind: card!.kind,
       interactionStatus: card!.status, mutation: "interaction", source: "issue.interaction.respond", wakeReason: "issue_commented" };
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
@@ -58,7 +65,7 @@ describe.skipIf(!support.supported)("prose shown beside a card is no reply to a 
       ...(replyKind === "display" ? { clientRequestId: `native-prose-before-card:${run!.id}:turn` } : {}) });
     await db.update(issues).set({ executionRunId: run!.id, executionLockedAt: new Date() }).where(eq(issues.id, issue!.id));
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
-    const result = await release(() => { throw new Error("promotion reached the host"); })({ companyId, runId: run!.id, now: new Date() }).catch(error => ({ outcome: { kind: String(error.message) } }));
+    const result = await release(run.id);
     const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
     return { wakeStatus: saved!.status, outcome: result.outcome.kind };
   }
@@ -68,9 +75,7 @@ describe.skipIf(!support.supported)("prose shown beside a card is no reply to a 
   }, 60_000);
 
   it("prose shown beside a card does not consume the answer: the continuation still runs", async () => {
-    const settled = await midRunAnswer("display");
-    expect(settled.wakeStatus).not.toBe("cancelled");
-    expect(settled.outcome).not.toBe("released");
+    expect(await midRunAnswer("display")).toEqual({ wakeStatus: "queued", outcome: "promoted" });
   }, 60_000);
 
   // The person declined a tool action; the earlier turn read the decline, then saved one reply.
@@ -94,8 +99,7 @@ describe.skipIf(!support.supported)("prose shown beside a card is no reply to a 
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_commented",
       status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "person",
       payload: { ...context, mutation: "interaction", _paperclipWakeContext: context } }).returning();
-    const promotion = vi.fn((): never => { throw new Error("promotion reached the host"); });
-    await release(promotion)({ companyId, runId: run!.id, now: new Date() }).catch(() => undefined);
+    await release(run.id);
     const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
     return { status: saved!.status, error: saved!.error };
   }
@@ -105,6 +109,6 @@ describe.skipIf(!support.supported)("prose shown beside a card is no reply to a 
   }, 60_000);
 
   it("prose shown beside a card reports nothing: the decline continuation still runs", async () => {
-    expect((await declinedAction("display")).status).not.toBe("skipped");
+    expect((await declinedAction("display")).status).toBe("queued");
   }, 60_000);
 });

@@ -29,6 +29,9 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const WELCOME_TIMEOUT: Duration = CONNECT_TOTAL_TIMEOUT;
 const RUNTIME_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const QUEUED_CONTROL_READ_TIMEOUT: Duration = Duration::from_millis(1);
+/// Fork: frames held while one command runs. Past this the rest waits in the socket, as it always did.
+#[cfg(unix)]
+const MAX_HELD_FRAMES: usize = 64;
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
@@ -403,12 +406,16 @@ fn configure_prp_tcp_stream(stream: &TcpStream) -> io::Result<()> {
 fn validate_listener_authority(authority: &str) -> Result<SocketAddr, DurableRunnerError> {
     let address: SocketAddr = authority.parse().map_err(|_| {
         DurableRunnerError::invalid(
-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
+            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
         )
     })?;
-    if !address.is_ipv4() || !address.ip().is_unspecified() || address.port() == 0 {
+    let allowed_ipv4 = match address.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_unspecified() || ip == std::net::Ipv4Addr::LOCALHOST,
+        std::net::IpAddr::V6(_) => false,
+    };
+    if !allowed_ipv4 || address.port() == 0 {
         return Err(DurableRunnerError::invalid(
-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
+            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
         ));
     }
     Ok(address)
@@ -957,6 +964,8 @@ pub(crate) struct AuthenticatedTransport {
     max_frame_bytes: usize,
     last_inbound: Instant,
     controller_silence: Duration,
+    /// Fork: what was read while a command ran, in order; every later read takes from here first.
+    held: std::collections::VecDeque<Result<Value, DurableRunnerError>>,
 }
 
 #[derive(Debug)]
@@ -1060,6 +1069,12 @@ impl AuthenticatedTransport {
                     },
                 },
             });
+            // Fork: this Runner takes a `start_stop` while it starts a provider. A controller that does not know the field
+            // ignores it; one that does may send that message and let a start take longer.
+            #[cfg(unix)]
+            {
+                hello["payload"]["startStopVersion"] = json!(1);
+            }
             if let Some(transition) = &state.warm_transition {
                 hello["payload"]["warmTransitionId"] = json!(transition.receipt.transition_id);
             }
@@ -1137,6 +1152,7 @@ impl AuthenticatedTransport {
                 max_frame_bytes: config.max_frame_bytes,
                 last_inbound: Instant::now(),
                 controller_silence: config.controller_silence,
+                held: Default::default(),
             };
             // Ticket validation and lease persistence happen before the server
             // emits welcome. Give that durable admission the connection setup
@@ -1201,6 +1217,54 @@ impl AuthenticatedTransport {
         }
     }
 
+    /// Fork: reads the frames that arrive while a command runs, until the other end of `done` closes, and holds them. Each
+    /// one is decrypted under its counter like any other, and stays in its order for the ordinary reads: nothing is
+    /// executed or answered here. A frame that is refused (forged, replayed, malformed) or a closed connection is held as
+    /// that error and ends the reading, so the caller meets it where it always did. Only what `take` claims is not held.
+    #[cfg(unix)]
+    pub(crate) fn hold_until_closed(
+        &mut self,
+        done: &std::io::PipeReader,
+        mut take: impl FnMut(&Value) -> bool,
+    ) {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        if self
+            .set_runtime_read_timeout(QUEUED_CONTROL_READ_TIMEOUT)
+            .is_err()
+        {
+            return;
+        }
+        while self.held.len() < MAX_HELD_FRAMES && !matches!(self.held.back(), Some(Err(_))) {
+            // The socket's own buffers first, then the kernel's.
+            match self.read_json_until(None) {
+                Ok(Some(message)) => {
+                    if !take(&message) {
+                        self.held.push_back(Ok(message));
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.held.push_back(Err(error));
+                    break;
+                }
+            }
+            let Ok(stream) = self.socket.tcp_stream() else {
+                break;
+            };
+            let mut fds = [
+                PollFd::new(done, PollFlags::IN),
+                PollFd::new(stream, PollFlags::IN),
+            ];
+            let wait = Timespec::try_from(RUNTIME_READ_TIMEOUT).ok();
+            if poll(&mut fds, wait.as_ref()).is_ok() && !fds[0].revents().is_empty() {
+                break;
+            }
+        }
+        let _ = self.set_runtime_read_timeout(RUNTIME_READ_TIMEOUT);
+    }
+
     pub(crate) fn receive_queued_json(&mut self) -> Result<Option<Value>, DurableRunnerError> {
         self.set_runtime_read_timeout(QUEUED_CONTROL_READ_TIMEOUT)?;
         let message = self.receive_json();
@@ -1215,7 +1279,10 @@ impl AuthenticatedTransport {
     ) -> Result<Option<Value>, DurableRunnerError> {
         use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
-        let deadline = Instant::now() + RUNTIME_READ_TIMEOUT;
+        let read_deadline = Instant::now() + RUNTIME_READ_TIMEOUT;
+        let deadline = source
+            .wake_at
+            .map_or(read_deadline, |wake| wake.min(read_deadline));
         // Read tungstenite/rustls buffers as well as the kernel socket before
         // considering provider readiness. Never let both-ready select provider.
         if let Some(message) = self.receive_queued_json()? {
@@ -1253,6 +1320,20 @@ impl AuthenticatedTransport {
     }
 
     fn receive_json_until(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Value>, DurableRunnerError> {
+        // Fork: frames read while a command ran come first, in their order. A `start_stop` that arrives when its start is
+        // over has nothing left to end; the stop itself follows as a command.
+        let message = match self.held.pop_front() {
+            Some(held) => held.map(Some),
+            None => self.read_json_until(deadline),
+        }?;
+        Ok(message
+            .filter(|message| message.get("kind").and_then(Value::as_str) != Some("start_stop")))
+    }
+
+    fn read_json_until(
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<Option<Value>, DurableRunnerError> {
@@ -1862,6 +1943,7 @@ mod tests {
     #[cfg(unix)]
     include!("tests/acpx_park_relaunch.rs");
     include!("tests/ack_release_poll.rs");
+    include!("tests/exit_reason.rs");
     include!("tests/indeterminate_terminal_ack.rs");
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");
@@ -2271,7 +2353,8 @@ mod tests {
         for authority in [
             "0.0.0.0:0",
             "0.0.0.0:65536",
-            "127.0.0.1:43000",
+            "127.0.0.1:0",
+            "192.0.2.1:43000",
             "[::]:43000",
             "example.test:43000",
         ] {
@@ -3005,5 +3088,101 @@ mod tests {
         assert!(final_state.pending_terminal_delivery.is_none());
         assert_eq!(final_state.reconnect_count, 1);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn listener_authority_accepts_loopback_and_rejects_other_addresses() {
+        assert_eq!(
+            validate_listener_authority("127.0.0.1:43128").unwrap(),
+            "127.0.0.1:43128".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_listener_authority("0.0.0.0:43127").unwrap(),
+            "0.0.0.0:43127".parse::<SocketAddr>().unwrap()
+        );
+        for invalid in [
+            "127.0.0.1:0",
+            "0.0.0.0:0",
+            "127.0.0.2:43128",
+            "192.168.1.50:43128",
+            "[::1]:43128",
+            "[::]:43128",
+        ] {
+            assert!(validate_listener_authority(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn loopback_listener_accepts_reconnecting_controller_via_saved_listener_address() {
+        let mut bound: Option<(RunnerTransportEndpoint, u16)> = None;
+        for _ in 0..10 {
+            let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = reservation.local_addr().unwrap().port();
+            drop(reservation);
+            if let Ok(endpoint) = RunnerTransportEndpoint::new(
+                &format!("listen://127.0.0.1:{port}/api/runner/v1/connect/run_1"),
+                "run_1",
+            ) {
+                bound = Some((endpoint, port));
+                break;
+            }
+        }
+        let (endpoint, port) = bound.expect("acquire loopback listener port");
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-loopback-restart-{}-{}",
+            std::process::id(),
+            port
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let store = super::super::DurableStateStore::new(&directory).unwrap();
+        let mut runner_config = config(port);
+        runner_config.state_dir = directory.clone();
+        runner_config.connect_url =
+            format!("listen://127.0.0.1:{port}/api/runner/v1/connect/run_1");
+        runner_config.run_id = "run_1".to_owned();
+        let (created, recovered) = store.load_or_create(&runner_config).unwrap();
+        assert!(!recovered);
+        assert_eq!(
+            created.listener_address.as_deref(),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
+
+        let initial_url = format!("ws://127.0.0.1:{port}/api/runner/v1/connect/run_1");
+        let first_client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(initial_url).unwrap();
+            let _ = socket.close(None);
+        });
+        let first_accepted = loop {
+            if let Some(socket) = endpoint
+                .open(1024 * 1024, None, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+            {
+                break socket;
+            }
+        };
+        drop(first_accepted);
+        first_client.join().unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        let saved_address = saved["listenerAddress"].as_str().unwrap().to_owned();
+        assert_eq!(saved_address, format!("127.0.0.1:{port}"));
+
+        let reconnect_url = format!("ws://{saved_address}/api/runner/v1/connect/run_1");
+        let second_client = std::thread::spawn(move || {
+            let (mut socket, _) = tungstenite::connect(reconnect_url).unwrap();
+            let _ = socket.close(None);
+        });
+        let second_accepted = loop {
+            if let Some(socket) = endpoint
+                .open(1024 * 1024, None, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+            {
+                break socket;
+            }
+        };
+        drop(second_accepted);
+        second_client.join().unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
