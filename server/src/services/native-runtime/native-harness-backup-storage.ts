@@ -315,6 +315,11 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     for (const publication of publications) publishActivity(publication);
     return { id: ref.id, companyId: ref.companyId, scopeDigest: ref.scopeDigest, manifestSha256, objectKey: ref.objectKey,
       byteSize: ref.byteSize, versionId, etag };
+  } catch (error) {
+    // A failed attempt can no longer publish. Leave other uploads and any already committed copy alone.
+    await input.db.update(nativeHarnessBackups).set({ status: "superseded", updatedAt: new Date() })
+      .where(and(eq(nativeHarnessBackups.id, binding.id), eq(nativeHarnessBackups.status, "pending"))).catch(() => {});
+    throw error;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }
 
@@ -353,7 +358,7 @@ export function currentWarmTurnBackup(db: Pick<Db, "select">, input: WarmTurnPub
         and(isNotNull(heartbeatRunEvents.sourceEventId), notInArray(heartbeatRunEvents.eventType,
           ["runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped", "runner.disconnected"])))))
     .limit(1);
-  // A failed upload leaves its row pending for good. One that began before this copy can't replace it any more,
+  // A crash can leave an upload pending. One that began before this copy can't replace it any more,
   // and none can still finish after its deadline.
   const waiting = alias(nativeHarnessBackups, "waiting_backup");
   const pending = db.select({ id: waiting.id }).from(waiting)

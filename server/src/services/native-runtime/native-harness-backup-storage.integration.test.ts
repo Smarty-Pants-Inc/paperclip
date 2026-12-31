@@ -399,9 +399,9 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       return result;
     });
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("harness upload reply lost"); interrupted.mockRestore();
-    const [pending] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    expect(pending.status).toBe("pending");
-    const receipt = pending.reference.providerArtifacts as NonNullable<Parameters<typeof restoreNativeProviderArtifacts>[0]["receipt"]>;
+    const [interruptedBackup] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+    expect(interruptedBackup.status).toBe("superseded");
+    const receipt = interruptedBackup.reference.providerArtifacts as NonNullable<Parameters<typeof restoreNativeProviderArtifacts>[0]["receipt"]>;
     const identity = { runnerInstanceId: f.native.runnerInstanceId, environmentLeaseId: f.native.environmentLeaseId,
       runId: f.runId, normalizedSessionId: f.identity.normalizedSessionId, turnId: f.native.turnId, itemId: f.native.itemId };
     const controller = new DurablePrpControlPlane({ stateDirectory: join(f.home, "resumable-controller"), identity,
@@ -411,7 +411,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       { version: "0.0.0", digest: "sha256:" + "1".repeat(64) });
     await nativeRunnerCheckpointWriter(f.db, { ...f.owner, leaseOwner: f.owner.leaseOwner! })(checkpoint);
     const old = new Date(Date.now() - 10 * 86_400_000); await settle(f, old);
-    await f.db.update(nativeHarnessBackups).set({ createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, pending.id));
+    await f.db.update(nativeHarnessBackups).set({ createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, interruptedBackup.id));
     const leaseId = randomUUID(), providerLeaseId = randomUUID(), confirmedAt = new Date();
     await f.db.insert(environmentLeases).values({ id: leaseId, companyId: f.companyId, heartbeatRunId: f.runId,
       issueId: f.issueId, provider: "daytona", providerLeaseId, status: "expired", cleanupStatus: "success", releasedAt: confirmedAt,
@@ -572,7 +572,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("storage unavailable"); put.mockRestore();
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     expect(rows.filter(row => row.status === "current").map(row => row.id)).toEqual([before.id]);
-    expect(rows.filter(row => row.status === "pending")).toHaveLength(1);
+    expect(rows.map(row => row.status).sort()).toEqual(["current", "superseded"]);
     expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("native-harness-backup");
   });
   async function commitWarmRun(f: Awaited<ReturnType<typeof fixture>>) {
@@ -752,7 +752,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       : change === "queued_turn" ? "native_harness_storage_prestage_source_active" : "native_harness_storage_prestage_source_changed");
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     expect(rows.filter(row => row.status === "current").map(row => row.id)).toEqual([before.id]);
-    expect(rows.filter(row => row.status === "pending")).toHaveLength(1);
+    expect(rows.map(row => row.status).sort()).toEqual(["current", "superseded"]);
     expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("paperclip.native-harness-backup.v1");
   });
   it("publishes with the captured provider owner while an accepted result is still saving its workspace", async () => {
@@ -1073,9 +1073,10 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     const put = vi.spyOn(f.storage, "putFile").mockRejectedValueOnce(new Error("upload unavailable"));
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("upload unavailable"); put.mockRestore();
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    const pending = rows.find(row => row.status === "pending")!;
+    const pending = rows.find(row => row.status !== "current")!;
     const old = new Date(Date.now() - 10 * 86_400_000);
-    await f.db.update(nativeHarnessBackups).set({ createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, pending.id));
+    // Model a crash before the uploader could retire its row.
+    await f.db.update(nativeHarnessBackups).set({ status: "pending", createdAt: old, updatedAt: old }).where(eq(nativeHarnessBackups.id, pending.id));
     const retention = nativeHarnessBackupExpirationService(f.db, { storage: f.storage });
     expect((await retention.tickCheckpoints()).expired).toBe(0);
     await settle(f);
