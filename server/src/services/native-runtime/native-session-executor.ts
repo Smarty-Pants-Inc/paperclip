@@ -19,6 +19,7 @@ import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { appendNativeProviderFailureLine } from "./native-provider-failure-line.js";
 import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { agentProgramEndedMessage, createAgentProgramEndObservation } from "./agent-program-ended.fork.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
@@ -23030,12 +23031,18 @@ async function executePaperclipNativeSessionAttempt(
   // Fork: the turn failed and names no cause, but the agent's program had ended in it. Any cause that is known keeps the word.
   const programEnded = !runnerLost && !sandboxDiskFull && terminal.runTerminalState === "failed" && !terminalFailureOutcome.errorCode
     && !providerExplanation && !explainNativeTurnFailure(unclassifiedTurnFailure) ? programEnd.evidence() : null;
+  // Leave specific causes and retry codes intact. Use only this turn's last
+  // matching diagnostic, from the most recent attempt first.
+  const providerFailureLine = !programEnded && !runnerLost && !sandboxDiskFull && !providerFailure && !providerExplanation
+    && terminal.runTerminalState === "failed" && !terminalFailureOutcome.errorCode && !explainNativeTurnFailure(unclassifiedTurnFailure)
+    ? [...attemptDiagnosticLeases].reverse().map(lease => lease.providerFailureLineObserved()).find(Boolean) : null;
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
     timedOut: false,
     errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE
-      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : programEnded ? agentProgramEndedMessage(programEnded) : terminalFailureOutcome.errorMessage,
+      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : programEnded ? agentProgramEndedMessage(programEnded)
+        : appendNativeProviderFailureLine(terminalFailureOutcome.errorMessage, providerFailureLine),
     ...(terminalFailureOutcome.errorCode ? { errorCode: terminalFailureOutcome.errorCode } : {}),
     // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
     // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
@@ -23045,6 +23052,7 @@ async function executePaperclipNativeSessionAttempt(
       ...((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") ? { providerAccounting: { usage: null, cost: null, externallyBilled: true }, externalStopConfirmed: false } : {}),
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
+      ...(providerFailureLine ? { nativeProviderFailureLine: providerFailureLine } : {}),
       ...(runnerLost ? { nativeRunnerLost: runnerLost } : {}),
       ...(programEnded ? { agentProgramEnded: programEnded } : {}),
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
