@@ -30,6 +30,7 @@ export type {
   PaperclipRunnerAuthorizedToolSet,
   PaperclipQuestionSet,
   PaperclipRuntimeInputRequest,
+  CheckpointControlPlaneSessionOptions,
   CompleteControlPlaneRunInput,
   ControlPlanePort,
   HarnessRuntimeRequestKind,

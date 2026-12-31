@@ -176,7 +176,7 @@ export interface HeartbeatRuntimeExecutionInput {
     issueId: string | null;
     taskKey: string | null;
   };
-  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff" | "registeredTaskValues"> & {
+  runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff" | "registeredTaskValues" | "nativeWake"> & {
     /** Fork: this run's settings differ from those the kept conversation's last run had: no running process is taken over. */
     settingsChanged?: boolean;
     /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
@@ -910,6 +910,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               refreshTools: context.refreshTools === true || input.runtime.settingsChanged === true,
               otherConfiguredEnvironmentDigest: otherConfiguredEnvironmentDigest(configuredTaskEnvironment),
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
+              nativeWake: input.runtime.nativeWake,
               allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
               piLegacyMcpDigest: input.runtime.piLegacyMcpDigest,
               allowPiInstructionChange: input.runtime.allowPiInstructionChange,

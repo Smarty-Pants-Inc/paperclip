@@ -37,6 +37,7 @@ import {
 } from "../native-runtime/native-review-participant.js";
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
+import { longWakeLabel, recoveryPlan, type NativeWakeReceipt, type RecoveryForms, type RecoverySnapshot } from "../native-runtime/native-wake-receipt.fork.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
 import { OPENING_HISTORY_KEY, type OpeningHistoryReceipt } from "../native-runtime/opening-history-receipt.js";
 import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
@@ -188,12 +189,17 @@ export async function nativeRunSubmittedTurn(db: Db, run: { id: string; companyI
  */
 export function previousNativeTurn(
   previousNativeRun: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
-  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean },
+  input: { issueId: string; currentExternalChat: boolean; assignmentDigest: string; previousSubmitted: boolean;
+    onRefused?: (reason: string) => void },
 ) {
-  const recordedDigest = readNonEmptyString(parseObject(previousNativeRun.runnerProfileJson).nativeDeliveredAssignmentDigest);
-  if (!input.previousSubmitted || !recordedDigest || recordedDigest !== input.assignmentDigest) return null;
+  const refused = (reason: string) => { input.onRefused?.(reason); return null; };
+  const previousProfile = parseObject(previousNativeRun.runnerProfileJson);
+  const recordedDigest = readNonEmptyString(previousProfile.nativeDeliveredAssignmentDigest);
+  if (!input.previousSubmitted) return refused("previous_run_sent_no_turn");
+  if (!recordedDigest) return refused("previous_run_recorded_no_assignment");
+  if (recordedDigest !== input.assignmentDigest) return refused("assignment_changed");
   try {
-    const previousInput = parseNativeExecutionInput(parseObject(previousNativeRun.runnerProfileJson).nativeExecutionInput);
+    const previousInput = parseNativeExecutionInput(previousProfile.nativeExecutionInput);
     const previousWake = normalizePaperclipWakePayload(parseObject(previousNativeRun.contextSnapshot).paperclipWake);
     const deliveredNoBrief = submitsNoTaskOpening(previousNativeRun.contextSnapshot);
     // A session control run submitted none of its wake's review configurations either.
@@ -203,7 +209,7 @@ export function previousNativeTurn(
       // not repeated as a change, while genuine edits still arrive.
       const savedIssue = parseObject(parseObject(previousNativeRun.contextSnapshot).paperclipIssue);
       if (savedIssue.id !== input.issueId || typeof savedIssue.title !== "string" ||
-        (savedIssue.description !== null && typeof savedIssue.description !== "string")) return null;
+        (savedIssue.description !== null && typeof savedIssue.description !== "string")) return refused("previous_input_unreadable");
       return { runId: previousNativeRun.id, task: { title: savedIssue.title, description: savedIssue.description as string | null },
         githubReviewConfigurationKeys, nativeExecutionInput: previousInput, deliveredNoBrief };
     }
@@ -211,7 +217,7 @@ export function previousNativeTurn(
       deliveredNoBrief };
   } catch {
     // An invalid prior snapshot must use the fresh bootstrap.
-    return null;
+    return refused("previous_input_unreadable");
   }
 }
 
@@ -231,6 +237,7 @@ export interface HeartbeatRuntimeSelectionInput {
     issueContext: IssueContext;
     context: Record<string, unknown>;
     executionContinuation: Awaited<ReturnType<typeof buildExecutionContinuation>> | null;
+    nativeRecoveries?: RecoverySnapshot;
     safeWakeComments: Parameters<typeof nativeCompletionRequestsWithSources>[0];
     safeWakeCommentContext: { id: string; body: string } | null;
     paperclipWakePayload: Awaited<ReturnType<typeof buildPaperclipWakePayload>>;
@@ -324,6 +331,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   allowPiSettingsChange?: boolean;
   /** Fork, memory only: every value registered for the task's runs, as read to mask the provider's input. */
   registeredTaskValues?: readonly string[];
+  /** Fork: prepared with the selected input; only the Runner knows which form it sent. */
+  nativeWake?: NativeWakeReceipt;
 };
 
 export interface NativeSandboxLifecycle {
@@ -591,6 +600,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredContinuationByPrompt = new Map<string, { delivered: Record<string, string>; bootstrap: Record<string, string>; history: OpeningHistoryReceipt }>();
   // The assignment digest each built opening records as the brief its session holds (nativeAssignmentDigestToRecord).
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
+  const wakeByPrompt = new Map<string, NativeWakeReceipt>();
+  let nativeWake: NativeWakeReceipt | undefined;
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let piLegacyMcpDigest: string | undefined;
@@ -1301,7 +1312,15 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
               sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
               wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
+            let longWakeReason = nativeReviewRequest ? "review_request" : executionMode === "plan" ? "planning_turn" : "unknown";
+            const recoveries = recoveryPlan(input.task.nativeRecoveries,
+              resumedSession && previousNativeRun ? { id: previousNativeRun.id, submitted: previousTurnSubmitted } : null,
+              normalizePaperclipWakePayload(maskedWake)?.executionContinuation?.recoveryOutcomes ?? []);
+            let forms: RecoveryForms | undefined;
             const built = buildNativeExecutionInput({
+              recoveries,
+              onOpeningRecoveries: value => { forms = value; },
+              onLongWake: reason => { longWakeReason = reason; },
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap, history) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap, history }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
               agentKeyId: agentIdentity?.keyId,
@@ -1318,7 +1337,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               resumedSession,
               previousTurn: !previousNativeRun || nativeReviewRequest ? null : previousNativeTurn(previousNativeRun, {
                 issueId: issueRef.id, currentExternalChat: !!paperclipWakePayload?.externalChatProvider,
-                assignmentDigest, previousSubmitted: previousTurnSubmitted,
+                assignmentDigest, previousSubmitted: previousTurnSubmitted, onRefused: reason => { longWakeReason = reason; },
               }),
               conversationMode: context.conversationMode === true,
               agentId: agent.id,
@@ -1368,6 +1387,16 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             });
             deliveredAssignmentDigestByPrompt.set(built.task.prompt, nativeAssignmentDigestToRecord({ context, assignmentDigest,
               previous: previousNativeRun ? { run: previousNativeRun, submitted: previousTurnSubmitted } : null }));
+            // No new credit for a control. On failure the preceding proof is
+            // still available separately from this run's attempted delivery.
+            const control = submitsNoTaskOpening(context);
+            // The Runner can still send the long form in place of a short one that is ready: when it cannot prove what the conversation holds.
+            if ("continuationPrompt" in built && built.continuationPrompt) longWakeReason = "conversation_unproven";
+            wakeByPrompt.set(built.task.prompt, {
+              reason: !control && resumedSession && context.conversationMode !== true ? longWakeLabel(longWakeReason) : null,
+              before: recoveries.before,
+              ...(!control && Object.keys(recoveries.before).length ? { prepared: forms } : {}),
+            });
             return built;
       };
       const backendDescriptor = await measureRunPhase("runtime_selection.provider_discovery", () => describeRunnerdNativeSessionBackend(buildExecution({
@@ -1457,8 +1486,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // fingerprint takes the new instructions when this run settles.
       if ((settingsChangeNotice || instructionsUpdateNotice) && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
-        // Fork: the settings line has a field of its own. The compact turn carries it; an instructions edit still takes
-        // the full turn framing, whose history gives the conversation its answered messages again.
+        // Fork: each has a field of its own, and the compact turn carries both.
         context.paperclipWake = { ...parseObject(context.paperclipWake),
           ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
           ...(instructionsUpdateNotice ? { agentInstructionsUpdate: instructionsUpdateNotice } : {}) };
@@ -1588,6 +1616,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      nativeWake = lockedProfile.nativeExecutionInput
+        ? lockedProfile.nativeWake as NativeWakeReceipt | undefined
+        : wakeByPrompt.get(nativeExecution!.task.prompt);
       const openingWitness = lockedProfile.nativeExecutionInput ? null
         : await originalOpeningWitness(tx as unknown as Db, openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null);
       const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([
@@ -1675,6 +1706,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 : {}),
               nativeExecutionInput:
                 lockedProfile.nativeExecutionInput ?? nativeExecution,
+              nativeWake,
               // The continuation messages this turn delivered whole, as the input
               // builder reported them from the structures it submits (the resume
               // delta or the bounded bootstrap history). Queued-comment delivery
@@ -1849,7 +1881,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
     allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync,
-    allowPiSettingsChange: allowPiSettingsRecovery, registeredTaskValues: maskForProvider.values };
+    allowPiSettingsChange: allowPiSettingsRecovery, registeredTaskValues: maskForProvider.values,
+    nativeWake };
 }
 
 /**
