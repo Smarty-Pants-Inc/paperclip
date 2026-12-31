@@ -22,6 +22,7 @@ import { SIDEBAR_SCROLL_RESET_STATE } from "@/lib/navigation-scroll";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { usePluginSlots } from "@/plugins/slots";
 import {
   companySettingsJoinsBadgeQueryOptions,
@@ -30,6 +31,7 @@ import {
 import { SidebarNavItem } from "./SidebarNavItem";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
+import { ShortSettingsSidebar } from "./settings-short/SettingsShell";
 
 /**
  * Sandbox-provider-only plugins (e.g. E2B, exe.dev, Modal) have no per-plugin
@@ -46,6 +48,7 @@ function isSandboxProviderOnly(plugin: PluginRecord): boolean {
 export function CompanySettingsSidebar() {
   const { selectedCompanyId } = useCompany();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const { short } = useShortMenus();
   const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
   const showPlugins = showPage("instance.plugins");
   // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
@@ -60,6 +63,8 @@ export function CompanySettingsSidebar() {
   const { data: plugins } = useQuery(companySettingsPluginsQueryOptions(showPlugins));
   const sidebarPlugins = (plugins ?? []).filter((plugin) => !isSandboxProviderOnly(plugin));
 
+  if (short) return <ShortSettingsSidebar />;
+
   return (
     <ContextualSidebarFrame
       surface="settings"
@@ -72,7 +77,8 @@ export function CompanySettingsSidebar() {
         className="flex h-(--sz-60px) shrink-0 items-center px-3"
       >
         <div data-slot="settings-back-group" className={`${primarySidebarStyles.group} w-full`}>
-          <SidebarNavItem to="/chats" label="Back to app" icon={ArrowLeft} />
+          {/* With the short menus the bare address opens the person's home. */}
+          <SidebarNavItem to={short ? "/" : "/chats"} label="Back to app" icon={ArrowLeft} />
         </div>
       </div>
       <nav
