@@ -151,6 +151,7 @@ import {
   getSandboxProvider as getBuiltinSandboxProvider,
   isBuiltinSandboxProvider,
   releaseSandboxProviderLease,
+  RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS,
   sandboxConfigFromLeaseMetadata,
   sandboxConfigFromLeaseMetadataLoose,
 } from "./sandbox-provider-runtime.js";
@@ -1087,16 +1088,6 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
 
   return metadata;
 }
-
-/**
- * Environment keys that decide how a Runner lives on a sandbox (warm or per turn,
- * its idle window, lease reuse), not which sandbox it is. The provider receives the
- * run's current idle window on every acquisition (warmRunnerIdleTimeoutMs), so a
- * change of these keys resumes the same sandbox. A lease fingerprint that hashed
- * them treated the warm Runner's retained sandbox as obsolete and destroyed it
- * before that Runner could save its last turn.
- */
-const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"] as const;
 
 /**
  * Fork: the setting that holds the sandbox provider's own access key. A new value of the same secret says who asks the provider,
