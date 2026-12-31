@@ -12,16 +12,20 @@ import type { CopyStore } from "./store.js";
 
 type Candidate = RunEventCopyRun & { contentSha256: string; objectKey: string; storeId: string };
 const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+/** How long a run must have been over, and its conversation quiet. Never less than `least`: most people come back within it. */
+export const SHORTEN_DAYS = { least: 3, usual: 14 };
 
 export async function shortenOptions(args: string[]) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     apply: { type: "boolean" }, limit: { type: "string" }, "archive-check": { type: "string" },
+    days: { type: "string", default: String(SHORTEN_DAYS.usual) },
   } });
   const [companyId, ...ids] = positionals.map(id => id.toLowerCase());
   const limit = values.limit === undefined ? ids.length : Number(values.limit);
+  const days = /^\d+$/.test(values.days) ? Number(values.days) : 0;
   if (!companyId || !uuid.test(companyId) || ids.some(id => !uuid.test(id)) ||
       (values.limit !== undefined && (ids.length || !/^\d+$/.test(values.limit))) ||
-      !Number.isSafeInteger(limit) || limit < 1 || limit > 10000) throw new RunEventCopyError("usage");
+      !Number.isSafeInteger(limit) || limit < 1 || limit > 10000 || days < SHORTEN_DAYS.least || days > 3650) throw new RunEventCopyError("usage");
 
   // This is the independent comparator's output, not a list of copy notes.
   // Never take a store credential, read the archive, or manufacture approval.
@@ -36,7 +40,7 @@ export async function shortenOptions(args: string[]) {
     }
   }
   if (values.apply && !checks.size) throw new RunEventCopyError("archive_check_required");
-  return { companyId, ids, limit, checks, apply: values.apply === true };
+  return { companyId, ids, limit, days, checks, apply: values.apply === true };
 }
 type Options = Awaited<ReturnType<typeof shortenOptions>>;
 
@@ -45,7 +49,8 @@ type Options = Awaited<ReturnType<typeof shortenOptions>>;
 const task = (r: string) => sql.raw(`coalesce(${r}.issue_id::text, ${r}.native_issue_id::text,
   ${r}.context_snapshot->>'issueId', ${r}.context_snapshot->>'taskId')`);
 
-function eligible(companyId: string, storeId: string, restrict: SQL) {
+function eligible(companyId: string, storeId: string, days: number, restrict: SQL) {
+  const quiet = sql`now() - ${days * 24} * interval '1 hour'`;
   return sql`select r.id::text as "runId", r.company_id::text as "companyId",
       n.content_sha256 as "contentSha256", n.store_id as "storeId", n.object_key as "objectKey"
     from heartbeat_runs r join heartbeat_run_event_copies n on n.run_id=r.id
@@ -54,7 +59,7 @@ function eligible(companyId: string, storeId: string, restrict: SQL) {
       and n.store_id=${storeId} and n.content_sha256 is not null and n.object_version is null
       and not exists (select from heartbeat_run_event_shortenings s where s.run_id=r.id)
       and not exists (select from heartbeat_run_events e where e.run_id=r.id and e.seq>=r.next_event_seq)
-      and ${settledRunSql(sql`n.run_id`)} and r.finished_at <= now()-interval '336 hours'
+      and ${settledRunSql(sql`n.run_id`)} and r.finished_at <= ${quiet}
       and not (coalesce(r.result_json,'{}'::jsonb) ? 'contentDeletedAt')
       and i.status in ('done','cancelled') and i.checkout_run_id is null and i.execution_run_id is null
       and i.monitor_next_check_at is null
@@ -84,7 +89,7 @@ function eligible(companyId: string, storeId: string, restrict: SQL) {
         and newer.native_session_id is not distinct from r.native_session_id offset 1)
         or not exists (select from heartbeat_runs recent where recent.company_id=i.company_id
           and recent.agent_id=r.agent_id and ${task("recent")}=i.id::text
-          and (recent.finished_at is null or recent.finished_at>now()-interval '336 hours')))`;
+          and (recent.finished_at is null or recent.finished_at > ${quiet})))`;
 }
 
 // Transform only the allowlisted JSON subtrees. Work in PostgreSQL to
@@ -155,7 +160,7 @@ async function shortenOne(db: Db, store: CopyStore, run: Candidate, options: Opt
     return await inSnapshot(db, async tx => {
       await lockRows(tx, run);
       const confirm = async () => {
-        const [current] = await tx.execute<Candidate>(sql`${eligible(run.companyId, store.id, sql`r.id=${run.runId}`)}
+        const [current] = await tx.execute<Candidate>(sql`${eligible(run.companyId, store.id, options.days, sql`r.id=${run.runId}`)}
           for update of n,i`);
         if (!current || current.objectKey !== run.objectKey || current.contentSha256 !== run.contentSha256)
           throw new RunEventCopyError("eligibility_changed");
@@ -201,7 +206,7 @@ export async function shortenRuns(db: Db, store: CopyStore, options: Options) {
   // unchecked runs. Named requests report a missing check rather than skipping.
   const selected = options.ids.length ? options.ids : options.apply ? [...options.checks.keys()] : [];
   const restrict = selected.length ? sql`r.id = any(${sql.param(selected)}::uuid[])` : sql`true`;
-  const candidates = await db.execute<Candidate>(sql`${eligible(options.companyId, store.id, restrict)}
+  const candidates = await db.execute<Candidate>(sql`${eligible(options.companyId, store.id, options.days, restrict)}
     order by r.finished_at,r.id limit ${options.limit}`);
   const results = [];
   for (const run of candidates) {

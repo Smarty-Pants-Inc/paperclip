@@ -174,11 +174,15 @@ attestation, not a signature or another backup. Do not export checks from
 the copy table. No archive credentials are needed by the server. A limit
 with `--apply` selects only runs in that manifest.
 
-Only settled runs at least 14 days old with a verified copy and a closed
+Only settled runs that ended at least `--days` days ago (14 unless you say
+otherwise, never fewer than 3) with a verified copy and a closed
 task qualify. A pending question, approval, wake, recovery, monitor,
 dependent task or active execution can hold them back. The latest two
-runs of a conversation wait until the task has been quiet for 14 days
+runs of a conversation wait until the task has been quiet for as many days
 for that agent. Do not change dates to bypass this hold.
+
+The number of days decides how large the event table stays: it always holds
+that many days of whole events, and only the short form of the rest.
 
 Each run has its own transaction. After a private download, the command
 locks the run and its events, checks eligibility and both sums again,
