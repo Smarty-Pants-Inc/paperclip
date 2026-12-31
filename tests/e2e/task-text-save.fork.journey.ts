@@ -286,5 +286,30 @@ test("words stay on the page while the right to edit goes and comes back", async
     await back();
     await expect.poll(stored).toEqual({ title: "New words", description: "Notes and a long thought" });
     await expect(card.getByText("Draft", { exact: true })).toHaveCount(0);
+
+    await test.step("a member without a role writes, and a viewer's own request is refused", async () => {
+      const reload = async () => {
+        const learned = page.waitForResponse(r => new URL(r.url()).pathname === "/api/cli-auth/me" && r.ok());
+        await page.reload();
+        await learned;
+        await open();
+      };
+      await role(null);
+      await reload();
+      await title.fill("Without a role");
+      await text.click();
+      await page.keyboard.press("Control+End");
+      await page.keyboard.type(", and more");
+      await back();
+      const written = { title: "Without a role", description: "Notes and a long thought, and more" };
+      await expect.poll(stored).toEqual(written);
+      await role("viewer");
+      await reload();
+      await expect(dialog.getByText("You can only read this task.")).toBeVisible();
+      await expect(title).toHaveCount(0);
+      const refused = await sendTo(colleague.request, "PATCH", `${origin}/api/issues/${issue.id}`, { title: "From a viewer" });
+      expect(refused.status).toBe(403);
+      expect(await stored()).toEqual(written);
+    });
   });
 });
