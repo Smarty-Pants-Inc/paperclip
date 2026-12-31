@@ -656,7 +656,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     await drain();
     const all = await runs(issueId);
     expect(all).toHaveLength(repeated || cause === "new writer" ? 4 : 3);
-    if (["reset", "new writer", "changed account", "late download work", "late work", "work after claim", "earlier late work"].includes(cause)) {
+    // "reset" and "changed account" are answered by this same Retry, in a new conversation. After a reset there is no saved conversation left to
+    // protect. The changed account does not let the person go on in it. The next Retry would have begun a new one in both cases.
+    if (["new writer", "late download work", "late work", "work after claim", "earlier late work"].includes(cause)) {
       expect(all.at(-1)).toMatchObject({ id: carrier.id, status: "failed", errorCode: "native_checkpoint_resume_refused" });
       expect(await opens()).toHaveLength(cause === "new writer" ? 2 : 1);
       const holds = await db.select({ owner: issueRecoveryActions.ownerType, cause: issueRecoveryActions.cause }).from(issueRecoveryActions)

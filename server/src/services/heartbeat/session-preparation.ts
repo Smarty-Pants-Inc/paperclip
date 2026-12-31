@@ -44,7 +44,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "retryOfRunId" | "runnerProfileJson" | "responsibleUserId">>;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "retryOfRunId" | "runnerProfileJson" | "responsibleUserId" | "nativeSessionId">>;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -572,9 +572,21 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     resetTaskSession = true;
     sessionResetReasons.push(DELETED_RUN_CONTENT_RESET_REASON);
   }
+  // Fork: a message can be bound to a saved conversation that the server has closed to this run. The run would choose a new one, and be refused.
+  const boundTo = context.requireSameSession !== true ? parseObjectValue(context.preTurnRetrySession) : {};
+  let closedByServer = false;
+  if (pinnedBinding && taskSession && !resetTaskSession && boundTo.receivingRunId === run.id && typeof boundTo.sessionId === "string") {
+    const { savedSessionClosedTo } = await import("../native-runtime/native-session-resume.js");
+    closedByServer = await savedSessionClosedTo(db, { companyId: agent.companyId, agentId: agent.id, issueId: pinnedBinding.issueId,
+      normalizedSessionId: boundTo.sessionId, currentRunId: run.id, beforeCreatedAt: run.createdAt, passFallenStarts: true });
+    if (closedByServer) {
+      resetTaskSession = true;
+      sessionResetReasons.push(SERVER_RESET_REASON);
+    }
+  }
   const sessionResetReason = sessionResetReasons.join("; ") || null;
   // Fork: what the person is told in the "New session" line. Without one the line names no reason, as before.
-  const personResetReason = keepRule !== null && conversationKeepRuleIsOn() ? resetReasonForPerson({
+  const personResetReason = closedByServer && taskSessionCredentialCompatible ? SERVER_RESET_REASON : keepRule !== null && conversationKeepRuleIsOn() ? resetReasonForPerson({
     wake: { forceFresh: context.forceFreshSession === true,
       byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
@@ -583,7 +595,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: a waiting message can be bound to the saved conversation. Whether this run goes on in that one is known only now.
   if (pinnedBinding && (undecidedRecord || context.preTurnRetrySession != null)) {
     const { replacePinnedSession } = await import("../native-runtime/pre-turn-session.js");
-    await replacePinnedSession(db, pinnedBinding, input.config.responsibleUserId ?? null, context,
+    await replacePinnedSession(db, pinnedBinding, run.nativeSessionId ?? null, context,
       taskSession != null && !resetTaskSession && taskSessionCredentialCompatible, undecidedRecord);
   }
   const taskSessionForRun = resetTaskSession ? null : taskSession;
