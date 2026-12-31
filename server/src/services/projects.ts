@@ -14,6 +14,7 @@ import {
   projectAccessMembers,
   projectGoals,
   goals,
+  issueDocuments,
   issues,
   pluginManagedResources,
   plugins,
@@ -41,6 +42,7 @@ import {
   type PluginManagedProjectResolution,
 } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../errors.js";
+import { notSmartsHomeCondition } from "./issue-visibility.js";
 import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
@@ -1193,10 +1195,17 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         });
       }
       const [retainedTask] = await tx.select({ id: issues.id }).from(issues)
-        .where(eq(issues.projectId, id)).limit(1);
+        .where(and(eq(issues.projectId, id), notSmartsHomeCondition())).limit(1);
       if (retainedTask) throw conflict("This project still has tasks. Move or delete its tasks before deleting the project.", {
         code: "project_tasks_pending",
       });
+      // Nobody sees the quiet task that holds the project's Smarts, so name what is in the way, and let an empty one go.
+      const [retainedSmart] = await tx.select({ id: issueDocuments.id }).from(issueDocuments)
+        .innerJoin(issues, eq(issues.id, issueDocuments.issueId)).where(eq(issues.projectId, id)).limit(1);
+      if (retainedSmart) throw conflict("This project still has Smarts. Archive the project, or delete its Smarts before deleting it.", {
+        code: "project_smarts_pending",
+      });
+      await tx.update(issues).set({ projectId: null, hiddenAt: new Date() }).where(eq(issues.projectId, id));
       await tx.update(costEvents).set({ projectId: null })
         .where(and(eq(costEvents.companyId, project.companyId), eq(costEvents.projectId, id)));
       await tx.update(financeEvents).set({ projectId: null })

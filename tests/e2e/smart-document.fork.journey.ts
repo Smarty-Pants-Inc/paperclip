@@ -826,7 +826,7 @@ test("in the app's classic frame a document opens too, on a phone and by its add
     await phone.getByRole("link", { name: `Open ${smart.key}.md` }).first().tap();
     await ready(phone);
     await expect.poll(() => smartIn(phone).boundingBox()).toEqual({ x: 0, y: 0, ...iphone.viewport });
-    await phone.getByRole("button", { name: "Back to the conversation" }).tap();
+    await phone.getByRole("button", { name: "Back", exact: true }).tap();
     await expect(smartIn(phone)).toHaveCount(0);
 
     await ben.goto(`${world.origin}/${world.company.issuePrefix}/issues?smart=${smart.id}`);
@@ -889,7 +889,7 @@ for (const [phone, options] of phones) {
     await expect.poll(() => written(ada)).toEqual(["HelXYlo", ""]);
     await saved(ada);
 
-    await ada.getByRole("button", { name: "Back to the conversation" }).tap();
+    await ada.getByRole("button", { name: "Back", exact: true }).tap();
     await expect(smartIn(ada)).toHaveCount(0);
     await expect(ada).not.toHaveURL(/smart=/);
     await expect(ada.getByRole("link", { name: `Open ${smart.key}.md` }).first()).toBeVisible();

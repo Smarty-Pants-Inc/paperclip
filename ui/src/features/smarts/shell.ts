@@ -23,6 +23,7 @@ export type Around = {
   onView: (view: View) => void;
   onClose: () => void;
   onTitle?: (title: string) => void;
+  onEnded?: () => void;
 };
 
 export type Page = {
@@ -203,7 +204,7 @@ export class Shell {
     return html`
         <header class="bar docbar" data-scrolled=${this.scrolled$.value || !!old}>
           <div class="left">
-            <button class="ib phone" aria-label="Back to the conversation" @click=${() => this.around.onClose()}>${icon.back}</button>
+            <button class="ib phone" aria-label="Back" @click=${() => this.around.onClose()}>${icon.back}</button>
             <button class="ib desk" data-testid="smart-full" aria-label=${full ? "Leave full screen" : "Full screen"} title=${full ? "Leave full screen" : "Full screen"}
               @click=${() => this.around.onView(full ? "side" : "full")}>${full ? icon.shrink : icon.expand}</button>
           </div>

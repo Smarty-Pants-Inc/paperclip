@@ -1756,8 +1756,9 @@ html[data-fixed-task-viewport] #root {
 
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
    otherwise-useful reserved main scrollbar gutter so that viewport can meet
-   the properties-pane border instead of stopping one scrollbar-width early. */
-#main-content:has([data-task-chat-shell]) {
+   the properties-pane border instead of stopping one scrollbar-width early.
+   A living document on its own page scrolls in itself, too. */
+#main-content:has([data-task-chat-shell], [data-smart-page]) {
   scrollbar-gutter: auto;
 }
 

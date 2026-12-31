@@ -224,6 +224,7 @@ import { primaryAgentLinkExchangeRoutes, primaryAgentLinkRoutes, primaryAgentRou
 import { configurePrimaryAgentLinkOrigin, purgeExpiredLinkStatements } from "./services/primary-agent-link-trust.js";
 import { primaryAgentListingRoutes } from "./routes/primary-agent-listing.js";
 import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
+import { smartsRoutes } from "./routes/smarts.js";
 import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
 import { instanceSettingsRoutes } from "./routes/instance-settings.js";
 import { ephemeralEnrollmentRoutes } from "./routes/ephemeral-enrollment.js";
@@ -1106,6 +1107,7 @@ export async function createApp(
   apiDispatch.use(recentTaskRoutes(db));
   apiDispatch.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   apiDispatch.use(resourceMembershipRoutes(db));
+  apiDispatch.use(smartsRoutes(db, { people: hasSmartsPeople(opts.deploymentMode) }));
   apiDispatch.use(primaryAgentRoutes(db, primaryPolicy));
   apiDispatch.use(primaryAgentLinkRoutes(db));
   apiDispatch.use(primaryAgentListingRoutes(db));

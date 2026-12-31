@@ -309,7 +309,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableSmarts: {
     title: "Smarts",
     description:
-      "Living documents: people write in one document at the same time, beside the conversation or on the whole screen. Starts a second process beside this server, which may use up to 512 MB.",
+      "Living documents: one page (/smarts) lists every document a person may open, and people write in one document at the same time. Starts a second process beside this server, which may use up to 512 MB.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

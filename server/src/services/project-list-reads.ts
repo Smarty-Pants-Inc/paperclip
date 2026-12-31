@@ -12,6 +12,7 @@ import {
   workspaceRuntimeServices,
 } from "@paperclipai/db";
 import { createConcurrencyLimiter } from "./attention-summary-enrichment.js";
+import { notSmartsHomeCondition } from "./issue-visibility.js";
 import { listProjectWorkspaceProviders } from "./project-workspace-provider.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 
@@ -109,6 +110,7 @@ export function loadProjectTaskCounts(
         eq(issues.companyId, companyId),
         projectIds ? inArray(issues.projectId, projectIds) : isNotNull(issues.projectId),
         isNull(issues.conversationAgentId),
+        notSmartsHomeCondition(),
         readCondition,
       ),
     )

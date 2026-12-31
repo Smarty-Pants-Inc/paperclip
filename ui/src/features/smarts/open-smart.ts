@@ -159,6 +159,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       if (!ended) return;
       ws.forceStop();
       shell.stop(ended.how === "gone" ? "This document is closed to you now" : ended.how === "deleted" ? "This document is gone" : "Smarts are off", ended.say);
+      around.onEnded?.();
     }));
     ws.start();
     offs.push(() => ws.forceStop());

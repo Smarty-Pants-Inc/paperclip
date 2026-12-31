@@ -2598,7 +2598,7 @@ function invalidateActivityQueries(
     void queryClient.resetQueries({ queryKey: queryKeys.issues.summaries(companyId) });
     // Drop old permission-filtered payloads immediately while the API resolves
     // the current audience. A failed refetch must not retain a revoked receipt.
-    for (const queryKey of [queryKeys.attention(companyId), ["decisions", companyId, "task-record"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
+    for (const queryKey of [queryKeys.attention(companyId), queryKeys.smarts.all(companyId), ["decisions", companyId, "task-record"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
       void queryClient.resetQueries({ queryKey });
     }
   } else if (decisionActivity.decisionProjectionChanged) {
@@ -2776,6 +2776,10 @@ function invalidateActivityQueries(
           payload,
           { isForegrounded: options.isForegrounded },
         );
+      // Its Smarts carry its title and its project, and go where it goes.
+      if (activityChangesTaskIdentity(payload, action, details)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.smarts.all(companyId) });
+      }
       const issueRefs = resolveIssueActivityQueryRefs(
         queryClient,
         companyId,
@@ -2870,6 +2874,7 @@ function invalidateActivityQueries(
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
         }
         if (action && ISSUE_DOCUMENT_ACTIVITY_ACTIONS.has(action)) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.smarts.all(companyId) });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.interactions(ref) });
           const documentKey = readString(details?.key);
           queryClient.invalidateQueries({
@@ -2971,6 +2976,8 @@ function invalidateActivityQueries(
     if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
     if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+    // Its name, and who may open what is in it.
+    queryClient.invalidateQueries({ queryKey: queryKeys.smarts.all(companyId) });
     return;
   }
 

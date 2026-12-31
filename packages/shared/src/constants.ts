@@ -233,7 +233,13 @@ export type IssueWorkMode = (typeof ISSUE_WORK_MODES)[number];
 export const ISSUE_SCOPES = ["board", "channel", "agent", "chat"] as const;
 export type IssueScope = (typeof ISSUE_SCOPES)[number];
 export const ISSUE_HARNESS_KINDS = ["skill_test"] as const;
-export type IssueHarnessKind = (typeof ISSUE_HARNESS_KINDS)[number];
+/**
+ * The quiet task that holds the Smarts of one project, or of the whole company.
+ * Only the server makes it, so it isn't in `ISSUE_HARNESS_KINDS`, which a
+ * request to create a task may name.
+ */
+export const SMARTS_HOME_HARNESS_KIND = "smarts_home";
+export type IssueHarnessKind = (typeof ISSUE_HARNESS_KINDS)[number] | typeof SMARTS_HOME_HARNESS_KIND;
 export const MAX_ISSUE_REQUEST_DEPTH = 1024;
 /**
  * Deepest task tree an agent (or automation acting for one) may create: a root

@@ -34,6 +34,7 @@ const BOARD_ROUTE_ROOTS = new Set([
   "timeline",
   "status",
   "records",
+  "smarts",
   "requirements",
 ]);
 

@@ -277,6 +277,7 @@ export function InstanceExperimentalSettings() {
   const enableSummaries = experimentalQuery.data?.enableSummaries === true;
   const enableStatusCards = experimentalQuery.data?.enableStatusCards === true;
   const enableRecords = experimentalQuery.data?.enableRecords === true;
+  const enableSmarts = experimentalQuery.data?.enableSmarts === true;
   const summariesManaged = managedKeys.enableSummaries?.managed === true;
   const statusCardsManaged = managedKeys.enableStatusCards?.managed === true;
   const statusCardsBlockedByManagedSummaries = summariesManaged && !enableSummaries;
@@ -688,9 +689,19 @@ export function InstanceExperimentalSettings() {
 
         <ExperimentalToggleCard
           title="Smarts"
-          description="Living documents: people write in one document at the same time, beside the conversation or on the whole screen."
-          footnote="Turning this off closes open Smarts. What was saved is kept."
-          checked={experimentalQuery.data?.enableSmarts === true}
+          description="Living documents: every document a person may open on one page, and people write in one document at the same time."
+          footnote="Turning this off hides the page and the pins, and closes open Smarts. What was saved is kept."
+          action={
+            enableSmarts ? (
+              <Button asChild variant="outline" size="sm">
+                <Link to="/smarts">
+                  Open Smarts
+                  <ArrowUpRight className="size-3.5" />
+                </Link>
+              </Button>
+            ) : null
+          }
+          checked={enableSmarts}
           onCheckedChange={(checked) => toggleMutation.mutate({ enableSmarts: checked })}
           disabled={toggleMutation.isPending}
           settingKey="enableSmarts"

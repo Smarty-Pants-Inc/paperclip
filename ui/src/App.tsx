@@ -75,6 +75,8 @@ const CrossIssueCollaborationUxLab = lazy(() => import("./pages/CrossIssueCollab
 const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: module.Agents })));
 const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
+const Smarts = lazy(() => import("./pages/Smarts").then((module) => ({ default: module.Smarts })));
+const SmartDetail = lazy(() => import("./pages/SmartDetail").then((module) => ({ default: module.SmartDetail })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
 const DashboardLive = lazy(() => import("./pages/DashboardLive").then((module) => ({ default: module.DashboardLive })));
 const Timeline = lazy(() => import("./pages/Timeline").then((module) => ({ default: module.Timeline })));
@@ -87,6 +89,7 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
+import { SmartsGate } from "./components/SmartsGate";
 import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
@@ -365,6 +368,10 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       {/* Back-compat: the board lived at /status-cards before PAP-15223. */}
       <Route path="status-cards" element={<StatusCardsLegacyRedirect />} />
       <Route path="status-cards/:cardId" element={<StatusCardsLegacyRedirect />} />
+      <Route element={<SmartsGate />}>
+        <Route path="smarts" element={<Smarts />} />
+        <Route path="smarts/:documentId" element={<SmartDetail />} />
+      </Route>
       <Route
         path="records"
         element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
@@ -901,6 +908,8 @@ export function App() {
           <Route path="status/:cardId" element={<UnprefixedBoardRedirect />} />
           <Route path="status-cards" element={<UnprefixedBoardRedirect />} />
           <Route path="status-cards/:cardId" element={<UnprefixedBoardRedirect />} />
+          <Route path="smarts" element={<UnprefixedBoardRedirect />} />
+          <Route path="smarts/:documentId" element={<UnprefixedBoardRedirect />} />
           <Route path="records" element={<UnprefixedBoardRedirect />} />
           <Route path="records/*" element={<UnprefixedBoardRedirect />} />
           <Route path="requirements/:requirementId" element={<UnprefixedBoardRedirect />} />

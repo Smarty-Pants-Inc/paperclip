@@ -26,18 +26,20 @@ async function loadEditor() {
  * A living document. On the whole screen it covers the app from where it
  * stands: the element stays in its place, so the editor doesn't start again.
  */
-export function SmartDocument({ id, view, onView, onClose, onTitle }: {
+export function SmartDocument({ id, view, onView, onClose, onTitle, onEnded }: {
   id: string;
   view: View;
   onView: (view: View) => void;
   onClose: () => void;
   onTitle?: (title: string) => void;
+  /** It is over for this person: they lost it, it was deleted, or Smarts were switched off. */
+  onEnded?: () => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const opened = useRef<OpenSmart | null>(null);
-  const around = useRef({ onView, onClose, onTitle });
+  const around = useRef({ onView, onClose, onTitle, onEnded });
   const firstView = useRef(view);
-  around.current = { onView, onClose, onTitle };
+  around.current = { onView, onClose, onTitle, onEnded };
   firstView.current = view;
   const [state, setState] = useState<"loading" | "open" | "failed">("loading");
   const [attempt, setAttempt] = useState(0);
@@ -54,6 +56,7 @@ export function SmartDocument({ id, view, onView, onClose, onTitle }: {
         onView: next => around.current.onView(next),
         onClose: () => around.current.onClose(),
         onTitle: title => around.current.onTitle?.(title),
+        onEnded: () => around.current.onEnded?.(),
       });
       setState("open");
     }, () => { if (!left) setState("failed"); });

@@ -7,6 +7,7 @@ import {
   isValidKvLabelKey,
   isValidKvLabelValue,
   MAX_ISSUE_KV_LABELS,
+  SMARTS_HOME_HARNESS_KIND,
   type IssueScope,
   type LabelFilterExpr,
 } from "@paperclipai/shared";
@@ -119,6 +120,11 @@ export function mergeIssueKvLabelsOrThrow(
 
 export function visibleIssueCondition(): SQL {
   return and(isNull(issues.hiddenAt), isNull(issues.harnessKind))!;
+}
+
+/** For counts of tasks: the quiet task that holds a project's Smarts is nobody's work. */
+export function notSmartsHomeCondition(): SQL {
+  return sql`${issues.harnessKind} is distinct from ${SMARTS_HOME_HARNESS_KIND}`;
 }
 
 export function visibleIssueSql(alias = "issues") {

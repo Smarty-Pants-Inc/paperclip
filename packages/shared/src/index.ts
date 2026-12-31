@@ -481,6 +481,7 @@ export {
   ISSUE_SCOPES,
   ISSUE_WORK_MODES,
   ISSUE_HARNESS_KINDS,
+  SMARTS_HOME_HARNESS_KIND,
   MAX_ISSUE_REQUEST_DEPTH,
   MAX_AGENT_TASK_HIERARCHY_DEPTH,
   CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT,
@@ -3315,6 +3316,7 @@ export * from "./unified-labels.js";
 export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
+export * from "./validators/smarts.js";
 export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";

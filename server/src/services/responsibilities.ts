@@ -89,6 +89,7 @@ import { responsibilityAreaService } from "./responsibility-areas.js";
 import { archivePrimaryMirror, recordPrimaryReading, type MetricActor } from "./responsibility-metric-store.js";
 import { assertDatabasePermission, type RecordServiceActor } from "./records/common.js";
 import { resolveDatabaseOrThrow } from "./records/databases.js";
+import { notSmartsHomeCondition } from "./issue-visibility.js";
 import { routineService } from "./routines.js";
 
 type ResponsibilityRow = typeof responsibilities.$inferSelect;
@@ -102,6 +103,9 @@ export interface ResponsibilityReadScope {
   /** Company skills the reader may see. Left out, no filed skill is visible: visibility is never dropped by omission. */
   skillReadCondition?: SQL;
 }
+
+/** The tasks a person may read, without the quiet one that holds a project's Smarts: it is nobody's work. */
+const tasksRead = (scope: ResponsibilityReadScope) => and(scope.issueReadCondition, notSmartsHomeCondition())!;
 
 /** The skill visibility condition of a scope; none means no skill is visible. */
 function skillsVisible(scope: ResponsibilityReadScope): SQL {
@@ -699,11 +703,11 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
     const direct = db.select({ responsibilityId: responsibilityLinks.responsibilityId, issueId: issues.id })
       .from(responsibilityLinks)
       .innerJoin(issues, and(eq(issues.id, responsibilityLinks.issueId), eq(issues.companyId, responsibilityLinks.companyId)))
-      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.issueId), isNull(issues.hiddenAt), scope.issueReadCondition));
+      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.issueId), isNull(issues.hiddenAt), tasksRead(scope)));
     const viaProject = db.select({ responsibilityId: responsibilityLinks.responsibilityId, issueId: issues.id })
       .from(responsibilityLinks)
       .innerJoin(issues, and(eq(issues.projectId, responsibilityLinks.projectId), eq(issues.companyId, responsibilityLinks.companyId)))
-      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.projectId), isNull(issues.hiddenAt), scope.issueReadCondition));
+      .where(and(inArray(responsibilityLinks.responsibilityId, [...ids]), isNotNull(responsibilityLinks.projectId), isNull(issues.hiddenAt), tasksRead(scope)));
     return direct.union(viaProject).as("member_issues");
   }
 
@@ -811,7 +815,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           where ${inArray(responsibilityLinks.responsibilityId, ids)}
             and ${responsibilityLinks.issueId} is not null
             and ${issues.hiddenAt} is null
-            and ${scope.issueReadCondition}
+            and ${tasksRead(scope)}
           union
           select
             ${responsibilityLinks.responsibilityId} as responsibility_id,
@@ -829,7 +833,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           where ${inArray(responsibilityLinks.responsibilityId, ids)}
             and ${responsibilityLinks.projectId} is not null
             and ${issues.hiddenAt} is null
-            and ${scope.issueReadCondition}
+            and ${tasksRead(scope)}
         )
         select
           (select coalesce(json_agg(t), '[]'::json) from (
@@ -1068,7 +1072,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
     const routineLoose = sql`not ${liveLink(sql`ll.routine_id = ${routines.id}`)}
       and (${routines.projectId} is null or not ${liveLink(sql`ll.project_id = ${routines.projectId}`)})`;
     const projectWhere = and(eq(projects.companyId, companyId), UNFINISHED_PROJECT, scope.projectReadCondition, projectLoose);
-    const issueWhere = and(eq(issues.companyId, companyId), OPEN_TASK, isNull(issues.hiddenAt), scope.issueReadCondition, issueLoose);
+    const issueWhere = and(eq(issues.companyId, companyId), OPEN_TASK, isNull(issues.hiddenAt), tasksRead(scope), issueLoose);
     const routineWhere = and(eq(routines.companyId, companyId), eq(routines.status, "active"), routineLoose);
     const [projectList, taskList, routineList] = await Promise.all([
       db.select({
@@ -1130,7 +1134,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
     }
     if (target.kind === "issue") {
       const [row] = await db.select({ id: issues.id, projectId: issues.projectId }).from(issues)
-        .where(and(eq(issues.id, target.id), eq(issues.companyId, companyId), isNull(issues.hiddenAt), scope.issueReadCondition))
+        .where(and(eq(issues.id, target.id), eq(issues.companyId, companyId), isNull(issues.hiddenAt), tasksRead(scope)))
         .limit(1);
       if (!row) throw notFound("Task not found");
       return row;
@@ -1465,7 +1469,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           .where(and(eq(responsibilityLinks.responsibilityId, row.id), notDirectHere(sql`direct_link.routine_id = ${routines.id}`))),
         db.select({ ...taskFields, linkId: responsibilityLinks.id }).from(responsibilityLinks)
           .innerJoin(issues, and(eq(issues.id, responsibilityLinks.issueId), eq(issues.companyId, responsibilityLinks.companyId)))
-          .where(and(eq(responsibilityLinks.responsibilityId, row.id), isNull(issues.hiddenAt), scope.issueReadCondition))
+          .where(and(eq(responsibilityLinks.responsibilityId, row.id), isNull(issues.hiddenAt), tasksRead(scope)))
           .orderBy(openFirst, desc(issues.updatedAt), asc(issues.id))
           .limit(limit + 1),
         db.selectDistinct(taskFields).from(responsibilityLinks)
@@ -1473,7 +1477,7 @@ export function responsibilityService(db: Db, deps: { routines?: ReturnType<type
           .where(and(
             eq(responsibilityLinks.responsibilityId, row.id),
             isNull(issues.hiddenAt),
-            scope.issueReadCondition,
+            tasksRead(scope),
             notDirectHere(sql`direct_link.issue_id = ${issues.id}`),
           ))
           .orderBy(desc(issues.updatedAt), asc(issues.id))

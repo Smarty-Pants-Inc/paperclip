@@ -157,6 +157,10 @@ import {
   updateCompanyBrandingSchema,
   updateCompanyPrimaryAgentsCrossCompanySchema,
   companyArtifactsQuerySchema,
+  createSmartSchema,
+  listSmartsQuerySchema,
+  smartSchema,
+  smartsListSchema,
   companyArtifactsResponseSchema,
   // Decisions
   addDecisionQueueItemSchema,
@@ -1725,6 +1729,9 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
+  "GET /api/companies/{companyId}/smarts",
+  "POST /api/companies/{companyId}/smarts",
+  "GET /api/companies/{companyId}/smarts/{documentId}",
   "POST /api/projects/{id}/access-members",
   "DELETE /api/projects/{id}/access-members/{memberId}",
   "GET /api/companies/{companyId}/secret-provider-configs",
@@ -12513,6 +12520,48 @@ registerCurrentRoute({
   tags: ["resource-memberships"],
   summary: "Star or unstar a document resource",
   body: updateDocumentResourceMembershipSchema,
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/smarts",
+  tags: ["smarts"],
+  summary: "List the Smarts this person may open",
+  description: "Requires enableSmarts. Board only. Every document on a task the caller may read, newest first, with cursor pages. q searches titles, texts and tasks. ids returns the named ones only, in one page: one the caller may not open, or that is gone, is left out without a word.",
+  request: { params: z.object({ companyId: z.string() }), query: listSmartsQuerySchema },
+  responses: {
+    200: { description: "Smarts", content: { "application/json": { schema: smartsListSchema } } },
+    400: r.badRequest, 401: r.unauthorized, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/smarts/{documentId}",
+  tags: ["smarts"],
+  summary: "Read where one Smart is",
+  description: "Requires enableSmarts. Board only. The id is the document's own and stays when its title changes. 404 when it doesn't exist or the caller may not open it.",
+  request: { params: z.object({ companyId: z.string(), documentId: z.string() }) },
+  responses: {
+    200: { description: "Smart", content: { "application/json": { schema: smartSchema } } },
+    401: r.unauthorized, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/smarts",
+  tags: ["smarts"],
+  summary: "Make a Smart for a project or the whole organization",
+  description: "Requires enableSmarts and a server where people sign in. Board only. Makes an empty document with a live draft in the named project, which everybody who may open the project may open, or, without projectId, one for the whole organization.",
+  request: { params: z.object({ companyId: z.string() }), body: jsonBody(createSmartSchema) },
+  responses: {
+    201: { description: "Smart", content: { "application/json": { schema: smartSchema } } },
+    400: r.badRequest, 401: r.unauthorized,
+    403: { ...r.forbidden, description: "A support session can't make a Smart." },
+    404: r.notFound,
+    409: { ...r.conflict, description: "smarts_need_sign_in: nobody signs in on this server, so nobody could open it." },
+  },
 });
 
 for (const route of [

@@ -369,6 +369,7 @@ import {
   parseScopeFilter,
   surfaceScopeCondition,
   visibleIssueCondition,
+  notSmartsHomeCondition,
 } from "./issue-visibility.js";
 export { parseScopeFilter };
 import { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
@@ -12791,6 +12792,7 @@ export function issueService(db: Db) {
                   ? [eq(issues.privacyParentIssueId, requestedParentId)]
                   : []),
                 isNull(issues.hiddenAt),
+                notSmartsHomeCondition(),
                 notInArray(issues.status, ["done", "cancelled"]),
                 gte(
                   issues.createdAt,

@@ -653,6 +653,12 @@ export const queryKeys = {
     dashboardVersions: (companyId: string, ownerUserId: string) =>
       ["responsibilities", "dashboard-versions", companyId, ownerUserId] as const,
   },
+  smarts: {
+    all: (companyId: string) => ["smarts", companyId] as const,
+    list: (companyId: string, q: string) => ["smarts", companyId, "list", q] as const,
+    pinned: (companyId: string, ids: readonly string[], q: string) => ["smarts", companyId, "pinned", q, ids] as const,
+    detail: (companyId: string, documentId: string) => ["smarts", companyId, "detail", documentId] as const,
+  },
   artifacts: {
     list: (
       companyId: string,
