@@ -91,14 +91,16 @@ async function verifiedTail(input: StoreClaim, backupRoot: string, directory: st
     if (typeof entry.id !== "string" || !entry.id || ids.has(entry.id)) return null;
     ids.add(entry.id);
   }
+  let userEntries = 0;
   for (const line of new TextDecoder("utf-8", { fatal: true }).decode(tail.subarray(0, -1)).split("\n")) {
     const entry = JSON.parse(line);
+    if (entry?.type === "message" && entry.message?.role === "user" && entry.message.content?.length) userEntries++;
     if (typeof entry?.type !== "string" || entry.type === "session"
       || typeof entry.id !== "string" || !entry.id || ids.has(entry.id)
       || entry.parentId !== null && !ids.has(entry.parentId)) return null;
     ids.add(entry.id);
   }
-  return { tail, saved, end, through, place: { ...save, runId: tip.runId, part, receiptVersionId: tip.receiptVersionId } };
+  return { tail, saved, end, through, userEntries, place: { ...save, runId: tip.runId, part, receiptVersionId: tip.receiptVersionId } };
 }
 
 // Use the already installed Node, with the suffix on stdin, never in a command line. Append to a private
@@ -135,7 +137,9 @@ export async function continueFromStore(db: Db, input: Omit<StoreClaim, "provide
   if (!expected) return;
   const verified = await verifiedTail(claim, input.backupRoot, directory).catch(() => null);
   // The task may have changed hands during the fetch. Don't even stage the tail for a different owner.
-  if (!verified || await historyStoreClaim(db, claim).catch(() => null) !== expected) return;
+  if (!verified) return;
+  const checked = { ...claim, userEntries: verified.userEntries };
+  if (await historyStoreClaim(db, checked).catch(() => null) !== expected) return;
   const { tail, saved, end, through, place } = verified;
   const file = posix.join(input.stateDirectory, directory, "session.jsonl"), pending = `${file}.${randomUUID()}.pending`;
   const apply = async (action: "prepare" | "publish" | "discard") => {
@@ -148,7 +152,7 @@ export async function continueFromStore(db: Db, input: Omit<StoreClaim, "provide
     await apply("discard").catch(() => null);
     return;
   }
-  const named = await historyStoreClaim(db, claim, { expected, place }).catch(() => "uncertain");
+  const named = await historyStoreClaim(db, checked, { expected, place }).catch(() => "uncertain");
   if (named === expected && await apply("publish").catch(() => null) === "publish") return;
   // An unacknowledged rename can have happened. Remove its unique source before deciding which file won;
   // even a delayed publish can no longer replace the save after this point.

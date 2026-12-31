@@ -16,7 +16,7 @@ export type StoreClaim = {
 };
 
 // Take the same short locks before asking for private bytes and when naming them. No network or file work under locks.
-export async function historyStoreClaim(db: Db, input: StoreClaim, commit?: { expected: string; place: Record<string, unknown> }) {
+export async function historyStoreClaim(db: Db, input: StoreClaim & { userEntries?: number }, commit?: { expected: string; place: Record<string, unknown> }) {
   const { companyId, agentId, issueId, runId, normalizedSessionId: sessionId, providerSessionId, pin } = input;
   const openings = pin.openingRunIds ?? [];
   if (pin.missingRunIds.length !== 1 || pin.missingRunIds[0] !== pin.lostRunId || pin.answers || pin.rememberedRunIds?.length
@@ -98,6 +98,14 @@ export async function historyStoreClaim(db: Db, input: StoreClaim, commit?: { ex
       ...queuedCommentIdsFromRunContext(context), context?.wakeCommentId, context?.commentId,
       ...firstTurnClaimedCommentIds({ id, contextSnapshot: context }), ...acknowledgedSteering(result).flatMap(ack => [ack.id, ack.combinedOpeningId])])
       .filter((id): id is string => typeof id === "string" && !!id))];
+    // A seal can precede a steering. Never suppress the missing-turn handoff when the
+    // suffix lacks room for the opening (including queued input) and accepted steers.
+    if (input.userEntries !== undefined) {
+      const steers = acknowledgedSteering(cut.result).length;
+      const opening = cut.context?.wakeCommentId || cut.context?.commentId || queuedCommentIdsFromRunContext(cut.context ?? {}).length
+        || firstTurnClaimedCommentIds({ id: cut.id, contextSnapshot: cut.context }).size;
+      if ((opening || steers) && input.userEntries < 1 + steers) return null;
+    }
     if (comments.length) {
       const authors = await tx.select({ by: issueComments.authorUserId, agent: issueComments.authorAgentId, for: issueComments.onBehalfOfUserId }).from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt), inArray(issueComments.id, comments))).for("share");

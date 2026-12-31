@@ -188,7 +188,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   let retry: LastSavedTurnPin["retry"];
   if (opening) {
     const pin = record(opening.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin;
-    if (!opening.fellBeforeTurn || pin.schema !== "paperclip.last-saved-turn.v1" || pin.sandbox !== "restarted"
+    if (!opening.fellBeforeTurn || pin.schema !== "paperclip.last-saved-turn.v1" || (pin.sandbox !== "restarted" && !pin.cutOff)
       || !Array.isArray(pin.missingRunIds) || !pin.missingRunIds.includes(newest.id)) return null;
     // Its Runner can save a different journal, even a shorter transcript. Use the original pair or neither.
     const original = earlier.findIndex(run => run.id === pin.savedRunId);
@@ -262,6 +262,14 @@ export async function goBackToLastSavedTurn(db: Db, input: Session & { runId: st
   if (!sandbox) return;
   const found = await look();
   if (!found) return;
+  // Waiting for the old box can take a minute. Recheck the live wake and the source.
+  const [current] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  if (!current
+    || !await actsForTheSamePerson(db, { ...input, requireCommentsOn: issueId, context: current.context ?? {} }, cut.actedFor)) return;
+  const latest = await newestRealTurn(db, input);
+  if (latest?.id !== newest.id || latest.turn !== "turn.started" || latest.actedFor !== cut.actedFor) return;
+  input.signal?.throwIfAborted();
   const { from, ...turns } = found;
   await bindLastSavedTurn(db, { companyId, agentId, issueId, runId, lostRunId: newest.id }, { ...turns, sandbox, cutOff: true }, from);
 }

@@ -9,39 +9,47 @@ const fs = require('node:fs'), path = require('node:path'), tmp = require('node:
 if (!path.isAbsolute(tmp)) throw Error();
 const dir = path.join(fs.realpathSync(tmp), 'paperclip-earlier');
 const entry = fs.lstatSync(dir, {throwIfNoEntry:false});
-if (entry && (!entry.isDirectory() || entry.uid !== process.getuid())) throw Error();`;
+if (entry && (!entry.isDirectory() || entry.uid !== process.getuid())) throw Error();
+const ourStage = /^stage-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;`;
 
 // Before any new work, including resumes and turns with no eligible reader.
-// Remove partial writes too. rm does not follow links inside the directory.
+// Only preparation creates a stage. Removing it revokes even a placement still in transit.
 export const clearEarlierConversations = temporaryDirectory + String.raw`
+const cwd = process.argv[1];
+if (cwd) {
+  const workspace = fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd);
+  if (workspace === '/' || dir === workspace || dir.startsWith(workspace + '/') || workspace.startsWith(dir + '/')) process.exit(0);
+}
 if (entry) {
-  const cwd = process.argv[1];
-  if (cwd && fs.existsSync(cwd)) {
-    const workspace = fs.realpathSync(cwd);
-    if (dir === workspace || workspace.startsWith(dir + '/')) throw Error();
-  }
-  for (const name of fs.readdirSync(dir)) fs.rmSync(path.join(dir,name), {recursive:true,force:true});
-}`;
+  for (const name of fs.readdirSync(dir)) if (ourStage.test(name)) fs.rmSync(path.join(dir,name), {recursive:true,force:true});
+}
+const stage = 'stage-' + require('node:crypto').randomUUID();
+try {
+  if (!entry) fs.mkdirSync(dir,{mode:0o700});
+  fs.mkdirSync(path.join(dir,stage),{mode:0o700});
+  process.stdout.write(stage);
+} catch { /* optional file unavailable */ }`;
 
 const conversationFile = temporaryDirectory + String.raw`
 const crypto = require('node:crypto');
-const [cwd, name, sha] = process.argv.slice(1);
-if (!/^[a-f0-9-]{36}\.jsonl$/.test(name)) throw Error();
-const file = path.join(dir,name);`;
+const [cwd, name, sha, stage] = process.argv.slice(1);
+if (!/^[a-f0-9-]{36}\.jsonl$/.test(name) || !ourStage.test(stage)) throw Error();
+const root = path.join(dir,stage);
+if (!fs.lstatSync(root).isDirectory()) throw Error();
+const file = path.join(root,name);`;
 
 // At dispatch close only remove our own unmodified copy, not a replacement or link.
 export const removeEarlierConversation = conversationFile + String.raw`
 const copy = fs.lstatSync(file,{throwIfNoEntry:false});
 if (copy && copy.isFile() && copy.size <= ${CONVERSATION_FILE_LIMIT} && crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') === sha)
-  fs.unlinkSync(file);`;
+  fs.unlinkSync(file);
+if (!fs.readdirSync(root).length) fs.rmdirSync(root);`;
 
 export const placeEarlierConversation = conversationFile + String.raw`
 const workspace = fs.realpathSync(cwd);
 if (workspace === '/' || dir === workspace || dir.startsWith(workspace + '/') || workspace.startsWith(dir + '/')) throw Error();
 const bytes = Buffer.from(fs.readFileSync(0,'utf8'),'base64');
 if (crypto.createHash('sha256').update(bytes).digest('hex') !== sha) throw Error();
-if (!entry) fs.mkdirSync(dir,{mode:0o700});
-else fs.chmodSync(dir,0o700);
-const part = path.join(dir,crypto.randomUUID());
+const part = path.join(root,crypto.randomUUID());
 try { fs.writeFileSync(part,bytes,{flag:'wx',mode:0o600}); fs.linkSync(part,file) } finally { fs.rmSync(part,{force:true}) }
 process.stdout.write(file);`;

@@ -131,9 +131,9 @@ describeEmbeddedPostgres("a turn that the line to its sandbox cut off, and a sta
     expect.soft(said.before, "it knows the saved turn").toBe(1);
     expect.soft(said.text).toContain(TOLD);
     expect.soft(said.text, "so that nothing is done twice").toContain(ELSEWHERE);
-    expect.soft(said.text, "the words of the turn that was cut off").toContain(CUT);
+    expect.soft(said.text!.split(CUT), "the words of the turn that was cut off, once").toHaveLength(2);
     if (who.startsWith("the old sandbox")) expect.soft(looks, "it was asked again").toBeGreaterThan(2);
-    else if (!who.startsWith("nobody writes")) expect.soft(said.text).toContain(NEXT);
+    else if (!who.startsWith("nobody writes")) expect.soft(said.text!.split(NEXT), "the new message, once").toHaveLength(2);
     expect.soft(told.filter(body => body === PERSON), seen).toHaveLength(1);
     expect.soft([...t.boxes.keys()].some(id => id !== old), "in another sandbox").toBe(true);
     expect.soft(t.boxes.has(old), "the old one keeps the turn that was cut off, when it is there").toBe(!destroyed);

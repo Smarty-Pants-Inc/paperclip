@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { afterEach, expect } from "vitest";
+import { crossProcessServer } from "./cut-line-cross-process-server.fork.js";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, projects,
   heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
 import { fakeCodexAppServer, nativeRestartFixture, processAlive, waitForCondition } from "./native-restart.js";
@@ -30,6 +31,8 @@ type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<
 
 export function piConversationFixture(externalRunner?: ExternalRunner) {
   const fixture = nativeRestartFixture();
+  let endServer: (() => Promise<void>) | undefined;
+  afterEach(async () => { await endServer?.(); endServer = undefined; });
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -295,6 +298,7 @@ child.on('exit', code => process.exit(code ?? 0));
       return drain();
     }
     const closed: string[] = [];
+    endServer ??= await crossProcessServer(db, temporary.connectionString, heartbeat);
     const [first] = await wake();
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,

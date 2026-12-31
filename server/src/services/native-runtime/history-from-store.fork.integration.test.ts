@@ -39,7 +39,7 @@ describe("a verified save after a cut", () => {
   });
   afterEach(async () => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); });
 
-  async function scene(openings: number | "retry" = 0, eventType?: string) {
+  async function scene(openings: number | "retry" = 0, eventType?: string, userText?: string) {
     const issueId = randomUUID(), runId = randomUUID(), savedRunId = randomUUID(), lostRunId = randomUUID(), sessionId = randomUUID();
     const providerSessionId = randomUUID(), sourceInstanceId = randomUUID(), completionContractId = randomUUID();
     const identity = { companyId, agentId, issueId, sessionId, runId };
@@ -109,7 +109,7 @@ describe("a verified save after a cut", () => {
     const header = line({ type: "session", id: providerSessionId, version: 3 });
     const answer = line({ type: "message", id: "a", parentId: null, message: { role: "assistant", content: [{ type: "text", text: "saved" }] } });
     const saved = Buffer.concat([header, answer]);
-    const result = line({ type: "message", id: "b", parentId: "a", message: { role: "toolResult", content: [{ type: "text", text: "sent ✓" }] } });
+    const result = line({ type: "message", id: "b", parentId: "a", message: { role: userText ? "user" : "toolResult", content: [{ type: "text", text: userText ?? "sent ✓" }] } });
     const call = line({ type: "message", id: "c", parentId: "b", message: { role: "assistant", content: [{ type: "toolCall", name: "post", id: "open" }] } });
     const whole = Buffer.concat([saved, result, call]);
     const tip = { ...stamp, runId: lostRunId, receiptVersionId: "cut" };
@@ -166,6 +166,31 @@ describe("a verified save after a cut", () => {
     expect(await readFile(join(s.archive, "session.jsonl"))).toEqual(s.saved);
     expect(await missingTurnsHandoff(db, s.identity)).toMatch(/^The connection broke.*You remember that turn[^\n]+$/);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, s.identity.issueId))).toHaveLength(0);
+  });
+
+  it("retries a fallen cross-box opening from its original save, not its staged checkpoint", async () => {
+    const s = await scene("retry"), failedRunId = s.openingIds[0]!;
+    await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{lastSavedTurn}',
+      (${heartbeatRuns.runnerProfileJson}->'lastSavedTurn') || '{"sandbox":"unreachable","cutOff":true}'::jsonb)` }).where(eq(heartbeatRuns.id, failedRunId));
+    const selected = await lastSavedTurn(db, { ...s.identity, currentRunId: s.identity.runId, newestRunId: s.lostRunId, cut: true });
+    expect(selected).toMatchObject({ savedRunId: s.pin.savedRunId, missingRunIds: [s.lostRunId], openingRunIds: [failedRunId], retry: { failedRunId } });
+  });
+
+  it.each(["tool only", "opening", "late steering"])("keeps the cut request once across the save and the handoff: %s", async kind => {
+    const body = "Check April too.", steer = "Include May.";
+    const s = await scene(0, undefined, kind === "tool only" ? undefined : body);
+    const { issueId } = s.identity;
+    const [request, later] = await db.insert(issueComments).values((kind === "late steering" ? [body, steer] : [body]).map((text, i) => ({
+      companyId, issueId, authorType: "user", authorUserId: "reader", body: text, createdAt: new Date(Date.UTC(2026, 0, 1, 1, i)),
+    }))).returning();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, wakeCommentId: request!.id },
+      resultJson: later ? { queuedSteeringAcknowledgements: { [later.id]: { status: "acknowledged", turnId: "turn", afterEventSeq: 1 } } } : {},
+    }).where(eq(heartbeatRuns.id, s.lostRunId));
+    await s.restore();
+    expect((await s.profile()).historyRecovery).toBe(kind === "opening" ? "store" : "save");
+    const shown = await readFile(join(s.live, "session.jsonl"), "utf8") + await missingTurnsHandoff(db, s.identity);
+    expect(shown.split(body)).toHaveLength(2);
+    if (later) expect(shown.split(steer)).toHaveLength(2);
   });
 
   it.each(["a settlement without bytes", "a helper's piece between two", "a writer that is busy once"])("continues the cut turn with %s", async reason => {

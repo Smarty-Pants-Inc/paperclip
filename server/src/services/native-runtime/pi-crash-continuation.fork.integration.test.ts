@@ -90,16 +90,21 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
     expect(await t.status()).not.toBe("blocked");
   }, 120_000);
 
-  realProcessIt("a recovery that fails before its turn keeps the crash receipt on its retry", async () => {
+  realProcessIt("a recovery that fails before its turn retries on the same saved conversation", async () => {
     const t = await task();
     const [hold] = await t.holds();
-    t.edits.beforeDispatch = async () => { throw new ManagedProjectAuthCheckUnavailableError("timeout"); };
+    t.edits.beforeDispatch = async () => {
+      delete t.edits.beforeDispatch;
+      throw new ManagedProjectAuthCheckUnavailableError("timeout");
+    };
     const [, , failed, retry] = await t.recover("ok");
     const receipt = { requireSameSession: true, recoveryActionId: hold!.id };
     expect(failed).toMatchObject({ status: "failed", contextSnapshot: receipt,
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
-    expect(retry).toMatchObject({ status: "scheduled_retry", retryOfRunId: failed!.id, contextSnapshot: receipt });
-    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    // This preparation failure retries immediately, using the pre-turn writer pin.
+    expect(retry).toMatchObject({ status: "succeeded", retryOfRunId: failed!.id, nativeSessionId: t.first.nativeSessionId,
+      contextSnapshot: { preTurnRetrySession: { receivingRunId: retry!.id, lastRunId: t.crashed.id } } });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
   }, 120_000);
 
   realProcessIt("Agent Chat with unchanged ownership still resumes the task conversation", async () => {

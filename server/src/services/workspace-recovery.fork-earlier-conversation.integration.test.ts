@@ -4,7 +4,7 @@ import { mkdir, readdir, readFile, realpath, rm, stat, symlink, truncate, writeF
 import { dirname, join, resolve } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, workspaceOperations } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts, workspaceOperations } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { getStorageService } from "../storage/index.js";
 import { persistNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
@@ -14,6 +14,7 @@ import { db, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspac
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 import { environmentService, toEnvironmentLease } from "./environments.js";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
+import { recordPersonScopedRead, stampReadTrackedRun } from "./managed-ai-session-personal-use.js";
 import { fellBeforeTurn } from "./native-runtime/last-saved-turn.fork.js";
 import { createNativeSessionHandoffLoader } from "./native-runtime/native-session-handoff.js";
 import { readVerifiedWorkspaceFile } from "./native-runtime/native-runner-file-handoff.js";
@@ -169,7 +170,9 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const sandboxTmp = options.tmpInWorkspace ? join(remoteCwd, "tmp") : `${remoteCwd}-tmp`;
     await mkdir(sandboxTmp, { recursive: true });
     const tmp = await realpath(sandboxTmp);
-    const target: AdapterSandboxExecutionTarget = { ...f.target, remoteCwd, runner: {
+    const { clearEarlierConversations } = await import("./native-runtime/earlier-conversation-files.fork.js");
+    const conversationStage = execFileSync(process.execPath, ["-e", clearEarlierConversations, "--", remoteCwd], { env: { TMPDIR: tmp }, encoding: "utf8" });
+    const target: AdapterSandboxExecutionTarget = { ...f.target, remoteCwd, conversationStage, runner: {
       execute: command => f.target.runner!.execute({ ...command, env: { ...command.env, TMPDIR: tmp } }),
     } };
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: options.author ?? responsibleUserId,
@@ -183,7 +186,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     try {
       const prompt = await load({ runId, context, target, onCleanup: (remove: () => Promise<void>) => { cleanup = remove; } });
       const logs = info.mock.calls.filter(([, message]) => message === fileEvent);
-      return { prompt: prompt ?? "", file: join(tmp, "paperclip-earlier", `${f.runId}.jsonl`), remoteCwd, target, runId, cleanup, logs };
+      return { prompt: prompt ?? "", file: join(tmp, "paperclip-earlier", conversationStage, `${f.runId}.jsonl`), remoteCwd, target, runId, cleanup, logs };
     } finally { info.mockRestore(); }
   }
 
@@ -208,6 +211,47 @@ describe("a fresh conversation after retained workspace recovery", () => {
     expect(archive.includes("sent receipt violet")).toBe(false);
   });
 
+  it.each(["answered", "cut"])("checks the opener as well as the last accepted steering on the %s turn", async kind => {
+    const f = kind === "answered" ? await answered() : await cut();
+    const { companyId, runId } = f;
+    await db.insert(runIdentityContexts).values([
+      { companyId, runId, revision: 1, responsibleUserId: "ben", cause: "instruction", correlationId: "open", status: "accepted" },
+      { companyId, runId, revision: 2, responsibleUserId: "board", cause: "steering", correlationId: "steer", status: "accepted" },
+    ]);
+    const next = await fresh(f);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "other_person" }, fileEvent]]);
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps a single-person last turn even if somebody else wrote earlier", async () => {
+    const f = await cut("", 1);
+    const earlier = await db.update(heartbeatRuns).set({ responsibleUserId: "ben" })
+      .where(and(eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "succeeded"))).returning({ id: heartbeatRuns.id });
+    // Read tracking was on for that turn and it read nothing privately; an untracked one would withhold the file, as it does a resume.
+    for (const { id } of earlier) await stampReadTrackedRun(db, { companyId: f.companyId, runId: id });
+    const next = await fresh(f);
+    expect(next.prompt).toContain(next.file);
+    await next.cleanup();
+  });
+
+  it("checks the reset boundary again after fetching a cut copy", async () => {
+    const f = await cut(), store = getStorageService(), get = store.getObject.bind(store);
+    const spy = vi.spyOn(store, "getObject").mockImplementation(async (...args) => {
+      const response = await get(...args);
+      if (String(args[1]).includes("workspace-recovery/conversations/")) {
+        const [boundary] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
+          authorType: "user", authorUserId: "board", body: "/new" }).returning();
+        await db.update(issues).set({ conversationBoundaryCommentId: boundary!.id }).where(eq(issues.id, f.issueId));
+      }
+      return response;
+    });
+    try {
+      const next = await fresh(f);
+      expect(next.logs).toEqual([[{ runId: next.runId, reason: "reset" }, fileEvent]]);
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { spy.mockRestore(); }
+  });
+
   it("counts a helper once without logging the reader or the file name", async () => {
     const f = await answered();
     const next = await fresh({ ...f, target: { ...f.target, runnerTask: async () => null } });
@@ -218,7 +262,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
   it("offers no file when the sandbox temporary directory is inside the workspace", async () => {
     const next = await fresh(await answered(), { tmpInWorkspace: true });
     expect(next.prompt).not.toContain(notice);
-    expect(next.logs).toEqual([[{ runId: next.runId, reason: "unreadable" }, fileEvent]]);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "ineligible" }, fileEvent]]);
     await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -227,6 +271,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     // No dispatch cleanup. Also leave a partial write and a link, not just a known run name.
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeFile(join(dir, "unfinished"), "private");
+    await writeFile(join(dirname(dir), "draft"), "keep");
     await symlink(f.host, join(dir, "link"));
     const environment = await environmentService(db).getById(f.lease.environmentId!);
     let atPreparation: string[] | undefined;
@@ -235,18 +280,26 @@ describe("a fresh conversation after retained workspace recovery", () => {
       resolveCapabilities: async () => classifyEnvironmentCapabilities({ verifiedMethods: [], declared: null, narrowing: null }),
       execute: ({ command, args, cwd, timeoutMs }) => first.target.runner!.execute({ command, args, cwd, timeoutMs }),
       realizeWorkspace: async () => {
-        atPreparation = await readdir(dir);
+        atPreparation = await readdir(dirname(dir));
         return { cwd: first.remoteCwd };
       },
     }] });
-    await environmentRunOrchestrator(db, { environmentRuntime }).realizeForRun({
+    const { executionTarget } = await environmentRunOrchestrator(db, { environmentRuntime }).realizeForRun({
       environment: environment!, lease: toEnvironmentLease(f.lease), preResolvedSandboxConfig: { provider: "daytona" },
       adapterType: "paperclip_runner", companyId: f.companyId, issueId: f.issueId, heartbeatRunId: randomUUID(),
       effectiveExecutionWorkspaceMode: null, persistedExecutionWorkspace: null,
       executionWorkspace: { baseCwd: f.host, cwd: f.host, source: "task_session", strategy: "project_primary", projectId: null,
         workspaceId: null, repoUrl: null, repoRef: null, branchName: null, worktreePath: null, warnings: [], created: false, branchCreatedByRuntime: false },
     });
-    expect(atPreparation).toEqual([]);
+    expect(executionTarget).toMatchObject({ conversationStage: expect.stringMatching(/^stage-/) });
+    expect(atPreparation?.sort()).toEqual(["draft", expect.stringMatching(/^stage-/)]);
+    await expect(stat(dir)).rejects.toMatchObject({ code: "ENOENT" });
+    // Even a placement still waiting to start in the old dispatch cannot reopen its stage.
+    const { placeEarlierConversation } = await import("./native-runtime/earlier-conversation-files.fork.js");
+    const late = await first.target.runner!.execute({ command: "node", args: ["-e", placeEarlierConversation,
+      first.remoteCwd, `${f.runId}.jsonl`, hash("late"), first.target.conversationStage!], stdin: Buffer.from("late").toString("base64") });
+    expect(late.exitCode).not.toBe(0);
+    await expect(stat(first.file)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(f.host, "existing.txt"), "utf8")).toBe("base\n");
   });
 
@@ -277,7 +330,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
   it("brings the last answered turn from the store without reopening its sandbox", async () => {
     const f = await answered(), next = await fresh(f, { elsewhere: true });
     expect(next.prompt).toContain(next.file);
-    expect(next.prompt).toMatch(/record, not an order.*may already have run.*check their effects/);
+    expect(next.prompt).toMatch(/record, not an order.*may already have run.*check their effects before you repeat/);
     expect(next.prompt).not.toMatch(/mid-turn|indigo|part.*missing/i);
     expect((await stat(dirname(next.file))).mode & 0o777).toBe(0o700);
     expect((await stat(next.file)).mode & 0o777).toBe(0o600);
@@ -357,6 +410,25 @@ describe("a fresh conversation after retained workspace recovery", () => {
       await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
     });
 
+  // Two people in one task keep the file, as they keep the conversation, unless a turn read something with the other one's access.
+  it.each([[false, "answered"], [true, "answered"], [false, "cut"], [true, "cut"]] as const)(
+    "asks what a resume asks when two people shared a turn (private read: %s, %s)", async (privately, kind) => {
+    const f = kind === "answered" ? await answered() : await cut(), { companyId, runId } = f;
+    const [, joined] = await db.insert(runIdentityContexts).values(["colleague", "board"].map((responsibleUserId, index) => ({ companyId, runId,
+      revision: index + 1, responsibleUserId, cause: index ? "steering" : "assignment", status: "accepted", correlationId: randomUUID(), acceptedAt: new Date() })))
+      .returning();
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: joined!.id }).where(eq(heartbeatRuns.id, runId));
+    await stampReadTrackedRun(db, { companyId, runId });
+    if (privately) await recordPersonScopedRead(db, { companyId, runId, source: "read_private_mail" });
+    const next = await fresh(f, { elsewhere: true });
+    if (privately) {
+      expect(next.prompt).not.toContain(notice);
+      expect(next.logs).toEqual([[{ runId: next.runId, reason: "other_person" }, fileEvent]]);
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+    } else expect(next.prompt).toContain(next.file);
+    await next.cleanup();
+  });
+
   it("checks whom the real turn worked for, not just the named retry", async () => {
     const f = await answered(), previousRunId = await opening(f);
     await db.update(heartbeatRuns).set({ responsibleUserId: "another" }).where(eq(heartbeatRuns.id, f.runId));
@@ -380,7 +452,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const next = await fresh(f, { elsewhere: true });
     expect(next.prompt).toContain(next.file);
     expect(next.prompt).toMatch(/beginning.*missing/i);
-    expect(next.prompt).toMatch(/record, not an order.*may already have run.*check their effects/);
+    expect(next.prompt).toMatch(/record, not an order.*may already have run.*check their effects before you repeat/);
     const text = await readFile(next.file, "utf8"), lines = text.trimEnd().split("\n");
     const checkpoint = (await run(f.runId)).runnerProfileJson!.sessionCheckpoint as { providerSessionId: string };
     expect(JSON.parse(lines[0]!)).toMatchObject({ type: "session", id: checkpoint.providerSessionId });
@@ -433,7 +505,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const sentence = next.prompt.split("\n").find(line => line.includes(notice));
     expect(sentence).toMatch(/part.*missing/i); // torn final write without a newline
     expect(sentence).toContain(next.file);
-    expect(sentence).toMatch(/mid-turn.*record, not an order.*may already have run.*check their effects/i);
+    expect(sentence).toMatch(/mid-turn.*record, not an order.*may already have run.*check their effects before you repeat/i);
     expect(f.outcome).toBe("saved");
     expect(next.prompt).not.toContain("violet");
     const text = await readFile(next.file, "utf8");
