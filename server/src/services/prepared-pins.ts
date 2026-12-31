@@ -16,7 +16,8 @@ export type PreparedPin =
   | "github.terminal-by-issue"
   | "native.response-presentation"
   | "native.run-projection"
-  | "recovery.assigned-batch";
+  | "recovery.assigned-batch"
+  | "recovery.dispositions";
 
 /** The mark itself, for a statement that is written out: right after its first SELECT, WITH or WITH RECURSIVE. */
 export function pinned(name: PreparedPin): SQL {

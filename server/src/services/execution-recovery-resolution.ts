@@ -19,7 +19,8 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
-import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, getTableColumns, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { pinnedColumn } from "./prepared-pins.js";
 import {
   agentWakeupRequests,
   agents,
@@ -934,8 +935,9 @@ function supersedingNativeWorkspaceHold(db: Db, input: {
 }
 
 export function unresolvedExecutionDispositions(db: Db, limit: number, now = new Date()) {
+  // Fork: the deadline probe and the batch share one long predicate. Keep its plan, not its answers.
   return db
-    .select({ action: issueRecoveryActions })
+    .select({ action: { ...getTableColumns(issueRecoveryActions), id: pinnedColumn("recovery.dispositions", issueRecoveryActions.id) } })
     .from(issueRecoveryActions)
     .innerJoin(
       heartbeatRuns,
