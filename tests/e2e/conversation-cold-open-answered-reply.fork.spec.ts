@@ -136,6 +136,23 @@ async function seedConversation(
 }
 
 
+// What native recovery does to a turn that fell: it fails, then goes on under the same run id. Written straight to
+// the tables, so the page hears no event, as when it has read its runs but isn't subscribed yet.
+async function setSeededRun(f: Fixture, chatId: string, runId: string, status: "failed" | "running") {
+  const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
+  const sql = postgres(config.database.connectionString, { max: 1 });
+  const failed = status === "failed";
+  try {
+    await sql`update heartbeat_runs set status = ${status}, finished_at = ${failed ? new Date() : null},
+      error = ${failed ? "The connection to the provider was lost." : null}, updated_at = now() where id = ${runId}`;
+    await sql`update issues set conversation_state = ${failed ? "waiting" : "active"},
+      execution_run_id = ${failed ? null : runId}, updated_at = now() where id = ${chatId}`;
+  } finally {
+    await sql.end();
+  }
+}
+
 async function settleSeededRun(f: Fixture, runId: string) {
   const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
@@ -242,7 +259,8 @@ test("the first reply frame has a usable composer and a stable position with a p
     expectReplyBeforeLimit(first.at);
     expect(first.editable).toBe(true);
     expect(first.question).toBe(true);
-    expect(later.top).toBe(first.top);
+    // Pinning the thread to its end can round the scroll offset by a fraction of a pixel. A jump a person sees is larger.
+    expect(Math.abs(later.top - first.top), `the reply moved from ${first.top} to ${later.top}`).toBeLessThan(1);
     expect(early).toBe(false);
   } finally {
     releasePlugins();
@@ -437,6 +455,41 @@ test("an unanswered newest person message with a running run still holds the fir
   } finally {
     release();
     if (openRunId) await settleSeededRun(f, openRunId).catch(() => {});
+    await f.restore();
+  }
+});
+
+test("a failed turn that goes on under the same run before the live line opens shows its status row and Stop", async ({ page, request }) => {
+  const f = await setup(request);
+  let release = () => {};
+  let runId: string | null = null;
+  try {
+    const { chat, runs } = await seedConversation(request, f, 12, { openLast: true });
+    runId = runs.at(-1)!.id;
+    await setSeededRun(f, chat.id, runId, "failed");
+    const connected = new Promise<void>((resolve) => { release = resolve; });
+    let socketHeld = false;
+    await page.routeWebSocket(`**/api/companies/${f.company.id}/events/ws`, async (socket) => {
+      socketHeld = true;
+      await connected;
+      socket.connectToServer();
+    });
+    const coldRead = page.waitForResponse(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/);
+    await page.goto(f.route);
+    const cold: { runId: string; status: string }[] = await json(await coldRead);
+    expect(cold.find((run) => run.runId === runId)?.status).toBe("failed");
+    await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => socketHeld).toBe(true);
+    const stop = page.getByRole("button", { name: "Stop", exact: true });
+    await expect(stop).toBeHidden();
+
+    await setSeededRun(f, chat.id, runId, "running");
+    release();
+    await expect(stop).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByTestId("task-chat-status-line")).toBeVisible();
+  } finally {
+    release();
+    if (runId) await settleSeededRun(f, runId).catch(() => {});
     await f.restore();
   }
 });
