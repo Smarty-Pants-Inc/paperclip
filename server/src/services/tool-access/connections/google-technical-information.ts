@@ -13,6 +13,7 @@ import {
 import { GOOGLE_WORKSPACE_APP_SLUGS, GOOGLE_WORKSPACE_CONNECTOR_PROFILES } from "@paperclipai/shared";
 import { toolSourceTemplateKeySql } from "../source-template-key.js";
 import type { IdleDeadlineSnapshot } from "../../idle-deadline-types.js";
+import { recordTaskContentWithdrawn } from "../../managed-ai-session-personal-use.js";
 
 export const GOOGLE_TECHNICAL_INFORMATION_TTL_MS = 30 * 24 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
@@ -95,13 +96,19 @@ export function createGoogleTechnicalInformationRetention(db: Db) {
       .returning({ id: toolInvocations.id });
     if (cleared.length > 0) {
       const ids = cleared.map((row) => row.id);
-      await db.update(issueThreadInteractions)
+      const expired = await db.update(issueThreadInteractions)
         .set({ result: sql`jsonb_set(${issueThreadInteractions.result}, '{toolAction,errorMessage}', 'null'::jsonb)` as never })
         .where(and(
           sql`${issueThreadInteractions.id} in (select ${toolActionRequests.interactionId} from ${toolActionRequests}
             where ${inArray(toolActionRequests.invocationId, ids)})`,
           sql`${issueThreadInteractions.result}->'toolAction'->>'errorMessage' is not null`,
-        ));
+        ))
+        .returning({ companyId: issueThreadInteractions.companyId, issueId: issueThreadInteractions.issueId });
+      // Ours (a shared AI connection): the error saved on the task's interaction reaches later sessions on the task (their interaction
+      // outcomes), so its expiry is a withdrawal on that task, recorded in this transaction (managed-ai-session-personal-use.ts).
+      for (const companyId of new Set(expired.map((row) => row.companyId))) {
+        await recordTaskContentWithdrawn(db, { companyId, issueIds: expired.filter((row) => row.companyId === companyId).map((row) => row.issueId) });
+      }
     }
     return cleared.length;
   }

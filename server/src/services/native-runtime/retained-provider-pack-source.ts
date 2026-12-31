@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import { link, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress } from "node:zlib";
@@ -262,6 +262,53 @@ async function importSource(cache: string, pointer: string, manifest: ProviderPa
   }
 }
 
+/**
+ * Fork: the server's digest-keyed pack store. The server holds one pack at its environment-mapped root, so a kept session
+ * admitted on an earlier pack had no source once the map moved: the public registry never published our fork's packs
+ * (HTTP 404), and the session started over. PAPERCLIP_RUNNER_PROVIDER_PACK_STORE names a directory whose entries
+ * `<digest hex>` or `pinned-<digest hex>` are pack roots inside it, or links that resolve inside it (e.g. the server's
+ * installed /srv/provider-pack/pinned-* directories, with the store set to /srv/provider-pack).
+ *
+ * The entry is resolved once to its real directory; a link that leaves the store, a dangling link, or an archive
+ * receipt, archive directory or single archive (`.tar.zst`) beside it that is a link is refused, never skipped. The real directory's manifest is
+ * read once, without following links, and must be the admitted pack. That real directory, not the entry name, is the
+ * source: the uploader reads its archive receipt and archives from it, checks the receipt names the admitted digest
+ * and each archive's hash, and checks the installed bytes against the admitted identity, as for the mapped root.
+ * Unset: no lookup.
+ */
+async function storedProviderPack(manifest: ProviderPackIdentity): Promise<string | null> {
+  const configured = process.env.PAPERCLIP_RUNNER_PROVIDER_PACK_STORE?.trim();
+  if (!configured) return null;
+  let store: string;
+  try { store = await realpath(configured); } catch { throw Error("runner_remote_provider_pack_store_unavailable"); }
+  const hex = manifest.digest.slice(7);
+  for (const name of [hex, `pinned-${hex}`]) {
+    const entry = join(store, name);
+    let root: string;
+    try { root = await realpath(entry); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      // A dangling link is a broken entry, not an absent one.
+      try { await lstat(entry); } catch (absent) {
+        if ((absent as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw absent;
+      }
+      fail();
+    }
+    const inside = relative(store, root);
+    if (!inside || inside.startsWith("..") || isAbsolute(inside)) fail();
+    if (!(await lstat(root)).isDirectory()) fail();
+    for (const beside of [`${root}.archive.json`, `${root}.archives`, `${root}.tar.zst`]) {
+      const metadata = await lstat(beside).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
+      if (metadata?.isSymbolicLink()) fail();
+    }
+    const stored = JSON.parse((await readStable(join(root, "provider-pack.json"))).toString()) as ProviderPackIdentity;
+    if (stored?.schema !== manifest.schema || stored.digest !== manifest.digest
+      || stored.digest !== `sha256:${digest(canonicalProviderPackJson(stored.payload))}`) fail();
+    return root;
+  }
+  return null;
+}
+
 export async function resolveProviderPackUploadSource(input: {
   root: string;
   sourceDigest?: string;
@@ -275,6 +322,8 @@ export async function resolveProviderPackUploadSource(input: {
   if (configured?.schema !== manifest.schema || configured.digest !== `sha256:${digest(canonicalProviderPackJson(configured.payload))}`
     || input.sourceDigest !== undefined && input.sourceDigest !== configured.digest) fail();
   if (configured.digest === manifest.digest) return { root: input.root, archiveOnly: false };
+  const stored = await storedProviderPack(manifest);
+  if (stored) return { root: stored, archiveOnly: false };
   const cache = join(await realpath(tmpdir()), `paperclip-provider-pack-sources-${process.getuid?.()}`);
   await mkdir(cache, { recursive: true, mode: 0o700 });
   await privateDirectory(cache);

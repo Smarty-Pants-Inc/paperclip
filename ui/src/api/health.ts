@@ -1,4 +1,5 @@
-import type { NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
+import type { ModelAnswerName, NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
+import { consumeEarlyHealthBootstrap } from "@/lib/early-shell-bootstrap";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiErrorFromResponse, apiFetch } from "./client";
 import { ApiUnavailableError, readApiJson } from "./response";
@@ -39,6 +40,8 @@ export type HealthStatus = {
   deploymentMode?: "local_trusted" | "authenticated";
   deploymentExposure?: "private" | "public";
   localAiLoginSupported?: boolean;
+  /** This local board opens only through a sign-in link from `paperclipai open`. */
+  localOperatorSignInRequired?: boolean;
   hostedGoogleAiLoginSupported?: boolean;
   authReady?: boolean;
   bootstrapStatus?: "ready" | "bootstrap_pending";
@@ -56,10 +59,23 @@ export type HealthStatus = {
    * settings-visibility registry). Absent when nothing is hidden.
    */
   hiddenSettings?: string[];
+  /** Fork: saved model names the operator's gateway answers with another model. Absent when there are none. */
+  modelAnswers?: ModelAnswerName[];
 };
 
 export const healthApi = {
   get: async (): Promise<HealthStatus> => {
+    const earlyHealth = consumeEarlyHealthBootstrap();
+    if (earlyHealth) {
+      const earlyPayload = (await earlyHealth) as (HealthStatus & { error?: string }) | null;
+      if (
+        earlyPayload &&
+        (earlyPayload.status === "ok" || earlyPayload.status === "starting") &&
+        !earlyPayload.localOperatorSignInRequired
+      ) {
+        return earlyPayload;
+      }
+    }
     const res = await apiFetch("/api/health", {
       credentials: "include",
       headers: { Accept: "application/json" },

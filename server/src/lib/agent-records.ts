@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, gte, inArray, lt, ne, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
@@ -10,7 +10,11 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { REDACTED_EVENT_VALUE, sanitizeRecord } from "../redaction.js";
 import { normalizeAgentPermissions } from "./agent-permissions.js";
-import { readAgentReportingChain } from "./agent-reporting-chain.js";
+import {
+  agentReportingChainJsonbSubquery,
+  readAgentReportingChain,
+  type AgentReportingChainRow,
+} from "./agent-reporting-chain.js";
 import { builtInAgentMarkersEqual, readBuiltInAgentMarker } from "./built-in-agent-metadata.js";
 
 export function hashToken(token: string) {
@@ -82,6 +86,8 @@ export interface UpdateAgentOptions {
   recordRevision?: RevisionMetadata;
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
+  /** Fork: an admin of the server saves this, so the runtimeConfig may bring another number of reserved places. */
+  maySetReservedRuns?: boolean;
   /** Instruction writer already classified bytes; managed-path adoption is not new input. */
   instructionEntryBindingOnly?: boolean;
   claudeLogin?: ClaudeLoginContext;
@@ -91,7 +97,7 @@ export type CreateAgentData = Omit<typeof agents.$inferInsert, "companyId" | "li
 export type AgentConfigurationRecord = typeof agents.$inferSelect;
 export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions"] as const;
 export type AgentConfigurationPatch = Partial<Pick<typeof agents.$inferInsert, typeof AGENT_CONFIGURATION_FIELDS[number]>>;
-export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "permissions" | "metadata" | "status">;
+export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "permissions" | "metadata" | "status">;
 
 export interface CreateAgentOptions {
   createdByAgentId?: string | null;
@@ -108,6 +114,8 @@ export interface CreateAgentOptions {
   createdByUserId?: string | null;
   aiConnectionInstall?: { connectionId: string; memberConnectionIds?: string[]; createdByUserId: string | null };
   allowBuiltInAgentMetadata?: boolean;
+  /** Fork: as in UpdateAgentOptions, for finishing a setup draft. */
+  maySetReservedRuns?: boolean;
   claudeLogin?: ClaudeLoginContext;
 }
 
@@ -240,6 +248,18 @@ function parseFiniteNumberLike(value: unknown): number | null {
   if (typeof value !== "string") return null;
   const parsed = Number(value.trim());
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Fork: `next` with the reserved places (`heartbeat.reservedRuns`) of `saved`, for every write that no admin of the server
+ * makes. It neither brings a number nor removes one. `saved` is the row that the write has locked.
+ */
+export function withSavedReservedRuns(next: Record<string, unknown>, saved?: unknown): Record<string, unknown> {
+  const heartbeatOf = (config: unknown) => isPlainRecord(config) && isPlainRecord(config.heartbeat) ? config.heartbeat : {};
+  const { reservedRuns: _ignored, ...heartbeat } = heartbeatOf(next);
+  const { reservedRuns } = heartbeatOf(saved);
+  if (reservedRuns === undefined && !isPlainRecord(next.heartbeat)) return next;
+  return { ...next, heartbeat: { ...heartbeat, ...(reservedRuns === undefined ? {} : { reservedRuns }) } };
 }
 
 export function normalizeRuntimeConfigForNewAgent(runtimeConfig: unknown, defaultMaxConcurrentRuns = AGENT_DEFAULT_MAX_CONCURRENT_RUNS): Record<string, unknown> {
@@ -401,6 +421,20 @@ export function agentRecordQueries(db: Db) {
     return db.select().from(agents).where(eq(agents.companyId, companyId));
   }
 
+  async function listCompanyOrgAgentRows(companyId: string) {
+    return db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        role: agents.role,
+        status: agents.status,
+        reportsTo: agents.reportsTo,
+      })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));
+  }
+
   async function listCompanyAgentEligibilityRows(companyId: string): Promise<AgentEligibilityRow[]> {
     return db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
       status: agents.status, reportsTo: agents.reportsTo }).from(agents).where(eq(agents.companyId, companyId));
@@ -438,17 +472,8 @@ export function agentRecordQueries(db: Db) {
     }));
   }
 
-  async function getById(id: string, lockForCompany?: string) {
-    if (lockForCompany && !createAgentHireSchema.shape.setupAgentId.safeParse(id).success) throw unprocessable("Expected a valid pending agent ID");
-    const query = db.select().from(agents).where(eq(agents.id, id));
-    const [row] = await (lockForCompany ? query.for("no key update") : query);
-    if (!row) return null;
-    if (lockForCompany && row.companyId !== lockForCompany) return null;
-    const [chainRows, hydrated] = await Promise.all([
-      readAgentReportingChain(db, row),
-      hydrateAgentSpend([row]).then((rows) => rows[0]!),
-    ]);
-    const detail = normalizeAgentRow(hydrated, chainRows);
+  // The fork's lifecycle retry presentation, applied to either read below.
+  function withLifecycleRetryStatus<T extends object>(row: typeof agents.$inferSelect, detail: T) {
     const operation = row.lifecycleOperation;
     if (row.lifecycleState !== "verifying" || row.pauseReason || !row.lifecycleError || !operation?.retryAt
       || !("unavailablePasses" in operation) || typeof operation.unavailablePasses !== "number" || operation.unavailablePasses <= 0) {
@@ -463,6 +488,141 @@ export function agentRecordQueries(db: Db) {
       return { ...detail, lifecycleEnvironmentRetryStatus: "due" as const };
     }
     return { ...detail, lifecycleEnvironmentRetryAt: operation.retryAt };
+  }
+
+  async function getById(id: string, lockForCompany?: string) {
+    if (lockForCompany) {
+      // The fork's locked read for a company: one row, locked, in that company only.
+      if (!createAgentHireSchema.shape.setupAgentId.safeParse(id).success) throw unprocessable("Expected a valid pending agent ID");
+      const [row] = await db.select().from(agents).where(eq(agents.id, id)).for("no key update");
+      if (!row || row.companyId !== lockForCompany) return null;
+      const [chainRows, hydrated] = await Promise.all([
+        readAgentReportingChain(db, row),
+        hydrateAgentSpend([row]).then((rows) => rows[0]!),
+      ]);
+      return withLifecycleRetryStatus(row, normalizeAgentRow(hydrated, chainRows));
+    }
+    return getByIdInternal(id);
+  }
+
+  const {
+    adapterConfig: _restrictedAdapterConfig,
+    runtimeConfig: _restrictedRuntimeConfig,
+    lifecycleOperation: _restrictedLifecycleOperation,
+    lifecycleRequiredPluginIds: _restrictedLifecycleRequiredPluginIds,
+    harnessVerifiedDigest: _restrictedHarnessVerifiedDigest,
+    harnessVerifiedAt: _restrictedHarnessVerifiedAt,
+    ...restrictedAgentColumns
+  } = getTableColumns(agents);
+
+  async function getByIdInternal(id: string, options?: { restricted?: boolean }) {
+    const { start, end } = currentUtcMonthWindow();
+    const startIso = start.toISOString();
+    const endIso = end.toISOString();
+    const outerCompanyId = sql`${agents}.${sql.identifier(agents.companyId.name)}`;
+    const outerReportsTo = sql`${agents}.${sql.identifier(agents.reportsTo.name)}`;
+    const outerId = sql`${agents}.${sql.identifier(agents.id.name)}`;
+    const agentSelection = options?.restricted
+      ? {
+          ...restrictedAgentColumns,
+          adapterConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          runtimeConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          lifecycleOperation: sql<null>`null`,
+          lifecycleRequiredPluginIds: sql<string[]>`'[]'::jsonb`,
+          harnessVerifiedDigest: sql<null>`null`,
+          harnessVerifiedAt: sql<null>`null`,
+        }
+      : agents;
+    const result = await db
+      .select({
+        agent: agentSelection,
+        reportingChain: agentReportingChainJsonbSubquery(outerCompanyId, outerReportsTo).as("reporting_chain"),
+        spentMonthlyCents: sql<number>`(
+          select coalesce(sum(ce.cost_cents), 0)::double precision
+          from (values (1)) as _spend
+          left join ${costEvents} ce
+            on ce.company_id = ${outerCompanyId}
+           and ce.agent_id = ${outerId}
+           and ce.occurred_at >= ${startIso}::timestamptz
+           and ce.occurred_at < ${endIso}::timestamptz
+        )`.as("spent_monthly_cents"),
+      })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .then((rows) => rows[0] ?? null);
+    if (!result) return null;
+    if (!("agent" in result) || !result.agent) {
+      // Fallback for unit-test DB stubs that return flat agent rows from sequential select() calls.
+      const flatRow = result as unknown as typeof agents.$inferSelect;
+      const [chainRows, hydrated] = await Promise.all([
+        readAgentReportingChain(db, flatRow),
+        hydrateAgentSpend([flatRow]).then((rows) => rows[0]!),
+      ]);
+      const normalized = withLifecycleRetryStatus(flatRow, normalizeAgentRow(hydrated, chainRows));
+      return options?.restricted ? { ...normalized, adapterConfig: {}, runtimeConfig: {} } : normalized;
+    }
+    const chainRows =
+      typeof result.reportingChain === "string"
+        ? (JSON.parse(result.reportingChain) as AgentReportingChainRow[])
+        : (result.reportingChain ?? []);
+    return withLifecycleRetryStatus(result.agent, normalizeAgentRow(
+      {
+        ...(result.agent as typeof agents.$inferSelect),
+        spentMonthlyCents: Number(result.spentMonthlyCents ?? 0),
+      },
+      chainRows,
+    ));
+  }
+
+  function getRestrictedById(id: string) {
+    return getByIdInternal(id, { restricted: true });
+  }
+
+  function selectAgentProjectionById<T>(
+    columns: Parameters<typeof db.select>[0],
+    id: string,
+  ): Promise<T | null> {
+    return db
+      .select(columns)
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => (rows[0] as T | undefined) ?? null);
+  }
+
+  function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
+    return selectAgentProjectionById<{ id: string; companyId: string }>(
+      { id: agents.id, companyId: agents.companyId },
+      id,
+    );
+  }
+
+  function getRuntimeScopeById(
+    id: string,
+  ): Promise<{ id: string; companyId: string; adapterType: string } | null> {
+    return selectAgentProjectionById<{ id: string; companyId: string; adapterType: string }>(
+      { id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType },
+      id,
+    );
+  }
+
+  function getSkillConfigById(
+    id: string,
+  ): Promise<{ id: string; companyId: string; adapterType: string; adapterConfig: Record<string, unknown> } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      adapterConfig: Record<string, unknown>;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+      },
+      id,
+    );
   }
 
   async function getIdentityById(id: string) {
@@ -549,6 +709,6 @@ export function agentRecordQueries(db: Db) {
     });
   }
 
-  return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+  return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyOrgAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
+    getById, getRestrictedById, getScopeById, getRuntimeScopeById, getSkillConfigById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

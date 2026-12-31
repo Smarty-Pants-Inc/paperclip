@@ -21,7 +21,8 @@ const same = (a: unknown, b: unknown) => nativeSha256(a) === nativeSha256(b);
 // Preserve the exact historical proof query: progress rows were never part of its
 // 1,000-row budget. Completed tools were included and must stay included.
 const LEGACY_EVENT_TYPES = ["runtime_request.created", "runtime_request.resolved", "runtime_request.cancelled", "runtime_request.expired", "turn.started", "turn.completed", "turn.failed", "turn.cancelled", "tool.execution.started", "tool.execution.completed"];
-const EVENT_TYPES = [...LEGACY_EVENT_TYPES, "tool.execution.progressed"];
+const EVENT_TYPES = [...LEGACY_EVENT_TYPES, "turn.interrupted", "tool.execution.progressed"];
+const TURN_ENDS = ["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"];
 // Progress does not consume the control-event budget. Keep the complete proof
 // bounded, including one overflow row, without truncating its terminal event.
 const MAX_CONTROL_EVENTS = 1000;
@@ -58,6 +59,17 @@ function isHistoricalUnboundWait(source: NativePlanWaitSource | undefined, forma
   return format.legacy && source !== undefined && source.toolExecutionId === undefined && source.toolLifecycleSha256 === undefined;
 }
 
+// A new reader can emit the same Runner completion with a new driver number.
+// The ordinal counts outputs of that delivery, not Runner events.
+function repeatsCompletion(previous: Record<string, unknown>, next: Record<string, unknown>) {
+  if (previous.eventType !== "turn.completed" || next.eventType !== "turn.completed" || previous.turnId !== next.turnId) return false;
+  const a = record(previous.runnerDelivery), b = record(next.runnerDelivery);
+  const outcome = record(next.payload);
+  return typeof a.sourceEventId === "string" && a.sourceEventId.trim() !== "" && a.sourceEventId === b.sourceEventId &&
+    Number.isSafeInteger(a.sourceSeq) && a.sourceSeq > 0 && a.sourceSeq === b.sourceSeq &&
+    outcome.status === "completed" && outcome.error == null && same(previous.payload, next.payload);
+}
+
 /** Only committed native request/answer/normal-terminal facts can create this passive wait. */
 export function nativePlanWaitFromFacts(facts: PlanWaitFacts) {
   return planWaitFromFacts(facts);
@@ -91,16 +103,23 @@ function planWaitFromFacts(facts: PlanWaitFacts, committedSource?: NativePlanWai
         typeof event.sourceInstanceId !== "string" || !event.sourceInstanceId || typeof event.sourceEventId !== "string" || !event.sourceEventId || !Number.isSafeInteger(event.sourceSeq) || event.sourceSeq < 1 || row.sourcePayloadSha256 !== nativeSha256(event) ||
         (lastSourceSeq.get(event.sourceInstanceId) ?? 0) >= event.sourceSeq || ids.has(event.sourceEventId) || seqs.has(`${event.sourceInstanceId}:${event.sourceSeq}`)) return null;
       lastSourceSeq.set(event.sourceInstanceId, event.sourceSeq);
-      lastRowSeq = row.seq; ids.add(event.sourceEventId); seqs.add(`${event.sourceInstanceId}:${event.sourceSeq}`); events.push(event);
+      lastRowSeq = row.seq; ids.add(event.sourceEventId); seqs.add(`${event.sourceInstanceId}:${event.sourceSeq}`);
+      // Verify both rows first. Keep the end the current executor actually saw,
+      // never joining across intervening work.
+      const previous = events.at(-1);
+      if (previous && repeatsCompletion(previous, event)) events.pop();
+      events.push(event);
     }
     const terminal = events.at(-1);
     if (!terminal || terminal.eventType !== "turn.completed" || record(terminal.payload).status !== "completed" || record(terminal.payload).error != null || typeof terminal.turnId !== "string") return null;
     const turn = events.filter(e => e.turnId === terminal.turnId);
-    if (turn.some(e => e.sourceInstanceId !== terminal.sourceInstanceId) || turn.filter(e => ["turn.completed", "turn.failed", "turn.cancelled"].includes(e.eventType)).length !== 1) return null;
+    if (turn.some(e => e.sourceInstanceId !== terminal.sourceInstanceId)) return null;
     const requests = turn.filter(e => e.eventType === "runtime_request.created");
     const created = requests.at(-1), request = record(record(created?.payload).request);
     if (!created || request.schema !== "paperclip.runtime_request.v2" || request.type !== "input" || request.requestKind !== "runtime" || request.status !== "pending" || request.turnId !== terminal.turnId ||
       !adapter.isRequest(request) || typeof request.requestId !== "string") return null;
+    if (events.some(e => e !== terminal && TURN_ENDS.includes(e.eventType) &&
+      (e.turnId === terminal.turnId || e.sourceSeq > created.sourceSeq))) return null;
     if (new Set(requests.map(e => record(record(e.payload).request).requestId)).size !== requests.length) return null;
     // No unresolved earlier input or later work is disguised as an accepted plan boundary.
     for (const start of requests) {

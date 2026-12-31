@@ -455,6 +455,11 @@ async function readFinalMessage(db: Db, binding: Binding, sessionId: string | nu
   });
 }
 
+/** The final message of one turn, or null when the turn is not known. */
+export async function readBoundBoardFinal(db: Db, binding: Binding, sessionId: string | null, turnId: string | null) {
+  return turnId ? readFinalMessage(db, binding, sessionId, turnId) : null;
+}
+
 /** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
  * name censored as configured (issues.ts addComment). */
 async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
@@ -466,6 +471,14 @@ async function storedAgentCommentBody(db: Db, companyId: string, body: string): 
     })
     : body;
   return redactCurrentUserText(linked, { enabled: (await instanceSettingsService(db).getGeneral({ db })).censorUsernameInLogs });
+}
+
+/** Compare without rewriting either post. A fence or an indented paragraph can contain code:
+ * keep leading whitespace throughout that answer rather than guess where the code ends. */
+function boardReplyForComparison(body: string): string {
+  const mayContainCode = /```|~~~|(?:^|\n[ \t]*\r?\n)(?: {4}| {0,3}\t)/.test(body);
+  if (mayContainCode) return body.trimEnd().split(/\r?\n/).map(line => line.trimEnd()).join("\n");
+  return body.trim().split(/\r?\n/).map(line => line.trim()).join("\n");
 }
 
 type RunComments = {
@@ -498,8 +511,8 @@ export async function unpostedBoardReply(db: Db, binding: Binding, { parts, sour
       eq(issueComments.authorAgentId, binding.agentId), isNull(issueComments.deletedAt),
     ));
   // The agent posted this same text itself: that comment is the reply, as for addComment.
-  const whole = await storedAgentCommentBody(db, binding.companyId, parts.join("\n\n"));
-  if (comments.some(comment => comment.body === whole)) return null;
+  const whole = boardReplyForComparison(await storedAgentCommentBody(db, binding.companyId, parts.join("\n\n")));
+  if (comments.some(comment => boardReplyForComparison(comment.body) === whole)) return null;
   // Replies the person already sees: what earlier runs that got the same message posted, and what this run posted since.
   // A run that a comment starts shows its own closing text whole, whatever else it posted.
   const replies = await earlierReplies(db, binding, source.sourceCommentId);

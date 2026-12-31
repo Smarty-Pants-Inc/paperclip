@@ -1,6 +1,6 @@
 import { trace, SpanStatusCode, type Context, type Span } from "@opentelemetry/api";
 import { getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
-import { nativeRunnerRegistrationTrace } from "./native-runner-execution-driver.js";
+import { callingRun } from "./native-runner-execution-driver.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 
 const phases = new Set(["runner.transport.cold_start", "runner.transport.resume", "runner.transport.attach", "runner.transport.prepare",
@@ -33,7 +33,7 @@ const callingRunPhases = new Set(["runner.transport.attach", "runner.transport.c
 const callingRunRows = new WeakMap<NativeRunTrace, number>();
 export function measureCallingRunOperation<T>(name: string, work: () => Promise<T>,
   options: { unmeasured?: () => Promise<T>; attributes?: Record<string, number | boolean> } = {}): Promise<T> {
-  const active = nativeRunnerRegistrationTrace.getStore();
+  const active = callingRun();
   const rows = active ? callingRunRows.get(active.trace) ?? 0 : 0;
   if (!active || rows >= 12) return (options.unmeasured ?? work)();
   callingRunRows.set(active.trace, rows + 1);

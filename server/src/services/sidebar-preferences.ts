@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companyUserSidebarPreferences,
@@ -65,7 +65,25 @@ export function sidebarPreferenceService(db: Db) {
           eq(companyUserSidebarPreferences.userId, userId),
         ),
       });
-      return toPreference(row?.projectOrder ?? [], row?.updatedAt ?? null);
+      return { ...toPreference(row?.projectOrder, row?.updatedAt ?? null), pinnedNavigation: row?.pinnedNavigation ?? null };
+    },
+
+    async savePins(companyId: string, userId: string, keys: string[], expected: string[] | null) {
+      const prefs = companyUserSidebarPreferences;
+      const pinnedNavigation = normalizeOrderedIds(keys);
+      const set = { pinnedNavigation, updatedAt: new Date() };
+      // Only a first save (including a legacy import) may create a row. An edit
+      // based on an existing list must conflict if the row no longer exists.
+      const [saved] = expected === null
+        ? await db.insert(prefs).values({ companyId, userId, pinnedNavigation })
+            .onConflictDoUpdate({ target: [prefs.companyId, prefs.userId], set, setWhere: isNull(prefs.pinnedNavigation) })
+            .returning()
+        : await db.update(prefs).set(set).where(and(
+            eq(prefs.companyId, companyId),
+            eq(prefs.userId, userId),
+            sql`${prefs.pinnedNavigation} IS NOT DISTINCT FROM ${JSON.stringify(expected)}::jsonb`,
+          )).returning();
+      return saved ? { ...toPreference(saved.projectOrder, saved.updatedAt), pinnedNavigation: saved.pinnedNavigation } : null;
     },
 
     async upsertProjectOrder(

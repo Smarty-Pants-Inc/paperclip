@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
+import { createSocket, type Socket } from "node:dgram";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import https, { createServer } from "node:https";
@@ -57,16 +59,47 @@ const allReleaseResumeCases = [
   ["codex", "adopted restart managed GitHub"] as const,
 ] as const;
 
+// Runner binds TCP itself. Hold the same loopback number on UDP for the whole
+// case so parallel fixtures cannot select it, even between Runner launches.
+// Stay below the ephemeral range so listen(0) and outgoing sockets cannot take it.
+async function leaseRunnerPort(): Promise<Socket> {
+  const floor = process.platform === "linux"
+    ? Number((await readFile("/proc/sys/net/ipv4/ip_local_port_range", "utf8")).trim().split(/\s+/)[0])
+    : 49_152;
+  const first = 16_000;
+  const count = Math.min(20_000, floor) - first;
+  if (!Number.isInteger(count) || count <= 0) throw new Error("No non-ephemeral Runner fixture ports");
+  const start = randomInt(count);
+  for (let i = 0; i < count; i++) {
+    const port = first + (start + i) % count;
+    const lease = createSocket("udp4");
+    try {
+      lease.bind(port, "127.0.0.1");
+      await once(lease, "listening");
+      const probe = createTcpServer();
+      probe.listen(port, "127.0.0.1");
+      await once(probe, "listening");
+      await new Promise<void>(resolve => probe.close(() => resolve()));
+      return lease;
+    } catch (error) {
+      lease.close();
+      if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+    }
+  }
+  throw new Error("No free Runner fixture port");
+}
+
 // The only replaced service is the external environment-task/Launcher edge.
 // Runtime, backend, owner, PRP ingress, checkpoint persistence and native Runner are real.
 export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopted"): void {
   const cases = allReleaseResumeCases.filter(([, mode]) => (group === "adopted") === mode.startsWith("adopted"));
   describeEmbeddedPostgres(`plugin Runner release/resume through the Core execution entry (${group})`, () => {
-    let currentCase: { teardown?: () => Promise<void> } | undefined;
+    type FixtureCase = { teardown?: () => Promise<void>; portLease?: Socket };
+    let currentCase: FixtureCase | undefined;
     afterEach(async () => {
       const finished = currentCase;
       currentCase = undefined;
-      await finished?.teardown?.();
+      try { await finished?.teardown?.(); } finally { finished?.portLease?.close(); }
     });
     const environment = nativeRestartFixture();
     const tlsIdentity = { key: Buffer.alloc(0), cert: Buffer.alloc(0) };
@@ -86,7 +119,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
     const nativeIt = process.platform === "win32" ? it.skip : realProcessIt;
     nativeIt.for(cases)("completes %s runs through a retained %s process", { timeout: 60_000 }, async ([harness, mode], context) => {
     if (harness === "claude" && !existsSync(fakeAcpxSidecar)) context.skip();
-    const thisCase: { teardown?: () => Promise<void> } = {};
+    const thisCase: FixtureCase = {};
     currentCase = thisCase;
     const adopted = mode.startsWith("adopted"), cancellation = mode.includes("cancellation"), heldClaimMode = mode === "cached held claim";
     const restart = mode.includes("restart"), relaunch = mode.includes("relaunch");
@@ -132,9 +165,8 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
       await writeFile(sidecarScript, "qualified fixture entry");
       await writeFile(sidecar, `#!/bin/sh\nexec ${quote(fakeAcpxSidecar)} --mode source-reconcile --profile-digest ${quote(claudeProfile.commandDigest)} --journal ${quote(calls)} --source-fault ${quote(join(root, "fault"))} --wait-completion-feedback\n`, { mode: 0o700 });
     }
-    const probe = createTcpServer(); await new Promise<void>(done => probe.listen(0, "0.0.0.0", done));
-    const address = probe.address(); if (!address || typeof address === "string") throw new Error("Fixture listener unavailable");
-    const runnerPort = address.port; await new Promise<void>(done => probe.close(() => done()));
+    thisCase.portLease = await leaseRunnerPort();
+    const runnerPort = thisCase.portLease.address().port;
     const tls = createServer(tlsIdentity);
     const sockets = new Set<WebSocket>(), websocket = new WebSocketServer({ noServer: true });
     let listenPath = "";
@@ -232,7 +264,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
         listenPath = `/api/runner/v1/connect/${operation.runner.runId}`;
         handle = spawnRunner({ ...operation.launch, stateDirectory: runnerRoot, identity: prepared.operation.requirements.identity, ticket: operation.bootstrapTicket,
           runnerBinaryPath: binary, maxOutboxBytes: operation.launch.maxOutboxBytes, p0ReserveBytes: operation.launch.p0ReserveBytes,
-          connection: { mode: "listen", listenAddress: "0.0.0.0", listenPort: runnerPort, listenPath }, processLauncher: host.launch,
+          connection: { mode: "listen", listenAddress: "127.0.0.1", listenPort: runnerPort, listenPath }, processLauncher: host.launch,
           environment: { PATH: process.env.PATH },
           ...(harness === "claude" ? { acpxLaunchProfile: { authorityDigest: `sha256:${sha("fixture authority")}`, command: sidecar,
             commandSha256: `sha256:${sha(await readFile(sidecar, "utf8"))}`, sidecarScript,
@@ -270,7 +302,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
         host = createPrivateHostControlFixture(); hosts.push(host);
         handle = spawnRunner({ ...launch, stateDirectory: runnerRoot, identity, ticket: operation.bootstrapTicket,
           runnerBinaryPath: binary, maxOutboxBytes: launch.maxOutboxBytes, p0ReserveBytes: launch.p0ReserveBytes,
-          connection: { mode: "listen", listenAddress: "0.0.0.0", listenPort: runnerPort, listenPath }, processLauncher: host.launch,
+          connection: { mode: "listen", listenAddress: "127.0.0.1", listenPort: runnerPort, listenPath }, processLauncher: host.launch,
           environment: { PATH: process.env.PATH },
           ...(harness === "claude" ? { acpxLaunchProfile: { authorityDigest: `sha256:${sha("fixture authority")}`, command: sidecar,
             commandSha256: `sha256:${sha(await readFile(sidecar, "utf8"))}`, sidecarScript,

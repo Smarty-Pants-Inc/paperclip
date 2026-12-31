@@ -150,8 +150,13 @@ and effects still enforce their own authorization and approval rules.
 
 For repository implementation work, native task contracts retain delivery
 obligations across follow-up comments. Agents register their delivery PR as a
-`pull_request` work product and include its URL in result `artifacts`. Creating
-a local commit or opening a PR does not complete that delivery.
+`pull_request` work product and cite it in result `artifacts` with kind
+`pull_request`. The `ref` accepts a GitHub PR URL or a reference in the form
+`work_product:<id>`, `work-product:<id>`, or `artifact:<id>`. The referenced
+record must be a non-archived PR work product on the same task and company
+with one verifiable GitHub identity. If the record gives conflicting identities,
+correct its URL and metadata so they identify the same PR. Creating a local
+commit or opening a PR does not complete that delivery.
 
 Before accepting Done, the server verifies each non-archived PR work product and
 GitHub PR artifact with the company-scoped GitHub resolver. Only a verified merge
@@ -192,7 +197,8 @@ conditions before model disposition:
 | Workspace finalization failed | Preserve | Record a retryable finalization error |
 | Run performs a named native completion review | Preserve | The recorded review decision controls the child; unresolved review records a reviewer recovery action |
 | Run was cancelled | Preserve | Release run resources |
-| Run failed | Preserve | Schedule recovery |
+| Pi refuses the first request of a task turn before any output or tool work | `blocked` (unless the task is already in review) | Ask the board to change the text or model and start a fresh session. Keep any existing block, and keep an In review task In review with its pending review. |
+| Other run failure | Preserve | Schedule recovery unless the failure needs a person |
 | Approval, interaction, or execution stage is pending | `in_review` | Materialize/bind the governance gate and notify its owner |
 | Completion satisfies its authority policy | `done` | Release checkout |
 | Runner reports a concrete attention request with a reviewer and decision | `in_review` | Bind the requested reviewer |
@@ -321,7 +327,7 @@ Examples:
   result with an informational run-log entry and no task warning or repair action;
 - other workspace-finalization failures preserve the claim and record a retryable
   error rather than falsely completing the issue;
-- a failed provider run preserves partial evidence and schedules recovery;
+- a failed provider run preserves partial evidence. A typed `provider_policy_refusal` on a Pi task stops automatic recovery only at the start of the turn. While that decision blocks the task, an agent's comment stays on the task as a note, even with `resume: true`. It neither reopens the task nor wakes the assignee. A person's message can still resume it. Pi can omit all-zero usage. A later refusal after output, reasoning, tool work or multiple requests follows normal failed-turn recovery, as does incomplete usage. An existing block, backlog item or In review task keeps its status and pending review;
 - a status-version race causes bounded reassessment against current issue
   state; and
 - a materialization failure records the failed phase and next retry time rather
@@ -400,6 +406,18 @@ report is incomplete, verification failed, or the agent says `needs_review`.
 A new review interaction requires an explicit attention request naming the
 reviewer's responsibility and the decision. The card displays that request.
 Waiting for CI remains agent work, not a human completion approval.
+
+A completion request does not make the task creator its reviewer. A standard
+worker can request review from the pool. For that worker, a claim or transfer
+names the reviewer for later submissions, even when a report asks a new question.
+
+A `low_trust_review` worker needs permission to ask a person and a responsible
+user on the task who can answer. Otherwise the report and request stay in a
+masked, quarantined comment on the same task. Links and mentions appear as
+literal text. On resubmission the worker must explicitly ask for a person
+again. A changed file alone is not an ask.
+Other reviewers and independent gates still apply. If no reviewer remains,
+Paperclip uses bounded incomplete-work recovery, not an implied approval.
 
 The native runner returns current approval/dependency constraints to the agent
 when it calls `paperclip_finish`. An empty `needs_review` report without an

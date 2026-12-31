@@ -1,8 +1,14 @@
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
 
+// A cancelled successor can be readmitted only against the original workspace wait.
+export function workspaceWaitContext(wait: { issueId: string; waiterId: string; reviewStageId?: string | null }) {
+  return { workspaceWaitIssueId: wait.issueId, workspaceWaiterId: wait.waiterId, workspaceReviewStageId: wait.reviewStageId };
+}
+
 const recoveryContextKeys = [
   "issueId", "taskId", "retryReason", "source", "wakeReason",
+  "workspaceWaitIssueId", "workspaceReviewStageId", "workspaceWaiterId",
   "handoffReason", "handoffRequired", "handoffAttempt", "maxHandoffAttempts",
   "sourceRunId", "resumeFromRunId", "missingDisposition",
   "providerQuotaRetryNotBefore", "transientRetryNotBefore",

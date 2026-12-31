@@ -14,14 +14,34 @@ function record(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
+/**
+ * The person another identity of the same organization-grant account named: `<grant>:<person>:<rest>` against this
+ * run's `<grant>:<this person>:<rest>`, the same grant, credential and epoch (or the same token generation) for a
+ * different person. Only the shared-audience decision may treat that as this conversation's account.
+ */
+export function sharedGrantOtherPerson(stored: unknown, current: string): string | null {
+  const parts = /^([^:]+):([^:]+):(.+)$/.exec(current);
+  if (!parts || typeof stored !== "string") return null;
+  const [, grantId, person, rest] = parts;
+  const prefix = `${grantId}:`, suffix = `:${rest}`;
+  if (!stored.startsWith(prefix) || !stored.endsWith(suffix)) return null;
+  const user = stored.slice(prefix.length, stored.length - suffix.length);
+  return user.length > 0 && user !== person && !user.includes(":") ? user : null;
+}
+
 export function managedAiSessionIdentityCompatible(
   stored: unknown,
   sessionIdentity: string,
   credentialIdentity: string,
+  // Only for an organization grant whose task-session record allows another person (managed-ai-session-personal-use.ts).
+  sharedGrantMigration = false,
 ): boolean {
   // Legacy token identities can migrate only before any manual replacement.
   // Replacing even the same credential bytes increments the epoch.
-  return stored === sessionIdentity || (sessionIdentity.endsWith(":0") && stored === credentialIdentity);
+  if (stored === sessionIdentity || (sessionIdentity.endsWith(":0") && stored === credentialIdentity)) return true;
+  // The same organization account saved for another person, when the caller's record allows it.
+  return sharedGrantMigration && (sharedGrantOtherPerson(stored, sessionIdentity) !== null
+    || (sessionIdentity.endsWith(":0") && sharedGrantOtherPerson(stored, credentialIdentity) !== null));
 }
 
 export function aiConnectionOnlyConfigRevision(revision: ConfigRevision): boolean {
@@ -52,14 +72,30 @@ export function aiConnectionSessionCompatibilityInputs(input: {
   sessionIdentity: string;
   credentialIdentity: string;
   revisions: readonly ConfigRevision[];
+  sharedGrantMigration?: boolean;
 }) {
-  if (!managedAiSessionIdentityCompatible(input.storedIdentity, input.sessionIdentity, input.credentialIdentity)) return [];
+  if (!managedAiSessionIdentityCompatible(input.storedIdentity, input.sessionIdentity, input.credentialIdentity,
+    input.sharedGrantMigration)) return [];
   const configs = [input.effectiveAdapterConfig];
   if (input.storedIdentity === input.credentialIdentity && input.sessionIdentity.endsWith(":0")) {
     const managed = { ...record(input.effectiveAdapterConfig.managedAiConnection) };
     delete managed.sessionIdentity;
     managed.identity = input.credentialIdentity;
     configs.push({ ...input.effectiveAdapterConfig, managedAiConnection: managed });
+  }
+  if (input.sharedGrantMigration) {
+    // The saved session's fingerprint names the person it was written for, in both fields.
+    const managed = record(input.effectiveAdapterConfig.managedAiConnection);
+    const sessionUser = sharedGrantOtherPerson(input.storedIdentity, input.sessionIdentity);
+    if (sessionUser) configs.push({ ...input.effectiveAdapterConfig,
+      managedAiConnection: { ...managed, responsibleUserId: sessionUser, sessionIdentity: input.storedIdentity } });
+    const tokenUser = input.sessionIdentity.endsWith(":0")
+      ? sharedGrantOtherPerson(input.storedIdentity, input.credentialIdentity) : null;
+    if (tokenUser) {
+      const legacy: Record<string, unknown> = { ...managed, responsibleUserId: tokenUser, identity: input.storedIdentity };
+      delete legacy.sessionIdentity;
+      configs.push({ ...input.effectiveAdapterConfig, managedAiConnection: legacy });
+    }
   }
   const variants = [{ agentRuntimeConfig: input.agentRuntimeConfig, agentConfigRevision: input.agentConfigRevision }];
   if (input.router) {
