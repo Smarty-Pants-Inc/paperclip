@@ -1,0 +1,49 @@
+name: Try the image signature
+on:
+  push:
+    branches: [ci/sign-try]
+permissions: {}
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      built: ${{ steps.build.outputs.digest }}
+    steps:
+      - id: build
+        run: printf 'digest=sha256:%s\n' "$(printf '%s\n' 'made-up image index, only to try the signature' | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+  already-there:
+    runs-on: ubuntu-latest
+    outputs:
+      built: ${{ steps.build.outputs.digest }}
+    steps:
+      - id: build
+        if: github.ref == 'refs/heads/never'
+        run: echo digest=sha256:none >> "$GITHUB_OUTPUT"
+  sign:
+    needs: build-and-push
+    if: needs.build-and-push.outputs.built != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Sign the image's digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ github.repository }}
+          subject-digest: ${{ needs.build-and-push.outputs.built }}
+  sign-when-nothing-was-built:
+    needs: already-there
+    if: needs.already-there.outputs.built != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Sign the image's digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ github.repository }}
+          subject-digest: ${{ needs.already-there.outputs.built }}
