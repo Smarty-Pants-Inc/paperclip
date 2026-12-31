@@ -103,7 +103,7 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, recordUnblockAction, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
-import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { parseTaskSearch, probeSelectiveTaskSearchCandidates, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -10527,6 +10527,8 @@ export function issueService(db: Db) {
             ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), undefined, {
               includeDisplayStatus: false,
               scopeFilter: and(...conditions),
+              // Score only: nothing here reads the context flags of a fuzzy row.
+              literalCandidateIds: await probeSelectiveTaskSearchCandidates(db, companyId, taskSearch),
             })}
             SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
           ) task_search`, sql`task_search.id = ${issues.id}`)

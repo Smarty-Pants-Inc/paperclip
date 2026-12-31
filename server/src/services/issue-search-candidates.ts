@@ -10,17 +10,23 @@ import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 import {
   taskSearchAny,
   taskSearchBitmaskOf,
+  probeSelectiveTaskSearchCandidates,
+  runInParallelTaskSearchSnapshot,
+  sampleSelectiveTaskSearchTerms,
   taskSearchContextMaskQueries,
   taskSearchCtes,
   taskSearchDirectScoreExpr,
   taskSearchFuzzyCondition,
   taskSearchIdentStarts,
   taskSearchIssueBitmask,
+  taskSearchIssueMasks,
   taskSearchIssueTerms,
   taskSearchScore,
   taskSearchTermMatch,
+  taskSearchTextMasks,
   taskSearchTitleTerms,
   type TaskSearch,
+  type TaskSearchSelectiveTerm,
 } from "./task-search.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
@@ -35,6 +41,7 @@ export type SearchCandidateSelection = {
 };
 
 const RARE_TOKEN_PROBE_CAP = 500;
+const SCOPED_CANDIDATE_CAP = 5000;
 const ORDER_CUTOFF_REMAINING_CAP = 1000;
 const ORDER_PREFIX_BATCH_MAX = 500;
 const ORDER_PREFIX_BATCH_MIN = 200;
@@ -61,14 +68,12 @@ async function probeRareTokenCandidateSuperset(
   companyId: string,
   taskSearch: TaskSearch,
   options?: {
-    allowSingleToken?: boolean;
     issueScopeFilter?: SQL;
     probeCap?: number;
   },
 ): Promise<string[] | undefined> {
   const n = taskSearch.tokens.length;
   if (n === 0) return [];
-  if (n < 2 && !options?.allowSingleToken) return undefined;
   const probeCap = options?.probeCap ?? RARE_TOKEN_PROBE_CAP;
   const issueTerms = taskSearchIssueTerms(taskSearch);
   const identStarts = taskSearchIdentStarts(taskSearch);
@@ -169,7 +174,7 @@ type SearchPageRow = {
  *    `created_at > t_cutoff`.
  */
 async function executeSearchTierPage(
-  db: Db,
+  db: Pick<Db, "execute">,
   params: {
     companyId: string;
     leadingWithClause: SQL;
@@ -644,11 +649,12 @@ async function selectSearchOrderCandidatePage(
   };
 
   // Stage 3: Bounded per-token cardinality probe across issues/comments/documents.
-  const literalCandidateIds = await probeRareTokenCandidateSuperset(db, companyId, taskSearch, {
-    allowSingleToken: true,
-    issueScopeFilter: scopedFilter,
-    probeCap: rareTokenProbeCap,
-  });
+  const literalCandidateIds = n > 1
+    ? await probeSelectiveTaskSearchCandidates(db, companyId, taskSearch)
+    : await probeRareTokenCandidateSuperset(db, companyId, taskSearch, {
+      issueScopeFilter: scopedFilter,
+      probeCap: rareTokenProbeCap,
+    });
 
   if (literalCandidateIds !== undefined) {
     if (literalCandidateIds.length === 0) {
@@ -733,10 +739,9 @@ async function selectSearchOrderCandidatePage(
     ? sql`AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])`
     : sql``;
 
-  return selectLiteralOrFuzzyOrderPage(db, {
-    whereClause,
-    literalMatchesCtes: sql`
-      WITH
+  // One term has its own query per table, several terms read all texts in one pass.
+  const candidateCtes = n === 1
+    ? sql`
         comment_masks AS MATERIALIZED (${comments}),
         document_masks AS MATERIALIZED (${documents}),
         issue_masks AS MATERIALIZED (
@@ -761,6 +766,25 @@ async function selectSearchOrderCandidatePage(
           HAVING ((bit_or(i_mask) | bit_or(c_mask) | bit_or(d_mask)) & ${fullTokenMask}) = ${fullTokenMask}
               OR (bit_or(i_mask) & ${identBit}) <> 0
         ),
+      `
+    : sql`
+        text_masks AS MATERIALIZED (
+          ${taskSearchTextMasks(companyId, taskSearch, {
+            issueCondition: sql`${scopedFilter} ${issueCandidateGuard}`,
+            contextGuard: literalCandidateIds && ((issueId) => sql`${issueId} = ANY(${sql.param(literalCandidateIds)}::uuid[])`),
+          })}
+        ),
+        literal_candidates AS MATERIALIZED (
+          SELECT id FROM text_masks
+          WHERE ((i_mask | c_mask | d_mask) & ${fullTokenMask}) = ${fullTokenMask} OR (i_mask & ${identBit}) <> 0
+        ),
+      `;
+
+  return selectLiteralOrFuzzyOrderPage(db, {
+    whereClause,
+    literalMatchesCtes: sql`
+      WITH
+        ${candidateCtes}
         literal_matches AS MATERIALIZED (
           SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
           FROM literal_candidates lc JOIN ${issues} ON ${issues.id} = lc.id
@@ -877,9 +901,26 @@ export async function selectSearchCandidatePage(
     requireFullWindow: true,
   });
 
-  // Tier 2: include description (still zero issue_comments/documents scans).
-  if (pageRows.length < limit) {
-    pageRows = await executeSearchTierPage(db, {
+  // Tiers 2 and 3 read descriptions, then comments and documents. With several
+  // tokens they share one snapshot and one sample of how common each token is.
+  // A company with little text gives no sample, and needs no snapshot.
+  const runTextTiers = async (
+    execDb: Pick<Db, "execute">,
+    selectiveTerms?: TaskSearchSelectiveTerm[],
+  ): Promise<SearchPageRow[]> => {
+    const n = taskSearch.tokens.length;
+    // A selective token makes the trigram index fast. When all are common, read
+    // each description once instead, and leave `whereClause` to the matches: it
+    // holds a privacy walk, which PostgreSQL cannot run in parallel workers.
+    const holdsAllTerms = selectiveTerms?.length === 0
+      ? sql`${issues.id} IN (
+          SELECT masks.id FROM (${taskSearchIssueMasks(taskSearch, sql`${issues.companyId} = ${companyId} AND ${visibleIssueCondition()}`)}) masks
+          WHERE (masks.mask & ${(1 << n) - 1}) = ${(1 << n) - 1} OR (masks.mask & ${1 << n}) <> 0
+        )`
+      : sql`(${identStarts} OR (${sql.join(issueTerms, sql` AND `)}))`;
+
+    // Tier 2: include description (still zero issue_comments/documents scans).
+    const issueRows = await executeSearchTierPage(execDb, {
       companyId,
       leadingWithClause: sql`WITH`,
       scoredBody: sql`
@@ -890,10 +931,7 @@ export async function selectSearchCandidatePage(
           ${taskSearchDirectScoreExpr(taskSearch, "issue")} AS score
         FROM ${issues}
         WHERE ${whereClause}
-          AND (
-            ${identStarts}
-            OR (${sql.join(issueTerms, sql` AND `)})
-          )
+          AND ${holdsAllTerms}
       `,
       includePriority,
       ascendingActivity,
@@ -901,23 +939,31 @@ export async function selectSearchCandidatePage(
       offset,
       requireFullWindow: true,
     });
-  }
+    if (issueRows.length >= limit) return issueRows;
 
-  // Tier 3: full search (comments, documents, and fuzzy fallback).
-  // For multi-token queries, first check if any single token is rare (<= 500
-  // matches per source) so we avoid scanning tens of thousands of comments for
-  // common sibling tokens.
-  if (pageRows.length < limit) {
-    const literalCandidateIds = await probeRareTokenCandidateSuperset(db, companyId, taskSearch, {
-      probeCap: caps?.rareTokenProbeCap,
-    });
+    // Tier 3: full search (comments, documents, and fuzzy fallback). With
+    // several tokens, read only tasks that hold the rarest ones, and only tasks
+    // in scope when those are few.
+    let literalCandidateIds: string[] | undefined;
+    if (selectiveTerms) {
+      literalCandidateIds = await probeSelectiveTaskSearchCandidates(execDb, companyId, taskSearch, { sampledTerms: selectiveTerms });
+      const scoped = toArray<{ id: string }>(await execDb.execute(sql`
+        SELECT ${issues.id} AS id FROM ${issues}
+        WHERE ${whereClause}
+          ${literalCandidateIds ? sql`AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])` : sql``}
+        LIMIT ${SCOPED_CANDIDATE_CAP + 1}
+      `));
+      if (scoped.length <= SCOPED_CANDIDATE_CAP) literalCandidateIds = scoped.map((row) => row.id);
+    }
     const priorityFromMatched = sql`CASE m.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
     const searchCtes = taskSearchCtes(companyId, taskSearch, true, whereClause, undefined, {
       includeDisplayStatus: false,
       scopeFilter: whereClause,
+      scopeFilterAfterMasks: n > 1,
+      // Score only: nothing here reads the context flags of a fuzzy row.
       literalCandidateIds,
     });
-    pageRows = await executeSearchTierPage(db, {
+    return executeSearchTierPage(execDb, {
       companyId,
       leadingWithClause: sql`${searchCtes},`,
       scoredBody: sql`
@@ -934,6 +980,12 @@ export async function selectSearchCandidatePage(
       offset,
       requireFullWindow: false,
     });
+  };
+  if (pageRows.length < limit) {
+    const selectiveTerms = await sampleSelectiveTaskSearchTerms(db, companyId, taskSearch);
+    pageRows = selectiveTerms
+      ? await runInParallelTaskSearchSnapshot(db, (execDb) => runTextTiers(execDb, selectiveTerms))
+      : await runTextTiers(db);
   }
 
   const lastActivityByIssueId = new Map<string, SearchCandidateLastActivity>();
