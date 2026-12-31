@@ -6,7 +6,7 @@ import { ACTIONS, Elsewhere, button, connectApp, dialog, visible, type Make, typ
 const NAME = {
   profile: 'Leaflet readers', name: 'Name', next: 'Continue', allTools: /^All Leaflet press tools/, choose: 'Select agents', done: 'Done', save: 'Save profile', saved: 'Profile saved', mayNot: 'Access profiles require editing access',
   edit: 'Edit', update: 'Save', updated: 'Profile updated', remove: 'Remove', removed: 'Assignment removed', nobody: 'Not assigned yet', delete: 'Delete', deleted: 'Profile deleted',
-  gateway: 'Toggle gateway', off: 'Gateway off', on: 'Gateway on', issue: 'Issue token', tokenName: /^Token name/, copyNow: /^New token/, noGateway: "Couldn't load the gateway",
+  gateway: 'Toggle gateway', off: 'Gateway off', on: 'Gateway on', issue: 'Issue token', tokenName: /^Token name/, copyNow: /^New token/, dismiss: 'Dismiss new token', noGateway: "Couldn't load the gateway",
 };
 const note = (x: X, text: string) => expect(x.screen.getByText(text, { exact: true, ...visible }).first()).toBeVisible();
 const tools = (x: X) => `/api/companies/${x.company.id}/tools`;
@@ -62,7 +62,11 @@ const token: Steps = async (x) => {
   await x.go(`/apps/gateways/${x.extra.gateway}/tokens`);
   await x.step('named', async () => { await button(x.main, NAME.issue).click(); await x.main.getByRole('textbox', { name: NAME.tokenName }).fill('The printer'); });
   let shown = '';
-  await x.step('shown once', async () => { await button(x.main, NAME.issue).last().click(); await x.see(NAME.copyNow); shown = (await x.main.getByText(/^pcgw_/).first().textContent())!.trim(); });
+  await x.step('shown once', async () => {
+    await button(x.main, NAME.issue).last().click(); await x.see(NAME.copyNow); shown = (await x.main.getByText(/^pcgw_/).first().textContent())!.trim();
+    // the picture is taken at the end of the step: no key in it
+    await button(x.main, NAME.dismiss).click(); await expect(x.main.getByText(shown)).toHaveCount(0);
+  });
   expect(await uses(x, shown)).toBe(200); expect(await uses(x, `${shown}x`)).toBe(401);
 };
 const gatewayRefused: Steps = async (x) => {

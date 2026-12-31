@@ -214,7 +214,8 @@ async function startFastDisposablePostgres(
           } finally {
             // A database that others start from has to end cleanly, with everything written; if it doesn't, it isn't kept.
             if (DATABASE_KEEP) await instance.stopGracefully();
-            else await instance.stop();
+            else if (DATABASE_FROM) await instance.stop();
+            else await instance.stop().catch(() => {});
             if (DATABASE_KEEP) await fs.promises.cp(dataDir, DATABASE_KEEP, { recursive: true });
             await fs.promises.rm(dataDir, { recursive: true, force: true });
           }
@@ -379,11 +380,11 @@ if (usesExternalPostgres) {
   process.once("SIGINT", () => void shutdownExternal("SIGINT"));
   process.once("SIGTERM", () => void shutdownExternal("SIGTERM"));
 } else {
-  // Whoever has asked this process to end reads from its exit code whether everything has ended in order: 0 only then. A fault on
-  // the way is in the log, and leaves the signal's code (143).
+  // With KEEP or FROM, the exit code says whether everything has ended in order: 0 only then. A fault on the way is in the log,
+  // and leaves the signal's code (143). Without them, it is the signal's code as ever.
   let serverEnded = false;
   let inOrder = false;
-  process.on("exit", () => { if (inOrder) process.exitCode = 0; });
+  if (DATABASE_KEEP || DATABASE_FROM) process.on("exit", () => { if (inOrder) process.exitCode = 0; });
   beforeTestPostgresShutdown({
     stop: async (signal) => {
       if (shuttingDown) return;
