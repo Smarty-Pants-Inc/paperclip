@@ -59,8 +59,8 @@ export async function originalPage(mark: Mark, after: number, limit: number) {
   } finally { store.close(); }
 }
 
-export async function rowSum(tx: Tx, run: RunEventCopyRun) {
-  return writeRunEventLines(tx, run, new Writable({ write(_chunk, _encoding, done) { done(); } }), AbortSignal.timeout(600_000));
+export async function rowSum(tx: Tx, run: RunEventCopyRun, beforeSeq?: number) {
+  return writeRunEventLines(tx, run, new Writable({ write(_chunk, _encoding, done) { done(); } }), AbortSignal.timeout(600_000), beforeSeq);
 }
 
 // Lock the parent (also blocking new foreign-key references) and every
@@ -85,8 +85,8 @@ export async function withOriginal<T>(db: Db, store: CopyStore, mark: Mark,
         join heartbeat_runs r on r.id=s.run_id and r.company_id=s.company_id
         where s.run_id=${mark.runId} and s.company_id=${mark.companyId} and s.store_id=${mark.storeId}
           and s.object_key=${mark.objectKey} and s.content_sha256=${mark.contentSha256} and s.kept_sha256=${mark.keptSha256}
-          and r.next_event_seq=s.next_event_seq and r.finished_at=s.run_finished_at for update of s`);
-      if (!current || (await rowSum(tx, mark)).sha256 !== mark.keptSha256) throw new RunEventCopyError("remaining_rows_changed");
+          and r.next_event_seq>=s.next_event_seq and r.finished_at=s.run_finished_at for update of s`);
+      if (!current || (await rowSum(tx, mark, mark.nextEventSeq)).sha256 !== mark.keptSha256) throw new RunEventCopyError("remaining_rows_changed");
       await tx.execute(sql`create temporary table run_event_copy_check (like heartbeat_run_events) on commit drop`);
       let contentBytes = 0;
       async function* bytes() {
@@ -94,10 +94,10 @@ export async function withOriginal<T>(db: Db, store: CopyStore, mark: Mark,
       }
       const checked = await restoreRunEventLines(tx, mark, bytes(), mark.contentSha256);
       const [foreign] = await tx.execute(sql`select 1 from pg_temp.run_event_copy_check
-        where company_id<>${mark.companyId} or run_id<>${mark.runId} limit 1`);
+        where company_id<>${mark.companyId} or run_id<>${mark.runId} or seq>=${mark.nextEventSeq} limit 1`);
       if (foreign) throw new RunEventCopyError("file_of_another_run");
       return apply(tx, { count: checked.rowsInFile, bytes: file.bytes, contentBytes });
-    }, true);
+    }, "locked");
   } finally { await file.close(); }
 }
 
@@ -108,7 +108,7 @@ export async function putBack(db: Db, store: CopyStore, run: RunEventCopyRun) {
     await tx.execute(sql`insert into heartbeat_run_events as e select * from pg_temp.run_event_copy_check
       on conflict (run_id, seq) do update set payload=excluded.payload
       where e.payload is distinct from excluded.payload`);
-    if ((await rowSum(tx, run)).sha256 !== mark.contentSha256) throw new RunEventCopyError("restore_differs");
+    if ((await rowSum(tx, run, mark.nextEventSeq)).sha256 !== mark.contentSha256) throw new RunEventCopyError("restore_differs");
     await tx.execute(sql`delete from heartbeat_run_event_shortenings where run_id=${run.runId}`);
     return { restored: file.count };
   });

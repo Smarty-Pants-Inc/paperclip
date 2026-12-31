@@ -28,6 +28,7 @@ function scope(options: Options, store: string, at: string) {
     select r.id, r.company_id, r.xmin::text as revision, n.xmin::text as previous,
       r.finished_at, coalesce(n.started_at, '-infinity') as tried,
       case when s.run_id is not null and (s.company_id<>r.company_id or s.store_id<>${store}) then 'other_store'
+        when s.next_event_seq<>r.next_event_seq then 'shortened_run_changed'
         when n.kind <> 'event_copy' then 'other_kind'
         when n.company_id<>r.company_id or n.store_id<>${store} then 'other_store'
         when ${runEventCopyCountsSql("n", "r")} then 'verified'

@@ -6,13 +6,14 @@ import type { RunEventCopyFixture } from "./run-event-copies.fork.js";
 
 // A BEFORE trigger waits on the test's lock *only* at publication. At that
 // point both reads have finished. Find the exact socket via pg_stat_activity.
-export async function atVerification(fixture: RunEventCopyFixture) {
+export async function atVerification(fixture: RunEventCopyFixture, shortening = false) {
   const { db } = fixture;
   const lock = await db.$client.reserve();
   await lock`select pg_advisory_lock(879121)`;
   await db.execute(sql`create or replace function stop_verification() returns trigger language plpgsql as $$
     begin perform pg_advisory_xact_lock(879121); return new; end $$`);
-  await db.execute(sql`create or replace trigger gate before update on heartbeat_run_event_copies
+  await db.execute(shortening ? sql`create or replace trigger gate after insert on heartbeat_run_event_shortenings
+    for each row execute function stop_verification()` : sql`create or replace trigger gate before update on heartbeat_run_event_copies
     for each row when (new.state = 'verified' and old.state = 'copying') execute function stop_verification()`);
   const url = new URL(fixture.databaseUrl);
   const port = Number(url.port);
@@ -79,7 +80,7 @@ export async function atVerification(fixture: RunEventCopyFixture) {
     async close() {
       await release();
       relay.close();
-      await db.execute(sql`drop trigger gate on heartbeat_run_event_copies`);
+      await db.execute(shortening ? sql`drop trigger gate on heartbeat_run_event_shortenings` : sql`drop trigger gate on heartbeat_run_event_copies`);
     },
   };
 }

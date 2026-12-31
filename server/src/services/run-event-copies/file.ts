@@ -12,13 +12,15 @@ import { compareRunEventLines, readRunEventLines, RunEventCopyError, writeRunEve
   runEventColumns, runEventRowSql, type RunEventCopyColumn, type RunEventCopyRun, type Tx } from "./lines.js";
 import type { Download } from "./store.js";
 
-/** One consistent read, in a fixed text form for every type. No storage requests here. */
-export function inSnapshot<T>(db: Db, read: (tx: Tx) => Promise<T>, publish = false): Promise<T> {
+/** A fixed text form for every type. No storage requests here. The
+ * locked mode takes explicit parent and event locks instead of freezing
+ * a snapshot before waiting for them. It must see intervening commits. */
+export function inSnapshot<T>(db: Db, read: (tx: Tx) => Promise<T>, publish: boolean | "locked" = false): Promise<T> {
   return db.transaction(async tx => {
     await tx.execute(sql`select set_config('TimeZone', 'UTC', true), set_config('DateStyle', 'ISO, MDY', true),
       set_config('IntervalStyle', 'postgres', true), set_config('extra_float_digits', '1', true), set_config('bytea_output', 'hex', true)`);
     return read(tx);
-  }, { isolationLevel: "repeatable read", accessMode: publish ? "read write" : "read only" });
+  }, { isolationLevel: publish === "locked" ? "read committed" : "repeatable read", accessMode: publish ? "read write" : "read only" });
 }
 
 /** Local, anonymous spool. The kernel reclaims it even on SIGKILL. */
