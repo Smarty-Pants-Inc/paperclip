@@ -18,6 +18,7 @@ import {
   resolveCurrentWakeCommentsBinding,
 } from "./current-wake-comments.js";
 import { buildPaperclipTaskMarkdown } from "../heartbeat.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -231,6 +232,22 @@ describeEmbeddedPostgres("current external-chat wake comment reader", () => {
     await expect(assertCurrentWakeCommentsRead(db, seeded)).resolves.toBe(
       undefined,
     );
+  });
+
+  it("masks what the wake's opening masks: also a value that only the run's environment resolved to", async () => {
+    const registered = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL", outputOnly = "ZXWVTSRQPNMLKJHGZXWVTSRQPN";
+    const seeded = await seed({ bodies: [`Use ${registered} here.`, `And ${outputOnly} there.`] });
+    await createRunSecretRedactionRegistry(db).register(seeded.companyId, seeded.runId, registered);
+    await createRunOutputSecretStore(db).registerAll(seeded.companyId, seeded.runId, [outputOnly]);
+    const binding = (await resolveCurrentWakeCommentsBinding(db, seeded))!;
+    const page = await readCurrentWakeComments(db, binding, { cursor: null });
+    const text = page.comments.map((comment) => comment.bodyChunk).join("\n");
+    expect(page.comments.map((comment) => comment.id)).toEqual(seeded.commentIds);
+    expect(text).toMatch(/^Use .+ here\.\nAnd .+ there\.$/);
+    expect(text).not.toContain(registered);
+    expect(text).not.toContain(outputOnly);
+    expect(page.complete).toBe(true);
+    await expect(assertCurrentWakeCommentsRead(db, seeded)).resolves.toBe(undefined);
   });
 
   it("requires ordered pages and fails the completion fence after a comment changes", async () => {
