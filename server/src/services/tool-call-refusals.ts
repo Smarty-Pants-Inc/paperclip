@@ -20,6 +20,7 @@ const POLICY_REFUSAL_REASON_CODES = [
   "deny_run_context_mismatch",
   "deny_missing_agent",
   "github_repo_outside_app_installations",
+  "mcp_file_approval_needs_attachment",
   "rate_limited",
 ] as const satisfies readonly ToolAccessReasonCode[];
 

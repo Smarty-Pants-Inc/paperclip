@@ -1,7 +1,8 @@
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect as netConnect, isIP, type Socket } from "node:net";
-import { Readable } from "node:stream";
+import { Readable, pipeline } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import { RemoteHttpConnectionPool } from "./remote-http-connection-pool.js";
@@ -326,7 +327,10 @@ async function sendRequest(input: {
 }): Promise<Response> {
   const { endpoint, hostname, port, useTls, connection, init, signal, responseTimeoutMs, error } = input;
   const headers = new Headers(init.headers);
-  const body = readRequestBody(init.body);
+  // A streamed body carries its exact length in `content-length`, which the caller sets.
+  const stream = init.body instanceof ReadableStream ? Readable.fromWeb(init.body as unknown as NodeReadableStream<Uint8Array>) : undefined;
+  if (stream && !headers.has("content-length")) throw new TypeError("A streamed remote HTTP request needs its content-length");
+  const body = stream ? undefined : readRequestBody(init.body);
   const method = (init.method ?? "GET").toUpperCase();
 
   // Raw node:http requests do not add the default User-Agent that `fetch` and
@@ -374,6 +378,12 @@ async function sendRequest(input: {
     headersTimer.unref?.();
     req.on("response", () => clearTimeout(headersTimer));
     req.on("error", () => clearTimeout(headersTimer));
+    if (stream) {
+      // A failed source ends the request with its own error. A server may answer and close before it has read
+      // everything; its answer has then already resolved this promise.
+      pipeline(stream, req, (streamError) => { if (streamError) req.destroy(streamError); });
+      return;
+    }
     if (body !== undefined) req.write(body);
     req.end();
   });
@@ -438,7 +448,7 @@ function readRequestBody(body: RequestInit["body"]): Buffer | undefined {
   if (Buffer.isBuffer(body)) return body;
   if (body instanceof ArrayBuffer) return Buffer.from(body);
   if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-  throw new TypeError("Guarded remote HTTP requests only support string, URLSearchParams and buffer bodies");
+  throw new TypeError("Guarded remote HTTP requests only support string, URLSearchParams, buffer and stream bodies");
 }
 
 function once(

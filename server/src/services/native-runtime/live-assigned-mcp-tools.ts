@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
 import { RunInstructionsChanged, type RunToolBinding, type ToolGatewayService } from "../tool-gateway.js";
+import type { RunWorkspaceFileOpener } from "../mcp-task-files.js";
 import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
@@ -99,6 +100,7 @@ export function createLiveAssignedMcpTools(input: {
   const directRefs = new Map<string, string>();
   // References are randomized and run-bound. Compare stable operation identities instead.
   const catalogActions = () => [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest]);
+  let openWorkspaceFile: RunWorkspaceFileOpener | undefined;
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
@@ -145,6 +147,7 @@ export function createLiveAssignedMcpTools(input: {
       const parsed = invoke.safeParse(call.arguments);
       return parsed.success && gateway.isRunToolReadOnly({ ...await catalog.authenticate(), ref: parsed.data.ref });
     },
+    useWorkspaceFiles(open) { openWorkspaceFile = open; },
     async execute(call) {
       if (call.tool === SEARCH_TOOL) {
         const { query, cursor, limit, schemaTool, schemaOffset } = search.parse(call.arguments);
@@ -170,7 +173,7 @@ export function createLiveAssignedMcpTools(input: {
       const { sessionToken } = await catalog.authenticate();
       let review = false;
       return executeAssignedAction(() => gateway.executeTool({
-        sessionToken, assignedAgentCall: true, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
+        sessionToken, assignedAgentCall: true, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments, ...(openWorkspaceFile ? { openWorkspaceFile } : {}),
         runTarget: {
           // Fork: only a listed direct name uses a server-owned reference. A wrapper's ref is always the caller's.
           ...binding, ref, deliveredInstructions, refreshedInstructions: delivered, preparedDirect: wrapped ? undefined : direct,

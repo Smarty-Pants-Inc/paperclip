@@ -78,7 +78,7 @@ import { fastResponseHistoryBody, normalizeIssueIdentifier, setIssueTitleSchema 
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -1168,6 +1168,7 @@ export class PaperclipRunnerToolAuthority {
     }
     if (this.binding.assignedMcpTools?.has(call.tool)) {
       const current = await this.#boundContext({ tool: call.tool });
+      this.binding.assignedMcpTools.useWorkspaceFiles?.((path, maxBytes) => this.#openAppToolFile(path, maxBytes));
       let result: unknown;
       try {
         result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
@@ -2929,14 +2930,30 @@ export class PaperclipRunnerToolAuthority {
   }
 
   /**
+   * A work-folder file that a connected app's action sends (MCP File Uploads), as a private temporary copy. It comes
+   * from the run's own work folder only, with spool limits and constant memory.
+   */
+  async #openAppToolFile(path: string, maxBytes: number) {
+    assertRunnerWorkspacePathAllowed(path);
+    const file = await this.#openRecordUploadFile({ path }, Math.min(maxBytes, MAX_RECORD_ATTACHMENT_BYTES), true);
+    try {
+      return { filePath: file.filePath, filename: file.filename, contentType: file.contentType, byteSize: (await stat(file.filePath)).size, cleanup: file.cleanup };
+    } catch (error) {
+      await file.cleanup();
+      throw error;
+    }
+  }
+
+  /**
    * Streams a workspace file or existing company artifact into a private temp
    * file so `attach_record_file` can upload up to `MAX_RECORD_ATTACHMENT_BYTES`
    * (1 GB default) with O(1) memory.
    */
   async #openRecordUploadFile(
     file: RunnerApiFile,
+    maxBytes = MAX_RECORD_ATTACHMENT_BYTES,
+    runRootOnly = false,
   ): Promise<{ filePath: string; filename: string; contentType: string; spoolLeaseToken: string; cleanup: () => Promise<void> }> {
-    const maxBytes = MAX_RECORD_ATTACHMENT_BYTES;
     await this.#assertDotApiFileAccess("", { files: [file] });
     const spoolLease = recordUploadSpoolLimiter.acquire(this.binding.companyId);
     let leaseOwnedByCaller = false;
@@ -2992,10 +3009,13 @@ export class PaperclipRunnerToolAuthority {
     };
 
     try {
-      if (this.binding.dotRuntime && file.path) {
-        const { handle } = await openWorkspaceUploadFile(this.binding.workspaceRoot!, file.path, maxBytes);
+      // An app gets a file of the run's own work folder only.
+      if (file.path && (this.binding.dotRuntime || (runRootOnly && this.binding.executionTargetKind !== "remote"))) {
+        if (!this.binding.workspaceRoot) throw new HttpError(422, "The run has no work folder");
+        const { handle } = await openWorkspaceUploadFile(this.binding.workspaceRoot, file.path, maxBytes);
         let temp: { filePath: string; cleanup: () => Promise<void> } | undefined;
         try {
+          if (runRootOnly && (await handle.stat()).nlink !== 1) throw new HttpError(422, "The file must belong only to the run's work folder");
           temp = await streamToTemp(
             handle.createReadStream({ autoClose: false }),
             maxBytes,
