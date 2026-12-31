@@ -72,6 +72,23 @@ export async function keepActOfRefusedRun(tx: Db, run: typeof heartbeatRuns.$inf
   return wake.id;
 }
 
+/** A decision has its run in line, and before that run starts a person puts the task aside. The run is refused, and the decision waits again:
+ * the task says so, and it goes when the task is open. Only where something keeps it back, so it can't go round in circles. */
+export async function returnKeptDecision(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, now: Date): Promise<string | null> {
+  const [wake] = run.wakeupRequestId ? await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+    eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+    inArray(agentWakeupRequests.status, ["queued", "claimed"]), savedActSql)).for("update") : [];
+  const [task] = wake ? await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))) : [];
+  if (!wake || !task) return null;
+  // The queue renamed the request when it gave it this run.
+  const reason = typeof run.contextSnapshot?.wakeReason === "string" ? run.contextSnapshot.wakeReason : wake.reason, decision = { ...wake, reason };
+  if (!isDecision(decision) || !(await actDuringSave(tx, task, decision))?.keptBy) return null;
+  await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: wake.id });
+  await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", reason, runId: null, claimedAt: null, finishedAt: null, error: null, updatedAt: now,
+    payload: { ...wake.payload, _paperclipWakeContext: run.contextSnapshot } }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
+  return wake.id;
+}
+
 /** The run of such an act goes in the name of the task's own person, also when somebody else has spoken last. */
 export async function runsForTaskPerson(tx: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "wakeupRequestId">) {
   const [act] = run.wakeupRequestId ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),

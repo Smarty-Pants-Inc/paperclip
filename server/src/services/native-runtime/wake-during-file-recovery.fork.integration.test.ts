@@ -1244,6 +1244,30 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     expect(await waitingWakes(), await report()).toBe(0);
   }), 360_000);
 
+  boxIt.each(["an approval", "a tool's card"] as const)("%s whose run is still in line when a person blocks the task waits, and goes when the task is open again", act => onTask("task", async () => {
+    const approvalId = act === "an approval" ? await askApproval() : undefined;
+    const gap = inTheGap(async () => {
+      if (approvalId) await press(`/approvals/${approvalId}/approve`); else await toolDecision("accepted", false);
+      closeProcessRunAdmission();
+    });
+    await failedSave(REVIEW);
+    t.provider.result = undefined;
+    await startServer();
+    await gap;
+    const mine = async () => (await t.runs()).slice(2).map(run => run.status);
+    await expect.poll(mine, { timeout: 90_000 }).toEqual(["queued"]);
+    await board("patch", `/issues/${t.issueId}`, { status: "blocked", unblockDescriptor: { owner: "board", action: "The bank answers." } });
+    resetProcessRunAdmissionForTests();
+    await t.heartbeat.resumeQueuedRuns();
+    await expect.poll(mine, { timeout: 60_000 }).toEqual(["cancelled"]);
+    await expect.poll(notices, { timeout: 60_000, interval: 250 }).toHaveLength(1).catch(() => undefined);
+    expect.soft(await waitingWakes(), await report()).toBe(1);
+    expect.soft(await notices(), await report()).toHaveLength(1);
+    await board("patch", `/issues/${t.issueId}`, { status: "todo" });
+    await expect.poll(async () => { await t.drain(); return (await mine()).filter(status => status === "succeeded").length; }, { timeout: 90_000, interval: 1_000 }).toBeGreaterThan(0).catch(() => undefined);
+    expect((await t.runs()).slice(2).filter(run => run.status === "succeeded" && (approvalId ? run.contextSnapshot?.approvalId === approvalId : Boolean(run.contextSnapshot?.interactionId))), await report()).toHaveLength(1);
+  }), 360_000);
+
   boxIt("a yes to an agent that doesn't have the task starts nothing, and the task says so", () => onTask("task", async () => {
     const [mine] = await t.db.select().from(agents).where(eq(agents.id, t.agentId)), helper = randomUUID();
     await t.db.insert(agents).values({ ...mine!, id: helper, name: "Helper" });

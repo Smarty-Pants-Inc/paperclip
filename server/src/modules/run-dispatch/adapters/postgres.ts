@@ -141,7 +141,7 @@ import { parkEnvironmentProviderWaitInTx } from "./environment-provider-wait.js"
 import { runContextWithRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 import { saveRefusedAgentDirection } from "../../../services/agent-direction.fork.js";
-import { keepActOfRefusedRun } from "../../../services/acts-during-save.fork.js";
+import { keepActOfRefusedRun, returnKeptDecision } from "../../../services/acts-during-save.fork.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -1521,7 +1521,9 @@ export function createPostgresRunDispatchAdapter(
         // Fork: or the comment by which another agent broke the last turn off.
         ? await deferUnstartedUserComment(tx, row, issueId, now) ?? await saveRefusedAgentDirection(tx, row, issueId, now)
           // Fork: or what a person did between two tries of a save.
-          ?? await keepActOfRefusedRun(tx, row, issueId, now) : null);
+          ?? await keepActOfRefusedRun(tx, row, issueId, now) : null)
+        // Fork: or a decision from a save, on a task that a person has put aside since.
+        ?? (expectedStatus === "queued" ? await returnKeptDecision(tx, row, issueId, now) : null);
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
         await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
