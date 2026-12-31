@@ -633,7 +633,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;
   }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
-    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
+    db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt, responsibleUserId: run.responsibleUserId,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
     excludeCommentIds: [...new Set([...queuedCommentIdsFromRunContext(context),
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]

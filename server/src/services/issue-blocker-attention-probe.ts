@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
@@ -62,9 +62,8 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
     systemRecovery: sql<unknown>`${evidence}->'systemRecovery'`,
     stopProofRecovery: sql<unknown>`${evidence}->'stopProofRecovery'`,
     activeAt: sql<unknown>`${evidence}->'systemRecoveryActiveAt'`,
-    personOwned: sql<boolean>`${evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'`,
-    checkAt: sql<unknown>`case when ${evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'
-      and coalesce(${evidence}#>>'{freshContinuationCheck,sourceRunId}', ${evidence}->>'runId') = ${evidence}->>'runId'
+    checkKind: sql<string | null>`${evidence}#>>'{freshContinuationCheck,kind}'`,
+    checkAt: sql<unknown>`case when coalesce(${evidence}#>>'{freshContinuationCheck,sourceRunId}', ${evidence}->>'runId') = ${evidence}->>'runId'
       then ${evidence}#>'{freshContinuationCheck,nextCheckAt}' end`,
   }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
     eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${evidence}->>'runId'`))))
@@ -73,17 +72,26 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
       savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
-  return rows.filter(row => {
+  const backedOff: { issueId: string; runId: string }[] = [];
+  const saving = rows.filter(row => {
     const recovery = readSystemRecovery(row);
     if (!recovery) return false;
-    const check = typeof row.checkAt === "number" && Number.isSafeInteger(row.checkAt) ? row.checkAt : null;
+    const check = row.checkKind === "exact_recovery_pending" && typeof row.checkAt === "number" && Number.isSafeInteger(row.checkAt)
+      ? row.checkAt : null;
     if (recovery.state === "exhausted") {
       // A pending same-source check is work in its own right, even after the last re-arm.
       // Between checks only an unconfirmed stop with remaining attempts can cover the hold.
       return (check !== null && check > nowMs)
-        || (!row.personOwned && isExhaustedStopProofWait(recovery) && !stopProofRearmsSpent(row));
+        || (row.checkKind !== "person_owned" && isExhaustedStopProofWait(recovery) && !stopProofRearmsSpent(row));
     }
     if (recovery.state === "complete") {
+      // Fork: a completed save's hourly back-off covers only until it is due.
+      // It neither extends the save budget nor gets the exact-recovery start window.
+      if (row.checkKind === "backoff") {
+        const due = typeof row.checkAt === "string" && /^\d+$/.test(row.checkAt) ? Number(row.checkAt) : row.checkAt;
+        if (typeof due === "number" && Number.isSafeInteger(due) && due > nowMs) backedOff.push(row);
+        return false;
+      }
       // The save ended. Give only its due continuation the ordinary start window, measured from due time.
       return check !== null && check <= nowMs && nowMs - check < SAVED_WORK_RECOVERY_START_BOUND_MS;
     }
@@ -92,6 +100,24 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
     return savedWorkRecoveryPending({ ...row, state: recovery.state, nextAttemptAt: recovery.nextAttemptAt,
       activeAt: typeof row.activeAt === "number" && Number.isFinite(row.activeAt) ? row.activeAt : null }, now);
   }).map(row => row.issueId);
+  return backedOff.length ? [...saving, ...await failureOwnedBlocks(db, companyId, backedOff)] : saving;
+}
+
+/** Fork: the scheduled check continues a task only while the run's failure still owns its Blocked status. A person or another
+ * decision can block the task anew meanwhile. That block is not the check's to lift, so it must show. The check asks the same. */
+async function failureOwnedBlocks(db: Db, companyId: string, waiting: { issueId: string; runId: string }[]) {
+  const { failureOwnsBlock } = await import("./fresh-continuation-eligibility.js");
+  const { evidence } = issueRecoveryActions;
+  const rows = await db.select({ run: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt },
+    issue: { id: issues.id, status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId,
+      blockedTransitionAt: issues.blockedTransitionAt }, hold: issueRecoveryActions,
+  }).from(issueRecoveryActions).innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, waiting.map(row => row.runId)),
+      or(sql`${evidence}->>'runId' = ${heartbeatRuns.id}::text`, sql`${evidence}->>'sourceRunId' = ${heartbeatRuns.id}::text`)))
+    // The tasks' ids let the index on company and source task serve this.
+    .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, waiting.map(row => row.issueId))));
+  return rows.filter(row => failureOwnsBlock(rows.filter(other => other.issue.id === row.issue.id && other.run.id === row.run.id)
+    .map(other => other.hold), row.issue, row.run)).map(row => row.issue.id);
 }
 
 // The summary projection and the direct probe need only existence. The graph
