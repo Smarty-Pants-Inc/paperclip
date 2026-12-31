@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
-  assets, companies, issueAttachments, issueRecoveryActions, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
+  approvals, assets, companies, issueApprovals, issueAttachments, issueRecoveryActions, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { nativeRestartFixture, waitForCondition } from "./helpers/native-restart-fixture.js";
@@ -9,6 +9,8 @@ import { getRecoveryPostgresSupport } from "./helpers/recovery-postgres-fixture.
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { heartbeatService, type HeartbeatServiceOptions } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { recoverCommittedNativeChatResponse } from "../services/native-runtime/native-run-finalizer.js";
+import { readNativeResponsePresentationCandidates } from "../services/native-runtime/native-response-presentation-query.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
 import { NATIVE_PROVIDER_USAGE_LIMIT, requestProviderLimitResumeRetry } from "../services/native-runtime/provider-limit-resume.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -42,7 +44,8 @@ const turnErrors = {
 type TurnError = keyof typeof turnErrors;
 
 /** The scripted provider: one turn with this final message (none: only a progress message) and an accepted report. */
-function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, failing: (runId: string) => TurnError | undefined, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" }): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
+function completingBackend(db: ReturnType<typeof createDb>, final: () => string | null, failing: (runId: string) => TurnError | undefined, steer?: { send: () => Promise<void>; answer: "before steer" | "before input" | "after input" },
+  channel: () => "final" | "unknown" = () => "final"): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;
     let sourceInstanceId = "";
@@ -81,7 +84,7 @@ function completingBackend(db: ReturnType<typeof createDb>, final: () => string 
         }
         let seq = 2;
         const text = final();
-        const answer = () => event(seq++, "item.completed", { kind: "agentMessage", channel: text === null ? "progress" : "final",
+        const answer = () => event(seq++, "item.completed", { kind: "agentMessage", channel: text === null ? "progress" : channel(),
           text: text ?? "Checking." });
         if (steer?.answer === "before steer") yield answer();
         if (steer) {
@@ -132,6 +135,8 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let beforeReport: (runId: string) => Promise<void>;
   let waitsFor: "response_wake" | "monitor";
   let final: string | null;
+  // "unknown": this provider doesn't say which of its messages is the final one.
+  let channel: "final" | "unknown";
   let summary: string;
   let evidence: Array<{ ref: string }>;
   // The next turns fail in this way, in this order. Then a turn answers.
@@ -142,7 +147,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
   let sessionGone: boolean;
 
   const backend: () => NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = () => (execution, context) => {
-    const scripted = completingBackend(db, () => final, runId => failed.get(runId), steer)(execution, context);
+    const scripted = completingBackend(db, () => final, runId => failed.get(runId), steer, () => channel)(execution, context);
     // A warm session serves the next run too, so the run is the one attached now.
     const script = (session: Awaited<ReturnType<typeof scripted.openSession>>) => ({
       ...session,
@@ -188,6 +193,7 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     beforeReport = async () => {};
     waitsFor = "response_wake";
     final = summary = "Done.";
+    channel = "final";
     evidence = [];
     steer = undefined;
     failures = [];
@@ -1159,6 +1165,77 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
     }
     expect(outcomes).toEqual([["Done."], [shape === "separate" ? "Which format?" : "Done.\n\nWhich format?"], []]);
   }, 60_000);
+
+  /** The server stopped after the decision, before the run's presentation was recorded. Background recovery does it again. */
+  async function recoverPresentation(issueId: string, runId: string) {
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'presentationDecision'` })
+      .where(eq(heartbeatRuns.id, runId));
+    const pending = () => readNativeResponsePresentationCandidates(db, { companyId, issueId, runId });
+    expect(await pending()).toMatchObject([{ id: runId }]);
+    await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+    // Settled, also when there was nothing to add: the worker does not come back to it.
+    expect(await pending()).toEqual([]);
+  }
+
+  it.each([
+    { shape: "the same text twice, then a question", turns: [["Done.", "Done."], ["Done.", "Done."], ["Done.", "Which format?"]],
+      shows: [["Done."], [], ["Which format?"]] },
+    { shape: "separate", turns: [["Done.", "Done."], ["Done.", "Which format?"], ["Done.", "Which format?"]],
+      shows: [["Done."], ["Which format?"], []] },
+    { shape: "one final", turns: [["Done.", "Done."], ["Done.\n\nWhich format?", "Which format?"], ["Done.\n\nWhich format?", "Which format?"]],
+      shows: [["Done."], ["Done.\n\nWhich format?"], []] },
+    { shape: "one summary", turns: [[null, "Done."], [null, "Done.\n\nWhich format?"], [null, "Done.\n\nWhich format?"]],
+      shows: [["Done."], ["Done.\n\nWhich format?"], []] },
+    { shape: "a provider that names no final message", unnamed: true, turns: [["Done, see the table.", "Done."], ["Done, see the table.", "Done."]],
+      shows: [["Done."], []] },
+  ])("adds nothing in recovery that earlier wakes of the message posted ($shape)", async ({ turns, shows, unnamed }) => {
+    if (unnamed) channel = "unknown";
+    const issueId = await task();
+    const commentId = await write(issueId);
+    const outcomes = [];
+    for (const turn of turns) {
+      final = turn[0]!;
+      summary = turn[1]!;
+      const run = await wake(issueId, commentId);
+      await quiet();
+      await recoverPresentation(issueId, run!.id);
+      outcomes.push((await outcome(run!.id)).replies);
+    }
+    expect(outcomes).toEqual(shows);
+  }, 60_000);
+
+  // The decision posts nothing while an earlier run's card or an approval holds the task. The run's presentation shows
+  // the answer then, and it must see what earlier runs with the same message already show.
+  const holds = {
+    "an earlier run's card": { decision: "board_response_wait_superseded", hold: async (issueId: string) => {
+      beforeReport = runId => requestFormat(issueId, runId);
+      const run = await wake(issueId, await write(issueId, "Write the report."));
+      await quiet();
+      expect((await outcome(run!.id)).replies).toEqual([]);
+      beforeReport = async () => {};
+    } },
+    "an approval": { decision: "governed_response_waiting", hold: async (issueId: string) => {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "hire_agent", status: "pending", payload: { name: "Editor" } }).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval!.id });
+    } },
+  };
+  it.each(Object.entries(holds).flatMap(([held, { decision, hold }]) => ["live", "recovery"].map(path => ({ held, decision, hold, path }))))(
+    "shows an answer once for each message while $held holds the task ($path)", async ({ decision, hold, path }) => {
+      const issueId = await task();
+      await hold(issueId);
+      const first = await write(issueId), second = await write(issueId, "Is the appendix ready?");
+      const outcomes = [];
+      for (const [commentId, closing] of [[first, "Done."], [first, "Done."], [first, "Which format?"], [second, "Done."], [second, "Done."]] as const) {
+        final = summary = closing;
+        const run = await wake(issueId, commentId);
+        await quiet();
+        if (path === "recovery") await recoverPresentation(issueId, run!.id);
+        const { replies, ...rest } = await outcome(run!.id);
+        expect(rest).toEqual({ status: "succeeded", phase: "committed", decision });
+        outcomes.push(replies);
+      }
+      expect(outcomes).toEqual([["Done."], [], ["Which format?"], ["Done."], []]);
+    }, 60_000);
 
   it("shows the same words for a message that an earlier run only saw in the task's history", async () => {
     const issueId = await task();

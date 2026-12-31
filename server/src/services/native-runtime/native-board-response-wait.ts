@@ -26,7 +26,7 @@ import { nativeSha256 } from "./canonical.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { acknowledgedSteering } from "./native-steered-chat-replies.js";
 import { isConversation } from "../agent-conversations.js";
-import { completedPlanProposalIds, findHeartbeatRunCompletionComment, readCompletedAssistantMessageCandidate, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
+import { completedPlanProposalIds, findHeartbeatRunCompletionComment, readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse, selectHeartbeatRunFinalAgentMessage } from "../heartbeat-run-summary.js";
 
 const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 
@@ -752,6 +752,22 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
       replies.push({ comments: [prior.comment, ...rest.map(row => row.comment)], resultJson: prior.resultJson });
   }
   return replies;
+}
+
+/** The response of a finished run, on the live path and in recovery. A Board answer without a comment of this run is not
+ * always a missing one. The decision "board_response_waiting" posted all that was missing (unpostedBoardReply). When an
+ * earlier card or approval held the task, an earlier run that got the same message may show this text. The run then adds
+ * nothing, like any other yielded wait. */
+export async function resolveRunResponse(db: Db, binding: Binding, reasonCode: unknown,
+  input: Parameters<typeof resolveHeartbeatRunResponse>[0]) {
+  const resolved = resolveHeartbeatRunResponse(input);
+  if (!input.boardResponseTurnFinished || resolved.decision.commentAction !== "create" || !resolved.sourceText) return resolved;
+  if (reasonCode !== "board_response_waiting") {
+    const origin = await readNativeBoardResponseWaitOrigin(db, binding);
+    if (!origin || !await isPosted(db, binding, await earlierReplies(db, binding, origin.sourceCommentId), resolved.sourceText))
+      return resolved;
+  }
+  return resolveHeartbeatRunResponse({ ...input, boardResponseTurnFinished: false });
 }
 
 /** Presentation only: a delivered message grants no wait, continuation or recovery authority. */
