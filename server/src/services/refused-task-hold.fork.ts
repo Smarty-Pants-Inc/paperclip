@@ -7,6 +7,7 @@ import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromWakePayload } from "../l
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, ISSUE_CHILDREN_COMPLETED_WAKE_REASON } from "./issue-dependency-wakeups.js";
 import { PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
+import { refusedTextStandsForAgents } from "./native-runtime/refused-conversation.fork.js";
 
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "conversationAgentId">;
 
@@ -25,9 +26,10 @@ async function lastTurnRefusedFor(db: Pick<Db, "select">, companyId: string, iss
   return last?.reasonCode === PROVIDER_POLICY_REFUSAL && last.applicationState === "applied" && !last.followed ? last.agentId : null;
 }
 
+/** Another model or a fresh session lifts it for agents too: the refused text would not go to the same model again. */
 export async function refusedTaskAwaitsPerson(db: Pick<Db, "select">, task: Task): Promise<boolean> {
   if (task.status !== "blocked" || task.conversationAgentId || !task.assigneeAgentId) return false;
-  return await lastTurnRefusedFor(db, task.companyId, task.id) === task.assigneeAgentId;
+  return await lastTurnRefusedFor(db, task.companyId, task.id) === task.assigneeAgentId && await refusedTextStandsForAgents(db as Db, task);
 }
 
 /** Whether a person asked for this start by an act on this task. Finishing another task, or a message scheduled earlier,

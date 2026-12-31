@@ -87,6 +87,7 @@ import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation }
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { carrySavedStarts, isPersonsStart, refusedTaskAwaitsPerson, saveStartForPerson } from "../refused-task-hold.fork.js";
+import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, noBlockedDecisionSql, noNewerTaskRunSql, personStopPressedAt, returnedPersonRetry, savedDecision, stoppersWordsAmong, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
@@ -6856,6 +6857,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, fromAgentId: null, toAgentId: issue.assigneeAgentId });
             return { kind: "deferred" as const };
           }
+          // Fork: after a refusal the end of a blocker doesn't start the task, nor does the server's own repair of a review that nobody
+          // has. The task is held again, before the next rule saves other starts: nothing else would show the person that it waits for them.
+          const reviewPathLost = reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON;
+          if ((reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || reviewPathLost) && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
+              (reviewPathLost ? ["in_review"] : ["blocked", "todo"]).includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
+            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue, reviewPathLost ? "This task is in review and nobody has the review" : undefined);
+            // With this row a saved intent of the status committer ends too. Without it that intent stays owed. It settles the end
+            // of these blockers (issue-dependency-wakeups.ts), so it names them in the state that the task is in from now on.
+            const blockerIssueIds = Array.isArray(payload?.blockerIssueIds) ? payload.blockerIssueIds.filter((id): id is string => typeof id === "string") : [];
+            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: REFUSED_TEXT_STANDS_REASON, payload,
+              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
+              idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
+              requestedAt: new Date(), finishedAt: new Date() });
+            return { kind: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
+          }
+
           // Fork: only a person continues a task the provider refused. Any other start waits here for that person's turn.
           // A recovery continuation keeps its own record and asks again.
           if (issue.assigneeAgentId === agentId && !durableRequest &&
@@ -6872,25 +6889,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             onReceiptSaved?.();
             return { kind: "deferred" as const, admitted: true };
           }
+          // Fork: recheck late comments, not confirmations or answers sharing the issue_commented reason. A blocked task has
+          // saved its agent's note above; in review the refused text would start again.
+          if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
+              [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
+              await policyRefusalBlocksAgentComment(tx, issue)) {
+            return { kind: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
+          }
           // Fork: the hand-over's own start goes before the words that came with the task.
           if (source === "assignment" && issue.assigneeAgentId === agentId) {
             await wordsWaitBehindTheStart(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId });
-          }
-
-          // Fork: nor does the end of a blocker, or the server's own repair of a review that nobody has. The task is held again,
-          // because nothing else would show it.
-          const reviewPathLost = reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON;
-          if ((reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || reviewPathLost) && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
-              (reviewPathLost ? ["in_review"] : ["blocked", "todo"]).includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
-            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue, reviewPathLost ? "This task is in review and nobody has the review" : undefined);
-            // With this row a saved intent of the status committer ends too. Without it that intent stays owed. It settles the end
-            // of these blockers (issue-dependency-wakeups.ts), so it names them in the state that the task is in from now on.
-            const blockerIssueIds = Array.isArray(payload?.blockerIssueIds) ? payload.blockerIssueIds.filter((id): id is string => typeof id === "string") : [];
-            await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail, reason: REFUSED_TEXT_STANDS_REASON, payload,
-              status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
-              idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
-              requestedAt: new Date(), finishedAt: new Date() });
-            return { kind: "skipped" as const, reason: REFUSED_TEXT_STANDS_REASON };
           }
 
           // Completion can settle the conversation while admission is outside

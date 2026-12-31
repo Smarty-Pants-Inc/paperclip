@@ -7981,12 +7981,14 @@ export function issueRoutes(
     res: Response,
     issue: Parameters<typeof refusedTaskAwaitsPerson>[1] & { executionRunId: string | null },
     nextStatus: string,
-    /** The update gives the task to another agent or takes away its last blocker: that starts it too. */
+    /** The update takes away the task's last blocker: that starts it too. */
     startsOtherwise = false,
   ) {
     if (req.actor.type !== "agent" || issue.status !== "blocked" || isClosedIssueStatus(nextStatus)) return true;
     // Fork: only a person continues a task the provider refused. The turn a person started may still move its own task.
-    if ((nextStatus !== "blocked" || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
+    // To do and In progress are asked under the task's lock (assertNoRefusedTextForAgent), with the agent and the model of this request.
+    const askedUnderLock = nextStatus === "todo" || nextStatus === "in_progress";
+    if (((nextStatus !== "blocked" && !askedUnderLock) || startsOtherwise) && !(req.actor.runId && issue.executionRunId === req.actor.runId) &&
         await refusedTaskAwaitsPerson(db, issue)) {
       res.status(409).json({
         error: "The AI provider refused this task, so only a person can continue it. Leave a comment: it is in the task's next turn.",
@@ -18039,8 +18041,9 @@ export function issueRoutes(
 
       const nextStatus = updateFields.status ?? existing.status;
       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus,
-        Boolean(requestedAssigneeAgentId && requestedAssigneeAgentId !== existing.assigneeAgentId) ||
-          (Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length === 0)))) return;
+        // Fork: another agent may take it over; its text has been refused to the old one only.
+        !(requestedAssigneeAgentId && requestedAssigneeAgentId !== existing.assigneeAgentId) &&
+          Array.isArray(req.body.blockedByIssueIds) && req.body.blockedByIssueIds.length === 0))) return;
       const completesTaskOrFinalStage =
         (updateFields.status === "done" && existing.status !== "done") ||
         deferredNativeStageApproval;

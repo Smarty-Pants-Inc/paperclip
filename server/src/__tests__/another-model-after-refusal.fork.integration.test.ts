@@ -60,7 +60,7 @@ describe.skipIf(!support.supported)("after a refusal of the text the task goes o
     expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: expect.stringMatching(reason) } });
     expect(await lines(t)).toEqual([]);
   };
-  const TODAY = /^The provider refused the task's text\. Change the text or the model/;
+  const TODAY = /^The AI provider refused this work\. Write on the task what to change, or choose another model/;
   const STEP = "Change the text and start a fresh session, or give the work to another agent.";
   const PERSONS = /^gpt-6\.1-sol refused the task's text \(.*A person chose the task's model, so it was not changed\. Change the text and start a fresh session/;
 
