@@ -127,6 +127,13 @@ export async function buildNativeSessionHandoff(input: {
       and (${agentWakeupRequests.status} = 'deferred_issue_execution' or (${agentWakeupRequests.status} = 'cancelled' and ${agentWakeupRequests.error} = ${NOT_ON_THEIR_ACCESS}))
       and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text)`,
     input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
+    // After Reset the fresh prompt can already carry a missing turn's message.
+    // Omit only that exact, fully rendered revision from the extra history.
+    recipient?.context.sessionResetFromRunId ? sql`not exists (select 1 from ${heartbeatRuns} opening
+      where opening.company_id = ${companyId} and opening.agent_id = ${agentId} and opening.native_issue_id = ${issueId}
+        and opening.id = ${recipient.runId} and opening.retry_of_run_id::text = opening.context_snapshot->>'sessionResetFromRunId'
+        and (opening.runner_profile_json->'nativeBootstrapDeliveredContinuationMessages'->>(${issueComments.id}::text))::timestamptz
+          = date_trunc('milliseconds', ${issueComments.updatedAt}))` : undefined,
     // A message moved to a later slot may be older than the active prompt.
     // Don't put still-waiting input in the handoff as if it were history.
     issue.conversationAgentId ? sql`not exists (select 1 from ${agentWakeupRequests}

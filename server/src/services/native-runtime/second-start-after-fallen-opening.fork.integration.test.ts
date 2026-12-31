@@ -12,6 +12,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { heartbeatRuns, issueComments, issueRecoveryActions, nativeHarnessBackups, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { freshAfterReset, resetBeforeTurn } from "../../__tests__/helpers/reset-before-turn.fork.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -242,7 +243,7 @@ describeEmbeddedPostgres("the start after a fallen one, on another server", () =
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
   afterEach(async () => { await t?.close(); });
 
-  boxIt.each(["was confirmed", "was not confirmed"])("goes on in the saved conversation in the same sandbox. The fallen Runner's last answer %s", async how => {
+  boxIt.each(["was confirmed", "was not confirmed", "was followed by Reset during archive"])("the other server opens the save. The fallen Runner's last answer %s", async how => {
     const WORDS = "Check April too.";
     t.provider.reopenRecordedFolder = true;
     const other = await t.otherServer(), [first] = await t.wake();
@@ -253,12 +254,17 @@ describeEmbeddedPostgres("the start after a fallen one, on another server", () =
     await t.say(WORDS, { refreshTools: true });
     const fallen = (await t.drain()).at(-1)!;
     expect(fallen, fallen.error ?? "the fallen start").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
-    let shaped = 0;
+    const resetting = how === "was followed by Reset during archive";
+    let shaped = 0, opening = "";
     t.provider.beforeArchive = async live => {
       const state = existsSync(live) ? JSON.parse(await readFile(live, "utf8")) as Json : {};
       const suspend = Object.values<Json>(state.processedCommands ?? {}).find(command => command.commandType === "runner.suspend");
       if (state.runId !== fallen.id || !suspend) return;
       if (how === "was not confirmed") await writeFile(live, JSON.stringify({ ...state, pendingTerminalDelivery: unconfirmed(suspend) }));
+      if (resetting) {
+        expect(await t.heard(WORDS)).toBe(0);
+        opening = await resetBeforeTurn(t, t.heartbeat, true);
+      }
       shaped++;
     };
     await expect.poll(async () => {
@@ -267,10 +273,23 @@ describeEmbeddedPostgres("the start after a fallen one, on another server", () =
       await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
       await deliverReconciledExecutions(t.db, other.wakeup as never);
       const last = (await t.runs()).at(-1)!;
-      return last.id === fallen.id || ["queued", "running"].includes(last.status) ? "waiting" : `${last.status} ${last.error ?? ""}`.trim();
-    }, { timeout: 180_000, interval: 1_000 }).toBe("succeeded");
+      return last.id !== fallen.id && !["queued", "running"].includes(last.status);
+    }, { timeout: 180_000, interval: 1_000 }).toBe(true);
+    const last = (await t.runs()).at(-1)!;
+    expect(last.status, last.error ?? "other server").toBe(resetting ? "scheduled_retry" : "succeeded");
     expect(shaped, "it met the fallen Runner's state").toBe(1);
     const [opened] = await t.opens();
+    if (resetting) {
+      expect(opening).toBeTruthy();
+      expect(await t.heard(WORDS)).toBe(0);
+      await freshAfterReset(t, opening);
+      const turns = await t.turns();
+      expect(turns.map(turn => turn.before)).toEqual([0, 0]);
+      expect(turns[1]!.thread).not.toBe(opened!.thread);
+      expect(await t.heard(WORDS)).toBe(1);
+      expect((await t.holds()).filter(h => h.status === "active")).toEqual([]);
+      return;
+    }
     expect(await t.opens()).toEqual([opened, { event: "resume", thread: opened!.thread }, { event: "resume", thread: opened!.thread }]);
     expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);

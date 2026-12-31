@@ -124,7 +124,9 @@ import {
 } from "./plugin-runner-task.js";
 import { transferRetryAfterMs } from "./transfer-refusal.fork.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
-import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
+import { materializeNativeResumeRefusedContinuation, materializeResetOpening } from "./native-provider-capacity-retry.js";
+import { resumePointerState, SessionResetContinued } from "./resume-pointer.js";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession } from "./pre-turn-session.js";
@@ -18743,8 +18745,14 @@ async function executePaperclipNativeSessionAttempt(
                 }
                 // Resume itself can outlast a Reset. Serialize the last pointer check with
                 // the first dispatch, without holding any lock while opening the session.
-                if (preTurnRetrySession != null && !run?.resultJson?.firstTurnDispatchCommitted) {
-                  await assertPreTurnRetrySession(tx, binding, preTurnRetrySession, retryCheckpoint, "dispatch");
+                if (run?.status === "running" && !run.resultJson?.firstTurnDispatchCommitted) {
+                  const pointer = await resumePointerState(tx, run, keptCrash);
+                  if (pointer === "reset" || pointer === "changed") {
+                    throw new NativeCheckpointResumeRefusedError("task_session_changed", "The saved conversation changed before the first turn.");
+                  }
+                  if (preTurnRetrySession != null) {
+                    await assertPreTurnRetrySession(tx, binding, preTurnRetrySession, retryCheckpoint, "dispatch");
+                  }
                 }
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
@@ -19633,8 +19641,11 @@ async function executePaperclipNativeSessionAttempt(
           startupAtFailure.sessionPublished !== true &&
           startupAtFailure.providerWorkMayPrecede !== true)
       );
+      const refusal = findNativeCheckpointResumeRefusal(error)?.reason;
+      const checkReset = turnStartedAtMs === null && !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat
+        && (refusal === "task_session_changed" || refusal === "pre_turn_resume_refused" || refusal === "pi_crash_resume_refused");
       const cancellationRaceError = error instanceof Error && (
-        stoppedBeforeFirstTurn
+        stoppedBeforeFirstTurn || checkReset
         || error instanceof NativePermissionDeclinedError
         || error instanceof NativeCancellationPendingRecoveryError
         || error instanceof NativeFinalizationMissingError
@@ -20019,6 +20030,7 @@ async function executePaperclipNativeSessionAttempt(
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
       let terminalRunToReport: typeof heartbeatRuns.$inferSelect | null = null;
+      let resetContinued = false;
       // Activity saved in the transaction below, published once it has committed (never for a rolled-back attempt).
       const failurePublications: ActivityPublication[] = [];
       // A lock timeout rolls this write back whole, so a fresh attempt is safe.
@@ -20026,6 +20038,7 @@ async function executePaperclipNativeSessionAttempt(
       // the task needs reconciliation instead of its recorded recovery.
       await retryTransientLockContention(() => input.db.transaction(async (tx) => {
         terminalRunToReport = null;
+        resetContinued = false;
         failurePublications.length = 0;
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
@@ -20168,6 +20181,44 @@ async function executePaperclipNativeSessionAttempt(
         const writableFailureOwner = and(preResultFailureOwner, nativeExecutionLeaseHeldCondition({
           remote: input.runnerExecutionTarget?.kind === "remote", controllerGeneration,
         }));
+        // A Reset can also win at one of the earlier exact-resume checks. Only
+        // disappearance of the selected pointer qualifies, not a new writer or
+        // a provider refusal. Recheck after close under the same ownership fences
+        // as failure settlement. Never let a losing controller schedule work.
+        if (checkReset && classifiedStartupFailure === NATIVE_CHECKPOINT_RESUME_REFUSED && runBeforeWrite?.status === "running"
+          && !runBeforeWrite.resultJson?.firstTurnDispatchCommitted && failureTask?.assigneeAgentId === agentId
+          && failureTask.executionRunId === runId && (!failureTask.checkoutRunId || failureTask.checkoutRunId === runId)
+          && ["in_progress", "in_review"].includes(failureTask.status)) {
+          const [opening] = await tx.select().from(heartbeatRuns).where(boundFailureRun);
+          const db = tx as unknown as Db;
+          if (opening && !beforeCapTurn(opening) && !nativeRunHasStopRequest(opening.resultJson)
+            && !opening.resultJson?.personStop && !opening.resultJson?.personStopHeld && !opening.resultJson?.startupCancellation
+            && automaticTurnStillOwned(failureTask, opening) && await savedRunCurrent(db, opening, "dispatch")
+            && await resumePointerState(tx, opening, keptCrash) === "reset") {
+            const successorRunId = await materializeResetOpening({ tx: db, companyId, issueId, agentId, runId });
+            if (successorRunId) {
+              const [released] = await tx.update(nativeRunFinalizations).set({
+                phase: "terminal_failure", failureCode: "native_retry_cancelled", failureDetail: { successorRunId, sessionReset: true },
+                nextAttemptAt: null, leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null, updatedAt: now,
+              }).where(writableFailureOwner).returning({ id: nativeRunFinalizations.runId });
+              if (!released) rejectStaleFailureOwner();
+              await tx.update(heartbeatRuns).set({ status: "cancelled", error: null, errorCode: null, finishedAt: now, updatedAt: now,
+                nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, executionStatusDeliveryId, costAccountingPending: true,
+                usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
+              }).where(boundFailureRun);
+              if (opening.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now })
+                .where(and(eq(agentWakeupRequests.id, opening.wakeupRequestId), eq(agentWakeupRequests.runId, runId)));
+              // Keep deferred comments behind the same opening while the old
+              // executor releases its lease, not a competing promotion on release.
+              await tx.update(issues).set({ executionRunId: successorRunId, checkoutRunId: null, updatedAt: now }).where(eq(issues.id, issueId));
+              await notifyExecutionRunWork(tx, input.execution.binding);
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
+              wakeWorkspaceWaitersAfterCommit(input.db, runId);
+              resetContinued = true;
+              return;
+            }
+          }
+        }
         let [updatedRun] = await tx
           .update(heartbeatRuns)
           .set({
@@ -20698,6 +20749,17 @@ async function executePaperclipNativeSessionAttempt(
         }
         throw failure;
       });
+      if (resetContinued) {
+        await boundedExecutionCleanup(async () => {
+          await stoppedLeaseRenewal;
+          if (warmSessionId !== null && lifecyclePolicy.mode === "warm") {
+            await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
+          }
+          await controlPlane.flushEventPersistenceObservers();
+          await trace.finish("ok");
+        });
+        throw new SessionResetContinued();
+      }
       for (const publication of failurePublications) publishActivity(publication);
       if (providerRefusal) logger.warn({ runId, failureCode: sourceFailureCode,
         ...providerRefusal.attributes }, "native run failed on a typed provider failure");

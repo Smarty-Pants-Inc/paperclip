@@ -10,6 +10,8 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { freshAfterReset, resetBeforeTurn } from "../../__tests__/helpers/reset-before-turn.fork.js";
+import * as handoff from "./missing-turns-handoff.fork.js";
 import { lastSavedTurn, newestRealTurn } from "./last-saved-turn.fork.js";
 
 const CUT = "Reconcile the violet ledger.", NEXT = "Check the orange ledger too.";
@@ -177,6 +179,32 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(turns[2]!.text).toContain("Your last turn was cut off");
     expect(told(turns[2]!.text, CUT)).toBe(1);
   }, 300_000);
+
+  boxIt("Reset after opening the last saved turn leaves both messages for a new conversation", async () => {
+    const t = await cutTurn();
+    let opening = "";
+    const original = handoff.missingTurnsHandoff;
+    const hook = vi.spyOn(handoff, "missingTurnsHandoff").mockImplementationOnce(async (db, run) => {
+      const text = await original(db, run);
+      opening = await resetBeforeTurn(t);
+      return text;
+    });
+    try {
+      await t.say(NEXT, { previousRunId: t.cut });
+      const runs = await t.drain();
+      expect(runs[3]).toMatchObject({ id: opening, runnerProfileJson: { lastSavedTurn: { savedRunId: t.saved.id, lostRunId: t.cut } } });
+      expect((await t.opens()).at(-1)).toEqual({ event: "resume", thread: (await t.turns())[0]!.thread });
+      expect(await t.turns()).toHaveLength(2);
+      await freshAfterReset(t, opening);
+      await t.recover();
+      await t.drain();
+      const turns = await t.turns();
+      expect(turns.map(turn => turn.before)).toEqual([0, 1, 0]);
+      expect(turns[2]!.thread).not.toBe(turns[0]!.thread);
+      expect(told(turns[2]!.text, CUT)).toBe(1);
+      expect(told(turns[2]!.text, NEXT)).toBe(1);
+    } finally { hook.mockRestore(); }
+  }, 360_000);
 
   boxIt.each(["the server", "the person"])("%s resumes the same two turns and delivers each message once", async who => {
     const t = await fallenOpening(), { db, saved, fallen, cut } = t;

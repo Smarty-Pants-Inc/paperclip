@@ -4,6 +4,7 @@ import { expect } from "vitest";
 import { agentTaskSessions, heartbeatRuns, issueRecoveryActions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { freshAfterReset } from "../../__tests__/helpers/reset-before-turn.fork.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 
 describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
@@ -33,6 +34,12 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(await t.db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, t.companyId),
       eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)))).toEqual([]);
+    if (phase === "selected" || phase === "backend setup") {
+      await freshAfterReset(t, runs[2]!.id);
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
+      expect((await t.holds()).filter(h => h.status === "active")).toEqual([]);
+      return;
+    }
     expect((await t.holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
     if (phase === "pending") {
       expect(runs).toHaveLength(2);
@@ -41,15 +48,16 @@ describeEmbeddedPostgres("Pi provider crash at run.attach", () => {
     expect(await t.recover("ok")).toHaveLength(runs.length);
   }, 120_000);
 
-  realProcessIt("a different session writer cannot authorize a kept crash even with the same session id", async () => {
+  realProcessIt.each(["beforeDispatch", "afterResume"] as const)("a different writer cannot authorize the same session: %s", async phase => {
     const t = await task();
     await t.settle();
-    t.edits.beforeDispatch = async () => {
+    t.edits[phase] = async () => {
       await t.db.update(agentTaskSessions).set({ lastRunId: t.first.id }).where(and(eq(agentTaskSessions.companyId, t.companyId),
         eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)));
     };
-    await t.recover("ok");
-    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    const runs = await t.recover("ok");
+    expect(runs[2]?.resultJson?.firstTurnDispatchCommitted).not.toBe(true);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, ...(phase === "afterResume" ? [t.resume] : [])]);
     expect(await t.db.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
       eq(agentTaskSessions.companyId, t.companyId), eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId))))
       .toEqual([{ lastRunId: t.first.id }]);

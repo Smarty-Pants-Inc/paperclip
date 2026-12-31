@@ -3,13 +3,14 @@
 // Retry. Real queue, worker, PostgreSQL, executor and Runner; only the provider behind the Pi command is a stand-in.
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { agentWakeupRequests, issueComments, issues } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, issueComments, issues } from "@paperclipai/db";
 import { join } from "node:path";
 import { requestTaskRetry } from "../task-retry.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { expect } from "vitest";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { freshAfterReset, resetBeforeTurn } from "../../__tests__/helpers/reset-before-turn.fork.js";
 import { attentionService } from "../attention.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 
@@ -55,6 +56,47 @@ describeEmbeddedPostgres("a Pi crash in the automatic second try after a failed 
     expect(await t.cards()).toEqual([]);
     for (const minutes of [0, 5, 65]) await t.pass(minutes);
     expect(await t.runs(), "once").toHaveLength(4);
+  }, 180_000);
+
+  realProcessIt.each(["beforeResume", "afterResume"] as const)("Reset Sessions on a second connection: %s", async phase => {
+    const t = await crashedSecondTry("exit"), other = t.otherHeartbeat();
+    await writeFile(t.mode, "ok");
+    let opening = "";
+    t.edits[phase] = async () => {
+      delete t.edits[phase];
+      if (phase === "afterResume") {
+        const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId,
+          authorType: "user", authorUserId: t.owner, body: "Check the violet ledger" }).returning();
+        await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+          contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      }
+      opening = await resetBeforeTurn(t, other, phase === "afterResume");
+    };
+    await t.pass();
+    expect(opening).toBeTruthy();
+    expect(await t.turnCount()).toBe(2);
+    await freshAfterReset(t, opening);
+    await t.pass(65);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume, "thread/start:-"]);
+    expect(await t.turnCount()).toBe(3);
+    if (phase === "afterResume") {
+      // The completion contract can repeat its criterion, not a second request.
+      expect((await t.inputs()).map(text => text.split(/\\*"criteria\\*":/)[0]!.split("Check the violet ledger").length - 1)).toEqual([0, 0, 1]);
+    }
+    expect(await t.cards()).toEqual([]);
+  }, 180_000);
+
+  realProcessIt("a task reset leaves the other task's restore alone", async () => {
+    const t = await crashedSecondTry("exit"), taskKey = randomUUID();
+    await t.db.insert(agentTaskSessions).values({ companyId: t.companyId, agentId: t.agentId, adapterType: "paperclip_runner", taskKey });
+    await writeFile(t.mode, "ok");
+    let cleared = 0;
+    t.edits.afterResume = async () => { cleared = (await t.otherHeartbeat().resetRuntimeSession(t.agentId, { taskKey }))!.clearedTaskSessions; };
+    expect((await t.pass()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect(cleared).toBe(1);
+    expect(await t.turnCount()).toBe(3);
+    expect((await t.opens()).at(-1)).toBe(t.resume);
   }, 180_000);
 
   realProcessIt.each(["first", "second"] as const)("hears her once when the queued restore of the %s try is cancelled", async which => {

@@ -105,6 +105,7 @@ createInterface({input:process.stdin}).on('line', line => {
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'turn/start') {
     appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
+    appendFileSync(${JSON.stringify(join(root, "turn-inputs"))}, JSON.stringify(params.input ?? []) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "deliveries"))}, String(JSON.stringify(params.input ?? []).split('Check the violet ledger').length - 1) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "edited"))}, String(JSON.stringify(params.input ?? []).split('Check the orange ledger').length - 1) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "request-order"))}, JSON.stringify(JSON.stringify(params.input ?? []).match(/(?:Earlier|Latest) request from the user, message [a-f0-9-]+:/g) ?? []) + '\\n');
@@ -306,6 +307,8 @@ child.on('exit', code => process.exit(code ?? 0));
     const checkpoint = first!.runnerProfileJson!.sessionCheckpoint as { sessionId: string; providerSessionId: string };
     return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, holds, checkpoint, closed, transports, driver,
       resume: `thread/resume:${checkpoint.sessionId}`, drain, runs, edits, root, calls, turns, mode, wake,
+      otherHeartbeat: () => heartbeatService(createDb(temporary.connectionString)),
+      inputs: async () => (await readFile(join(root, "turn-inputs"), "utf8")).trim().split("\n"),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"), earlyPass: () => earlyPass };
   }
   return task;
