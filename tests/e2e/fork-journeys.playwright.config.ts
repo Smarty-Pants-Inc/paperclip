@@ -12,6 +12,7 @@ const SERIAL = [
   "admin-sets-primary.fork.journey.ts",
   "seen-card.fork.journey.ts",
   "person-block-activity.fork.journey.ts",
+  "organization-menu-other-servers.fork.journey.ts",
 ];
 const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
   || Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
