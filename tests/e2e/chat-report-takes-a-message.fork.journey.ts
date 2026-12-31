@@ -162,6 +162,7 @@ const CASES: Record<string, Case> = {
   "a message in the opening, two texts": { mode: "two", three: true },
   "a message in the opening, the model forgets the report": { mode: "only", three: true },
   "the message joins the next try of a failed report": { mode: "fail-two" },
+  "a failed report with nobody writing is reported by its repeat": { mode: "fail-alone", alone: true },
 };
 
 for (const [size, names] of [["computer", Object.keys(CASES)], ["phone", ["one text answers both", "the report, then a text for the message"]]] as const) {
