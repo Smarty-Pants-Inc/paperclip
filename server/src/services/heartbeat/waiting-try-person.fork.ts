@@ -44,7 +44,10 @@ export async function messagesKeptForTheirOwnRun(db: Pick<Db, "select">, input: 
       // A different server can start the retry between the comment commit and its wake.
       // Both creation times come from the database; older history still needs a waiting receipt.
       // An ordinary run can take in anybody's message, but not one that already waits for a run of its own.
-      or(and(or(isNotNull(heartbeatRuns.retryOfRunId), sql`${heartbeatRuns.contextSnapshot}->>'retryOfRunId' is not null`),
+      // Task Retry has a receipt rather than a retry link. Already joined input stays in the opening
+      // via originCommentIds; an unclaimed message must wait for its author's wake.
+      or(and(or(isNotNull(heartbeatRuns.retryOfRunId), sql`${heartbeatRuns.contextSnapshot}->>'retryOfRunId' is not null`,
+          sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null`),
           gte(issueComments.createdAt, heartbeatRuns.createdAt)),
         sql`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${input.companyId}
           and ${agentWakeupRequests.agentId} = ${input.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'

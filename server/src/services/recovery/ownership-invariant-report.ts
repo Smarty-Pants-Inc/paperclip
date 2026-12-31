@@ -548,7 +548,8 @@ export async function userCommentStillWithoutWake(tx: Db, companyId: string, iss
  * (messagesKeptForTheirOwnRun), so its later start doesn't show that the comment was read. */
 function anotherPersonsRetrySql(run: "closing" | "r") {
   const r = sql.raw(run);
-  return sql`(${r}.retry_of_run_id is not null and ${r}.created_at <= c.created_at and ${r}.responsible_user_id is distinct from c.author_user_id)`;
+  return sql`(${r}.created_at <= c.created_at and ${r}.responsible_user_id is distinct from c.author_user_id
+    and (${r}.retry_of_run_id is not null or ${r}.context_snapshot->>'taskRetryRequestId' is not null))`;
 }
 
 /** `recheck`: only what the comment itself still owes. A start that came since the first look says nothing about it. */

@@ -5,7 +5,7 @@ import { conversationDeliveryBlock, currentConversationCommentCondition, isConve
 import { issueTreeControlService } from "../../../services/issue-tree-control.js";
 import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, wakeCarriesExplicitSteer, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
-import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { loadConfig } from "../../../config.js";
 import { HttpError } from "../../../errors.js";
 import { accessService } from "../../../services/access.js";
@@ -442,7 +442,8 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
     const commentIds = queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id);
     if (!steers && (queue.steeringDisposition === "unsupported" || commentIds.length < 2)) return;
     const [retry] = steers ? await executor.select({ person: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, activeRunId), isNotNull(heartbeatRuns.retryOfRunId))) : [];
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, activeRunId),
+      or(isNotNull(heartbeatRuns.retryOfRunId), sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' is not null`))) : [];
     const files = await waitingFileCommentIds(executor, issue, activeRunId, commentIds);
     const behind = files.size && issue.assigneeAgentId ? await taskFileFollowers(executor, {
       companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId, runId: activeRunId, commentIds,
@@ -597,7 +598,8 @@ export async function findAutomaticSteeringHead(
       // Admission left this task message for its own author. Starting the retry or finishing a tool
       // must not steer it back in. A deliberate Steer and parked input still have their usual routes.
       if (mode === "automatic" && !issue.conversationAgentId && !parked && comment.authorUserId &&
-          (activeRun.retryOfRunId || activeRun.contextSnapshot?.retryOfRunId) && comment.authorUserId !== activeRun.responsibleUserId) continue;
+          (activeRun.retryOfRunId || activeRun.contextSnapshot?.retryOfRunId || activeRun.contextSnapshot?.taskRetryRequestId)
+          && comment.authorUserId !== activeRun.responsibleUserId) continue;
       if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       if (parkedCurrent && !parkedCurrent.has(comment.id)) continue;

@@ -7,9 +7,12 @@ import { expect } from "vitest";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boardAuthService } from "../board-auth.js";
+import { findAutomaticSteeringHead } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
+import { applyOwnershipReportBackstops } from "../native-runtime/native-finalization-reconciler.js";
 import { preTurnFailure } from "../native-runtime/pre-turn-session.js";
 import { issueService } from "../issues.js";
 import { AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -230,7 +233,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     }
   }, 60_000);
 
-  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B after claim", "B answer", "B before failure"].map(order => ({ route, order })))
+  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B before claim", "B after claim", "B with wake", "B answer", "B before failure"].map(order => ({ route, order })))
     // A run-detail Retry names its failed run, so B's message waits for its own run (the case below).
     .filter(({ route, order }) => route === "task" || order !== "B then A"))(
     "a queued manual $route Retry checks the authors on its shared account: $order", async ({ route, order }) => {
@@ -246,10 +249,21 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     const queued = (await runs(issueId)).at(-1)!;
     expect(queued.status).toBe("queued");
     box.checkRetryWriter(queued, prior);
-    if (order === "B after claim") {
-      box.afterClaim = async id => {
-        if (id === queued.id) await issueService(db).addComment(issueId, text, { userId: commenter }, { authorType: "user" });
+    let later: string | undefined;
+    const separate = order === "B before claim" || order === "B after claim" || order === "B with wake";
+    if (separate) {
+      const write = async () => {
+        later = (await issueService(db).addComment(issueId, text, { userId: commenter }, { authorType: "user" })).id;
+        if (order !== "B with wake") return; // Crash after comment commit, before the wake.
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: commenter, payload: { issueId, commentId: later, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, commentId: later, wakeCommentId: later, source: "issue.comment", wakeReason: "issue_commented" } });
+        const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const [active] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id));
+        expect(await findAutomaticSteeringHead(db, task!, active!, false)).toBeNull();
       };
+      if (order === "B before claim") await write();
+      else box.afterClaim = async id => { if (id === queued.id) await write(); };
     } else if (order === "B answer") {
       const cards = (await import("../issue-thread-interactions.js")).issueThreadInteractionService(db);
       const issue = { companyId, id: issueId };
@@ -272,19 +286,35 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     }
     await release();
     await drain();
-    const next = (await runs(issueId)).at(-1)!;
+    const next = (await runs(issueId)).find(run => run.id === queued.id)!;
     expect(next).toMatchObject({ id: queued.id, status: "succeeded", responsibleUserId: owner,
       contextSnapshot: { aiConnection: { grantId } } });
+    let receiver = queued.id;
+    if (separate) {
+      expect(later).toBeTruthy();
+      // Run the missing-wake repair past its grace, twice. Only B's run should receive B's text.
+      for (const pass of [1, 2]) {
+        const report = await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), now: new Date(Date.now() + pass * 31_000) });
+        await applyOwnershipReportBackstops(db, report);
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+        await drain();
+      }
+      const own = (await runs(issueId)).at(-1)!;
+      expect(own).toMatchObject({ status: "succeeded", responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [later],
+        aiConnection: { grantId, sessionIdentity: expect.stringContaining(`${grantId}:${commenter}:`) } } });
+      receiver = own.id;
+    }
     if (order !== "B answer") {
       const submissions = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
         eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
         sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
-      expect(submissions).toEqual([{ run: queued.id }]);
+      expect(submissions).toEqual([{ run: receiver }]);
     }
     // An unqueued note predating the first loss is ordinary task history.
     const keep = order === "A only" || order === "B before failure";
     expect(next.nativeSessionId === prior.nativeSessionId).toBe(keep);
-    expect((await opens()).slice(1)).toEqual([`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
+    expect((await opens()).slice(1)).toEqual([`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`,
+      ...(later ? [`thread/resume:thread-${next.nativeSessionId}`] : [])]);
   }, 60_000);
 
   realProcessIt("another person's message waits behind a queued detail Retry and starts a run of its own", async () => {
