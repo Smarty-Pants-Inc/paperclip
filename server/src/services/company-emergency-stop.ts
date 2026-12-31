@@ -24,6 +24,7 @@ import { notifyGitHubCompanyChange } from "./github-connection-notifications.js"
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -195,6 +196,14 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   };
 }
 
+/**
+ * The STOP takes the company's row, then its agents and requests; a comment or event being written holds one of those and waits for the
+ * company. PostgreSQL then gives one of the two up, often the STOP. Rolled back whole, it goes again by itself.
+ */
+function retryStopTransaction<T>(transaction: () => Promise<T>): Promise<T> {
+  return retryTransientLockContention(transaction, 6);
+}
+
 export async function emergencyStopCompany(
   db: Db,
   companyId: string,
@@ -212,7 +221,7 @@ export async function emergencyStopCompany(
     ? `Cancelled by company Emergency STOP: ${normalizedReason}`
     : "Cancelled by company Emergency STOP";
 
-  const captured = await db.transaction(async (tx) => {
+  const captured = await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status })
       .from(companies)
@@ -391,7 +400,7 @@ export async function emergencyStopCompany(
     });
 
     return { runsToCancel, activeLeases };
-  });
+  }));
 
   // Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
   if (deps.cancelRun) {
@@ -415,7 +424,8 @@ export async function emergencyStopCompany(
               eq(heartbeatRuns.companyId, companyId),
               inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
             ),
-          );
+          )
+          .catch((err: unknown) => logger.warn({ err, companyId, runId: run.id }, "Emergency STOP direct run cancellation failed"));
       }
     }
   }
@@ -450,7 +460,7 @@ export async function emergencyResumeCompany(
   const now = new Date();
   const normalizedReason = input.reason?.trim() || null;
 
-  await db.transaction(async (tx) => {
+  await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
@@ -508,7 +518,7 @@ export async function emergencyResumeCompany(
         previousPauseReason: existing.pauseReason,
       },
     });
-  });
+  }));
 
   return getCompanyStopStatus(db, companyId);
 }
