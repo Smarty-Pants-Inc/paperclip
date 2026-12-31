@@ -210,6 +210,7 @@ export async function probeBlockedRootsFastPath(
   const openRecovery = roots.every(root => root.hasOpenRecovery !== undefined)
     ? sql`p.id = any(${sql.param(roots.filter(root => root.hasOpenRecovery).map(root => root.id))}::uuid[])`
     : hasOpenRecovery(sql`${companyId}`, sql`p.id`);
+  // Without MATERIALIZED, PostgreSQL repeats both edge checks for the result and each CASE.
   const rows = await dbOrTx.execute<BlockedRootProbeRow>(sql`
     with blocked_roots as (
       select
@@ -219,7 +220,7 @@ export async function probeBlockedRootsFastPath(
         ${sql.param(rootIds)}::uuid[],
         ${sql.param(executionRunIds)}::text[]
       ) as root(id, execution_run_id)
-    ), probed as (
+    ), probed as materialized (
       select
         b.id,
         b.execution_run_id,
