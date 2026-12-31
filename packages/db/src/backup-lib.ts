@@ -576,7 +576,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // No connection lifetime: the driver would otherwise end this connection at a random 30 to 60 minutes, and a
   // backup's transaction holds its one connection for as long as the backup runs.
   // The session's connection closing before the backup ends it is recorded: a cursor whose connection closed while
-  // it waited for the backup can report its last batch as the end of the table (see the COPY sections below).
+  // it waited for the backup must not pass for one that reached the end of its table (see the COPY sections below).
   let backupSessionLost = false;
   const backupConnectionOptions = {
     max: 1, connect_timeout: connectTimeout, max_lifetime: null,
@@ -1068,11 +1068,16 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             .unsafe(`SELECT ${copyColNames} FROM ONLY ${qualifiedTableName}`)
             .raw()
             .cursor(BACKUP_DATA_CURSOR_ROWS) as AsyncIterable<(Buffer | null)[][]>)[Symbol.asyncIterator]();
-          // The driver ends a cursor whose connection closed while it waited for the next request as if the table had
-          // ended, so the section is checked against the session and the row count before its terminator is written.
+          // A cursor whose connection closed while it waited for the next request ends with the driver's own error, which
+          // names no table; the driver without this repository's patch ends it as if the table had ended. Both are reported
+          // as the session's end, and the row count is checked before the section's terminator is written.
           // A cursor is closed through the driver only while its session is open: closing one whose connection has
           // closed throws inside the driver, where the backup cannot catch it.
           let copyRowsRead = 0;
+          const sessionEnded = (cause?: unknown) => new Error(
+            `The backup read ${copyRowsRead} of ${copyRowCount} rows of ${schema_name}.${tablename} before its database session ended, so it stopped`,
+            { cause },
+          );
           try {
             for (;;) {
               const next = await copyRows.next();
@@ -1096,20 +1101,15 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           } catch (error) {
             // The driver's return() may answer at once rather than with a promise, and may throw; the first error is
             // the one the backup reports.
-            if (!backupSessionLost) {
-              try {
-                await copyRows.return?.();
-              } catch {
-                // Keep the original error.
-              }
+            if (backupSessionLost) throw sessionEnded(error);
+            try {
+              await copyRows.return?.();
+            } catch {
+              // Keep the original error.
             }
             throw error;
           }
-          if (backupSessionLost || copyRowsRead !== copyRowCount) {
-            throw new Error(
-              `The backup read ${copyRowsRead} of ${copyRowCount} rows of ${schema_name}.${tablename} before its database session ended, so it stopped`,
-            );
-          }
+          if (backupSessionLost || copyRowsRead !== copyRowCount) throw sessionEnded();
           await writer.writeRaw("\\.\n");
           emitStatementBoundary();
           emit("");
