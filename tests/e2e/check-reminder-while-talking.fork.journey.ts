@@ -6,7 +6,7 @@ import { json, send, setup } from "./agent-chat.shared";
 
 // Ours. An agent that waits for somebody else's work books its next check. That holds nothing up, so the reminder above the
 // message field stays away while a person is talking with the agent. Later it says that they can write any time, what the
-// agent will check, and when it last did, so that "Check now" never brings back the same words.
+// agent will check, and when it last checked back, so that "Check now" never brings back the same words.
 test.setTimeout(180_000);
 
 function database() {
@@ -48,7 +48,7 @@ for (const [form, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
       await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
       await expect(strip, "nobody has written yet, so the check is named").toContainText("You can write any time", { timeout: 30_000 });
       await bothSay("Check plan A. Then tell Sam.");
-      await expect(strip, "it hasn't checked yet").not.toContainText("Last checked");
+      for (const place of [strip, banner]) await expect(place, "it hasn't checked yet").not.toContainText("Last checked");
       await picture("1-before-anybody-writes");
 
       await send(page, "How is it going?");
@@ -62,14 +62,24 @@ for (const [form, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
       await sql`update issue_comments set created_at = created_at - interval '61 minutes' where issue_id = ${task.id}`;
       await page.reload();
       await expect(strip, "an hour after the last message it's back").toContainText("You can write any time", { timeout: 30_000 });
-      await strip.getByRole("button", { name: "Check now" }).click();
-      await answered(3);
-      const { lastTriggeredAt } = (await json(await request.get(`/api/issues/${task.id}`))).executionState.monitor;
-      const checkedAt = await page.evaluate(at => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(at)), lastTriggeredAt);
-      await expect(strip, "after Check now it says when the agent last checked").toContainText("Last checked: ", { timeout: 30_000 });
-      await expect(strip).toContainText(`, ${checkedAt}`);
+      const checkNow = async (turn: number) => {
+        await strip.getByRole("button", { name: "Check now" }).click();
+        await answered(turn);
+        const { lastTriggeredAt } = (await json(await request.get(`/api/issues/${task.id}`))).executionState.monitor;
+        const at = await page.evaluate(time => new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(time)), lastTriggeredAt);
+        for (const place of [strip, banner]) {
+          await expect(place, "after Check now it says when the agent last checked back").toContainText(/Last checked back: [^·]*, /, { timeout: 30_000 });
+          await expect(place).toContainText(`, ${at}`);
+        }
+      };
+      await checkNow(3);
       await bothSay("Check plan A. Then tell Sam.");
       await picture("3-after-check-now");
+      // Now the agent books a check of something it has never looked at. The time is about the agent, so it stays true.
+      await checkNow(4);
+      await bothSay("Check plan B. Then tell Sam.");
+      for (const place of [strip, banner]) await expect(place, "plan B itself hasn't been checked").not.toContainText("Last checked:");
+      await picture("4-another-check");
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "nothing runs off the side").toBe(true);
 
       // Other bookings on a task that hasn't been checked yet: a long note, no note at all, and the server's own wait for a
@@ -85,7 +95,7 @@ for (const [form, viewport] of [["desktop", { width: 1440, height: 900 }], ["pho
       const long = "Is Dr. Lee's page ready? ".repeat(20).trim();
       await book({ notes: long });
       await bothSay(long);
-      await picture("4-a-long-note");
+      await picture("5-a-long-note");
       for (const monitor of [{}, { serviceName: "AI provider quota", notes: "Provider usage quota reached; retry the original assignee at the provider reset time." }]) {
         await book(monitor);
         for (const place of [strip, banner]) {

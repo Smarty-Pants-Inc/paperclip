@@ -274,7 +274,8 @@ export function buildMonitorSurfaceCopy(
   const attemptLabel = derived.attemptCount >= (isScheduledRetryOnly ? 1 : 2) ? `Attempt ${derived.attemptCount}` : null;
   const serviceLabel = derived.serviceName ? `Watching: ${derived.serviceName}` : null;
 
-  const checkedLabel = derived.lastCheckedAt ? `Last checked: ${formatMonitorAbsolute(derived.lastCheckedAt, {}, now)}` : null;
+  // The task keeps this time when the agent books a check of something else, so it says when the agent came back, not what it checked.
+  const checkedLabel = derived.lastCheckedAt ? `Last checked back: ${formatMonitorAbsolute(derived.lastCheckedAt, {}, now)}` : null;
   const meta = (time: string) => [statusHint, time, checkedLabel, attemptLabel, serviceLabel].filter(
     (piece): piece is string => Boolean(piece),
   );

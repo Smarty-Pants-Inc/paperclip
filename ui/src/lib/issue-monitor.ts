@@ -53,7 +53,7 @@ export interface DerivedMonitorState {
   nextCheckAt: MonitorDate | null;
   attemptCount: number;
   serviceName: string | null;
-  /** The note of the check, as it was written, and when the agent last checked. */
+  /** The note of the check, as it was written, and when the agent last checked back on this task, whatever for. */
   note?: string;
   lastCheckedAt?: MonitorDate | null;
 }
