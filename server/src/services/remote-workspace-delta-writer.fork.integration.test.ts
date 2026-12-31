@@ -311,7 +311,8 @@ describe("a save that keeps only what has changed", () => {
     const work = await wholeSaved(mode); let asked = 0; const never = new Promise<void>(() => undefined);
     store.onRequest = ({ method, key }) => { if (method !== "HEAD" || key !== work.base.objectKey) return; asked++; return how === "refuses to answer" ? refuse() : never; };
     const began = Date.now(), row = await turn(work);
-    expect(asked).toBeGreaterThan(0); expect(row).toMatchObject(WHOLE); expect(row.metadata).not.toHaveProperty("beside"); expect(Date.now() - began).toBeLessThan(40_000);
+    expect(asked).toBeGreaterThan(0); expect(row).toMatchObject(WHOLE); expect(row.metadata).not.toHaveProperty("beside"); expect(Date.now() - began).toBeLessThan(mode === "on" ? 40_000 : 15_000);
+    expect(row.metadata!.besideResult).toEqual(mode === "on" ? undefined : { result: "given_up", reason: "base_unanswered", base: { snapshotId: work.base.id }, heldMs: expect.any(Number) });
     expect(await missing(work)).toEqual([]); expect(await opened(row.id)).toEqual(await tree(work.root));
   }, 120_000);
 
@@ -481,6 +482,11 @@ describe("a save that keeps only what has changed", () => {
   describe("beside the whole save", () => {
     type Beside = { id: string; objectKey: string; byteSize: number; manifestDigest: string; base: { snapshotId: string }; compared?: Record<string, unknown> };
     const beside = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.beside as Beside | undefined;
+    const outcome = (row: { metadata: Record<string, unknown> | null }) => row.metadata?.besideResult as { result: string; reason: string; base: { snapshotId: string }; heldMs: number } | undefined;
+    /** The one question of the documentation. */
+    const counted = async (work: Work) => (await db.execute<{ result: string; reason: string | null; pairs: number }>(sql`select coalesce(metadata->'besideResult'->>'result', metadata->'beside'->'compared'->>'result', 'not yet') as result,
+      coalesce(metadata->'besideResult'->>'reason', metadata->'beside'->'compared'->>'reason') as reason, count(*)::int as pairs from execution_workspace_snapshots
+      where company_id = ${work.companyId} and metadata ?| array['beside', 'besideResult'] group by 1, 2 order by 1, 2`)).map(({ result, reason, pairs }) => [result, reason, pairs]);
 
     it("lies the delta of the same moment, which makes the same folder and which nothing else ever asks for", async () => {
       const work = await wholeSaved("beside", { [`${SETTING}_MAX_SAVES`]: "2" }), pairs = [];
@@ -507,23 +513,53 @@ describe("a save that keeps only what has changed", () => {
       expect(asked.filter(key => key.startsWith(keysBeside(work)))).toEqual([]); expect(asked.length).toBeGreaterThan(3);
     }, 240_000);
 
-    it.each<[string, (work: Work) => Promise<void>]>([
-      ["the store refuses it", async work => { store.onRequest = ({ method, key }) => { if (method === "PUT" && key.startsWith(keysBeside(work))) refuse(); }; }],
-      ["the box can't make it", work => fs.writeFile(baseListPath(work.root), "{ not a list")],
-      ["its base is gone", async work => (await object(work.base.id)).remove()],
-    ])("costs the whole save nothing when %s", async (_, breaks) => {
+    it.each<[string, string, (work: Work) => Promise<void>]>([
+      ["the store refuses it", "failed", async work => { store.onRequest = ({ method, key }) => { if (method === "PUT" && key.startsWith(keysBeside(work))) refuse(); }; }],
+      ["the box can't make it", "sandbox", work => fs.writeFile(baseListPath(work.root), "{ not a list")],
+      ["its base is gone", "base_gone", async work => (await object(work.base.id)).remove()],
+    ])("costs the whole save nothing when %s, and is counted as given up (%s)", async (_, reason, breaks) => {
       const work = await wholeSaved("beside"); await breaks(work);
       const row = await turn(work);
       expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeUndefined();
+      expect(outcome(row)).toEqual({ result: "given_up", reason, base: { snapshotId: work.base.id }, heldMs: expect.any(Number) }); expect(await counted(work)).toEqual([["given_up", reason, 1]]);
       expect(await opened(row.id)).toEqual(await tree(work.root)); expect(await missing(work)).toEqual([]);
     }, 120_000);
 
-    it.each(["store", "sandbox"])("lets the turn end when the %s takes too long over it", async who => {
+    it.each(["the store doesn't answer about the base", "the box takes too long to make it", "the box doesn't hand it over", "the store doesn't take it"])("holds the turn for ten seconds at most, and is given up then: %s", async where => {
       const work = await wholeSaved("beside"), hang = new Promise<void>(() => undefined); let fetched = 0;
-      if (who === "store") store.onRequest = ({ method, key }) => method === "PUT" && key.startsWith(keysBeside(work)) ? hang : undefined;
+      // Nobody ever writes to this pipe, so whoever reads the list waits.
+      if (where.includes("to make it")) { await fs.rm(baseListPath(work.root)); await exec("mkfifo", [baseListPath(work.root)]); }
+      store.onRequest = ({ method, key }) => where.includes("the base") && method === "HEAD" && key === work.base.objectKey || where.includes("take it") && method === "PUT" && key.startsWith(keysBeside(work)) ? hang : undefined;
       // The whole archive comes first, then the delta.
-      const began = Date.now(), row = await turn(work, undefined, who === "sandbox" ? { onStep: step => step === "half fetched" && ++fetched === 2 ? hang : undefined } : {});
-      expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeUndefined(); expect(Date.now() - began).toBeLessThan(75_000);
+      const began = Date.now(), row = await turn(work, undefined, where.includes("hand it over") ? { onStep: step => step === "half fetched" && ++fetched === 2 ? hang : undefined } : {}), took = Date.now() - began;
+      expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeUndefined();
+      expect(outcome(row)).toMatchObject({ result: "given_up", reason: where.includes("the base") ? "base_unanswered" : "too_slow" });
+      expect(outcome(row)!.heldMs).toBeGreaterThanOrEqual(9_900); expect(outcome(row)!.heldMs).toBeLessThan(11_000); expect(took).toBeLessThan(20_000);
+      expect(await opened(row.id)).toEqual(await tree(work.root));
+    }, 120_000);
+
+    it.each<[string, (root: string) => Promise<unknown>]>([
+      ["one other byte", async root => { const file = path.join(root, "turn.txt"), bytes = await fs.readFile(file); bytes[0]! ^= 1; await fs.writeFile(file, bytes); }],
+      ["another right", root => fs.chmod(path.join(root, "run.sh"), 0o755)],
+      ["a missing file", root => fs.rm(path.join(root, "gone.txt"))],
+      ["an extra file", root => fs.writeFile(path.join(root, "extra.txt"), "only in the whole one\n")],
+    ])("is counted as different when the whole save has %s", async (_, change) => {
+      const work = await wholeSaved("beside");
+      // The delta is made of the folder as it was. What the box hands over as the whole archive was read after the change.
+      const row = await turn(work, undefined, { handsOver: async archivePath => { await change(work.root); return workspaceArchive({ kind: "capture", cwd: work.root, archivePath }); } });
+      expect(row).toMatchObject(WHOLE); expect(beside(row)).toBeUndefined(); expect(await opened(row.id)).toEqual(await tree(work.root));
+      expect(outcome(row)).toMatchObject({ result: "different", reason: "delta", base: { snapshotId: work.base.id } });
+      // It stays there while the next pairs come, and one question counts all of it.
+      await turn(work); await turn(work); expect(await counted(work)).toEqual([["different", "delta", 1], ["not yet", null, 1]]); expect(outcome(await save(row.id))).toEqual(outcome(row));
+    }, 120_000);
+
+    it("is counted as given up when its server ends in the middle of it", async () => {
+      const work = await wholeSaved("beside"), run = await work.start(work.box); await fs.writeFile(path.join(run.root, "turn.txt"), "one");
+      const { child, gone } = await ownProcess(work, run, "saved");
+      store.onRequest = async ({ method, key }) => { if (method === "PUT" && key.startsWith(keysBeside(work))) { child.kill("SIGKILL"); await gone; refuse(); } };
+      expect(await gone).toBe("SIGKILL"); store.onRequest = undefined;
+      const row = await save((await current(work)).snapshotId!); expect(row).toMatchObject({ ...WHOLE, sourceRunId: run.runId });
+      expect(await counted(work)).toEqual([["given_up", "server_ended", 1]]); await run.end(); await opens(work);
     }, 120_000);
 
     describe("and is compared with it by the server itself", () => {
@@ -551,8 +587,7 @@ describe("a save that keeps only what has changed", () => {
         go();
         for (const row of [first, second]) expect(await compared(row.id)).toEqual({ result: "equal", at: expect.any(String), seconds: expect.any(Number), entries: expect.any(Number),
           bytes: { whole: row.byteSize, delta: beside(row)!.byteSize, base: work.base.byteSize } });
-        expect(await db.execute(sql`select coalesce(metadata->'beside'->'compared'->>'result', 'not yet') as result, count(*)::int as pairs
-          from execution_workspace_snapshots where company_id = ${work.companyId} and metadata ? 'beside' group by 1`)).toEqual([{ result: "equal", pairs: 2 }]);
+        expect(await counted(work)).toEqual([["equal", null, 2]]); expect((await save(first.id)).metadata).not.toHaveProperty("besideResult");
         // Nothing of it stays on the server's disk, and the rest of the row is as it was.
         const { compared: _, ...left } = beside(await save(first.id))!; expect(left).toEqual(beside(first));
         await opens(work);
@@ -586,6 +621,23 @@ describe("a save that keeps only what has changed", () => {
         } });
         expect(beside(row)!.manifestDigest).toBe(row.manifestDigest);
         expect(await compared(row.id)).toMatchObject({ result: "different", reason: "whole" });
+      }, 180_000);
+
+      it("never calls it equal when a start would refuse the folder for its Git objects", async () => {
+        const work = await wholeSaved("beside"); compares();
+        // The box is the agent's: its delta names other objects than the repository has. The list and every file are right, so nothing else sees it.
+        const row = await turn(work, undefined, { handsOver: async (archivePath, stdout) => {
+          const made = await workspaceArchive({ kind: "capture", cwd: work.root, archivePath }), { delta } = JSON.parse(stdout) as { delta: { name: string } };
+          const file = path.join(path.dirname(path.dirname(archivePath)), delta.name), bytes = await fs.readFile(file), at = bytes.indexOf('"digest":"') + 10;
+          bytes[at] = bytes[at] === 48 ? 49 : 48; await fs.writeFile(file, bytes);
+          return { ...made, delta: { ...delta, sha256: createHash("sha256").update(bytes).digest("hex") } };
+        } });
+        expect(await compared(row.id)).toMatchObject({ result: "different", reason: "git" });
+        const archivePath = path.join(boxes.directory, `${randomUUID()}.pcws`), base = baseReference(work.base)!;
+        await loadWorkspaceSnapshotArchive({ storage: boxes.server(), reference: { ...besideReference(await save(row.id))!, base }, targetPath: archivePath });
+        await expect(workspaceArchive({ kind: "restore", archivePath, targetDir: path.join(boxes.directory, randomUUID()), expectedManifestDigest: row.manifestDigest!, countGitObjects: true })).rejects.toThrow("git_objects_missing");
+        // The same folder as it should be.
+        expect(await compared((await turn(work)).id)).toMatchObject({ result: "equal" });
       }, 180_000);
 
       it("one at a time, and of too many it leaves some out by lot and says so", async () => {
