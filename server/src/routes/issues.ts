@@ -18551,8 +18551,8 @@ export function issueRoutes(
           const current = await svc.getById(id);
           if (!current) throw notFound("Issue not found");
           const repeated = { changes: {}, comment: null, textSaveRepeated: true };
-          if (minimalIssueUpdateResponse) res.setHeader("Preference-Applied", "return=minimal");
-          res.json(minimalIssueUpdateResponse
+          if (prefersMinimalIssueUpdateResponse(req)) res.setHeader("Preference-Applied", "return=minimal");
+          res.json(prefersMinimalIssueUpdateResponse(req)
             ? { id: current.id, identifier: current.identifier, updatedAt: current.updatedAt, ...repeated }
             : { ...stripIssueClaimTokenHash(current), channelPath: await resolveVisibleChannelPathForIssue(req, current), ...repeated });
           return;
