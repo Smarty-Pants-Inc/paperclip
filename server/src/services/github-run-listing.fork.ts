@@ -65,9 +65,10 @@ export function gitHubRunListing(db: Db, run: { companyId: string; agentId?: str
       return {};
     },
     needsRefresh: (connectionId: string) => recheck.has(connectionId),
-    /** No repository hint means every call goes to the default connection. */
-    canCall(tool: { connectionId?: string | null; parametersSchema?: unknown }) {
+    /** No repository hint means every call goes to the default connection. A task outside standard mode can only read. */
+    canCall(tool: { connectionId?: string | null; parametersSchema?: unknown; risk?: string }, workMode = "standard") {
       if (!tool.connectionId || !byRepositoryOnly.has(tool.connectionId)) return true;
+      if (workMode === "skill_test" || (workMode !== "standard" && tool.risk !== "read")) return false;
       const properties = (tool.parametersSchema as { properties?: Record<string, unknown> } | null | undefined)?.properties;
       return !!properties && ("repo" in properties || "repository" in properties);
     },

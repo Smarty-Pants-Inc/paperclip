@@ -15005,13 +15005,18 @@ export function createToolGatewayService(
         visible.set(tool.connectionId, group);
       }
       const listing = gitHubRunListing(db, session);
+      // Fork: a Plan or Ask task is offered no write, so a write alone brings no further App's guidance.
+      const [task] = session.issueId && candidates.some(isGitHubAppInstallation)
+        ? await db.select({ workMode: issues.workMode }).from(issues)
+          .where(and(eq(issues.companyId, binding.companyId), eq(issues.id, session.issueId)))
+        : [];
       const grantResults = await Promise.all(
         candidates
           .filter((connection) => visible.has(connection.id))
           .map(async (connection) => {
             try {
               const grant = await resolveConnectionGrant(session, connection, false, undefined, undefined, listing);
-              if (visible.get(connection.id)!.some(tool => listing.canCall(tool))) {
+              if (visible.get(connection.id)!.some(tool => listing.canCall(tool, task?.workMode))) {
                 return { source: { connection, grantId: grant.id } };
               }
             } catch (error) {

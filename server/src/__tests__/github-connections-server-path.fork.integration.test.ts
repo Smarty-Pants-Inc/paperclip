@@ -49,6 +49,8 @@ function gitHub() {
       inputSchema: { type: "object", properties: { owner: string, repo: string, path: string }, required: ["owner", "repo"] } },
     { name: "search_code", description: "Search for code across GitHub repositories", annotations: { readOnlyHint: true },
       inputSchema: { type: "object", properties: { query: string }, required: ["query"] } },
+    { name: "create_branch", description: "Create a branch in a GitHub repository", annotations: { readOnlyHint: false },
+      inputSchema: { type: "object", properties: { owner: string, repo: string, branch: string }, required: ["owner", "repo", "branch"] } },
   ];
   const signedBy = (app: App, jwt: string) => {
     const [head, claims, signature] = jwt.split(".");
@@ -93,7 +95,7 @@ function gitHub() {
   };
 }
 
-type Call = { app: string; tool?: "search_code"; repo?: string };
+type Call = { app: string; tool?: "search_code" | "create_branch"; repo?: string };
 /** What the test orders of one company's model, and what that model was sent, turn by turn. */
 type Mind = { calls: Call[]; turns: Turn[] };
 type Turn = {
@@ -134,7 +136,7 @@ function model() {
     const call = calls[outputs.length - 1];
     if (call) {
       const tool = found.get(`${call.app}: ${call.tool ?? "get_file_contents"}`);
-      return use("paperclip_call_assigned_tool", { name: tool?.name ?? "none", ref: tool?.ref ?? "none", arguments: call.tool ? { query: "made up" } : { owner: "acme", repo: call.repo, path: "README.md" } });
+      return use("paperclip_call_assigned_tool", { name: tool?.name ?? "none", ref: tool?.ref ?? "none", arguments: call.tool === "search_code" ? { query: "made up" } : call.tool ? { owner: "acme", repo: call.repo, branch: "made-up" } : { owner: "acme", repo: call.repo, path: "README.md" } });
     }
     if (outputs.length === calls.length + 1) {
       const contract = /"completion(?:Contract)?":\{"revision":"([^"]+)"/.exec(message);
@@ -245,8 +247,13 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
       adapterConfig: { provider: "codex", model: "made-up-model", lifecycleMode: "per_turn" },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true }, aiConnection: { provider: "openai", method: "api_key", mode: "shared", connectionId: ai.connectionId, grantId: ai.grantId } } })).id as string;
     await until("agent setup", async () => !["paused", "pending_approval"].includes((await api("GET", `/agents/${agentId}`)).status));
-    let taskId = "";
+    let taskId = "", workMode: "standard" | "planning" | "ask" = "standard";
     return {
+      /** Puts the task into this mode, as its page does. */
+      async mode(next: typeof workMode) {
+        workMode = next;
+        if (taskId) await api("PATCH", `/issues/${taskId}`, { workMode });
+      },
       /** Connects an App as a person does: the whole company's, or the agent's own. */
       async app(name: string, repositories: string[], { own = false, only = "", guidance = true } = {}): Promise<Connected> {
         const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
@@ -256,7 +263,7 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
           galleryKey: "github", connectionMethodKey: "app-installation", name, ...(own ? { grantKind: "agent", subjectAgentId: agentId } : { grantKind: "organization" }),
           configValues: { version: "1", appId: installation.appId, installationId: id, repositories: repositories.join(", "), permissionProfile: "read" }, credentialValues: { "credentials.privateKey": privateKey } });
         await api("POST", `/companies/${companyId}/tools/apps/${connected.connectionId}/finish`, {
-          enabledCatalogEntryIds: connected.catalog.filter(entry => !only || entry.toolName === only).map(entry => entry.id), askFirstCatalogEntryIds: [],
+          enabledCatalogEntryIds: connected.catalog.filter(entry => only ? entry.toolName === only : entry.toolName !== "create_branch").map(entry => entry.id), askFirstCatalogEntryIds: [],
           agentInstructions: { enabled: guidance, text: text(name) }, access: own ? { agentIds: [agentId] } : "all_agents" });
         brain.named.set(connected.connectionId, name);
         return { id: connected.connectionId, installation };
@@ -266,7 +273,7 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
         mind.calls = calls;
         const before = mind.turns.length, readsBefore = github.reads.length, known = new Set(taskId ? (await api<{ runId: string }[]>("GET", `/issues/${taskId}/runs`)).map(run => run.runId) : []);
         if (taskId) await api("POST", `/issues/${taskId}/comments`, { body: "Look again.", reopen: true });
-        else taskId = (await api("POST", `/companies/${companyId}/issues`, { title: "Look at the repositories", description: "Look at them.", assigneeAgentId: agentId, status: "todo" })).id;
+        else taskId = (await api("POST", `/companies/${companyId}/issues`, { title: "Look at the repositories", description: "Look at them.", assigneeAgentId: agentId, status: "todo", workMode })).id;
         const run = await until("the run to end", async () => (await api<{ runId: string; status: string }[]>("GET", `/issues/${taskId}/runs`)).find(run => !known.has(run.runId) && ["succeeded", "failed", "cancelled", "timed_out"].includes(run.status)));
         expect(run.status).toBe("succeeded");
         expect(mind.turns).toHaveLength(before + 1);
@@ -374,4 +381,30 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     const first = await turn({ app: "Older", tool: "search_code" });
     expect(first).toMatchObject({ texts: ["Older"], leftOut: ["Newer"], tools: tools("Older"), reads: ["search_code with the token of Older"] });
   }, 300_000);
+
+  it("gives a Plan task no guidance for an App that it could only write with, and follows the task's mode", async () => {
+    const { app, mode, turn } = await company("Plan with a write");
+    await app("Older", ["acme/older"]);
+    await app("Newer", ["acme/newer"], { only: "create_branch" });
+    const withoutNewer = { texts: ["Older"], leftOut: ["Newer"], tools: tools("Older") };
+    await mode("planning");
+    // The second turn could begin from what the server kept of the first one.
+    for (const _ of ["first", "second"]) expect(await turn()).toMatchObject(withoutNewer);
+    await mode("standard");
+    for (const _ of ["first", "second"]) expect(await turn({ app: "Newer", tool: "create_branch", repo: "newer" })).toMatchObject({ texts: ["Newer", "Older"], leftOut: [],
+      tools: ["Newer: create_branch", ...tools("Older")], reads: ["acme/newer with the token of Newer"] });
+    await mode("planning");
+    expect(await turn()).toMatchObject(withoutNewer);
+  }, 600_000);
+
+  for (const kind of ["planning", "ask"] as const) {
+    it(`gives a task in ${kind} mode the guidance of every App that it can read with`, async () => {
+      const { app, mode, turn } = await company(`Read in ${kind}`);
+      await app("Older", ["acme/older"]);
+      await app("Newer", ["acme/newer"], { only: "get_file_contents" });
+      await mode(kind);
+      expect(await turn({ app: "Newer", repo: "newer" })).toMatchObject({ texts: ["Newer", "Older"], leftOut: [],
+        tools: ["Newer: get_file_contents", ...tools("Older")], reads: ["acme/newer with the token of Newer"] });
+    }, 300_000);
+  }
 });
