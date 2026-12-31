@@ -7375,21 +7375,28 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const nextQueuedId = queuedMessageQueue?.entries[0]?.comment.id;
   const nextQueuedHasFiles = Boolean(nextQueuedId && attachments?.some(attachment => attachment.issueCommentId === nextQueuedId));
   const nextQueuedWithdrawn = queuedInterruptUnavailableReason(queuedMessageQueue?.entries[0]?.comment.chatDeliveryIntent);
+  const replyingRunId = statusLineRun?.id; // the reply the page shows at work
   const ownMessageActions = useMemo(() => {
     if (!offersOwnMessageActions || !queuedMessageQueue?.queueId || !queuedRowActions) return null;
     const { entries, targetRunId } = queuedMessageQueue;
+    const firstTurnIds = new Set(queuedMessageQueue.firstTurnCommentIds);
     const { busy, run } = queuedRowActions;
     return (item: TaskChatMessageItem) => {
       const entry = waitingInLogCommentIds.has(item.id) ? entries.find(({ comment }) => comment.id === item.id) : undefined;
       if (!entry || entry.comment.authorUserId !== currentUserId) return null;
-      // Only the next message in line can be delivered by hand. One with a file always needs a reply of its own.
-      const offered = item.id === nextQueuedId ? queuedRowActions.delivery(item.id) : null;
+      // Only the next message in line can be delivered by hand.
+      const isNext = item.id === nextQueuedId;
+      const offered = isNext ? queuedRowActions.delivery(item.id) : null;
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
       const countdown = queuedRowActions.countdown(item.id);
       return {
         always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
           : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
-          onSend={() => run(item.id, "interrupt")} /> : undefined,
+          onSend={() => run(item.id, "interrupt")} />
+          // The server marks this message as held.
+          : entry.automaticHold === "next_run" && !entry.steeringPending && !firstTurnIds.has(item.id) &&
+            targetRunId && targetRunId === replyingRunId
+            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
@@ -7399,7 +7406,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
-    nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId]);
+    nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId, replyingRunId]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&
