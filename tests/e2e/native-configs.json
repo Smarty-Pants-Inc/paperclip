@@ -75,11 +75,17 @@
       "reason": "the journey never finds 'Could not load events. Try again.' on fix-line 712c573a"
     },
     {
+      "config": "playwright-multiuser-settings.fork.config.ts",
+      "mode": "strict",
+      "server": "local_trusted",
+      "port": 3107
+    },
+    {
       "config": "playwright-multiuser.config.ts",
       "mode": "report",
       "server": "local_trusted",
       "port": 3104,
-      "reason": "7 to 9 of 20 fail against a local_trusted server on fix-line 712c573a"
+      "reason": "7 of 20 upstream cases fail in local_trusted on fix-line 4733e2b8; the four stale settings and invite-landing cases are checked by multiuser-settings.fork.journey.ts (playwright-multiuser-settings.fork.config.ts)"
     },
     {
       "config": "playwright-multiuser-authenticated.config.ts",
