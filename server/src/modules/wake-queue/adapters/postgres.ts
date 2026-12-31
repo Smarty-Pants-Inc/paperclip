@@ -114,7 +114,6 @@ import { readContinuationAttempt } from "../../../services/recovery/run-liveness
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
-import { markRolledBack } from "../../../services/transient-lock-contention.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
@@ -2281,7 +2280,6 @@ export function createPostgresIssueWakeAdmission(db: Db) {
       return attempt.outcome;
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
-      markRolledBack(error);
       throw error;
     }
   };

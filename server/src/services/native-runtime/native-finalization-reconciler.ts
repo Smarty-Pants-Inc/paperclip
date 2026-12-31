@@ -1099,7 +1099,7 @@ export async function applyOwnershipReportBackstops(db: Db, report: OwnershipRep
         .from(issues).where(and(eq(issues.companyId, violation.companyId), eq(issues.id, violation.issueId)));
       if (!issue?.assigneeAgentId) continue;
       const saved = await saveUndeliveredUserComments(db, { companyId: violation.companyId, issueId: violation.issueId,
-        agentId: issue.assigneeAgentId, commentIds: [violation.recordId], allowedStatuses: lost ? ["todo", "in_progress", "blocked", "done"] : ["done"],
+        agentId: issue.assigneeAgentId, commentIds: [violation.recordId], allowedStatuses: lost ? ["todo", "in_progress", "done"] : ["done"],
         executionWait: lost ? deferredWorkIntentWait("wake_lost", "This message's wake was lost; it is sent now.") : undefined,
         reopenAgentClosedDone: lost,
         stillEligible: lost ? async (tx, locked) => {
