@@ -15,6 +15,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -242,38 +243,92 @@ describeEmbeddedPostgres("the start after a fallen one, on another server", () =
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
   afterEach(async () => { await t?.close(); });
 
-  boxIt.each(["was confirmed", "was not confirmed"])("goes on in the saved conversation in the same sandbox. The fallen Runner's last answer %s", async how => {
-    const WORDS = "Check April too.";
+  const WORDS = "Check April too.";
+  async function fallOnFirstServer() {
     t.provider.reopenRecordedFolder = true;
     const other = await t.otherServer(), [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first!.id))).map(row => row.status),
       { timeout: 30_000 }).toContain("current");
+    // Observe the first rotation, before the failed attach writes its own state.
+    let live = "", archived = "";
+    t.provider.beforeArchive = async (source, destination) => { live = source; archived = destination; };
     await t.holdNextResume();
     await t.say(WORDS, { refreshTools: true });
     const fallen = (await t.drain()).at(-1)!;
     expect(fallen, fallen.error ?? "the fallen start").toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
-    let shaped = 0;
-    t.provider.beforeArchive = async live => {
-      const state = existsSync(live) ? JSON.parse(await readFile(live, "utf8")) as Json : {};
-      const suspend = Object.values<Json>(state.processedCommands ?? {}).find(command => command.commandType === "runner.suspend");
-      if (state.runId !== fallen.id || !suspend) return;
-      if (how === "was not confirmed") await writeFile(live, JSON.stringify({ ...state, pendingTerminalDelivery: unconfirmed(suspend) }));
-      shaped++;
+    const identity = async (runId: string) => {
+      const journal = await loadNativeRunnerCheckpoint(t.db, { companyId: t.companyId, issueId: t.issueId, runId });
+      return inspectDurablePrpCheckpointHeader(journal!.records.get("header")!)!;
     };
+    const current = await t.db.select({ runId: nativeHarnessBackups.runId }).from(nativeHarnessBackups)
+      .where(and(eq(nativeHarnessBackups.issueId, t.issueId), eq(nativeHarnessBackups.status, "current")));
+    expect(current).toEqual([{ runId: first!.id }]);
+    const writer = await identity(first!.id), failed = await identity(fallen.id);
+    const good = await readFile(archived, "utf8"), state = JSON.parse(await readFile(live, "utf8")) as Json;
+    expect(JSON.parse(good)).toMatchObject({ ...writer, runId: first!.id, lifecycle: "suspended" });
+    expect(state).toMatchObject({ ...failed, runId: fallen.id, lifecycle: "suspended" });
+    const fields = ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"] as const;
+    expect(fields.filter(key => failed[key] !== writer[key])).toEqual(["runId", "turnId", "itemId"]);
+    expect(await t.heard(WORDS)).toBe(0);
+    return { first: first!, fallen, other, live, archived, good, state };
+  }
+
+  async function continueOnOtherServer(other: Awaited<ReturnType<typeof t.otherServer>>, after: string) {
     await expect.poll(async () => {
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await t.heartbeat.drainActiveRunExecutions();
       await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 60_000));
       await deliverReconciledExecutions(t.db, other.wakeup as never);
       const last = (await t.runs()).at(-1)!;
-      return last.id === fallen.id || ["queued", "running"].includes(last.status) ? "waiting" : `${last.status} ${last.error ?? ""}`.trim();
-    }, { timeout: 180_000, interval: 1_000 }).toBe("succeeded");
+      return last.id !== after && !["queued", "running"].includes(last.status);
+    }, { timeout: 180_000, interval: 1_000 }).toBe(true);
+    return (await t.runs()).at(-1)!;
+  }
+
+  boxIt.each(["was confirmed", "was not confirmed"])("the other server opens the save. The fallen Runner's last answer %s", async how => {
+    const { first, fallen, other, live, archived, good } = await fallOnFirstServer();
+    let shaped = 0;
+    t.provider.beforeArchive = async (source, destination) => {
+      if (source !== live || destination !== archived) return;
+      const state = JSON.parse(await readFile(source, "utf8")) as Json;
+      const suspend = Object.values<Json>(state.processedCommands).find(command => command.commandType === "runner.suspend");
+      if (!suspend || state.runId !== fallen.id) return;
+      if (how === "was not confirmed") await writeFile(live, JSON.stringify({ ...state, pendingTerminalDelivery: unconfirmed(suspend) }));
+      shaped++;
+    };
+    const last = await continueOnOtherServer(other, fallen.id);
+    expect(last.status, last.error ?? "other server").toBe("succeeded");
     expect(shaped, "it met the fallen Runner's state").toBe(1);
+    expect(await readFile(archived, "utf8")).toBe(good);
     const [opened] = await t.opens();
+    expect(last).toMatchObject({ retryOfRunId: fallen.id, nativeSessionId: first.nativeSessionId });
     expect(await t.opens()).toEqual([opened, { event: "resume", thread: opened!.thread }, { event: "resume", thread: opened!.thread }]);
-    expect((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect((await t.turns()).map(turn => [turn.thread, turn.before]), "turns the model already knew")
+      .toEqual([[opened!.thread, 0], [opened!.thread, 1]]);
     expect(await t.heard(WORDS)).toBe(1);
     expect(t.boxes.size).toBe(1);
+  }, 400_000);
+
+  boxIt("refuses a foreign item even on the fallen run, then hears her once in a new conversation", async () => {
+    const { first, fallen, other, live, archived, good, state } = await fallOnFirstServer();
+    const foreign = JSON.stringify({ ...state, itemId: randomUUID() });
+    await writeFile(live, foreign);
+    let triedToMove = false;
+    t.provider.beforeArchive = async () => { triedToMove = true; };
+    const refused = await continueOnOtherServer(other, fallen.id);
+    expect(refused).toMatchObject({ status: "failed", errorCode: "native_continuation_requires_reconciliation",
+      error: "Plugin Runner checkpoint identity mismatch" });
+    expect(triedToMove).toBe(false);
+    expect(await readFile(live, "utf8")).toBe(foreign);
+    expect(await readFile(archived, "utf8")).toBe(good);
+    expect(await t.heard(WORDS)).toBe(0);
+    const next = await continueOnOtherServer(other, refused.id);
+    expect(next.status, next.error ?? "fresh continuation").toBe("succeeded");
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.before)).toEqual([0, 0]);
+    expect(turns[1]!.thread).not.toBe(turns[0]!.thread);
+    expect(await t.heard(WORDS)).toBe(1);
   }, 400_000);
 });

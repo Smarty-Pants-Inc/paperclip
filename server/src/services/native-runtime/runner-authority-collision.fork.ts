@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
-import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, personsPiCrash, readKeptPiCrash } from "./native-terminal-hold.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, personsPiCrash, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -44,9 +45,9 @@ async function runnerGone(runner: Pick<CommandManagedRuntimeRunner, "execute">, 
  * A Runner that ended in order shows it in its state; of any other the computer must say that
  * its process is gone (`gone`). */
 async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecoveryIdentity, live: Record<string, unknown>,
-  gone: (runId: string) => Promise<boolean>) {
+  gone: (runId: string) => Promise<boolean>, delivery?: KeptPiCrash) {
   if (execution.provider.kind !== "pi_rpc" || execution.session.normalizedSessionId !== prior.normalizedSessionId) return null;
-  const kept = await readKeptPiCrash(db, execution.binding) ?? await personsPiCrash(db, execution.binding, live.runId);
+  const kept = delivery ?? await readKeptPiCrash(db, execution.binding) ?? await personsPiCrash(db, execution.binding, live.runId);
   if (!kept || kept.nativeSessionId !== prior.normalizedSessionId || kept.sourceRunId === prior.runId ||
       kept.sourceRunId === kept.runId || live.runId !== kept.sourceRunId) return null;
   const { companyId, issueId, agentId, sourceRunId: runId } = kept;
@@ -139,8 +140,8 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
     identity.environmentLeaseId === prior.environmentLeaseId && identity.normalizedSessionId === prior.normalizedSessionId ? identity : null;
 }
 
-// Only after the stock script refuses two different regular copies. Use the same box and
-// filesystem. No state bytes in argv; check the source again after the decision. A link
+// Read on the same box and filesystem. Move only after the stock script refuses two different
+// regular copies. No state bytes in argv; check the source again after the decision. A link
 // that survived a lost reply is safe to finish only if it still names the same file.
 const files = `
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
@@ -196,20 +197,24 @@ process.stdout.write('archived:' + liveHash + ':' + archiveHash);
  * refusal, and a cut move loses the conversation. A second try instead could meet the first one still at work. */
 export const AUTHORITY_MOVE_LIMIT_MS = 48_000;
 
-export async function resolveRunnerAuthorityCollision(input: {
+type Collision = {
   runner: Pick<CommandManagedRuntimeRunner, "execute">; sourcePath: string; archivedStatePath: string;
   archiveKey: string; priorIdentity: DurableRecoveryIdentity; current?: Run; limitMs?: number;
-}): Promise<Record<string, unknown> | null> {
+};
+
+async function inspectCollision(input: Collision, delivery?: KeptPiCrash) {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
   if (keyOf(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
       bypassSession: true, timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS });
+    // A missing or unsafe file in the read-only check is no proof of a rotation.
+    if (delivery && result.exitCode === 1 && !result.timedOut) return null;
     if (result.exitCode !== 0 || result.timedOut) throw new Error("runner_remote_authority_archive_failed");
     return result.stdout;
   };
-  const pair = (await execute(readPair)).split("\n");
-  if (pair.length !== 2) return null;
+  const pair = (await execute(readPair))?.split("\n");
+  if (pair?.length !== 2) return null;
   const [live, archived] = pair.map(line => {
     const bytes = Buffer.from(line, "base64");
     const state: Record<string, unknown> = JSON.parse(bytes.toString("utf8"));
@@ -224,11 +229,30 @@ export async function resolveRunnerAuthorityCollision(input: {
       live.state.runId === prior.runId || !input.current) return null;
   // Fork: a Runner that lost its server is connecting again too. Only one that never got a command was stopped at sign-in.
   const gone = (runId: string) => runnerGone(runner, posix.dirname(sourcePath), runId, prior.runnerInstanceId);
-  const failed = live.state.lifecycle === "connecting" && live.state.lastControllerCommandSeq === 0
+  const failed = !delivery && live.state.lifecycle === "connecting" && live.state.lastControllerCommandSeq === 0
     ? await stoppedSignInIdentity(input.current, prior, live.state)
-    : await failedAttachIdentity(input.current, prior, live.state, gone);
-  if (!failed) return null;
-  const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
+    : await failedAttachIdentity(input.current, prior, live.state, gone, delivery);
+  return failed ? { execute, live, archived, failed } : null;
+}
+
+/** A new controller has the writer's journal but not its rotation marker. Read both halves without
+ * moving either: the later archive must prove them again, including any change while opening. */
+export async function readFallenOpeningArchive(current: Run, runner: Collision["runner"], stateDirectory: string,
+  priorIdentity: DurableRecoveryIdentity, state: Record<string, unknown>, delivery: KeptPiCrash) {
+  if (state.runId !== delivery.sourceRunId) return null;
+  const archiveKey = keyOf(priorIdentity);
+  const pair = await inspectCollision({ current, runner, priorIdentity, archiveKey,
+    sourcePath: posix.join(stateDirectory, "runner-state.json"),
+    archivedStatePath: posix.join(posix.dirname(stateDirectory), "authority-epochs", `epoch-${archiveKey}`, "runner-state.json"),
+  }, delivery);
+  return pair && isDeepStrictEqual(state, pair.live.state) ? { archiveKey, state: pair.archived.state } : null;
+}
+
+export async function resolveRunnerAuthorityCollision(input: Collision): Promise<Record<string, unknown> | null> {
+  const pair = await inspectCollision(input);
+  if (!pair) return null;
+  const { execute, live, archived, failed } = pair;
+  const destination = posix.join(posix.dirname(posix.dirname(input.archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination);
   return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
 }

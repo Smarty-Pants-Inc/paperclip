@@ -50,7 +50,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
-import { AUTHORITY_MOVE_LIMIT_MS, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
+import { AUTHORITY_MOVE_LIMIT_MS, readFallenOpeningArchive, resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { conversationsGoBack, opensSameSandboxSave, opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -331,6 +331,7 @@ import {
   applyNativeSessionGoalControl,
   inspectStagedRunAttachment,
   inspectReconcilableSuspendReceiptState,
+  type DurablePrpCheckpoint,
   inspectDurablePrpCheckpointHeader,
   inspectDurablePrpCheckpointRunner,
   revertUnattachedRelaunchRotation,
@@ -11293,13 +11294,15 @@ async function pluginRunnerReceiptNamesOlderRun(input: { db: Db; execution: Nati
   } catch { return false; }
 }
 
+type ProjectedController = { checkpoint: DurablePrpCheckpoint; snapshot: PersistedNativeSession };
+
 /** The controller checkpoint and Runner lifecycle have separate authorities.
  * Rehydrate a missing suspension receipt before choosing live warm adoption.
  * Exported for the provider-boundary regression only. */
 export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   db: Db; execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
-}, root: string): Promise<void> {
+}, root: string, projected?: ProjectedController): Promise<void> {
   // Fork: that Runner's files were cut off in the middle of a turn. This run opens a save instead.
   if (conversationsGoBack() && opensTheSaveInstead(await readLastSavedTurnPin(input.db, input.execution.binding))) return;
   const target = input.runnerExecutionTarget;
@@ -11321,6 +11324,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
   })) return;
   let state: Record<string, unknown>;
+  let rotatedEpoch: string | undefined;
   // A Runner left in an abandoned allocation is never adopted live: the new
   // execution restored the last save into its own root of the same sandbox.
   let movedAllocation = false, stoppedFollowerOwner = false;
@@ -11350,8 +11354,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
       || retained.admittedBy === "model_refusal";
     // Fork: the read changes nothing, so without an answer it is asked once more, with more time, unless the run was stopped.
     const { binding } = input.execution;
-    const read = (limitMs?: number) => readRemoteRunnerState({ runner: target.runner!, limitMs,
-      stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
+    const stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution));
+    const read = (limitMs?: number) => readRemoteRunnerState({ runner: target.runner!, limitMs, stateDirectory });
     const unanswered = (err: unknown) => boxGaveNoAnswer(err) && !predecessorWaitStop(binding.runId)?.aborted;
     state = await read().catch(err => {
       if (!unanswered(err)) throw err;
@@ -11362,15 +11366,56 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
         throw again;
       });
     });
+    // A failed cold attach has already rotated the writer into its epoch. On another server
+    // only the writer's journal was restored. Never reconcile it with the failed attach.
+    const delivery = projected && state.runId !== prior.runId && !movedAllocation && !stoppedFollowerOwner
+      && input.execution.provider.kind === "pi_rpc" ? await readKeptPiCrash(input.db, binding) : null;
+    if (delivery && projected) {
+      const { checkpoint, snapshot } = projected;
+      const writer = inspectDurablePrpCheckpointHeader(checkpoint.records.get("header") ?? "");
+      const archive = writer && checkpoint.runId === prior.runId && snapshot.identity.runId === prior.runId
+        && snapshot.sessionId === delivery.sessionId && snapshot.providerSessionId === delivery.providerSessionId
+        && REMOTE_RUNNER_IDENTITY_FIELDS.every(key => writer[key] === prior[key])
+        ? await readFallenOpeningArchive(input, target.runner, stateDirectory, writer, state, delivery) : null;
+      if (!archive) {
+        // No claim was made, but the saved conversation was checked and refused. Don't
+        // grant another exact opening merely because this run never asked for a Runner.
+        await input.db.update(nativeRunFinalizations).set({
+          failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+            || '{"savedConversationUntouched":false,"replacementDenied":"fallen_opening_unproven"}'::jsonb`,
+        }).where(and(eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
+          eq(nativeRunFinalizations.runId, binding.runId), eq(nativeRunFinalizations.phase, "observed"),
+          eq(nativeRunFinalizations.attempt, 0), eq(nativeRunFinalizations.controllerGeneration, 0), isNull(nativeRunFinalizations.leaseOwner),
+          isNull(nativeRunFinalizations.resultId), sql`${nativeRunFinalizations.failureDetail}->>'replacementDenied' is null`));
+        throw new Error("Plugin Runner checkpoint identity mismatch");
+      }
+      state = archive.state;
+      rotatedEpoch = archive.archiveKey;
+    }
     // The sandbox answers slowly. Another server may have taken or rejected that turn meanwhile, so ask once more.
     if (state.lifecycle === "suspended") await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
   }
-  await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
+  const journal = await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,
   // controller-fencing and physical-process checks. Only suspension is cached.
   if (!movedAllocation && !stoppedFollowerOwner && input.execution.session.lifecyclePolicy.mode === "warm" && state.lifecycle !== "suspended") return;
   if (!readsControlPlaneSuspendSettlement(state, root)) {
     throw new Error("native_controller_recovery_missing_evidence:runner_not_settled");
+  }
+  if (rotatedEpoch && projected) {
+    // Restore the same commit marker the first server has. Without it the transport
+    // would demand the writer at the live path again before calling the archive.
+    if (journal === "reconciled") throw new Error("native_runner_checkpoint_projection_held:journal_changed");
+    const epochs = resolve(root, "authority-epochs");
+    mkdirSync(epochs, { recursive: true, mode: 0o700 });
+    if (!isSafeNativeStateDirectory(epochs)) throw new Error("native_runner_authority_archive_unsafe");
+    const epoch = resolve(epochs, `epoch-${rotatedEpoch}`);
+    if (!existsSync(epoch)) {
+      mkdirSync(epoch, { mode: 0o700 });
+      projected.checkpoint.restoreSessionDirectory(epoch);
+    } else if (!isSafeNativeStateDirectory(epoch) || !isSafeNativeStateDirectory(resolve(epoch, "control-plane"))) {
+      throw new Error("native_runner_authority_archive_unsafe");
+    }
   }
   savePluginRunnerCheckpoint(root, state, prior);
 }
@@ -11490,13 +11535,14 @@ async function restoreWarmRunnerdController(input: {
   const reference = identity ?? readRunnerdDurableIdentity(root, true);
   // With no retained owner, the server's canonical checkpoint decides first: a supervisor file can name an older run.
   if (!idleWarmNativeSessionOwnerRunId(input)) {
-    if (await restoreNativeControllerProjections(input.db, input.execution, root, {
+    const projected = await restoreNativeControllerProjections(input.db, input.execution, root, {
       allowLocalUnsupportedFallback: durableIdentityMatchesSession(reference, input.execution) || retiredContinuityBreak,
-    })) {
+    });
+    if (projected) {
       if (retiredContinuityBreak) {
         await restoreDurableHarnessForExecution(input.db, input.execution, root);
       }
-      await restoreRemoteSuspendedRunnerCheckpoint(input, root);
+      await restoreRemoteSuspendedRunnerCheckpoint(input, root, projected);
       return;
     }
   }
@@ -11536,7 +11582,7 @@ async function restoreNativeControllerProjections(
   execution: NativeExecutionInput,
   root: string,
   options: { allowLocalUnsupportedFallback?: boolean; interruptedStart?: boolean } = {},
-): Promise<boolean> {
+): Promise<ProjectedController | false> {
   let recovered = await resolveNativeControllerRecovery(db, {
     ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
   });
@@ -11571,7 +11617,7 @@ async function restoreNativeControllerProjections(
     // admission selected, the writer's too, is resumed.
     if (execution.session.lifecyclePolicy.mode === "warm") persistWarmNativeCheckpoint(execution,
       recovered.metadata?.configDigest ?? "unrecorded", recovered.snapshot, recovered.metadata?.processConfigDigest ?? undefined);
-    return true;
+    return recovered;
   }
   if (recovered.kind === "no_prior_execution") return false;
   if (recovered.kind === "waiting_for_owner") {
@@ -11592,7 +11638,7 @@ async function restoreNativeControllerProjections(
     persistWarmNativeCheckpoint(execution, recovered.metadata.configDigest, recovered.snapshot,
       recovered.metadata.processConfigDigest ?? undefined);
   }
-  return true;
+  return recovered;
 }
 
 function nativeHarnessEnvironmentFingerprint(
@@ -17901,6 +17947,7 @@ async function executePaperclipNativeSessionAttempt(
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
+      keptCrash,
       returnsToSavedConversation,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
@@ -24421,6 +24468,7 @@ export async function createRunnerdBackend(input: {
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
   /** State migration proved this run's unsent attachment after its retired Runner's recorded exit. */
   unsentAttachAfterRetiredRunnerExit?: UnsentAttachProof;
+  keptCrash?: KeptPiCrash | null;
   /** Fork: state migration went back to the saved conversation; the computer still holds the dead Runner's state. */
   returnsToSavedConversation?: boolean;
   execution: NativeExecutionInput;
@@ -28193,6 +28241,12 @@ async function createRunnerdBackendWithinSessionClaim(
             ...(behindCutTurn ? { current: undefined } : {}), // Fork
           });
           const archivedState = await putAside().catch(async (error: unknown) => {
+            // Reset can withdraw the crash decision during the move. Let the existing
+            // locked pointer check distinguish Reset from a different writer.
+            if (input.keptCrash && !await readKeptPiCrash(input.db, input.execution.binding)) {
+              throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused",
+                "The saved Pi conversation changed during Runner rotation.", { cause: error });
+            }
             // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
             // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
             // Or this run goes back behind a turn that was cut: the cut Runner's state is in its place. The restore moves that aside first.
