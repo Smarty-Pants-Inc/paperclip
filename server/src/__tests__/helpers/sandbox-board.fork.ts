@@ -19,6 +19,12 @@ export function sandboxBoard(db: Db, pluginWorkerManager: PluginWorkerManager,
   app.use(errorHandler);
   const path = `/api/issues/${task.issueId}`;
   return {
+    issue: () => request(app).get(path).expect(200),
+    comments: () => request(app).get(`${path}/comments`).expect(200),
+    retry: (observedRunId: string) => request(app).post(`${path}/retry`)
+      .send({ observedRunId, idempotencyKey: crypto.randomUUID() }).expect(res => {
+        if (res.status >= 300) throw new Error(`Retry refused: ${res.status} ${res.body.error}`);
+      }),
     close: (status: "done" | "cancelled") => request(app).patch(path).send({ status }).expect(200),
     comment: (body: string, reopen = false) => request(app).post(`${path}/comments`)
       .send({ body, reopen }).expect(res => {
