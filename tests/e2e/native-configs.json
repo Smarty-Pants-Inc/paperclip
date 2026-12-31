@@ -30,14 +30,12 @@
     },
     {
       "config": "playwright-short-menus.config.ts",
-      "mode": "report",
-      "native": true,
-      "reason": "new: these journeys have not run in the native CI job yet"
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-short-sidebar.config.ts",
-      "mode": "report",
-      "reason": "new: this journey has not run in the native CI job yet"
+      "mode": "strict"
     },
     {
       "config": "playwright-primary-agent-listing.config.ts",
