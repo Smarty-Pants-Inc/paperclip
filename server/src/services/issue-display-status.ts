@@ -9,7 +9,7 @@ import {
 } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, recoveryActionAttentionCondition } from "./attention-source-eligibility.js";
-import { openChildBlockerCondition } from "./issue-blocker-attention-probe.js";
+import { openChildBlockerCondition } from "./open-child-blocker.fork.js";
 import { activeIssueInteractionCondition, listedForPersonCondition } from "./issue-question-context.js";
 import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 

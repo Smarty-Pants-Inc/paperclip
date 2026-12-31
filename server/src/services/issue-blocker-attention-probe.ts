@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelation
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { openChildBlockerCondition } from "./open-child-blocker.fork.js";
 
 export type BlockedRootProbeRow = {
   id: string;
@@ -159,13 +160,7 @@ export function explicitBlockerCandidateCondition(tableAlias?: "bi") {
   return sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`;
 }
 
-/** Canonical open non-hidden child-blocker predicate shared between the probe and BFS. */
-export function openChildBlockerCondition(tableAlias?: "child") {
-  if (tableAlias) {
-    return sql`${sql.raw(tableAlias)}.hidden_at is null and ${sql.raw(tableAlias)}.status not in ('done', 'cancelled')`;
-  }
-  return sql`${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')`;
-}
+export { openChildBlockerCondition };
 
 /** Canonical live heartbeat-run status predicate shared between the probe and evidence queries. */
 export function activeBlockerRunStatusCondition() {
