@@ -243,6 +243,12 @@ that person, with a standard credential.
   replaced, or the person's membership ends, the thread is taken from it at once: a run
   that still waits is not started. The next agent gets it with the first message after
   the link is made again.
+- A new send refused with `409 link_stopped` from the link's own thread leaves
+  one system note there per run, without the text. The note wakes nobody and
+  does not count as a reply or a word from the person. A send from a chat or
+  another task leaves no note. If the peer has not confirmed the link, the server
+  checks once: a fresh Stop gives the same refusal, a pause or no answer gives
+  `409 link_paused`. After Restart a still-running reply can go out.
 - A message without an answer is tried again for 24 hours, also after a restart, and is
   delivered once. The same call tries it at once, at most 50 times for one message; each
   try leaves one audit row. After that the call only says where the message stands.
