@@ -270,7 +270,7 @@ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON,
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
-import type { ModelMaker } from "./run-slot-settings.js";
+import type { ModelSlots } from "./run-slot-settings.js";
 import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
@@ -4117,7 +4117,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     for (const id of new Set(reserved.map(run => run.agentId)))
       await offer(id, new Set(reserved.filter(run => run.agentId === id).map(run => run.id)));
     const line = lineUpForSlots(canStart.filter(run => !run.reserved), asks.agentIds);
-    const startedByMaker = new Map<ModelMaker, number>();
+    const startedByMaker: ModelSlots = {};
     while (line.length > 0 && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
       // After a refusal the next one is first asked whether its budget lets it start, a small part of a whole try; the more
       // of them it stops, the more are asked at once.

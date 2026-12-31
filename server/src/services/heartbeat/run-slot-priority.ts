@@ -2,8 +2,8 @@ import { agents, companies, heartbeatRuns, issues, type Db } from "@paperclipai/
 import { and, eq, gte, or, sql } from "drizzle-orm";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { runModelMakerSql } from "./run-model.js";
-import { modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
-import { modelLimitsSql, runSlotShare, type ModelMaker } from "./run-slot-settings.js";
+import { engineerRoleSql, modelRoomSql, reservedRunSql, runTaskSql, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
+import { hasModelRoom, modelLimitsSql, runSlotShare, type ModelMaker, type ModelSlots } from "./run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./timer-policy.js";
 
 /** How long the line waits for the answer of a run it gave a place to. */
@@ -64,6 +64,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
   const rows = await db.select({
     ...(runSlotShare() === null ? {} : {
       maker: sql<ModelMaker | null>`case when ${modelLimitsSql()} is not null then ${runModelMakerSql()} end`,
+      engineer: engineerRoleSql,
       room: modelRoomSql(),
     }),
     id: r.id, companyId: r.companyId, agentId: r.agentId, issueId: i.id, projectId: i.projectId, priority: i.priority,
@@ -81,7 +82,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
       limit === null ? undefined : or(serverRunHasRoomSql(limit), reserved ? reservedRunSql() : undefined)))
     .orderBy(r.createdAt, r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
-  return rows.filter(run => run.reserved || run.person || !run.maker || (run.room?.[run.maker] ?? Infinity) > 0);
+  return rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.engineer));
 }
 type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
 
@@ -105,14 +106,19 @@ export function takeNextForSlot(line: SlotLine, memory: RunSlotMemory, share: nu
 }
 
 /** Keep the snapshot current within this look. Another server can also take the last place between read and claim. */
-export function usedModelSlot(line: SlotLine, started: Map<ModelMaker, number>, run: RunWaitingForSlot, full: boolean) {
+export function usedModelSlot(line: SlotLine, started: ModelSlots, run: RunWaitingForSlot, full: boolean) {
   if (!run.maker || run.person) return;
-  const count = (started.get(run.maker) ?? 0) + 1;
-  started.set(run.maker, count);
-  if (!full && count < (run.room?.[run.maker] ?? Infinity)) return;
+  if (!full) {
+    started[run.maker] = (started[run.maker] ?? 0) + 1;
+    if (run.maker === "claude" && run.engineer) started.claudeHelpers = (started.claudeHelpers ?? 0) + 1;
+    if (hasModelRoom(run.room, run.maker, true, started)) return;
+  }
   for (let i = line.length - 1; i >= 0; i--) {
     const other = line[i]!;
-    if (other.maker === run.maker && !other.person) line.splice(i, 1);
+    if (other.maker !== run.maker || other.person) continue;
+    // An engineer losing a race may only have lost the last helper place. Still try other roles.
+    if (full && run.maker === "claude" && run.engineer && !other.engineer) continue;
+    if (full || !hasModelRoom(run.room, run.maker, other.engineer, started)) line.splice(i, 1);
   }
 }
 
