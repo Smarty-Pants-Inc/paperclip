@@ -45,9 +45,6 @@ vi.mock("@/api/projects", () => ({
 vi.mock("@/api/issues", () => ({
   issuesApi: {
     listAll: api.listAllIssues,
-    // The Tasks tab reads one page first and, in a larger project, every task after it.
-    listCompact: async (companyId: string, filters: { offset?: number; limit?: number }, options?: unknown) => (await api.listAllIssues(companyId, filters, options)).slice(filters.offset ?? 0, (filters.offset ?? 0) + (filters.limit ?? Infinity)),
-    listAllCompact: api.listAllIssues,
     list: api.listIssues,
   },
 }));

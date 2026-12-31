@@ -43,9 +43,6 @@ vi.mock("@/api/projects", () => ({
 vi.mock("@/api/issues", () => ({
   issuesApi: {
     listAll: api.listAllIssues,
-    // The Tasks tab reads one page first and, in a larger project, every task after it.
-    listCompact: async (companyId: string, filters: { offset?: number; limit?: number }, options?: unknown) => (await api.listAllIssues(companyId, filters, options)).slice(filters.offset ?? 0, (filters.offset ?? 0) + (filters.limit ?? Infinity)),
-    listAllCompact: api.listAllIssues,
     list: api.listIssues,
   },
 }));
@@ -336,13 +333,11 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     });
     expect(api.listAllIssues).toHaveBeenLastCalledWith(
       COMPANY_ID,
-      expect.objectContaining({
+      {
         projectId: PROJECT_ID,
         includeRoutineExecutions: true,
         includeAgentCreatedTasks: true,
-        limit: 100,
-        offset: 0,
-      }),
+      },
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   });
@@ -436,10 +431,6 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       expect(api.listAllIssues).toHaveBeenCalledTimes(2);
     });
 
-    await vi.waitFor(() => {
-      expect(client.getQueryState([...queryKeys.issues.listByProject(COMPANY_ID, PROJECT_ID), true, "index"])?.status).toBe("success");
-    });
-
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -494,10 +485,6 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     });
     await vi.waitFor(() => {
       expect(api.listAllIssues).toHaveBeenCalledTimes(1);
-    });
-
-    await vi.waitFor(() => {
-      expect(client.getQueryState([...queryKeys.issues.listByProject(COMPANY_ID, PROJECT_ID), true, "index"])?.status).toBe("success");
     });
 
     route.pathname = "/ACME/projects/platform-core/workspaces";
