@@ -1153,6 +1153,13 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
     stagePatch.executionState !== undefined
       ? parseIssueExecutionState(stagePatch.executionState)
       : existingState;
+  // Blocking is not cancellation. Keep an existing check for its owner, without
+  // allowing new bookings while blocked or transferring a check to a new owner.
+  if (nextStatus === "blocked" && previousPolicy?.monitor && input.policy?.monitor &&
+      !input.monitorExplicitlyUpdated && assigneeAgentId && !assigneeUserId &&
+      assigneeAgentId === input.issue.assigneeAgentId) {
+    return patch;
+  }
   const invalidReason = input.policy?.monitor
     ? monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId)
     : null;

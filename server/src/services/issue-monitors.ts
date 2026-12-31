@@ -178,7 +178,7 @@ export function scheduledIssueMonitorWait(
   agentId: string,
 ): string | null {
   if (issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
-      !["in_progress", "in_review"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
+      !["in_progress", "in_review", "blocked"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
   const monitor = normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor;
   if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
       Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
@@ -214,12 +214,19 @@ export async function verifyIssueMonitorWake(
   },
 ): Promise<boolean> {
   const context = input.contextSnapshot;
-  if (!context || context.source !== "issue.monitor") return false;
+  if (!context) return false;
+  // An expired check uses a separate status-only owner wake. Verify it
+  // against its own claim/receipt, never against an ordinary check's key.
+  const recovery = context.source === "issue.monitor.recovery" &&
+    context.wakeReason === "issue_monitor_recovery" && context.recoveryIntent === "status_only" &&
+    context.allowDeliverableWork === false && context.allowDocumentUpdates === false;
+  if (!recovery && context.source !== "issue.monitor") return false;
   const nextCheckAt = typeof context.nextCheckAt === "string" && context.nextCheckAt.length > 0 ? context.nextCheckAt : null;
   if (!nextCheckAt) return false;
   const serverRetry = typeof context.retryOfRunId === "string" && context.retryOfRunId.length > 0;
-  if (context.wakeReason !== "issue_monitor_due" && !serverRetry) return false;
+  if (!recovery && context.wakeReason !== "issue_monitor_due" && !serverRetry) return false;
   if (input.issue) {
+    if (recovery && input.issue.status !== "blocked") return false;
     if (!input.issue.monitorWakeRequestedAt || !input.issue.monitorNextCheckAt) return false;
     const executionPolicy =
       input.issue.executionPolicy !== undefined
@@ -239,14 +246,14 @@ export async function verifyIssueMonitorWake(
       eq(issues.companyId, input.companyId),
       eq(issues.assigneeAgentId, input.agentId),
       isNull(issues.assigneeUserId),
-      inArray(issues.status, ["in_progress", "in_review"]),
+      recovery ? eq(issues.status, "blocked") : inArray(issues.status, ["in_progress", "in_review", "blocked"]),
     ))
     .where(and(
       eq(agentWakeupRequests.companyId, input.companyId),
       eq(agentWakeupRequests.agentId, input.agentId),
-      eq(agentWakeupRequests.reason, "issue_monitor_due"),
+      eq(agentWakeupRequests.reason, recovery ? "issue_monitor_recovery" : "issue_monitor_due"),
       notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
-      eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${input.issueId}:${nextCheckAt}`),
+      eq(agentWakeupRequests.idempotencyKey, `${recovery ? "issue-monitor-recovery" : "issue-monitor"}:${input.issueId}:${nextCheckAt}`),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`${agentWakeupRequests.payload}->>'nextCheckAt' = ${nextCheckAt}`,
       !serverRetry && input.wakeupRequestId ? eq(agentWakeupRequests.id, input.wakeupRequestId) : undefined,

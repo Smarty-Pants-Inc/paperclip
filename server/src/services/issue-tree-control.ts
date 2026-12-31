@@ -10,7 +10,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
-import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -479,6 +479,44 @@ function restoreStatusFromCancelSnapshot(status: IssueStatus): IssueStatus | nul
   return status;
 }
 
+/** The same ancestor gate for a single task and for monitor delivery queries. */
+export function activePauseHoldGateSql(companyId: string | SQL, issueId: string | SQL) {
+  return sql`
+    with recursive chain(id, depth, path) as (
+      select ${issueId}::uuid, 1, array[${issueId}::uuid]
+      where exists (
+        select 1
+        from issue_tree_holds hold
+        where hold.company_id = ${companyId}::uuid
+          and hold.status = 'active'
+          and hold.mode = 'pause'
+      )
+      union all
+      select parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
+      from chain
+      join issues parent
+        on parent.id = chain.id
+       and parent.company_id = ${companyId}::uuid
+      where parent.parent_id is not null
+        and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
+        and not (parent.parent_id = any(chain.path))
+    )
+    select
+      hold.id::text as "holdId",
+      hold.root_issue_id::text as "rootIssueId",
+      hold.reason as "reason",
+      hold.release_policy as "releasePolicy"
+    from chain
+    join issue_tree_holds hold
+      on hold.company_id = ${companyId}::uuid
+     and hold.status = 'active'
+     and hold.mode = 'pause'
+     and hold.root_issue_id = chain.id
+    order by chain.depth asc, hold.created_at desc, hold.id desc
+    limit 1
+  `;
+}
+
 export function issueTreeControlService(db: Db) {
   async function listTreeIssues(companyId: string, rootIssueId: string): Promise<TreeIssue[]> {
     const root = await db
@@ -644,40 +682,7 @@ export function issueTreeControlService(db: Db) {
       rootIssueId: string;
       reason: string | null;
       releasePolicy: IssueTreeHoldReleasePolicy | null;
-    }>(sql`
-      with recursive chain(id, depth, path) as (
-        select ${issueId}::uuid, 1, array[${issueId}::uuid]
-        where exists (
-          select 1
-          from issue_tree_holds hold
-          where hold.company_id = ${companyId}::uuid
-            and hold.status = 'active'
-            and hold.mode = 'pause'
-        )
-        union all
-        select parent.parent_id, chain.depth + 1, chain.path || parent.parent_id
-        from chain
-        join issues parent
-          on parent.id = chain.id
-         and parent.company_id = ${companyId}::uuid
-        where parent.parent_id is not null
-          and chain.depth < ${MAX_PAUSE_HOLD_ANCESTOR_DEPTH}
-          and not (parent.parent_id = any(chain.path))
-      )
-      select
-        hold.id::text as "holdId",
-        hold.root_issue_id::text as "rootIssueId",
-        hold.reason as "reason",
-        hold.release_policy as "releasePolicy"
-      from chain
-      join issue_tree_holds hold
-        on hold.company_id = ${companyId}::uuid
-       and hold.status = 'active'
-       and hold.mode = 'pause'
-       and hold.root_issue_id = chain.id
-      order by chain.depth asc, hold.created_at desc, hold.id desc
-      limit 1
-    `);
+    }>(activePauseHoldGateSql(companyId, issueId));
     const rows = Array.isArray(result)
       ? result
       : (result as {
@@ -1291,6 +1296,7 @@ export function issueTreeControlService(db: Db) {
     }
 
     const [updated] = await db.transaction(async tx => {
+      if (existing.mode === "pause") await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await promoteDeferredWorkIntents(tx, { companyId, trigger: "tree_hold_released" });
       return tx
       .update(issueTreeHolds)
