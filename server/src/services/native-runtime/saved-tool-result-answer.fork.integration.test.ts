@@ -342,7 +342,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       return typeof value === "function" ? value.bind(target) : value;
     } });
     const run = await task({ db });
-    const held = [acquireRunnerApiResponseSlot(run.fixture.companyId), acquireRunnerApiResponseSlot(run.fixture.companyId)];
+    const held = Array.from({ length: SAVING }, () => acquireRunnerApiResponseSlot(run.fixture.companyId));
     try {
       const answers = turn(run, [{ tool: run.read, bytes: 314_000, n: 0 }]);
       await vi.waitFor(() => expect(ran).toHaveLength(1), { timeout: ANSWER_DEADLINE_MS });
@@ -427,7 +427,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await vi.waitFor(() => expect({ held: held() }).toEqual({ held: SAVING + 16 }), { timeout: BURST_DEADLINE_MS });
       const answers = turn(other, files314(other.read, 3), BURST_DEADLINE_MS);
       otherAnswers = await store.during(answers, async () => {
-        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: SAVING + 2 }), { timeout: BURST_DEADLINE_MS });
+        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 2 * SAVING }), { timeout: BURST_DEADLINE_MS });
         expect(held(), "the burst has kept its share meanwhile").toBe(SAVING + 16);
       });
     });
@@ -439,7 +439,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const { db, queries } = watchedDb();
     const runs = [await task({ storage: store.storage, db }), await task({ storage: store.storage, db })];
     await store.during(Promise.all(runs.map((run) => turn(run, files314(run.read, 6)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: SAVING + 2 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 2 * SAVING }), { timeout: 10_000 });
       queries.length = 0;
       await vi.waitFor(() => expect(queries.at(-1)! - queries[0]!).toBeGreaterThan(1_500), { timeout: 8_000 });
       expect(queries.length).toBeLessThanOrEqual(4);
@@ -482,7 +482,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     // The two share the places as their calls come in. What isn't being saved of this run's results waits.
     let waiting = 0;
     const [answers, otherAnswers] = await store.during(Promise.all([run, other].map((each) => turn(each, files314(each.write, 6)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: SAVING + 2 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 2 * SAVING }), { timeout: 10_000 });
       waiting = 6 - store.uploads.filter((key) => key.includes(companyId)).length;
       expect(waiting).toBeGreaterThanOrEqual(2);
       if (how === "stopped by a person") {
@@ -500,7 +500,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       } finally { if (how !== "stopped by a person") await moveTo(companyId); }
     });
     const unsaved = answers!.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
-    expect(unsaved).toHaveLength(waiting);
+    // Those that waited, and those whose uploads were under way: an upload ends with its run too.
+    expect(unsaved).toHaveLength(6);
     for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
     expect(otherAnswers!.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true, true, true, true]);
     expect(store.uploads).toHaveLength(12 - waiting);
