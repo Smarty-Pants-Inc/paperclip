@@ -1,11 +1,130 @@
 import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
+import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, cutTurnNotes, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
+import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { answerUnknown, isHeldBack, isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
  */
 /** Above this size a resumed turn falls back to the bounded bootstrap prompt. */
 export const NATIVE_CONTINUATION_PROMPT_MAX_BYTES = 256_000;
+
+type DeltaMessage = NonNullable<ExecutionContinuationEnvelope["resumeDelta"]>["messages"][number] & {
+  /** Fork: what the turn says beside a message it carries whole (shownCutNote). */
+  note?: string;
+};
+
+// Fork: the size of a turn's events as the runner command carries them. It adds up over the parts of the events.
+const commandBytes = (events: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(events)), "utf8");
+/** What the shortest turn holds beside one long message: its frame with a word from the person (about 440 bytes), and the sentence
+ * that the long one was shown shortened before (about 155). A message that leaves this room follows whole. */
+const SHORT_TURN_RESERVE_BYTES = 600;
+/** Room for more: a message that leaves less comes whole in a turn that brings nothing else of size. */
+const SHORT_TURN_COMPANY_BYTES = 16_000;
+/** Fork: whether a short turn can carry this message whole. */
+export const fitsShortTurn = (message: DeltaMessage) =>
+  commandBytes(JSON.stringify(message)) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES - SHORT_TURN_RESERVE_BYTES;
+
+/** Fork: a long message's start and end, with the call that reads all of it. */
+function cutMessage(message: DeltaMessage, maxChars: number, issueId: string): DeltaMessage {
+  if (message.body.length <= maxChars) return message;
+  const head = Math.floor(maxChars * 0.7);
+  const { note: _whole, ...cut } = message;
+  return { ...cut, bodyTruncated: true, body: `${message.body.slice(0, head)}\n[content omitted: this message has ${
+    message.body.length} characters. Read all of it with call_api, operationId "GET /api/issues/{id}/comments/{commentId}" and pathParams ${
+    JSON.stringify({ id: issueId, commentId: message.id })}, before you act on it.]\n${message.body.slice(head - maxChars)}` };
+}
+
+/** Fork: a long message is cut to this many characters, and to the second number when that leaves no room. */
+const DELTA_CUT_MAX_CHARS = [CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, 2_000] as const;
+
+/** Fork: the newest of these messages that short turns can bring whole, one after the other: one turn shows them all cut
+ * beside any of them whole, and half of it stays free for what is written until then. */
+export function newestInShortTurn(messages: DeltaMessage[]): DeltaMessage[] {
+  let cuts = 0, largest = 0;
+  const tooOld = messages.findLastIndex((message) => {
+    cuts += commandBytes(JSON.stringify(cutMessage(message, DELTA_CUT_MAX_CHARS[1], "")));
+    const whole = commandBytes(JSON.stringify(message));
+    if (whole <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES - SHORT_TURN_COMPANY_BYTES) largest = Math.max(largest, whole);
+    return cuts > NATIVE_CONTINUATION_PROMPT_MAX_BYTES / 2 || cuts + largest > NATIVE_CONTINUATION_PROMPT_MAX_BYTES - 4_000;
+  });
+  return messages.slice(tooOld + 1);
+}
+
+/** At most this many messages in one page of the call below. */
+const LEFT_OUT_PAGE = 20;
+/** At most this many calls, when messages that are held back from the agent stand between those it may read. */
+const LEFT_OUT_RANGES = 5;
+/** Fork: what an opening says of the others' messages it leaves out when no later turn brings them: how many there are,
+ * and the call that reads them, oldest first. The call returns every message of its range as it was written, so a range
+ * ends before one that is held back from this agent. Null when every one of them follows whole. */
+export function leftOutMessagesNote(continuation: ExecutionContinuationEnvelope, shown: DeltaMessage[]): string | null {
+  const { follow, toRead } = leftOutUnanswered(continuation, shown, newestInShortTurn);
+  if (!toRead.length) return null;
+  const { messages } = continuation, wanted = new Set(toRead.map(({ id }) => id));
+  const ranges: Array<{ first: number; last: number; end: number; holds: number }> = [];
+  for (let index = 0, open = false; index < messages.length; index += 1) {
+    if (isHeldBack(messages[index]!)) {
+      if (open) ranges.at(-1)!.end = index;
+      open = false;
+    } else if (wanted.has(messages[index]!.id)) {
+      if (!open) ranges.push({ first: index, last: index, end: Number.POSITIVE_INFINITY, holds: 0 });
+      open = true;
+      Object.assign(ranges.at(-1)!, { last: index, holds: ranges.at(-1)!.holds + 1 });
+    }
+  }
+  const call = ({ first, last, end }: (typeof ranges)[number]) => {
+    const count = last - first + 1, pages = Math.ceil(count / LEFT_OUT_PAGE), lastPage = count - (pages - 1) * LEFT_OUT_PAGE;
+    // Full pages may read on behind the last one, but never as far as a message that is held back.
+    const shorter = first + pages * LEFT_OUT_PAGE > end ? `, for the last of the ${pages} pages also "limit" to ${lastPage}` : "";
+    return `query ${JSON.stringify({ order: "asc", ...(first > 0 ? { after: messages[first - 1]!.id } : {}), limit: Math.min(count, LEFT_OUT_PAGE) })}${
+      pages > 1 ? `. For the next page, set "after" to the last id you got${shorter}, until you have message ${messages[last]!.id}` : ""}`;
+  };
+  const named = ranges.slice(0, LEFT_OUT_RANGES), unnamed = ranges.slice(LEFT_OUT_RANGES).reduce((sum, { holds }) => sum + holds, 0);
+  const many = toRead.length > 1, unknown = answerUnknown(continuation);
+  return `${toRead.length} of the older messages omitted here ${many ? "are" : "is"} from a person or another agent, and ${
+    unknown ? "may not have been answered" : `you have not answered ${many ? "them" : "it"}`}. No later turn brings ${
+    many ? "them" : "it"}. Read ${many ? "them, oldest first," : "it"} with call_api, operationId "GET /api/issues/{id}/comments", pathParams ${
+    JSON.stringify({ id: continuation.issueId })} and ${named.map(call).join(". Then, with the same operationId and pathParams, ")}.${
+    unnamed ? ` ${unnamed} more of them ${unnamed > 1 ? "stand" : "stands"} among messages that are held back from you: read them in the executionContinuation field of get_task_context with view=full.` : ""}${
+    follow.length ? ` ${follow.length} more that ${unknown ? "may not have been answered" : "you have not answered"} ${follow.length > 1 ? "follow" : "follows"} whole in your next turns.` : ""}`;
+}
+
+/**
+ * Fork: the new messages of a kept conversation when they are over the short turn's limit. Every one stays in the turn:
+ * in the order of writing: the wake's own and then the newest go whole while there is room, the others are cut. The turn
+ * says how many of those follow whole in a later one. When the long cuts leave no room for any that waited before this
+ * wake, the short cuts make room, so that the turns come to an end: a person's messages first, another agent's only when
+ * that is not enough. Null when even that is too large.
+ */
+function boundDeltaMessages(messages: DeltaMessage[], input: { issueId: string; wakeCommentIds: ReadonlySet<string>;
+  followsWhole: (message: DeltaMessage) => boolean; makesRoom: (message: DeltaMessage) => boolean; render: (messages: DeltaMessage[], shortened: number) => string }): string | null {
+  const follows = messages.map(input.followsWhole);
+  let best: { messages: DeltaMessage[]; shortened: number } | null = null;
+  const [long, short] = DELTA_CUT_MAX_CHARS;
+  for (const [first, others] of [[long, long], [short, long], [short, short]] as const) {
+    // The short cuts that make room are for the messages that follow whole: any other is shown only now.
+    const bounded = messages.map((message, index) =>
+      cutMessage(message, best && !follows[index] ? long : input.makesRoom(message) ? first : others, input.issueId));
+    let room = NATIVE_CONTINUATION_PROMPT_MAX_BYTES - commandBytes(input.render(bounded, messages.length));
+    if (room < 0) continue;
+    const cut = messages.flatMap((message, index) => follows[index] && bounded[index] !== message ? [index] : []);
+    const newestFirst = messages.map((_message, index) => index).reverse();
+    for (const index of [...newestFirst.filter((at) => input.wakeCommentIds.has(messages[at]!.id)),
+      ...newestFirst.filter((at) => !input.wakeCommentIds.has(messages[at]!.id))]) {
+      const extra = commandBytes(JSON.stringify(messages[index])) - commandBytes(JSON.stringify(bounded[index]));
+      if (extra > room) continue;
+      bounded[index] = messages[index]!;
+      room -= extra;
+    }
+    const isWhole = (index: number) => bounded[index] === messages[index];
+    const shortened = cut.filter((index) => !isWhole(index)).length;
+    if (!best || shortened < best.shortened) best = { messages: bounded, shortened };
+    if (!shortened || cut.some((index) => isWhole(index) && !input.wakeCommentIds.has(messages[index]!.id))) break;
+  }
+  return best && input.render(best.messages, best.shortened);
+}
 
 /** Wakes whose event is the wake itself, taken by a kept session as a compact turn framed by the wake's reason. */
 export const KEPT_SESSION_FRAMED_WAKE_REASONS = [
@@ -123,9 +242,13 @@ export function buildNativeContinuationPrompt(input: {
     // Only the current authenticated chat delivery belongs to this turn.
     // The generic delta can also include edited historical comments or an old
     // agent response; neither becomes a new provider instruction.
-    messages: externalChat
+    messages: (externalChat
       ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
-      : delta.messages,
+      : delta.messages).map((message): DeltaMessage => {
+      // Fork: a message that an earlier turn showed cut comes after messages that were written later.
+      const note = shownCutNote(delta, message);
+      return note ? { ...message, note } : message;
+    }),
     ...(humanResponses.length ? { humanResponses } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
@@ -140,6 +263,8 @@ export function buildNativeContinuationPrompt(input: {
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
   if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
+  // Fork: messages that a cut or stopped turn of this conversation already carried.
+  Object.assign(events, cutTurnNotes(delta, events.messages));
   // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
   const carried = new Set(events.messages.map((message) => message.id));
   const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id));
@@ -158,12 +283,23 @@ export function buildNativeContinuationPrompt(input: {
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
-  const compact = JSON.stringify({ ...events, messages: events.messages.map((message) =>
-    message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)) });
+  const render = (messages: DeltaMessage[], shortened = 0) => JSON.stringify({ ...events, messages: messages.map((message) =>
+    message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)),
+    // Fork: what the turn does with new messages that don't fit in it together (boundDeltaMessages).
+    ...(shortened ? { messagesNote: shortened === 1 ? "1 earlier message is shortened here; it follows whole."
+      : `${shortened} earlier messages are shortened here; they follow whole.` } : {}) });
+  const compact = render(events.messages);
   // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
   // the bootstrap prompt instead, whose continuation history is bounded. The
   // delta is serialized twice more (model envelope, then the PRP command), and
   // each layer escapes quotes and backslashes again, so measure that form.
-  if (Buffer.byteLength(JSON.stringify(JSON.stringify(compact)), "utf8") > NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return null;
-  return compact;
+  if (commandBytes(compact) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return compact;
+  // Fork: when the conversation knows of everything else, the long form would only tell it the same history again, and
+  // cut these same messages. The short turn cuts them instead. A delta that still holds history it was never told of
+  // (an older server's receipt) takes the long form, once.
+  if (!delta.historyAccounted || externalChat) return null;
+  const owedWhole = messagesOwedWhole(continuation!);
+  return boundDeltaMessages(events.messages, { render, wakeCommentIds: new Set(wake.commentIds),
+    makesRoom: (message) => isPersonMessage(message) || !!continuation?.originCommentIds?.includes(message.id),
+    followsWhole: (message) => owedWhole(message) && fitsShortTurn(message), issueId: continuation?.issueId ?? wake.issue?.id ?? "" });
 }
