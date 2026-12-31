@@ -125,11 +125,31 @@ async function lastRequest(db: Reader, scope: Request, before?: Date) {
  * a teammate's agent can move a task that the owner's agent once created.
  */
 async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingAgentId: string; at: Date; ownerId: string }, depth: number): Promise<OwnComputerRefusal | null> {
-  const turns = await db.select({ personId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.askingAgentId),
-    lte(heartbeatRuns.startedAt, scope.at), or(isNull(heartbeatRuns.finishedAt), gte(heartbeatRuns.finishedAt, scope.at))));
-  if (!turns.length || turns.some(turn => !turn.personId)) return "starter_unknown";
-  return turns.every(turn => turn.personId === scope.ownerId) ? null : "asked_by_other";
+  const { companyId, askingAgentId, ownerId, at } = scope;
+  if (!isUuidLike(askingAgentId)) return "starter_unknown";
+  const owners = await db.select({ creator: agents.createdByUserId, primaryFor: userCompanyPreferences.userId })
+    .from(agents).leftJoin(userCompanyPreferences, and(eq(userCompanyPreferences.companyId, agents.companyId),
+      eq(userCompanyPreferences.primaryAgentId, agents.id)))
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, askingAgentId)));
+  if (!owners.length || owners.some(row => (row.primaryFor ?? row.creator) !== ownerId)) return "asked_by_other";
+
+  // Responsibility is not a start. Follow the wake for every overlapping
+  // turn back to its requester; a timer or a default identity is not proof.
+  const r = heartbeatRuns;
+  const turns = await db.select({
+    id: r.id, companyId: r.companyId, agentId: r.agentId, responsibleUserId: r.responsibleUserId,
+    wakeupRequestId: r.wakeupRequestId, nativeIssueId: r.nativeIssueId, issueId: r.issueId,
+    contextSnapshot: r.contextSnapshot, source: r.invocationSource,
+  }).from(r).where(and(eq(r.companyId, companyId), eq(r.agentId, askingAgentId),
+    lte(r.startedAt, at), or(isNull(r.finishedAt), gte(r.finishedAt, at)))).limit(17);
+  if (!turns.length || turns.length > 16) return "starter_unknown";
+  for (const turn of turns) {
+    if (!turn.responsibleUserId || turn.source === "timer" || turn.contextSnapshot?.executionIdentityCause === "company_default") return "starter_unknown";
+    if (turn.responsibleUserId !== ownerId) return "asked_by_other";
+    const refusal = await refusalForWake(db, turn, ownerId, depth + 1);
+    if (refusal) return refusal;
+  }
+  return null;
 }
 
 /** Who asked, judged alike when a wake-up is made and when its run reaches the computer. */
@@ -203,7 +223,7 @@ export async function countRepeatedRefusal(db: Pick<Db, "select" | "update">, in
 type RunRef = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "wakeupRequestId" | "nativeIssueId" | "issueId" | "contextSnapshot">;
 
 /** Who asked for a run, from the wake-up it was started for. A run without one cannot be traced to anybody. */
-async function refusalForWake(db: Reader, run: RunRef, ownerId: string): Promise<OwnComputerRefusal | null> {
+async function refusalForWake(db: Reader, run: RunRef, ownerId: string, depth = 0): Promise<OwnComputerRefusal | null> {
   const [wake] = run.wakeupRequestId ? await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
     eq(agentWakeupRequests.agentId, run.agentId))) : [];
@@ -211,7 +231,7 @@ async function refusalForWake(db: Reader, run: RunRef, ownerId: string): Promise
   const context = (run.contextSnapshot ?? {}) as Record<string, unknown>;
   return refusalForRequester(db, { companyId: run.companyId, agentId: run.agentId, ownerId,
     issueId: run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null),
-    actorType: wake.requestedByActorType, actorId: wake.requestedByActorId, askedAt: wake.requestedAt });
+    actorType: wake.requestedByActorType, actorId: wake.requestedByActorId, askedAt: wake.requestedAt }, depth);
 }
 
 /**
