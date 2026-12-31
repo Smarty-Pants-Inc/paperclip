@@ -6,6 +6,7 @@ import {
 } from "../services/plugin-availability-subscriptions.js";
 import { boundedErrorFields } from "../lib/bounded-log.js";
 import { providerInputRedactor } from "../services/provider-input-redaction.js";
+import { personAnswerItemsKey } from "../services/person-message-alarm.js";
 import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
@@ -3051,6 +3052,39 @@ async function queueResolvedInteractionContinuationWakeup(input: {
         "failed to wake assignee on issue interaction resolution",
       ),
     );
+}
+
+/**
+ * Fork: asks again for the start of a card that a person has answered and whose own start got lost (person-message-alarm.ts):
+ * the same wake as the answer's route, from the saved card. One that is saved already keeps it from being saved twice (its key).
+ */
+export async function startForSavedAnswer(
+  db: Db,
+  heartbeat: Parameters<typeof queueResolvedInteractionContinuationWakeup>[0]["heartbeat"],
+  input: { companyId: string; issueId: string; interactionId: string; /** Only for the items of a card that a person answered at this moment. */ itemsAt?: string },
+) {
+  const [[issue], [interaction]] = await Promise.all([
+    db.select().from(issueRows).where(and(eq(issueRows.id, input.issueId), eq(issueRows.companyId, input.companyId))),
+    db.select().from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.id, input.interactionId), eq(issueThreadInteractions.companyId, input.companyId),
+      eq(issueThreadInteractions.issueId, input.issueId))),
+  ]);
+  if (!issue || !interaction) return;
+  const at = input.itemsAt ? new Date(input.itemsAt).getTime() : null;
+  const items = at === null ? [] : ((interaction.result as { items?: import("@paperclipai/shared").RequestItemVerdictsResultItem[] } | null)?.items ?? []).filter(item => new Date(item.resolvedAt).getTime() === at);
+  const actorId = at === null ? interaction.resolvedByUserId : items.find(item => item.resolvedByUserId)?.resolvedByUserId;
+  if (!actorId) return;
+  const planAccepted = interaction.kind === "request_confirmation" && interaction.status === "accepted" &&
+    readPlanConfirmationTargetForIssue(interaction.payload, issue.id) !== null;
+  await queueResolvedInteractionContinuationWakeup({
+    db, heartbeat, issue, interaction,
+    actor: { actorType: "user", actorId },
+    source: `issue.interaction.${interaction.status === "rejected" ? "reject" : items.length ? "verdicts" : interaction.kind === "request_decision_view" ? "decision" : "accept"}`,
+    forceFreshSession: planAccepted,
+    workspaceRefreshReason: planAccepted ? "accepted_plan_confirmation" : null,
+    // The route's own key for these names the minute of the start, so a second start needs one that names the answer.
+    ...(items.length ? { newlyResolvedItemIds: items.map(item => item.id), idempotencyKey: personAnswerItemsKey(interaction.id, input.itemsAt!) } : {}),
+  });
 }
 
 function readCheckboxSelectionForWake(input: {

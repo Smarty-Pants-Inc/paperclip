@@ -19,12 +19,15 @@ export function IssueAssigneePausedNotice({
   issueStatus,
   onResume,
   resuming,
+  paused,
 }: {
   agent: AgentWithHolds | null;
   companyState?: "stopped" | "active";
   issueStatus: string | undefined;
   onResume?: () => Promise<void> | void;
   resuming?: boolean;
+  /** Fork: who paused the agent and since when. */
+  paused?: string | null;
 }) {
   if (!agent || isTerminalIssueDisposition(issueStatus)) return null;
   if (agent.status !== "paused" && companyState !== "stopped") return null;
@@ -142,7 +145,7 @@ export function IssueAssigneePausedNotice({
         title={title}
         actions={actions}
       >
-        {body}
+        {paused && !isBudgetPause ? `${paused} ${body}` : body}
       </InlineBanner>
     </div>
   );

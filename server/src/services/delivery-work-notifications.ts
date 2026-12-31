@@ -187,6 +187,8 @@ export const DELIVERY_QUEUES = {
   scheduledBoardPosts: "scheduled-board-posts",
   managedChannelPools: "managed-channel-pools",
   primaryAgentLinkMessages: "primary-agent-link-messages",
+  /** Fork: a person's message or answer was saved; the alarm looks after it until a turn has received it. */
+  personMessages: "person-messages",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 

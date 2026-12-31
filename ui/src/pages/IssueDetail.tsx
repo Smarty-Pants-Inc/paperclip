@@ -125,6 +125,7 @@ import { describeInteractionResolutionFailure, interactionResolutionErrorMessage
 import { acknowledgementOfCard } from "../lib/question-card";
 import { approvalsApi } from "../api/approvals";
 import { activityApi, type RunForIssue } from "../api/activity";
+import { pausedLine, waitingReasons } from "../lib/waiting-messages";
 import {
   fetchRecentIssueRunWindow,
   invalidateCommentInputFacts,
@@ -1608,6 +1609,7 @@ type IssueDetailChatTabProps = {
   resumeFromBacklogPending?: boolean;
   onResumeAssignee?: () => Promise<void> | void;
   resumeAssigneePending?: boolean;
+  assigneePaused?: string | null;
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
   externalReferences?: MarkdownExternalReferenceMap;
@@ -1746,6 +1748,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   resumeFromBacklogPending,
   onResumeAssignee,
   resumeAssigneePending,
+  assigneePaused,
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
   onFailureNoticeChange,
@@ -2081,6 +2084,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => [...new Map([...(activity ?? []), ...(inputFacts.data ?? [])].map((event) => [event.id, event])).values()],
     [activity, inputFacts.data],
   );
+  // Fork: on a task only. A chat's own agent answers there without a word about the wait.
+  const messageWaitingReasons = useMemo(() => conversationMode ? undefined : waitingReasons(resolvedActivity), [conversationMode, resolvedActivity]);
   const discardedQueuedComments = useMemo(() => {
     const discarded = new Set(localDiscards.keys());
     for (const event of resolvedActivity) {
@@ -3546,6 +3551,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             resumeFromBacklogPending={resumeFromBacklogPending}
             onResumeAssignee={onResumeAssignee}
             resumeAssigneePending={resumeAssigneePending}
+            assigneePaused={assigneePaused}
+            waitingReasons={messageWaitingReasons}
             onTryAgainNoLiveExecutionPath={canReadConversationDetails ? onTryAgainNoLiveExecutionPath : undefined}
             tryAgainNoLiveExecutionPathPending={
               tryAgainNoLiveExecutionPathPending
@@ -4960,20 +4967,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     // Not deferred to post-paint: the composer stays inert until this answers.
     enabled: !!issueId,
   });
+  // Fork: also for a pause that lies on a task above, so that the page says there, too, who paused it and since when.
+  const pausedRootId = treeControlState?.activePauseHold?.isRoot === false ? treeControlState.activePauseHold.rootIssueId : issueId;
   const { data: activeRootPauseHolds = [] } = useQuery({
     queryKey: [
       "issues",
       "tree-holds",
-      issueId ?? "pending",
+      pausedRootId ?? "pending",
       "active-pause-with-members",
     ],
     queryFn: () =>
-      issuesApi.listTreeHolds(issueId!, {
+      issuesApi.listTreeHolds(pausedRootId!, {
         status: "active",
         mode: "pause",
-        includeMembers: true,
+        includeMembers: pausedRootId === issueId,
       }),
-    enabled: !!issueId && postPaintReady && !isConversationMode && treeControlState?.activePauseHold?.isRoot === true,
+    enabled: !!issueId && postPaintReady && !isConversationMode && Boolean(treeControlState?.activePauseHold),
   });
   const { data: activeCancelHolds = [] } = useQuery({
     queryKey: ["issues", "tree-holds", issueId ?? "pending", "active-cancel"],
@@ -8934,6 +8943,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [treeControlPreview],
   );
   const activePauseHold = treeControlState?.activePauseHold ?? null;
+  // Fork: whoever reads "paused" also reads who did it and since when.
+  const pausedAssignee = issue?.assigneeAgentId ? agentMap.get(issue.assigneeAgentId) : undefined;
+  const isAssigneePaused = pausedAssignee?.status === "paused" && Boolean(pausedAssignee.pausedAt);
+  const { data: assigneePauses } = useQuery({
+    queryKey: ["agents", "paused-by", pausedAssignee?.companyId ?? "none", pausedAssignee?.id ?? "none", String(pausedAssignee?.pausedAt ?? "")],
+    queryFn: () => activityApi.list(pausedAssignee!.companyId, { entityType: "agent", entityId: pausedAssignee!.id, limit: 50 }),
+    enabled: isAssigneePaused && postPaintReady,
+  });
+  const nameOf = (actor: { userId?: string | null; agentId?: string | null }) => actor.userId
+    ? actor.userId === currentUserId ? "you" : formatUserLabel(actor.userId, userLabelMap) ?? userProfileMap.get(actor.userId)?.label ?? null
+    : actor.agentId ? agentMap.get(actor.agentId)?.name ?? null : null;
+  const lastAssigneePause = assigneePauses?.find(event => event.action === "agent.paused");
+  const assigneePaused = isAssigneePaused ? pausedLine({ at: pausedAssignee!.pausedAt, by: !lastAssigneePause ? null
+    : nameOf(lastAssigneePause.actorType === "user" ? { userId: lastAssigneePause.actorId } : { agentId: lastAssigneePause.actorType === "agent" ? lastAssigneePause.actorId : null }) }) : null;
+  const taskPause = activePauseHold ? activeRootPauseHolds.find(hold => hold.id === activePauseHold.holdId) : undefined;
+  const taskPaused = taskPause ? pausedLine({ at: taskPause.createdAt, by: nameOf({ userId: taskPause.createdByUserId, agentId: taskPause.createdByAgentId }) }) : null;
   const activeRootPauseHoldsForDisplay = useMemo(
     () => (activePauseHold?.isRoot === true ? activeRootPauseHolds : []),
     [activePauseHold?.isRoot, activeRootPauseHolds],
@@ -10565,6 +10590,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
                     pending: executeTreeControl.isPending && executeTreeControl.variables?.mode === "resume",
+                    paused: taskPaused,
                     onResume: activePauseHold.isRoot && canManageTreeControl ? () => {
                       executeTreeControl.reset();
                       setTreeControlMode("resume");
@@ -10669,6 +10695,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     issue.assigneeAgentId && !viewingOthersPrimaryConversation ? handleResumeAssignee : undefined
                   }
                   resumeAssigneePending={resumeAssigneeAgent.isPending}
+                  assigneePaused={assigneePaused}
                   onTryAgainNoLiveExecutionPath={
                     chatViewer === "owner" && issue.status === "blocked" && issue.activeRecoveryAction && (!issue.interruption || boardDecisionAfterSuccess)
                       ? handleTryAgainNoLiveExecutionPath

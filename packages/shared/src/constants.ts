@@ -442,6 +442,8 @@ export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:"
 
 /** The private thread of one person's primary agent link half: its origin id is the half's id. */
 export const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link" as const;
+/** Fork: a lead's small task about people's messages that reached no turn after a minute; its origin id is the lead's agent id. */
+export const PERSON_MESSAGE_ALARM_ORIGIN_KIND = "person_message_alarm";
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
@@ -460,6 +462,7 @@ export const ISSUE_ORIGIN_KINDS = [
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
+  PERSON_MESSAGE_ALARM_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;

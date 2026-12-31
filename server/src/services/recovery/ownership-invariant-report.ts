@@ -502,13 +502,13 @@ export async function checkStaleDroppedComments(db: Db, now: Date, limit: number
 /** Fork, SQL: the comment was written while its task was open for work, and nobody closed the task since. The task's
  * first recorded change of status after the comment names the status it had until then. A change that the comment itself
  * made (it reopened the task) counts as open, and one that closes the task with the comment as closed. */
-function commentWasForWorkSql(c: SQL) {
+export function commentWasForWorkSql(c: SQL, open: SQL = sql`'todo', 'in_progress', 'blocked'`) {
   const changes = sql`activity_log moved where moved.company_id = ${c}.company_id and moved.entity_type = 'issue'
       and moved.entity_id = ${c}.issue_id::text and moved.action = 'issue.updated' and moved.created_at >= ${c}.created_at`;
   return sql`(coalesce((select case when moved.details->>'reopened' = 'true' then 'todo'
         else coalesce(moved.details#>>'{_previous,status}', moved.details->>'previousStatus') end
       from ${changes} and (moved.details#>>'{_previous,status}' is not null or moved.details->>'previousStatus' is not null)
-      order by moved.created_at limit 1), 'todo') in ('todo', 'in_progress', 'blocked')
+      order by moved.created_at limit 1), 'todo') in (${open})
     and not exists (select 1 from ${changes} and coalesce(moved.details->>'toStatus', moved.details->>'status') in ('done', 'cancelled')))`;
 }
 

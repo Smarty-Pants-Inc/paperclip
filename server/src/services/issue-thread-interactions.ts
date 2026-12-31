@@ -6718,6 +6718,8 @@ export function issueThreadInteractionService(
         } satisfies RequestItemVerdictsResult;
         if (complete) await notifyIssueReviewState(tx, { companyId: issue.companyId, issueId: issue.id });
         else await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
+        // Fork: these answers don't pass releaseDecisionHeldExecution, which tells the alarm of all others.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.personMessages);
         const [updated] = await tx
           .update(issueThreadInteractions)
           .set({

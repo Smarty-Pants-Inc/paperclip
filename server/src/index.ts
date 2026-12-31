@@ -15,6 +15,8 @@ import { serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
+import { registerPersonMessageAlarmWork } from "./services/person-message-alarm.js";
+import { startForSavedAnswer } from "./routes/issues.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
@@ -2108,6 +2110,10 @@ async function startServerWithDatabaseTeardown(
       // unrelated recovery passes can hold up those commits. Adoption is complete;
       // the same worker still checks the dispatch lease and all admission gates.
       const canDispatch = () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped;
+      // Fork: before the passes below, which can take minutes: a person's message from just before the restart counts its minute on.
+      void registerPersonMessageAlarmWork(db as any, deliveryWork, { wakeup: heartbeat.wakeup,
+        startForAnswer: answer => startForSavedAnswer(db as any, heartbeat, answer) }, canDispatch).ready
+        .catch(err => logger.warn({ err }, "the first look for people's waiting messages failed; its queue tries again"));
       let earlyQueue: ReturnType<typeof heartbeat.registerQueuedRunDispatchWork> | undefined;
       if (crossProcessRunStarts) {
         trackHeartbeatSchedulerWork(pass("QueuedRunDispatch", async () => {

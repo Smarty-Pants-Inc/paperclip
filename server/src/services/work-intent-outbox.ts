@@ -157,6 +157,8 @@ export async function saveUndeliveredUserComments(db: Db, input: {
   executionWait?: Record<string, unknown>;
   /** Fork: when the message asked for its wake; a later message must not overtake it. */
   requestedAt?: Date;
+  /** Fork: names the receipt after what it was saved for. */
+  idempotencyKey?: string;
   reopenAgentClosedDone?: boolean;
   explicitResumeCommentIds?: readonly string[];
   /** Recheck the caller's evidence in a fresh statement after acquiring the issue lock. */
@@ -210,7 +212,7 @@ export async function saveUndeliveredUserComments(db: Db, input: {
     const [saved] = await tx.insert(agentWakeupRequests).values({
       companyId: input.companyId, agentId: input.agentId, source: input.source ?? "automation",
       triggerDetail: input.triggerDetail ?? "system", reason: "issue_commented", status: "deferred_issue_execution",
-      requestedAt: input.requestedAt,
+      requestedAt: input.requestedAt, idempotencyKey: input.idempotencyKey,
       requestedByActorType: agentResume ? "agent" : "user",
       requestedByActorId: agentResume ? resumingAgentId : input.requestedByActorId
         ?? [...remaining].reverse().map(id => live.find(row => row.id === id)?.authorUserId).find(Boolean) ?? null,

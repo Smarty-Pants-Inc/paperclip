@@ -1085,6 +1085,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     liveIssueIds,
     onResumeAssignee,
     resumeAssigneePending = false,
+    assigneePaused,
+    waitingReasons,
     onOpenSkill,
     onRestoreStoppedMessages,
   } = props;
@@ -7006,9 +7008,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         !later.some(run => run.retriedBy?.kind === "person" || run.wakeCommentId === id || run.wakeCommentIds?.includes(id));
     });
   })), [linkedRuns, currentUserId, stopReturnedByRun, commentsById, restoredHere, inputHeardPoints]));
-  const messageActions = useMemo(() => !notReadBeforeStop.size ? ownMessageActions : (item: TaskChatMessageItem) => !notReadBeforeStop.has(item.id)
+  const stoppedMessageActions = useMemo(() => !notReadBeforeStop.size ? ownMessageActions : (item: TaskChatMessageItem) => !notReadBeforeStop.has(item.id)
     ? ownMessageActions?.(item) ?? null : { always: <span data-testid="task-chat-not-read" className="px-1 text-(length:--text-micro) text-muted-foreground">
       Not read before you stopped. Send it again if you still want it.</span> }, [notReadBeforeStop, ownMessageActions]);
+  // Fork: a message that has waited for more than a minute says why, beside whatever its writer can still do with it.
+  const messageActions = useMemo(() => !waitingReasons?.size ? stoppedMessageActions : (item: TaskChatMessageItem) => {
+    const own = stoppedMessageActions?.(item) ?? null, reason = notReadBeforeStop.has(item.id) ? undefined : waitingReasons.get(item.id);
+    return !reason ? own : { ...own, always: <>{own?.always}<span data-testid="task-chat-waiting-reason" className="px-1 text-(length:--text-micro) text-muted-foreground">{reason}</span></> };
+  }, [waitingReasons, stoppedMessageActions, notReadBeforeStop]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&
@@ -7027,6 +7034,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         issueStatus={issueStatus}
         onResume={onResumeAssignee}
         resuming={resumeAssigneePending}
+        paused={assigneePaused}
       />
     </div>
   ) : null;
