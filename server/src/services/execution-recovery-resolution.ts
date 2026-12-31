@@ -20,7 +20,7 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
-import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   agents,
@@ -91,6 +91,7 @@ import {
   AWAITS_REVIEW_STOP_KEY, boardHeldReviewStopCondition, nativeTerminalHoldBoundFromSql, nativeTerminalHoldHandOffAtSql, runOnlyCancellationCondition,
   savedWorkspaceForRunCondition, systemSignInWait, SIGN_IN_HANDOFF, timedNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
+import { askAgainAfterCut, cutTurnNeedsNoHold } from "./native-runtime/cut-turn-on-waiting-task.fork.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
@@ -1090,13 +1091,15 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
   }
 }
 
-/** Open native terminal holds whose run's status decision the finalizer has since committed and let go of. */
-export function committedResultNativeTerminalHolds(db: Db, limit: number) {
+/** Open native terminal holds whose run's status decision the finalizer has since committed and let go of.
+ * Fork: `cutTurns` are the ones whose decision is only a cancellation, on a task that was Blocked before: the newest first, for they can stay. */
+export function committedResultNativeTerminalHolds(db: Db, limit: number, cutTurns = false) {
   return db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
       eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
     .where(and(
       inArray(issueRecoveryActions.status, ["active", "escalated"]),
       eq(issueRecoveryActions.kind, "active_run_watchdog"),
@@ -1104,8 +1107,10 @@ export function committedResultNativeTerminalHolds(db: Db, limit: number) {
       // A settled task decision, not just a committed record of the cancellation.
       eq(nativeRunFinalizations.phase, "committed"),
       isNull(nativeRunFinalizations.leaseOwner),
-      not(runOnlyCancellationCondition(db)),
+      cutTurns ? and(eq(issues.status, "blocked"), sql`not (${issueRecoveryActions.evidence} ? 'nativeFailureBlock')`, runOnlyCancellationCondition(db))
+        : not(runOnlyCancellationCondition(db)),
     ))
+    .orderBy(...(cutTurns ? [desc(issueRecoveryActions.createdAt)] : []))
     .limit(limit);
 }
 
@@ -1115,35 +1120,39 @@ export function committedResultNativeTerminalHolds(db: Db, limit: number) {
  * goes back to todo, so the task continues through its normal path, as when the result commits first.
  */
 export async function settleCommittedResultNativeTerminalHolds(db: Db, now: Date) {
-  for (const { id } of await committedResultNativeTerminalHolds(db, 25)) {
+  for (const { id } of [...await committedResultNativeTerminalHolds(db, 25), ...await committedResultNativeTerminalHolds(db, 25, true)]) {
     await db.transaction(async tx => {
       const [action] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id));
       if (!action || !["active", "escalated"].includes(action.status) || typeof action.evidence.runId !== "string") return;
       // Same issue -> coordinator -> run order as the disposition pass.
       const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, action.companyId),
         eq(issues.id, action.sourceIssueId))).for("update");
-      const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
-        eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId),
-        not(runOnlyCancellationCondition(tx as unknown as Db))))
+      const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner,
+        runOnly: runOnlyCancellationCondition(tx as unknown as Db) }).from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId)))
         .for("update");
       const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, action.companyId),
         eq(heartbeatRuns.id, action.evidence.runId))).for("update");
       const [held] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)).for("update");
       if (!task || !run || !held || !["active", "escalated"].includes(held.status)
         || coordinator?.phase !== "committed" || coordinator.leaseOwner) return;
-      await settleLockedCommittedHold(tx as unknown as Db, task, run, held, now);
+      // Fork: a cancellation alone settles nothing, unless the task only waits for live work. It stays Blocked then.
+      const cutTurn = Boolean(coordinator.runOnly);
+      if (cutTurn && (held.evidence.nativeFailureBlock || !await cutTurnNeedsNoHold(tx as unknown as Db, task, run))) return;
+      await settleLockedCommittedHold(tx as unknown as Db, task, run, held, now, cutTurn);
+      if (cutTurn) await askAgainAfterCut(tx as unknown as Db, task, run);
     });
   }
 }
 
 async function settleLockedCommittedHold(tx: Db, task: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
-  held: typeof issueRecoveryActions.$inferSelect, now: Date) {
+  held: typeof issueRecoveryActions.$inferSelect, now: Date, keepBlocked = false) {
   const note = "The run's result was committed; its status decision stands.";
   await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive", resolvedAt: now,
     updatedAt: now, nextAction: note, resolutionNote: note, wakePolicy: null, monitorPolicy: null })
     .where(eq(issueRecoveryActions.id, held.id));
   // A Blocked status a newer decision owns (for example the arbiter's own block) stays.
-  if (holdOwnsBlockedStatus(held, task, run)) {
+  if (!keepBlocked && holdOwnsBlockedStatus(held, task, run)) {
     await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
       .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id)));
     await persistActivity(tx, { companyId: task.companyId, actorType: "system",
