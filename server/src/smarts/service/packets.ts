@@ -11,6 +11,9 @@
 //     not the edits: it catches up from the edit log (`Source.missed`).
 //   - While the access rules say no (`Outbox.open`), nothing leaves: it waits
 //     here, or is dropped here and read back later, as for a slow receiver.
+//     They are asked only when there is something to tell. A sign of life tells
+//     nothing: the answer to a ping, or a cursor that is where it was. It leaves
+//     without asking, unless the connection is held.
 //     This file also decides alone when a socket is read (`listen`), so that a
 //     hold and the limit on unanswered requests don't undo each other.
 //   - One timer serves every connection. It exists only within PACKET_MS of a
@@ -31,7 +34,7 @@ const UNANSWERED_LIMIT = 256 * 1024;
 /** A long message in parts, so that one copy of a document, in `bodies`, is shared by everyone it is sent to. */
 export type Parts = { head: string; bodies: Buffer[]; tail: string; sent: () => void };
 /** `back`: read back from the log, for someone who fell behind. */
-type Item = { text: string; seq: number; back?: true } | Parts;
+type Item = { text: string; seq: number; back?: true; alive?: true } | Parts;
 const isEdit = (i: Item): i is { text: string; seq: number; back?: true } => "seq" in i && i.seq > 0;
 
 export type MissedEdits = { messages: { text: string; seq: number }[]; upTo: number; caughtUp: () => boolean };
@@ -94,6 +97,8 @@ export class Outbox {
   /** Tells whoever keeps a document that this connection is done with it. */
   private sending: (() => void) | null = null;
   private presenceChanged = false;
+  /** Of these cursors, at least one has moved, come or gone. */
+  private presenceTells = false;
   /** A packet has been handed to the socket and has not left it yet. */
   private inFlight = false;
   /** Set while this receiver is behind: the number of the last edit it has, or has queued. */
@@ -101,7 +106,7 @@ export class Outbox {
   private closed = false;
   private readonly ws: WebSocket;
   source: Source | null = null;
-  /** Set by the access rules (access.ts): whether anything may leave just now. Whoever turns it on again calls `resume`. */
+  /** Set by the access rules (access.ts), asked when there is something to tell: whether it may leave just now. Whoever turns it on again calls `resume`. */
   open: () => boolean = () => true;
 
   constructor(ws: WebSocket) {
@@ -109,10 +114,10 @@ export class Outbox {
   }
 
   /** Queues a reply or notice. */
-  reply(text: string) {
+  reply(text: string, alive?: true) {
     if (this.closed) return;
     this.replyBytes += text.length;
-    this.add({ text, seq: 0 }, text.length);
+    this.add({ text, seq: 0, alive }, text.length);
     this.pace();
   }
 
@@ -178,9 +183,11 @@ export class Outbox {
     this.want();
   }
 
-  cursors() {
+  /** `tells`: one has moved, come or gone; else they only show that their people are still there. */
+  cursors(tells = true) {
     if (this.closed) return;
     this.presenceChanged = true;
+    this.presenceTells ||= tells;
     this.want();
   }
 
@@ -208,6 +215,11 @@ export class Outbox {
 
   private hasSome() {
     return this.items.length > 0 || this.presenceChanged || this.behind !== null || this.own !== null;
+  }
+
+  /** Whether what waits tells anything about the document or its people. */
+  private tells() {
+    return this.presenceTells || this.behind !== null || this.own !== null || this.items.some((i) => !("alive" in i && i.alive));
   }
 
   private want() {
@@ -261,8 +273,8 @@ export class Outbox {
 
   /** Sends one packet if there is something to send, it may leave, and the last one has left. Called by this file only. */
   flush() {
-    if (this.closed || this.inFlight || this.cooling || !this.open()) return;
-    if (this.ws.readyState !== this.ws.OPEN) return;
+    if (this.closed || this.inFlight || this.cooling || this.held || !this.hasSome()) return;
+    if (this.ws.readyState !== this.ws.OPEN || (this.tells() && !this.open())) return;
     // Not only when nothing waits: someone who types has a receipt in every packet, and would never catch up.
     if (this.behind && !this.behind.reading && !this.items.some(isEdit)) void this.catchUp(this.behind);
 
@@ -298,7 +310,7 @@ export class Outbox {
       } else own.stale();
     }
     if (this.presenceChanged) {
-      this.presenceChanged = false;
+      this.presenceChanged = this.presenceTells = false;
       const p = this.source?.presence();
       if (p) parts.push(p);
     }
