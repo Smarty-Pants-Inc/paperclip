@@ -102,6 +102,9 @@ import {
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { preservedResultHasStop, readPreservedNativeResultFinalization, savedAcrossCompanyStop, stoppedByCompanyOnly } from "./preserved-native-result-finalization.js";
+import { hasNewerIssueRun } from "./native-run-ownership.js";
+import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
+import { RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
 import { issueService } from "../issues.js";
 import { publishChatPublicationCommitSignal } from "../chat-publication-reconciliation.js";
 import { nativeSha256 } from "./canonical.js";
@@ -1311,7 +1314,8 @@ async function recoverCommittedNativeChatResponseInScope(
       )
         return false;
       // The task can change hands between committing a rescued turn and posting its reply.
-      if ((savedAcrossCompanyStop(run) || coordinator.recoveryHistory.some(entry => entry.kind === "preserved_result_finalization"))
+      const savedAfterStop = savedAcrossCompanyStop(run);
+      if ((savedAfterStop || coordinator.recoveryHistory.some(entry => entry.kind === "preserved_result_finalization"))
         && (issue.status === "cancelled" || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId)) return false;
       // An existing selected answer, including a subsequently deleted one, must
       // never be replaced or resurrected by a background presentation repair.
@@ -1454,6 +1458,18 @@ async function recoverCommittedNativeChatResponseInScope(
         isExternalChatPresentationContext(run.contextSnapshot, replyAuthorization === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON);
       if (taskReplyEligible && replyAuthorization &&
           (blockedTaskReply || externalChatTaskReply || replyAuthorization === "internal_agent_write")) {
+        // Status commits before presentation. Recheck the saved task's answer under the issue and run locks,
+        // even when a later attempt ended without making a decision of its own.
+        const savedTaskAnswer = savedAfterStop && !conversation && !externalChatContext && result.reportedWorkDisposition === "done";
+        if (savedTaskAnswer) {
+          if (issue.status !== "done" || issue.lastStatusDecisionId !== decision.id ||
+              decision.applicationState !== "applied" || decision.toStatus !== "done") return false;
+          if (agentRunWritesRevoked(run) || nativeRunTurnStopRequested(run.resultJson) ||
+              run.errorCode === "native_run_secret_protection_failed" || record(run.resultJson?.responsePublication).state === "failed" ||
+              run.resultJson?.[RUN_CONTENT_DELETED_MARKER] || run.resultJson?.[RUN_ANSWER_COPIES_DELETED_MARKER] ||
+              envelope[RUN_CONTENT_DELETED_MARKER]) return false;
+          if (await hasNewerIssueRun(tx, input)) return false;
+        }
         const rows = await tx.select({ seq: heartbeatRunEvents.seq, payload: heartbeatRunEvents.payload,
           sourceEventId: heartbeatRunEvents.sourceEventId, protocolSchemaVersion: heartbeatRunEvents.protocolSchemaVersion })
           .from(heartbeatRunEvents).where(and(
@@ -1489,19 +1505,24 @@ async function recoverCommittedNativeChatResponseInScope(
             turnId: accepted.turnId, resultJson: run.resultJson,
           });
         }
-        if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
+        // Like live completion, a done task can answer with its accepted summary alone. Never promote
+        // progress or a compatibility field from the interrupted run to the missing final message.
+        if (!finalAgentMessage && !savedTaskAnswer && !blockedTaskReply && !boardResponseTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
+          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, deletedAt: issueComments.deletedAt })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
             eq(issueComments.issueId, input.issueId),
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+        // Deletion clears the body, so a text comparison cannot rule out resurrecting this run's answer.
+        if (savedTaskAnswer && comments.some(c => c.authorAgentId === run.agentId && c.deletedAt)) return false;
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const responseInput = {
           // Chosen from the accepted result as written; the resolver masks the text it posts.
-          resultJson: { ...record(run.resultJson), nativeResult: result },
+          resultJson: savedTaskAnswer && !finalAgentMessage
+            ? { nativeResult: result } : { ...record(run.resultJson), nativeResult: result },
           nativeConversationFinalResponse: conversation,
           chatProseBesideCard: conversation && chatProseBesideCardEnabled(),
           nativeFinalAnswer: true,
