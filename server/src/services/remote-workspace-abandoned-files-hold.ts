@@ -129,7 +129,7 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
       metadata: sql`(${environmentLeases.metadata} - ${ABANDONED_WORKSPACE_FILES_PARKED_KEY})
         || ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_RELEASE_KEY]: marker })}::jsonb`,
     }).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.providerLeaseId, providerLeaseId),
-      eq(environmentLeases.status, "retained"), sql`${environmentLeases.metadata} ? ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}`,
+      inArray(environmentLeases.status, ["retained", "released"]), sql`${environmentLeases.metadata} ? ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}`,
       // Fork: a sandbox parked while it was replaced goes too. This hold was all that kept it.
       sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`,
       or(reusableSandboxNotKeptAfterReplacementSql(), reusableSandboxRetiredSql()))).returning({ id: environmentLeases.id }),

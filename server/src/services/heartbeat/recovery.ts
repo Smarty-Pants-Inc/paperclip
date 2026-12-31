@@ -1,6 +1,6 @@
 import { replacedBoxAwaitsSave } from "../native-runtime/obsolete-box-owner.fork.js";
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
-import { stopSandboxesOpenedInDoubt } from "../sandbox-open-in-doubt-stop.fork.js";
+import { sandboxesOwedAStop, stopSandboxOpenedInDoubt } from "../sandbox-open-in-doubt-stop.fork.js";
 import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
@@ -2046,10 +2046,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (!manualRetry) await cleanUpReplacedSandboxes(db).catch(() => {
       logger.warn({ errorKind: "replaced_sandbox_cleanup_failed" }, "replaced sandbox cleanup failed; a later sweep retries");
     });
-    // Fork: a sandbox that the server tried to open for its files, without an answer, and then could not stop.
-    if (!manualRetry) await stopSandboxesOpenedInDoubt(db, environmentRuntime).catch(() => {
-      logger.warn({ errorKind: "sandbox_open_in_doubt_stop_failed" }, "stop after an open that was never answered failed; a later sweep retries");
-    });
 
     const selectPage = () => db
       .select()
@@ -2311,7 +2307,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const rows = await selectPage();
       swept += rows.length;
       claimedAny = false;
-      await forEachPendingCleanupResource(rows, sweepRow);
+      // Fork: a failed wake or a look at the files can leave a sandbox running. Give these stops the same
+      // eight slots, behind ordinary work on this page, not a serial round of their own before it.
+      const owed = page || manualRetry ? [] : await sandboxesOwedAStop(db).catch(() => {
+        logger.warn({ errorKind: "sandbox_open_in_doubt_scan_failed" }, "could not list sandboxes still owed a stop");
+        return [];
+      });
+      await forEachPendingCleanupResource([...rows, ...owed], row => row.status === "pending_cleanup"
+        ? sweepRow(row)
+        : stopSandboxOpenedInDoubt(db, environmentRuntime, row).catch(() => {
+            logger.warn({ leaseId: row.id }, "stop after an uncertain open failed; a later sweep retries");
+          }));
       if (rows.length < (opts?.environmentRetry ? ENVIRONMENT_CLEANUP_RETRY_LIMIT : PENDING_CLEANUP_SWEEP_PAGE_SIZE) || !claimedAny) break;
     }
 

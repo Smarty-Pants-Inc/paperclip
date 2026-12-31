@@ -582,7 +582,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     hydrated?: boolean;
     /** The provider fails to stop a sandbox. */
     refuseStop?: boolean;
-    resume?: (providerLeaseId: string) => "expired" | "refused" | "unknown" | "mismatch" | "broken" | "timeout" | undefined;
+    /** An error: the sandbox has started, and that is the provider's answer. */
+    resume?: (providerLeaseId: string) => "expired" | "refused" | "unknown" | "mismatch" | "broken" | "timeout" | JsonRpcCallError | undefined;
     /** Asked before a box is made. True refuses it. */
     create?: () => boolean | Promise<boolean>;
     /** A provider without the stop call: it can only put a box away for its next use, or destroy it. */
@@ -724,6 +725,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (!boxes.has(id)) return { providerLeaseId: null, metadata: { expired: true } };
       const unavailable = provider.resume?.(id);
       if (unavailable !== "refused") running.add(id);
+      if (unavailable instanceof JsonRpcCallError) throw unavailable;
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };

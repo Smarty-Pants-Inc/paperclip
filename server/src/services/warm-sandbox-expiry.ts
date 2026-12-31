@@ -86,7 +86,7 @@ function warmExpiryDueAtSql() {
 /**
  * A retained warm sandbox that only its own ended run references. Anything
  * still using the sandbox holds it: a live run's lease on the same sandbox, a
- * run on the task that is starting now (it may be resuming this sandbox before
+ * run on the task or its workspace that is starting now (it may be resuming this sandbox before
  * its lease is written), or an operation already in progress on the lease.
  * Superseded and replaced leases belong to the retained-orphan settle.
  * Plugin Runner task leases (`driver: "plugin"`) are excluded: their cleanup
@@ -116,9 +116,11 @@ export function warmSandboxExpiryCandidateCondition() {
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
       and other.status in ('active', 'retained', 'pending_cleanup'))`,
     sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
-      and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
-      and ${environmentLeases.issueId} is not null
-      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}))`,
+      and other.id <> ${environmentLeases.heartbeatRunId}
+      and (other.status = 'running' or (other.status = 'queued' and other.started_at is not null))
+      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}
+        or other.context_snapshot->>'issueId' = ${environmentLeases.issueId}::text
+        or other.context_snapshot->>'executionWorkspaceId' = ${environmentLeases.executionWorkspaceId}::text))`,
   );
 }
 

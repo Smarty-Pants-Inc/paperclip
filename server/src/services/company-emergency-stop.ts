@@ -23,6 +23,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
+import { sandboxOpenInDoubtCondition } from "./sandbox-open-in-doubt.fork.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
@@ -52,6 +53,8 @@ export function unconfirmedCompanyLease(companyId: string) {
         or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
       ),
       eq(environmentLeases.cleanupStatus, "failed"),
+      // Fork: a start has asked for this stopped sandbox, and no run has taken it: it can be up.
+      sandboxOpenInDoubtCondition(),
     ),
   );
 }
@@ -118,7 +121,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         cleanupStatus: environmentLeases.cleanupStatus,
         failureReason: environmentLeases.failureReason,
         total: sql<number>`count(*) over ()::int`,
-        liveProviderSandboxes: sql<number>`count(*) filter (where ${environmentLeases.status} in ('active', 'pending_cleanup', 'retained') or ${environmentLeases.cleanupStatus} = 'failed') over ()::int`,
+        liveProviderSandboxes: sql<number>`count(*) filter (where ${environmentLeases.status} in ('active', 'pending_cleanup', 'retained') or ${environmentLeases.cleanupStatus} = 'failed' or ${sandboxOpenInDoubtCondition()}) over ()::int`,
       })
       .from(environmentLeases)
       .where(unconfirmedLeaseWhere)
@@ -132,6 +135,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         and(
           eq(environmentLeases.companyId, companyId),
           inArray(environmentLeases.status, ["released", "expired", "failed"]),
+          sql`(${sandboxOpenInDoubtCondition()}) is not true`,
           or(
             eq(environmentLeases.cleanupStatus, "success"),
             sql`${environmentLeases.metadata}->'remoteExecutionTermination'->>'state' = 'destroyed'`,
@@ -235,6 +239,8 @@ export async function emergencyStopCompany(
     await notifyCompanyRetentionWork(tx, companyId);
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);
+    // Fork: a sandbox that waits for the retry of a failed start is due now.
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
 
     await tx
       .update(companies)

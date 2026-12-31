@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { cleanupLastUsedAt, REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxKeptAfterReplacement, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { SANDBOX_OPEN_IN_DOUBT_KEY } from "./sandbox-open-in-doubt.fork.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1690,7 +1691,7 @@ export function environmentService(db: Db) {
                     updatedAt: now,
                     cleanupStatus: "success",
                     // Fork: this run has it now, so nothing is owed any more.
-                    metadata: sql`${environmentLeases.metadata} - ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text`,
+                    metadata: sql`${environmentLeases.metadata} - ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}::text - ${SANDBOX_OPEN_IN_DOUBT_KEY}::text`,
                   })
                   .where(
                     and(
