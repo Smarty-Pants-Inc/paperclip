@@ -545,8 +545,12 @@ Controllers prefer different lanes so one process's automatic follow-up
 limit does not throttle the entire group. Only the first lane folds inbox
 entries; each lane owns its checks under a renewable 12-second lease. A new
 grant after expiry increments the stored generation even for the same boot.
-The owner checks for changes and deadlines every two seconds; waiters try
-every six seconds. A failed check leaves a retry, a failed batch remains
+The owner checks every two seconds and checks sooner during a burst.
+When the process-local automatic follow-up limit holds a check, a peer
+with room can take its lane by advancing the generation in the same
+statement that makes the paced work ready. The new checker must still
+reserve a slot and prove eligibility. Other deadlines, including task
+backoffs, do not offer a lane. A failed check leaves a retry, a failed batch remains
 due, and a held task gets a five-minute backstop for time-only changes.
 Lease expiry and clock deadlines use PostgreSQL for admission. Check
 `assignment_owner`, `assignment_changes` and `assignment_recovery` to

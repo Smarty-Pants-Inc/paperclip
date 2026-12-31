@@ -18,7 +18,7 @@ import { loadStallWaiterPage } from "./blocker-stall-wakeups.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; updatedAt?: number; fromDeadline?: true;
   origin?: "reload" | "reconnect" | "backstop" | "company" | "every_task" | "agent" | "hint" };
-type Scope = { companyId: string; issueId: string; onDeferredDeadline: (at: number, detail?: { unchanged: boolean }) => void;
+type Scope = { companyId: string; issueId: string; onDeferredDeadline: (at: number, detail?: { unchanged: boolean; processPaced?: true }) => void;
   pass?: RecoveryPassReads; admission?: SQL };
 const PAGE_SIZE = 100;
 /** How long past its deadline a saved deferral of a task that left its queue is kept. */

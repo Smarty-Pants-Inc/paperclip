@@ -198,6 +198,8 @@ export type AssignedWorkCheck = {
     | "waiting_on_recovery" | "started_saved_work_recovery" | "saved_work_recovery_busy"
     | "replaced_stalled_run" | "left_person_work" | "left_stalled_replacement" | "waiting_unchanged";
   retryAt: Date | null;
+  // Only the process-local limiter can be relieved on another controller.
+  processPaced?: true;
 };
 
 const rowsOf = <T>(value: unknown): T[] => Array.isArray(value) ? value as T[] : ((value as { rows?: T[] })?.rows ?? []);
@@ -959,7 +961,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   /** Evaluate one task, and repair it when it violates the invariant. */
   async function checkIssue(scope: { companyId: string; issueId: string; admission?: SQL;
     preloaded?: PrefetchedAssignedWork | null;
-    onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
+    onDeferredDeadline?: (at: number, detail?: { unchanged: boolean; processPaced?: true }) => void }): Promise<AssignedWorkCheck | null> {
     let issue: IssueRow | undefined;
     let facts: AssignedWorkFacts;
     let goneOwners: Map<string, string>;
@@ -992,6 +994,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (unheard) check.retryAt = new Date(Math.min(check.retryAt?.getTime() ?? Infinity, at.getTime() + REFUSAL_RECHECK_MS));
     if (check.retryAt) scope.onDeferredDeadline?.(check.retryAt.getTime(), {
       unchanged: unheard || check.outcome === "waiting_unchanged" || check.outcome === "enqueue_refused",
+      ...(check.processPaced ? { processPaced: true as const } : {}),
     });
     passLog.record(check);
     return check;
@@ -1021,7 +1024,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (issue.status === "blocked" && facts.activeRecoveryAction && !facts.activeRecoveryAction.continuedBySweep) {
       const behindRefusedRun = facts.latestRun?.status === "cancelled" && facts.latestRun.errorCode === "execution_reconciliation_required";
       const pace = behindRefusedRun && !await personInputWaits(issue) ? pacing.reserve(at) : null;
-      if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+      if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil, processPaced: true };
       let refused: Awaited<ReturnType<typeof continueFromSavedWork>> = null;
       try {
         if (behindRefusedRun) refused = await continueFromSavedWork(issue, facts, at);
@@ -1065,7 +1068,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A small process-wide budget keeps a post-deploy backlog from starting
     // hundreds of runs at once. Deferred tasks come back on their deadline.
     const pace = await personInputWaits(issue) ? null : pacing.reserve(at);
-    if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
+    if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil, processPaced: true };
     let claimed: Awaited<ReturnType<typeof claimContinuation>> | null = null;
     try {
       const heldUntil = facts.latestRun

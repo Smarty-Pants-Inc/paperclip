@@ -107,9 +107,17 @@ it("recovers an unseen successor's deadline, a released blocker and an abandoned
     });
     await expect.poll(() => state(blocked), { timeout: 30_000 }).toBe("held");
     expect(starts).toHaveLength(1);
-    await a.proxy.stop();
+    // A local pacing deferral is transferable before the minute ends.
+    // Seed just the durable offer, leaving a real dependency in place: a
+    // change of checker cannot wave away the task's own reasons to wait.
+    await sql`update assignment_recovery set state = 'paced', due_at = now() + interval '55 seconds'
+      where issue_id = ${blocked}`;
+    await expect.poll(owner, { timeout: 20_000 }).toEqual({ pid: c.pid, generation: 4 });
+    await expect.poll(() => state(blocked), { timeout: 20_000 }).toBe("held");
+    expect(starts).toHaveLength(1);
+    await c.proxy.stop();
     await sql`delete from issue_relations where company_id = ${companyId} and related_issue_id = ${blocked}`;
-    await expect.poll(owner, { timeout: 45_000 }).toEqual({ pid: c.pid, generation: 4 });
+    await expect.poll(owner, { timeout: 45_000 }).toEqual({ pid: a.pid, generation: 5 });
     await finished(blocked);
     const stale = await task(600_000, "done");
     await sql`update issues set checkout_run_id = ${starts[0]}, execution_run_id = ${starts[0]} where id = ${stale}`;
@@ -130,7 +138,7 @@ it("recovers an unseen successor's deadline, a released blocker and an abandoned
     expect(await state(outside)).toBeUndefined();
     // Hand back at an idle boundary. Even a recent full-pass watermark from
     // before the experiment must not hide an old task on the first reload.
-    await c.stop();
+    await a.stop();
     await sql`update issues set checkout_run_id = ${starts[0]}, updated_at = now() - interval '1 day' where id = ${stale}`;
     await boot(false);
     await expect.poll(cleared, { timeout: 30_000 }).toBe(true);

@@ -4,6 +4,7 @@ import { currentControllerBootId } from "../controller-process-identity.js";
 import { decodeIssueRecoveryHint, type IssueRecoveryScope } from "../issue-recovery-notifications.js";
 import { readRunControllerReadiness } from "../run-start-handover.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import type { registerIssueRecoveryWork } from "./work.js";
 
 type Coordinator = Parameters<typeof registerIssueRecoveryWork>[1];
@@ -83,6 +84,8 @@ export function registerAssignmentOwner(db: Db, coordinator: Coordinator, owner:
   const lanes = Array.from({ length: Math.min(ids.length, 12) }, (_, i) => i ? `tasks:${i}` : "tasks");
   const laneFor = new Map(ids.map((id, i) => [id, lanes[i % lanes.length]!]));
   const boot = currentControllerBootId();
+  const pacing = automaticFollowUpPacing(db);
+  const assignments = sql`${`{${ids.join(",")}}`}::uuid[], ${`{${ids.map(id => laneFor.get(id)).join(",")}}`}::text[]`;
   let previous: string | undefined;
   let next = Date.now();
 
@@ -92,22 +95,46 @@ export function registerAssignmentOwner(db: Db, coordinator: Coordinator, owner:
     const { peers } = readRunControllerReadiness();
     const boots = [...new Set([boot, ...peers.filter(p => p.expiresAt.getTime() > Date.now()).map(p => p.bootId)])].sort();
     const preferred = lanes.filter((_, i) => lanes.length === 1 || boots[i % boots.length] === boot);
-    return db.execute<Grant>(sql`
-      insert into assignment_owner as a (name, holder, generation, expires_at)
-      select wanted.lane, ${boot}::uuid, 1, clock_timestamp() + interval '12 seconds'
-        from unnest(${`{${lanes.join(",")}}`}::text[]) as wanted(lane)
-        where wanted.lane = any(${`{${preferred.join(",")}}`}::text[]) or exists (
-          select from assignment_owner old where old.name = wanted.lane
-            and old.expires_at < clock_timestamp() - interval '4 seconds')
-        order by wanted.lane
-      on conflict (name) do update set holder = excluded.holder,
-        generation = case when a.holder = excluded.holder and a.expires_at > clock_timestamp()
-          then a.generation else a.generation + 1 end,
-        expires_at = clock_timestamp() + interval '12 seconds'
-      where a.holder = excluded.holder or a.expires_at <= clock_timestamp()
-      returning name, generation::text,
-        exists (select from assignment_changes) as changes,
-        exists (select from assignment_recovery where due_at <= now()) as due`);
+    const preferredNames = sql`${`{${preferred.join(",")}}`}::text[]`;
+    // A local minute limit belongs to the checker, not the task. A peer
+    // with room may take the whole lane, never just run a second check.
+    // This is only a placement hint: the repair still reserves a real slot.
+    const spare = !pacing.heldUntil(new Date());
+    return db.execute<Grant>(sql`with offers as materialized (
+        select r.issue_id, r.xmin::text as version, o.name, o.generation
+        from assignment_recovery r join unnest(${assignments}) m(agent, lane) on m.agent = r.agent_id
+        join assignment_owner o on o.name = m.lane
+        where ${spare} and r.state = 'paced' and o.holder <> ${boot}
+          and r.due_at <= now() + interval '65 seconds'
+      ), granted as (
+        insert into assignment_owner as a (name, holder, generation, expires_at)
+        select wanted.lane, ${boot}::uuid, 1, clock_timestamp() + interval '12 seconds'
+          from unnest(${`{${lanes.join(",")}}`}::text[]) as wanted(lane)
+          where wanted.lane = any(${preferredNames})
+            or exists (select from offers where name = wanted.lane)
+            or exists (select from assignment_owner old where old.name = wanted.lane
+              and (old.holder = ${boot} or old.expires_at < clock_timestamp() - interval '4 seconds'))
+          order by wanted.lane
+        on conflict (name) do update set holder = excluded.holder,
+          generation = case when a.holder = excluded.holder and a.expires_at > clock_timestamp()
+            then a.generation else a.generation + 1 end,
+          -- While placement changes, continue to serve until the preferred
+          -- peer can take over. Do not abandon a live lease for twelve seconds.
+          expires_at = case when a.holder = excluded.holder and a.expires_at > clock_timestamp()
+            and not (a.name = any(${preferredNames})) then a.expires_at else excluded.expires_at end
+        where (a.holder = excluded.holder and a.expires_at > clock_timestamp())
+          or (a.expires_at <= clock_timestamp() and (a.name = any(${preferredNames})
+            or a.expires_at < clock_timestamp() - interval '4 seconds'))
+          or exists (select from offers p where p.name = a.name and p.generation = a.generation)
+        returning name, generation
+      ), moved as (
+        update assignment_recovery r set state = 'ready', due_at = now()
+        from offers p join granted g on g.name = p.name and g.generation = p.generation + 1
+        where r.issue_id = p.issue_id and r.xmin::text = p.version returning r.issue_id
+      )
+      select name, generation::text, exists (select from assignment_changes) as changes,
+        exists (select from moved) or exists (select from assignment_recovery where due_at <= now()) as due
+      from granted`);
   }
 
   // Take a row lock only inside a single database statement. Never keep a
@@ -211,17 +238,21 @@ export function registerAssignmentOwner(db: Db, coordinator: Coordinator, owner:
         const epoch = epochs.get(lane)!;
         // Never hold the lease row across a multi-statement repair.
         const admission = and(eq(issues.assigneeAgentId, agentId), sql`exists (${grantRow(epoch, lane)})`);
-        let due = Infinity;
+        let due = Infinity, paced = false;
         const scope = { issueId: id, companyId, admission,
-          onDeferredDeadline: (at: number) => { due = Math.min(due, at); } };
+          onDeferredDeadline: (at: number, detail?: { processPaced?: true }) => {
+            due = Math.min(due, at);
+            paced ||= detail?.processPaced === true;
+          } };
         try {
           if (locked) await owner.locks(scope);
           if (active() && ids.has(id)) await sweep.checkIssue({ ...scope, ...(facts ? { preloaded: facts.get(id) ?? null } : {}) });
         } catch (error) {
           errors.push(error);
+          paced = false;
           due = Date.now() + 10_000;
         }
-        results.push({ id, lane, epoch, version, state: !locked && !open ? 'remove' : isFinite(due) ? 'due' : 'held',
+        results.push({ id, lane, epoch, version, state: !locked && !open ? 'remove' : paced ? 'paced' : isFinite(due) ? 'due' : 'held',
           due: isFinite(due) ? new Date(due).toISOString() : null });
       }
     }
@@ -250,7 +281,8 @@ export function registerAssignmentOwner(db: Db, coordinator: Coordinator, owner:
       next = Date.now() + 2_000;
       if (!canRun()) return;
       const grants = [...await acquire()];
-      if (!grants.length) { next = Date.now() + 6_000; return; }
+      if (!grants.length) return;
+      if (grants[0]!.changes || grants[0]!.due) next = Date.now() + 500;
       // Only the first lane drains the common inbox. Other lanes consume
       // their own durable deadlines, not a possibly missed notification.
       const primary = grants.find(g => g.name === "tasks");
