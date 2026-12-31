@@ -1,13 +1,18 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { controllerInstances, type Db } from "@paperclipai/db";
 import { controllerInstanceDispatchExpirySql, holdOwnControllerInstanceForClaim } from "./controller-instance-lease.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { readRunControllerReadiness, subscribeRunControllerReadiness } from "./run-start-handover.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 
 /** The instance-wide scans that run on one controller at a time, each with its own lease row. */
 export const INSTANCE_SCAN_KINDS = ["accounting", "environment_cleanup", "terminal_workspaces", "ownership_report"] as const;
-export type InstanceScanKind = (typeof INSTANCE_SCAN_KINDS)[number];
+export type InstanceScanKind = (typeof INSTANCE_SCAN_KINDS)[number] | "github_review_checks";
+
+export function sharedGitHubReviewChecksEnabled() {
+  return crossProcessWorkEnabled() && process.env.PAPERCLIP_GITHUB_REVIEW_CHECK_SCAN_LEASE === "true";
+}
 
 /**
  * How long an admission check waits for the scan row's lock. The waiting check holds this boot's own
@@ -29,7 +34,8 @@ export async function provisionInstanceScanLease(db: Pick<Db, "transaction">): P
       holder_boot_id text,
       expires_at timestamptz
     )`);
-    for (const kind of INSTANCE_SCAN_KINDS) {
+    const kinds = sharedGitHubReviewChecksEnabled() ? [...INSTANCE_SCAN_KINDS, "github_review_checks"] : INSTANCE_SCAN_KINDS;
+    for (const kind of kinds) {
       await tx.execute(sql`insert into instance_scan_leases (kind) values (${kind}) on conflict do nothing`);
     }
   }, { isolationLevel: "read committed" });
@@ -54,6 +60,8 @@ export function createInstanceScanLease(db: Db, kind: InstanceScanKind, ttlMs: n
   async function checkAdmission(): Promise<Denial | null> {
     try {
       return await db.transaction(async (tx) => {
+        // A suspended scanner must not keep the admission row locked beyond takeover.
+        if (kind === "github_review_checks") await tx.execute(sql`set local idle_in_transaction_session_timeout = '10s'`);
         if (!await holdOwnControllerInstanceForClaim(tx)) return { retryAt: null };
         await tx.execute(sql.raw(`set local lock_timeout = '${ADMISSION_LOCK_TIMEOUT_MS}ms'`));
         const [lease] = await tx.execute<{ holder_boot_id: string | null }>(sql`
@@ -110,12 +118,13 @@ export function createInstanceScanLease(db: Db, kind: InstanceScanKind, ttlMs: n
   };
 }
 
-// Longer than the dispatch lease plus one peer refresh (20 s + 5 s).
+// Long rotations outlive the dispatch lease plus one peer refresh (20 s + 5 s).
 // A peer disappearance wakes a parked worker even if no producer writes.
 // Readiness can keep a standby quiet, never admit it: only the database
 // decides whether the previous holder's lease has actually lapsed.
-export function createRecoverableScanLease(db: Db, kind: "terminal_workspaces" | "ownership_report") {
-  const ttlMs = 30_000;
+export function createRecoverableScanLease(db: Db, kind: "terminal_workspaces" | "ownership_report" | "github_review_checks") {
+  // Review checks take fresh admission for every pass; no multi-page continuation grant.
+  const ttlMs = kind === "github_review_checks" ? 20_000 : 30_000;
   const lease = createInstanceScanLease(db, kind, ttlMs);
   let continueUntil = 0;
   function holderReady() {
@@ -134,10 +143,19 @@ export function createRecoverableScanLease(db: Db, kind: "terminal_workspaces" |
       return true;
     },
     retryAt: () => holderReady() ? null : lease.nextCheckAt()?.getTime() ?? null,
-    subscribe: (wake: () => void) => subscribeRunControllerReadiness(() => {
-      if (!readRunControllerReadiness().self) continueUntil = 0;
-      if (lease.deniedHolder() && !holderReady()) wake();
-    }),
+    subscribe: (wake: () => void) => {
+      let previous = readRunControllerReadiness().peers;
+      return subscribeRunControllerReadiness(() => {
+        const { self, peers } = readRunControllerReadiness();
+        if (!self) continueUntil = 0;
+        // After a long pause our successor may itself have disappeared before
+        // we ever saw a denial. Its deadlines are not in our old inventory.
+        const lostPeer = kind === "github_review_checks" && !lease.deniedHolder()
+          && previous.some(old => !peers.some(peer => peer.bootId === old.bootId));
+        previous = peers;
+        if (lostPeer || (lease.deniedHolder() && !holderReady())) wake();
+      });
+    },
   };
 }
 

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.js";
 import { takeCompanyWorkBatch } from "./company-work-batch.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import type { RecoverableScanLease } from "./instance-scan-lease.js";
 import type { DeliveryQueue } from "./delivery-work-notifications.js";
 
 type ScheduledEntry = { id: string; companyId: string; dueAt: number };
@@ -238,6 +239,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   options: {
     queue: DeliveryQueue;
+    /** Only for queues where load(undefined) recovers every obligation, including accelerated deadlines. */
+    scanLease?: RecoverableScanLease;
     batchSize?: number;
     minimumPassIntervalMs?: number;
     /** Whether throttled/deferred dirty hints keep the coordinator's idle hold active. Defaults to true. */
@@ -344,7 +347,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
       .filter(hint => gate(hint) <= now || scopeFailures.has(hint))
       .map(hint => { try { return decode(hint); } catch { return undefined; } });
   }
+  const lease = options.scanLease;
+  let parked = false;
+  let unsubscribe: (() => void) | undefined;
   function next() {
+    if (parked && lease) return canRun() ? lease.retryAt() : Date.now() + 30_000;
     if (!canRun()) return dirty.size > 0 || entries.size > 0 ? Date.now() + 30_000 : null;
     let nextAt: number | null = null;
     for (const hint of dirty) {
@@ -364,14 +371,37 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   const worker = coordinator.register(options.queue, {
     retryMs: 30_000,
     pausePassiveMaintenance: true,
-    onStop: () => { stopped = true; revision++; options.onStop?.(); },
-    onSettled: hints => { revision++; for (const hint of hints ?? ["*"]) {
-      dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
-    } },
+    onStop: () => { stopped = true; revision++; unsubscribe?.(); options.onStop?.(); },
+    onSettled: hints => {
+      revision++;
+      if (parked) return;
+      for (const hint of hints ?? ["*"]) {
+        dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
+      }
+    },
     run: async signal => {
       revision++; running = true;
       try {
         if (!canRun() || Date.now() < earliest) return;
+        if (lease) {
+          // Admission, not the receipt of a hint, decides who scans. A parked
+          // worker must be able to take over even when its old queue was empty.
+          // A continuing holder still needs hints delivered while admission is in flight.
+          try {
+            if (!await lease.admit() || signal.aborted) { parked = true; return; }
+          } catch (error) {
+            parked = true;
+            throw error;
+          }
+          if (parked) {
+            parked = false;
+            // Hints and deadlines from our previous tenure are incomplete.
+            // Start unscoped; hints arriving during this read are kept normally.
+            dirty.clear(); versions.clear(); scans.clear(); entries.clear();
+            failures.clear(); scopeFailures.clear(); reconstructAfter.clear(); decodedScopes.clear();
+            dirty.add("*");
+          }
+        }
         for (const [hint, until] of reconstructAfter) {
           if (until <= Date.now()) reconstructAfter.delete(hint);
         }
@@ -624,10 +654,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     },
     // Retain scopes/deadlines for resume without retaining a settled write's
     // idle hold during drain. The coordinator still fences unresolved XIDs.
-    hasPending: async () => canRun() && [...dirty].some(holdsPendingIdle),
+    hasPending: async () => !parked && canRun() && [...dirty].some(holdsPendingIdle),
     nextRunAt: next,
     nextRunAtOnError: next,
   });
+  unsubscribe = lease?.subscribe(() => invalidate());
   function invalidate(hint = "*") {
     revision++;
     dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);

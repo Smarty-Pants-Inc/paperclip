@@ -3,6 +3,7 @@ import { chatActions, chatEndpointLeases, chatGitHubReviews, type Db } from "@pa
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { createRecoverableScanLease, sharedGitHubReviewChecksEnabled } from "../../instance-scan-lease.js";
 import { preparedStatement } from "../../prepared-statements.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
 import { githubReviewCheckState } from "./review-check-state.js";
@@ -119,6 +120,7 @@ export function registerGitHubReviewCheckWork(
   }
   return registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.chatGitHubReviewChecks,
+    scanLease: sharedGitHubReviewChecksEnabled() ? createRecoverableScanLease(db, "github_review_checks") : undefined,
     decodeScope: (hint: string): Scope | undefined => hint === "*" ? undefined : JSON.parse(hint),
     matches: (value: Entry, scope?: Scope) => !scope || (value.companyId === scope.companyId &&
       (!scope.endpointId || value.endpointId === scope.endpointId) &&
