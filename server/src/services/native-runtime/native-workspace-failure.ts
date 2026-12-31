@@ -47,7 +47,10 @@ export function workspaceGitSettingRefusal(value: unknown): string | null {
   return remoteWorkspaceGitSettingRefusal(value);
 }
 
-/** A Git repository in the workspace has a reachable object missing; the same files give the same refusal. */
+/**
+ * A Git repository in the workspace has a reachable object missing. Files at rest give the same refusal each time; a
+ * repository that is still being written to can give it for a while, so it does not end a save at the first try.
+ */
 export function isWorkspaceGitObjectMissing(value: unknown): boolean {
   const text = readFailureText(value);
   return text === REMOTE_WORKSPACE_GIT_OBJECT_MISSING_CODE
@@ -55,15 +58,16 @@ export function isWorkspaceGitObjectMissing(value: unknown): boolean {
 }
 
 /**
- * Deterministic workspace-save refusals that repeat identically across
- * automatic attempts because the sandbox state does not change between tries.
+ * Workspace-save refusals that name a state of the sandbox and not a passing failure. They repeat identically across automatic
+ * attempts, except that a Git repository which is still being written to can look damaged for a while.
  */
 export function workspaceSaveRestCause(value: unknown): WorkspaceSaveRestCause | null {
   const text = readFailureText(value);
   if (text.startsWith(`${REMOTE_WORKSPACE_SANDBOX_DISK_FULL_CODE}:`)) return "sandbox_disk_full";
   if (isWorkspaceGitOperationInProgress(text)) return "git_operation_in_progress";
   if (isWorkspaceGitObjectMissing(text)) return "git_object_missing";
-  // Only a refusal that names the repository is final: the save has asked Git twice by then.
+  // Only a refusal that names the repository counts: the save has asked Git twice by then. As for a missing object, the
+  // save is still tried three times.
   if (remoteWorkspaceGitRepositoryRefusal(text)) return "git_repository_unreadable";
   if (workspaceGitSettingRefusal(text)) return "unsupported_git_setting";
   return null;

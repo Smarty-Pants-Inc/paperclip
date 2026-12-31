@@ -707,8 +707,12 @@ async function recordRetryableFailure(input: {
     let finalizationFailureCount = input.failureScope === "workspace"
       ? null
       : readFinalizationFailureCount(input.run.resultJson) + 1;
-    const nonRetryableWorkspaceCause =
-      input.failureScope === "workspace" && workspaceSaveRestCause(failureCause) !== null;
+    const saveRestCause = input.failureScope === "workspace" ? workspaceSaveRestCause(failureCause) : null;
+    // Fork: a program that the agent left running, such as a rebase, can write objects and refs while the save reads them.
+    // What is only newer than the save's copy then looks missing or unreadable to Git. So this verdict is not final at
+    // once: it gets the same three attempts as any other failure of a save.
+    const mayBeStillWritten = saveRestCause === "git_object_missing" || saveRestCause === "git_repository_unreadable";
+    const nonRetryableWorkspaceCause = saveRestCause !== null && !mayBeStillWritten;
     const budgetExhausted =
       input.permanent === true ||
       nonRetryableWorkspaceCause ||
@@ -736,6 +740,9 @@ async function recordRetryableFailure(input: {
       supersededByNewerRun || exhausted
         ? ("terminal_failure" as const)
         : ("retryable_failure" as const);
+    const nextAction = mayBeStillWritten && !exhausted
+      ? "Paperclip saves the workspace again by itself in about 30 seconds. Nothing needs to be done; do not submit another provider turn."
+      : input.nextAction;
     const pluginWorkspaceRepairFailure =
       input.failureScope === "workspace"
       && PLUGIN_WORKSPACE_REPAIR_FAILURE_CODES.has(input.failureCode);
@@ -775,7 +782,7 @@ async function recordRetryableFailure(input: {
             : exhausted
               ? { kind: "board" }
               : { kind: "agent", agentId: input.run.agentId },
-          nextAction: input.nextAction,
+          nextAction,
         },
         nextAttemptAt: supersededByNewerRun || exhausted ? null : nextAttemptAt,
         ...(automaticBackoffMs === null ? {} : {
@@ -914,7 +921,7 @@ async function recordRetryableFailure(input: {
           ? input.permanent || nonRetryableWorkspaceCause
             ? input.nextAction
             : `Finalization retry budget exhausted. ${input.nextAction}`
-          : input.nextAction,
+          : nextAction,
         wakePolicy: exhausted
           ? null
           : {
