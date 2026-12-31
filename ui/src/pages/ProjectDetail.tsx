@@ -40,7 +40,7 @@ import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
-import { PROJECT_ISSUES_STALE_TIME_MS, useProjectTasks, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
+import { PROJECT_ISSUES_STALE_TIME_MS, useBoardSearchCollection, useProjectTasks, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
 import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
@@ -252,7 +252,7 @@ function useProjectBoardSearchScope(viewStateKey: string, companyId: string, iss
   }, []);
   const onSearchChange = useCallback((query: string) => setHasSearchQuery(query.trim().length > 0), []);
   const searchWithinLoadedIssues = (isBoardView || !hasSearchQuery) && (issues === undefined || issues.length < PROJECT_ISSUES_PAGE_LIMIT);
-  return { searchWithinLoadedIssues, onSearchChange, onClickCapture };
+  return { searchWithinLoadedIssues, isBoardView, hasSearchQuery, onSearchChange, onClickCapture };
 }
 
 function isReadRefused(error: unknown) {
@@ -260,9 +260,10 @@ function isReadRefused(error: unknown) {
   return kind === "forbidden" || kind === "not_found";
 }
 
-function ProjectIssuesList({ projectId, companyId, tasks }: {
+function ProjectIssuesList({ projectId, companyId, showAgentCreatedTasks, tasks }: {
   projectId: string;
   companyId: string;
+  showAgentCreatedTasks: boolean;
   tasks: ReturnType<typeof useProjectTasks>;
 }) {
   const { agents, projects, liveRuns } = useProjectCollectionSupport(companyId);
@@ -272,7 +273,12 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
   const { refetch: refetchPages, isFetchNextPageError } = issuesQuery;
   const { refetch: refetchEveryTask } = everyTaskQuery;
   const viewStateKey = "paperclip:project-issues-view";
-  const { searchWithinLoadedIssues, onSearchChange, onClickCapture } = useProjectBoardSearchScope(viewStateKey, companyId, everyTask);
+  const { searchWithinLoadedIssues, isBoardView, hasSearchQuery, onSearchChange, onClickCapture } =
+    useProjectBoardSearchScope(viewStateKey, companyId, everyTask);
+  const listCollection = useBoardSearchCollection(
+    companyId, projectId, showAgentCreatedTasks, wholeCollection,
+    isBoardView && hasSearchQuery && searchWithinLoadedIssues,
+  );
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, everyTask ? [...everyTask, ...issues] : issues),
     [everyTask, issues, liveRuns],
@@ -285,7 +291,7 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
 
   // Someone who may no longer read the project must not keep seeing its rows. Any other failed refresh
   // leaves them, with a retry below.
-  const refusal = [issuesQuery.error, everyTaskQuery.isEnabled ? everyTaskQuery.error : null].find(isReadRefused);
+  const refusal = [issuesQuery.error, everyTaskQuery.isEnabled ? everyTaskQuery.error : null, listCollection.error].find(isReadRefused);
   const hasRows = issuesQuery.data !== undefined || everyTask !== undefined;
   if (refusal || (issuesView.kind === "error" && !hasRows)) {
     return (
@@ -295,6 +301,7 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
         onRetry={() => {
           issuesView.retry();
           if (everyTaskQuery.isError) void refetchEveryTask();
+          else if (listCollection.error) listCollection.retry();
         }}
         retrying={issuesView.isFetching}
       />
@@ -304,11 +311,12 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
   return (
     <div onClickCapture={onClickCapture}>
       <IssuesList
-        // Before the first page nothing says that the project is large, so a saved board must not read its columns yet.
-        searchWithinLoadedIssues={searchWithinLoadedIssues && (everyTask !== undefined || !hasRows)}
+        // Only the full read tells whether the project is large. Until then the board waits and reads no column,
+        // while a search in the list goes to the server.
+        searchWithinLoadedIssues={searchWithinLoadedIssues && (isBoardView || everyTask !== undefined || !hasRows)}
         onSearchChange={onSearchChange}
         issues={issues}
-        wholeCollection={wholeCollection}
+        wholeCollection={listCollection}
         isLoading={!hasRows}
         isLoadingMoreIssues={loadingMore || (issuesQuery.isError && issuesQuery.isFetching)} // query-error-ok: loaded rows are drawn first; this only marks a running retry
         hasMoreIssues={issuesQuery.hasNextPage && !issuesQuery.isError}
@@ -966,7 +974,7 @@ function ProjectDetailContent() {
       </Tabs>
 
       {activeTab === "list" && project?.id && resolvedCompanyId && (
-        <ProjectIssuesList projectId={project.id} companyId={resolvedCompanyId} tasks={projectTasks} />
+        <ProjectIssuesList projectId={project.id} companyId={resolvedCompanyId} showAgentCreatedTasks={showAgentCreatedTasks} tasks={projectTasks} />
       )}
 
       {activeTab === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (

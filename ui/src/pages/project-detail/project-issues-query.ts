@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { useStreamlinedUiEnabled } from "../../hooks/useStreamlinedUiEnabled";
+import type { WholeIssueCollection } from "../../lib/issue-collection-need";
 import { getNextIssuesPageOffset, mergeIssuePagesStable } from "../../lib/issue-pages";
 import { issuesApi } from "../../api/issues";
 import type { ProjectWorkspaceLinkedIssue } from "../../lib/project-workspaces-tab";
@@ -104,6 +105,45 @@ export function useProjectTasks(
   }, [companyId, projectId, enabled, showAgentCreatedTasks, everyTask, updatedAt, queryClient]);
 
   return { issuesQuery, everyTaskQuery, wholeCollection, issues, loadMoreIssues, loadingMore: pending === scope || isFetchingNextPage };
+}
+
+/**
+ * The current style's rows carry no description, but the board searches its rows in the browser. The first search
+ * there reads the descriptions once and joins them to the rows by id.
+ */
+export function useBoardSearchCollection(
+  companyId: string,
+  projectId: string,
+  showAgentCreatedTasks: boolean,
+  wholeCollection: WholeIssueCollection,
+  searching: boolean,
+): WholeIssueCollection {
+  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
+  const { issues } = wholeCollection;
+  const enabled = searching && streamlinedUiEnabled && issues !== undefined;
+  const { data, isFetching, error, refetch } = useQuery({
+    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), showAgentCreatedTasks, "board-search"],
+    queryFn: ({ signal }) => issuesApi.listAllCompact(companyId, {
+      projectId, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks,
+    }, { signal }),
+    enabled,
+    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
+  return useMemo(() => {
+    if (!enabled || !issues) return wholeCollection;
+    const descriptions = new Map(data?.map((issue) => [issue.id, issue.description]));
+    return {
+      issues: data ? issues.map((issue) => ({ ...issue, description: descriptions.get(issue.id) ?? null })) : issues,
+      matchesPending: data === undefined,
+      isFetching: isFetching || wholeCollection.isFetching,
+      error: error ?? wholeCollection.error,
+      retry: () => {
+        if (error) void refetch();
+        if (wholeCollection.error) wholeCollection.retry();
+      },
+    };
+  }, [enabled, issues, data, isFetching, error, refetch, wholeCollection]);
 }
 
 export function projectWorkspaceIssuesQueryOptions(

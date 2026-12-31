@@ -132,6 +132,49 @@ test("compact and index keep the full list's responsible users and exclude anoth
   expect(await owners("&view=index")).toEqual(full);
 });
 
+test("another company gets none of a project's tasks, from the server or in a page that was open on them", async ({ page, playwright, request, baseURL }) => {
+  const first = await createProject(request);
+  const second = await createProject(request);
+  const sql = testDatabase();
+  try {
+    await sql`update issues set title = 'Second ' || title where project_id = ${second.project.id}`;
+  } finally { await sql.end(); }
+
+  const agent = await createAgent(request, second.company.id);
+  const { token } = await json(await request.post(`/api/agents/${agent.id}/keys`, { data: { name: "scope" } }));
+  const other = await playwright.request.newContext({ baseURL, extraHTTPHeaders: { authorization: `Bearer ${token}` } });
+  try {
+    for (const view of ["", "&view=compact", "&view=index"]) {
+      const list = (companyId: string, projectId: string) =>
+        other.get(`/api/companies/${companyId}/issues?limit=500&projectId=${projectId}${view}`);
+      const own = await list(second.company.id, second.project.id);
+      expect((await json(own)).length).toBe(TASK_COUNT);
+      expect((await list(first.company.id, first.project.id)).status()).toBe(403);
+      const crossed = await list(second.company.id, first.project.id);
+      if (crossed.ok()) expect(await crossed.json()).toEqual([]);
+      else expect([403, 404]).toContain(crossed.status());
+    }
+  } finally { await other.dispose(); }
+
+  await page.goto(first.route);
+  await expect(taskRow(page, "Task 001")).toBeVisible();
+  const crossedReads: string[] = [];
+  const release = await holdReads(page, second.project.id, () => true);
+  page.on("response", (response) => {
+    const url = new URL(response.url());
+    if (url.pathname.includes(second.company.id) && url.search.includes(first.project.id)) crossedReads.push(url.href);
+  });
+  try {
+    // Without a reload, so that the first company's reads are still in the page's memory.
+    await page.evaluate((route) => { history.pushState(null, "", route); dispatchEvent(new PopStateEvent("popstate")); }, second.route);
+    await expect(page).toHaveURL(new RegExp(`/${second.company.issuePrefix}/projects/`));
+    await expect(page.locator("[data-issue-row-id]")).toHaveCount(0);
+  } finally { release(); }
+  await expect(taskRow(page, "Second Task 001")).toBeVisible();
+  await expect(page.getByText("Task 001", { exact: true })).toHaveCount(0);
+  expect(crossedReads).toEqual([]);
+});
+
 for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", false]] as const) {
   test.describe(`the ${style} task list`, () => {
     let original: boolean;
@@ -288,12 +331,8 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
       await expect.poll(() => rows.count(), { timeout: 30_000 }).toBeGreaterThan(previousCount);
     });
 
-    test("board and search find an older task before the background read finishes", async ({ page, request }) => {
+    test("a search in the list finds an older task before the background read finishes", async ({ page, request }) => {
       const { project, route } = await createProject(request);
-      const sql = testDatabase();
-      try {
-        await sql`update issues set status = 'in_review' where project_id = ${project.id} and title = ${OLDEST}`;
-      } finally { await sql.end(); }
       const release = await holdReads(page, project.id, (params) => params.get("sortField") === "id" && params.has("view"));
       try {
         await openProject(page, route);
@@ -303,14 +342,105 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
         await expect(taskRow(page, OLDEST)).toBeVisible();
         await search.fill("");
         await expect(taskRow(page, "Task 001")).toBeVisible();
-        await page.getByRole("button", { name: "Board view" }).click();
-        await expect(page.getByText(OLDEST, { exact: true })).toBeVisible();
-        await search.fill("Aardvark");
-        await expect(page.getByText("Task 001", { exact: true })).toHaveCount(0);
-        await expect(page.getByText(OLDEST, { exact: true })).toBeVisible();
       } finally { release(); }
     });
 
+    test("a saved board below the column limit waits for every task and never reads its columns one by one", async ({ page, request }) => {
+      const { project, route } = await createProject(request);
+      const sql = testDatabase();
+      try {
+        await sql`update issues set status = 'in_review' where project_id = ${project.id} and title = ${OLDEST}`;
+      } finally { await sql.end(); }
+      const columnReads: string[] = [];
+      page.on("request", (read) => {
+        const url = new URL(read.url());
+        if (isListRead(project.id, (params) => params.has("displayStatus"))(url)) columnReads.push(url.search);
+      });
+      await openProject(page, route);
+      await expect(taskRow(page, "Task 001")).toBeVisible();
+      await page.getByRole("button", { name: "Board view" }).click();
+      const newest = page.getByText("Task 001", { exact: true });
+      const oldest = page.getByText(OLDEST, { exact: true });
+      await expect(oldest).toBeVisible();
+      await expect(newest).toBeVisible();
+
+      const isWholeRead = (params: URLSearchParams) => params.get("sortField") === "id";
+      const release = await holdReads(page, project.id, isWholeRead);
+      try {
+        const held = page.waitForRequest((read) => isListRead(project.id, isWholeRead)(new URL(read.url())));
+        await page.reload();
+        // This read starts once the first page is in.
+        await held;
+        await expect(page.getByRole("button", { name: "Board view" })).toBeVisible();
+        await nextPaint(page);
+        // A board of the first page alone would show wrong columns, so it shows none yet.
+        await expect(newest).toHaveCount(0);
+      } finally { release(); }
+      await expect(oldest).toBeVisible();
+      await expect(newest).toBeVisible();
+      expect(columnReads).toEqual([]);
+    });
+
+    for (const [size, taskCount] of [["one page", 60], ["more than one page", TASK_COUNT]] as const) {
+      test(`the board finds a word that is only in a description, in a project of ${size}`, async ({ page, request }) => {
+        const { project, route } = await createProject(request);
+        const sql = testDatabase();
+        try {
+          await sql`delete from issues where project_id = ${project.id} and issue_number <= ${TASK_COUNT - taskCount}`;
+          await sql`update issues set description = 'Ask the zookeeper first' where project_id = ${project.id} and title = 'Task 050'`;
+        } finally { await sql.end(); }
+        const columnReads: string[] = [];
+        page.on("request", (read) => {
+          const url = new URL(read.url());
+          if (isListRead(project.id, (params) => params.has("displayStatus"))(url)) columnReads.push(url.search);
+        });
+        await openProject(page, route);
+        await expect(taskRow(page, "Task 001")).toBeVisible();
+        await page.getByRole("button", { name: "Board view" }).click();
+        const newest = page.getByText("Task 001", { exact: true });
+        const match = page.getByText("Task 050", { exact: true });
+        await expect(newest).toBeVisible();
+
+        const search = page.getByLabel("Search tasks", { exact: true });
+        await search.fill("zookeeper");
+        await expect(newest).toHaveCount(0);
+        await expect(match).toBeVisible();
+        await search.fill("Task 001");
+        await expect(newest).toBeVisible();
+        await expect(match).toHaveCount(0);
+        await search.fill("");
+        await expect(newest).toBeVisible();
+        expect(columnReads).toEqual([]);
+      });
+    }
+
+    if (enableStreamlinedUi) {
+      test("a board search whose read of the descriptions fails keeps title matches and offers Retry", async ({ page, request }) => {
+        const { project, route } = await createProject(request);
+        const sql = testDatabase();
+        try {
+          await sql`update issues set description = 'Ask about Task 002' where project_id = ${project.id} and title = 'Task 050'`;
+        } finally { await sql.end(); }
+        let fail = true;
+        await openProject(page, route);
+        await expect(taskRow(page, "Task 001")).toBeVisible();
+        await page.getByRole("button", { name: "Board view" }).click();
+        await expect(page.getByText("Task 001", { exact: true })).toBeVisible();
+        await page.route(isListRead(project.id, (params) => params.get("sortField") === "id" && params.get("view") === "compact"),
+          (read) => fail ? read.abort("connectionreset") : read.continue());
+        await page.getByLabel("Search tasks", { exact: true }).fill("Task 002");
+        await expect(page.getByText("Task 001", { exact: true })).toHaveCount(0);
+        await expect(page.getByText("Task 002", { exact: true })).toBeVisible();
+        const retry = page.getByRole("button", { name: "Retry loading tasks" });
+        await expect(page.getByText("Loading more tasks…")).toBeVisible();
+        // The app tries again by itself first.
+        await expect(retry).toBeVisible({ timeout: 60_000 });
+        await expect(page.getByText("Task 050", { exact: true })).toHaveCount(0);
+        fail = false;
+        await retry.click();
+        await expect(page.getByText("Task 050", { exact: true })).toBeVisible();
+      });
+    }
 
     test("on a phone, retry restores a missing parent without replacing the search results", async ({ page, request }) => {
       await page.setViewportSize({ width: 390, height: 844 });

@@ -46,18 +46,18 @@ export function useIssueCollectionRows(
   const drawsWhole = whole !== undefined && (need === "every_row" || need === "every_row_first");
   return {
     issues: (drawsWhole ? wholeIssues : undefined) ?? pages.issues,
-    tieBreak: drawsWhole && view.sortField === "updated" && view.sortDir === "desc" ? newestFirstTieBreak : undefined,
+    tieBreak: drawsWhole && view.viewMode === "list" && view.sortField === "updated" && view.sortDir === "desc" ? newestFirstTieBreak : undefined,
     lookupIssues,
     detailsFailure: !drawsWhole && whole?.error ? whole : undefined,
     creatorsPending: whole && (rowsMissing || whole.error) ? { error: whole.error, retry: whole.retry } : undefined,
     /** A later row can belong first, so no row may show yet. */
     waitingForOrder: rowsMissing && need === "every_row_first",
     /** A later row can match, so no match yet is not "no match". */
-    waitingForMatch: rowsMissing && need === "every_row",
+    waitingForMatch: (rowsMissing && need === "every_row") || (drawsWhole && Boolean(whole.matchesPending)),
     ...(drawsWhole ? {
       hasMoreIssues: false,
       // A refresh of rows already on screen is not worth a line; a retry is.
-      isLoadingMoreIssues: whole.isFetching && (rowsMissing || Boolean(whole.error)),
+      isLoadingMoreIssues: whole.isFetching && (rowsMissing || Boolean(whole.matchesPending) || Boolean(whole.error)),
       loadMoreIssuesError: whole.error,
       onRetryLoadMoreIssues: whole.retry,
     } : {

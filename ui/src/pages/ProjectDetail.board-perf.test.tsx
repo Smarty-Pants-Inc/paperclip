@@ -292,11 +292,10 @@ describe("ProjectDetail board and repository query performance", () => {
     await flush();
 
     expect(container.querySelector("[data-board]")).not.toBeNull();
-    // Tasks with the same time go by id, descending, as the server orders them.
     expect([...container.querySelectorAll("[data-board-card]")].map((el) => el.textContent)).toEqual([
-      "Task 2",
-      "Task 1",
       "Task 0",
+      "Task 1",
+      "Task 2",
     ]);
     expect(displayStatusCalls()).toHaveLength(0);
 
