@@ -40,7 +40,7 @@ export async function restartableApp(extraEnv: NodeJS.ProcessEnv = {}) {
   const origin = `http://127.0.0.1:${port}`;
   let stop: (() => Promise<void>) | undefined;
   // true hides what the config hides, false nothing; a key hides only that one.
-  async function start(hidden: boolean | "navigation.advanced") {
+  async function start(hidden: boolean | "navigation.advanced" | "navigation.advanced,company.secrets") {
     await stop?.();
     const settings = hidden === true ? server.env!.PAPERCLIP_HIDDEN_SETTINGS : hidden || "";
     const child = spawn(process.execPath, ["--import", "./server/node_modules/tsx/dist/loader.mjs", "server/src/index.ts"], {

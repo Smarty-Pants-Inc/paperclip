@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { copyFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   expect, test, type APIRequestContext, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type PlaywrightWorkerArgs,
 } from "@playwright/test";
@@ -33,7 +35,8 @@ async function openSession(playwright: PlaywrightWorkerArgs["playwright"], origi
 
 async function call(request: APIRequestContext, route: string, method = "GET", data?: object) {
   const response = await request.fetch(`/api/${route}`, { method, data });
-  expect(response.ok(), `${method} ${route}: ${response.status()}`).toBe(true);
+  const label = route.startsWith("invites/") ? "accept invitation" : route;
+  expect(response.ok(), `${method} ${label}: ${response.status()}`).toBe(true);
   return response.json();
 }
 
@@ -58,21 +61,39 @@ test.afterAll(async () => {
   await Promise.all(Object.values(people).map((person) => person.request.dispose()));
 });
 
-/** A company of its own, with the owner and the member in it and one agent asking to join. */
-async function company(playwright: PlaywrightWorkerArgs["playwright"], origin: string) {
+interface Visitors {
+  // The same person can own one organization and be an admin in another.
+  role?: "owner" | "admin";
+  member?: boolean;
+  agent?: { agentName: string; capabilities: string };
+}
+const helper = { agentName: "Helper Hana", capabilities: "Answers questions" };
+
+// Only invite the people the journey needs. Real invite links are rate limited.
+async function company(
+  playwright: PlaywrightWorkerArgs["playwright"],
+  origin: string,
+  visitors: Visitors = { role: "owner", member: true, agent: helper },
+) {
   const admin = people.admin.request;
   const created = await call(admin, "companies", "POST", { name: `Settings studio ${randomUUID()}` });
-  for (const [who, humanRole] of [["owner", "owner"], ["member", "operator"]] as const) {
+  for (const [who, humanRole] of [["owner", visitors.role], ["member", visitors.member && "operator"]] as const) {
+    if (!humanRole) continue;
     const invite = await call(admin, `companies/${created.id}/invites`, "POST", { allowedJoinTypes: "human", humanRole });
     const accepted = await call(people[who].request, `invites/${invite.token}/accept`, "POST", { requestType: "human" });
     expect(accepted.status, `${who} joins`).toBe("approved");
   }
-  const invite = await call(admin, `companies/${created.id}/invites`, "POST", { allowedJoinTypes: "agent" });
-  const outside = await openSession(playwright, origin);
-  await call(outside, `invites/${invite.token}/accept`, "POST", {
-    requestType: "agent", agentName: "Helper Hana", adapterType: "claude_local", capabilities: "Answers questions",
-  });
-  await outside.dispose();
+  if (visitors.agent) {
+    const invite = await call(admin, `companies/${created.id}/invites`, "POST", { allowedJoinTypes: "agent" });
+    const outside = await openSession(playwright, origin);
+    try {
+      await call(outside, `invites/${invite.token}/accept`, "POST", {
+        requestType: "agent", adapterType: "claude_local", ...visitors.agent,
+      });
+    } finally {
+      await outside.dispose();
+    }
+  }
   return { id: created.id as string, prefix: created.issuePrefix as string };
 }
 
@@ -138,8 +159,14 @@ async function answer(page: Page, url: string) {
   };
   page.on("response", listen);
   await page.goto(url, { waitUntil: "networkidle" });
-  page.off("response", listen);
   await expect(main(page)).toBeVisible();
+  if (url.endsWith("/company/export")) {
+    // Network idle can precede the preview. The preview selects its first file
+    // and replaces the address; compare the pages only once both have happened.
+    await expect(main(page).getByText("README.md", { exact: true }).last()).toBeVisible();
+    await expect(page).toHaveURL(`${url}/files/README.md`);
+  }
+  page.off("response", listen);
   return { at: at(page), refused: [...refused].sort() };
 }
 
@@ -163,6 +190,345 @@ async function expectNotTheServerAdmin(who: Who, companyId: string) {
   }
 }
 
+// A one-part trail is a heading; longer trails are navigation links.
+const trail = (page: Page) => page.locator(".app-breadcrumb");
+const settings = "/company/settings";
+const server = `${settings}/instance/server`;
+
+function secretTabs(page: Page, phone: boolean) {
+  const picker = main(page).getByRole("combobox", { name: "Page section" });
+  const item = (name: string) => main(page).getByRole(phone ? "option" : "tab", { name, exact: true });
+  return {
+    item,
+    async expectSelected(name: string) {
+      if (phone) await expect(picker.locator("option:checked")).toHaveText(name);
+      else await expect(item(name)).toHaveAttribute("aria-selected", "true");
+    },
+    async select(name: string) {
+      if (phone) await picker.selectOption({ label: name });
+      else await item(name).click();
+    },
+  };
+}
+
+async function expectPageName(page: Page, name: string) {
+  await expect(trail(page).getByText(name, { exact: true })).toBeVisible();
+  await expect(page).toHaveTitle(new RegExp(`^${name} •`));
+}
+
+for (const [device, size] of [["computer", COMPUTER], ["phone", PHONE]] as const) {
+  const phone = device === "phone";
+  const rows = phone ? phoneList : sideList;
+
+  test.describe(`${device}: short Settings`, () => {
+    test("bookmarks without an organization lead the administrator and member into their own Settings", async ({ browser, playwright, baseURL }) => {
+      await company(playwright, baseURL!, { member: true });
+      for (const who of ["admin", "member"] as const) {
+        const companies: { issuePrefix: string }[] = await call(people[who].request, "companies");
+        for (const address of ["/settings", "/instance/settings"]) {
+          await test.step(`${who} opens ${address} in a fresh browser`, async () => {
+            const page = await visit(browser, who, size);
+            await page.goto(baseURL + address);
+            const destination = phone ? phoneList(page) : title(page, "You");
+            await expect(destination).toBeVisible();
+            expect(companies.map(({ issuePrefix }) =>
+              `/${issuePrefix}${settings}/instance/${phone ? "home" : "profile"}`)).toContain(at(page));
+            if (phone && address === "/settings") {
+              await phoneList(page).getByRole("link", { name: "You", exact: true }).tap();
+              const appearance = main(page).getByRole("group", { name: "Appearance" });
+              await appearance.getByRole("button", { name: "Dark" }).tap();
+              await page.reload();
+              await expect(page.locator("html")).toHaveClass(/dark/);
+              await appearance.getByRole("button", { name: "Light" }).tap();
+              await expect(page.locator("html")).not.toHaveClass(/dark/);
+            }
+            await page.context().close();
+          });
+        }
+      }
+    });
+
+    test("Outside vaults → Keys, reload, then Secrets from the vaults tab", async ({ browser, playwright, baseURL }) => {
+      const { prefix } = await company(playwright, baseURL!, {});
+      const page = await visit(browser, "admin", size);
+      const keys = `/${prefix}${settings}/secrets`;
+      const vaults = `${keys}?tab=vaults`;
+      const tabs = secretTabs(page, phone);
+      async function checkMenu(inVaults: boolean) {
+        await main(page).getByRole("button", { name: "More secret actions" }).click();
+        await expect(page.getByRole("menuitem", { name: "New folder" })).toBeVisible();
+        await expect(page.getByRole("menuitem", { name: "Import from a vault" })).toHaveCount(inVaults ? 1 : 0);
+        await page.keyboard.press("Escape");
+      }
+      async function checkKeys() {
+        await tabs.expectSelected("Secrets");
+        await expect(tabs.item("Vaults")).toHaveCount(0);
+        expect(at(page)).toBe(keys);
+        if (!phone) await expect(sideList(page).locator('[aria-current="page"]')).toHaveText("Keys");
+        await checkMenu(false);
+      }
+      await page.goto(baseURL + vaults);
+      await tabs.expectSelected("Vaults");
+      await checkMenu(true);
+      if (!phone) await expect(sideList(page).locator('[aria-current="page"]')).toHaveText("Server");
+      await tabs.select("My secrets");
+      await tabs.expectSelected("My secrets");
+      expect(at(page)).toBe(keys);
+      await page.goBack();
+      await tabs.expectSelected("Vaults");
+      if (phone) {
+        await sideList(page).getByRole("link", { name: "Server" }).tap();
+        await expect(serverList(page)).toBeVisible();
+        await sideList(page).getByRole("link", { name: "Settings" }).tap();
+      }
+      await rows(page).getByRole("link", { name: "Keys" }).click();
+      await checkKeys();
+      await page.reload();
+      await checkKeys();
+      await page.goto(baseURL + vaults);
+      await tabs.expectSelected("Vaults");
+      await page.reload();
+      await tabs.expectSelected("Vaults");
+      await tabs.select("Secrets");
+      await checkKeys();
+      await page.reload();
+      await checkKeys();
+    });
+
+    test("Access leads back to Server; Org tells each administrator what is there", async ({ browser, playwright, baseURL }) => {
+      const { prefix } = await company(playwright, baseURL!, { role: "owner" });
+      const root = `${baseURL}/${prefix}`;
+      const page = await visit(browser, "admin", size);
+      await page.goto(`${root}${settings}/instance/access`);
+      await expect(title(page, "Instance Access")).toBeVisible();
+      // On a repeated run the server has several owners with the same display name.
+      const owner = main(page).getByRole("button", { name: people.owner.email });
+      await owner.click();
+      await expect(main(page).getByText(people.owner.email, { exact: true })).toHaveCount(2);
+      await expect(main(page).getByRole("heading", { name: "Organization access" })).toBeVisible();
+      expect(await owner.evaluate((el) => el.getBoundingClientRect().right)).toBeLessThanOrEqual(size.viewport!.width);
+      expect(await main(page).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await trail(page).getByRole("navigation", { name: "breadcrumb" }).getByRole("link", { name: "Server" }).click();
+      await expect(serverList(page)).toBeVisible();
+      expect(at(page)).toBe(`/${prefix}${server}`);
+      for (const who of ["admin", "owner"] as const) {
+        const visitor = who === "admin" ? page : await visit(browser, who, size);
+        await visitor.goto(root + settings);
+        const link = main(visitor).getByRole("link", { name: "Server", exact: true });
+        await expect(link).toBeVisible();
+        const hint = main(visitor).getByText(/Budget owner, cards/);
+        if (who === "admin") await expect(hint).toContainText("deployment, names in logs and backups");
+        else await expect(hint).not.toContainText(/deployment|names in logs|backups/);
+        await link.click();
+        await expect(main(visitor).getByText("Budget owner", { exact: true })).toBeVisible();
+        expect(at(visitor)).toBe(`/${prefix}${server}/general`);
+      }
+    });
+
+    test("a member and an organization admin open People and type the Server address", async ({ browser, playwright, baseURL }) => {
+      // Olga owns other organizations but is only an admin here.
+      const org = await company(playwright, baseURL!, { member: true, role: "admin", agent: helper });
+      const root = `${baseURL}/${org.prefix}`;
+      const joins = `companies/${org.id}/join-requests`;
+      const [pending] = await call(people.admin.request, `${joins}?status=pending_approval`);
+      for (const who of ["member", "owner"] as const) {
+        await test.step(who === "member" ? "member" : "organization admin", async () => {
+          const page = await visit(browser, who, size);
+          await openSettings(page, root, phone);
+          await expect(rows(page).getByRole("link")).toHaveText(starting(ROWS));
+          await expect(page.getByText("Administrators only", { exact: true })).toHaveCount(0);
+          await rows(page).getByRole("link", { name: /^People/ }).click();
+          await expect(main(page).getByText("You do not have permission to manage organization members.")).toBeVisible();
+          await expect(main(page).getByRole("button", { name: "Approve agent" })).toHaveCount(0);
+          expect(await refusal(people[who].request, `companies/${org.id}/members`)).toBe(403);
+          if (who === "member") {
+            expect(await refusal(people.member.request, `${joins}/${pending.id}/approve`, "POST", {})).toBe(403);
+          } else {
+            // The admin's separate right to review joins in the Inbox hasn't gone away.
+            expect(await call(people.owner.request, `${joins}?status=pending_approval`)).toContainEqual(expect.objectContaining({ id: pending.id }));
+          }
+          await page.goto(root + server);
+          await expect(main(page).getByText("Administrators only.")).toBeVisible();
+          await expect(serverList(page).getByRole("link")).toHaveText(starting(SERVER_ROWS_OWNER));
+          await expectNotTheServerAdmin(who, org.id);
+          await page.context().close();
+        });
+      }
+    });
+
+    test("page names in the trail and title, and Settings beside Skills", async ({ browser, playwright, baseURL }) => {
+      const org = await company(playwright, baseURL!, {});
+      const root = `${baseURL}/${org.prefix}`;
+      const page = await visit(browser, "admin", size);
+      for (const [path, name] of [
+        [`${settings}/connections`, "Models and checks"], [`${settings}/members`, "People"],
+        [`${settings}/secrets`, "Keys"], ["/activity", "Activity and costs"],
+      ] as const) {
+        await page.goto(root + path);
+        await expect(title(page, name)).toBeVisible();
+        await expectPageName(page, name);
+      }
+      await page.goto(root + server);
+      await serverList(page).getByRole("link", { name: /^Skills/ }).click();
+      await expect(trail(page).getByText("Skills", { exact: true })).toBeVisible();
+      if (!phone) await expect(sideList(page).getByRole("link")).toHaveText(starting([...ROWS, "Server"]));
+      await sideList(page).getByRole("link", { name: "Server", exact: true }).click();
+      await expect(serverList(page)).toBeVisible();
+    });
+
+    test("Connections keeps a saved Arcade connection and leads back from a category, plug-in and connected app", async ({ browser, playwright, baseURL }) => {
+      const { id, prefix } = await company(playwright, baseURL!, {});
+      const root = `${baseURL}/${prefix}`;
+      const page = await visit(browser, "admin", size);
+      const apps = main(page);
+      const search = apps.getByRole("searchbox", { name: "Search connections" });
+      const back = apps.getByRole("button", { name: "Connections", exact: true });
+      // Save two actual connection records without signing in to a provider or
+      // calling it: a gallery account and one without a parent plug-in.
+      const save = (name: string, sourceTemplateKey?: string) => call(people.admin.request, `companies/${id}/tools/connections`, "POST", {
+        name, applicationName: name, transport: "mcp_remote", enabled: true, status: "active",
+        config: { url: `http://127.0.0.1:65535/${sourceTemplateKey ?? "local"}/mcp`, sourceTemplateKey },
+      });
+      await save("Studio Arcade", "arcade");
+      const custom = await save("Studio calendar");
+      await page.goto(root + "/apps");
+      await apps.getByRole("button", { name: "Developer tools", exact: true }).click();
+      await expect(page).toHaveURL(root + "/apps/category/developer");
+      await back.click();
+      await expect(page).toHaveURL(root + "/apps");
+      await search.fill("Arcade");
+      const tile = apps.locator('[data-app-slug="arcade"][data-connected="true"]');
+      await expect(tile).toBeVisible();
+      await tile.getByText("Arcade", { exact: true }).click();
+      await expect(apps.getByRole("list", { name: "Connector list" })).toBeVisible();
+      await back.click();
+      await expect(page).toHaveURL(root + "/apps");
+      await page.goto(`${root}/apps/${custom.id}/permissions`);
+      await expect(apps.getByRole("heading", { name: /Studio calendar/ })).toBeVisible();
+      await apps.getByRole("link", { name: "Back to Connections" }).click();
+      await expect(page).toHaveURL(root + "/apps");
+      await expect(search).toBeVisible();
+    });
+
+    test("a long join request fits People and the owner can approve the agent", async ({ browser, playwright, baseURL }) => {
+      const agentName = "H".repeat(110);
+      const capabilities = `https://example.test/${"x".repeat(320)}`;
+      const org = await company(playwright, baseURL!, { role: "owner", agent: { agentName, capabilities } });
+      await call(people.admin.request, `companies/${org.id}/agents`, "POST", {
+        name: "Chief", role: "ceo", adapterType: "process", adapterConfig: { command: "true" },
+      });
+      const page = await visit(browser, "owner", size);
+      await page.goto(`${baseURL}/${org.prefix}${settings}/members`);
+      await expectPageName(page, "People");
+      for (const text of [agentName, capabilities]) {
+        const field = main(page).getByText(text, { exact: true });
+        await expect(field).toBeVisible();
+        expect.soft(await field.evaluate((el) => Math.max(el.getBoundingClientRect().right, el.scrollWidth))).toBeLessThanOrEqual(size.viewport!.width);
+      }
+      await main(page).getByRole("button", { name: "Approve agent" }).click();
+      await expect(page.getByText("Join request approved", { exact: true })).toBeVisible();
+      await expect(main(page).getByText("Pending agent joins")).toHaveCount(0);
+      const approved = await call(people.admin.request, `companies/${org.id}/join-requests?status=approved&requestType=agent`);
+      expect(approved).toContainEqual(expect.objectContaining({ agentName, status: "approved" }));
+    });
+  });
+}
+
+test("short Settings: a plug-in adds pages below Connections, even at home and server", async ({ browser, playwright, baseURL }) => {
+  const org = await company(playwright, baseURL!, {});
+  const root = `${baseURL}/${org.prefix}`;
+  const example = path.resolve("packages/plugins/examples/plugin-kitchen-sink-example");
+  execFileSync("pnpm", ["--filter", "@paperclipai/plugin-kitchen-sink-example", "build"], { stdio: "ignore" });
+
+  // Install a private copy with two more real settings slots. Don't patch the example
+  // or the running host. Its worker, UI and package dependencies are the example's.
+  const fixture = mkdtempSync(path.join(example, ".settings-"));
+  try {
+    copyFileSync(path.join(example, "package.json"), path.join(fixture, "package.json"));
+    cpSync(path.join(example, "dist"), path.join(fixture, "dist"), { recursive: true });
+    const manifestFile = path.join(fixture, "dist/manifest.js");
+    const { default: manifest } = await import(pathToFileURL(manifestFile).href);
+    const slot = manifest.ui.slots.find((item: { type: string }) => item.type === "companySettingsPage");
+    for (const routePath of ["home", "server"]) {
+      manifest.ui.slots.push({ ...slot, id: `extra-${routePath}`, routePath, displayName: `Sink ${routePath}` });
+    }
+    writeFileSync(manifestFile, `export default ${JSON.stringify(manifest)};\n`);
+    const installed = await call(people.admin.request, "plugins/install", "POST", { packageName: fixture, isLocalPath: true });
+    try {
+      for (const size of [COMPUTER, PHONE]) {
+        const page = await visit(browser, "admin", size);
+        await openSettings(page, root, size === PHONE);
+        const list = size === PHONE ? phoneList(page) : sideList(page);
+        const links = list.getByRole("link");
+        const labels = ["You", "Org", "People", "Keys", "Connections", "Kitchen Sink", "Sink home", "Sink server", "Activity and costs"];
+        if (size === COMPUTER) labels.push("Server");
+        await expect(links).toHaveText(starting(labels));
+        for (const [label, slug] of [["Kitchen Sink", "kitchen-sink"], ["Sink home", "home"], ["Sink server", "server"]] as const) {
+          await list.getByRole("link", { name: label, exact: true }).click();
+          await expect(main(page).getByText("Mounted inside company settings")).toBeVisible();
+          expect(at(page)).toBe(`/${org.prefix}${settings}/${slug}`);
+          if (size === COMPUTER) {
+            await expect(list.locator('[aria-current="page"]')).toHaveText(label);
+            if (slug === "kitchen-sink") await picture(page, "admin-plugin-page");
+          } else {
+            await sideList(page).getByRole("link", { name: "Settings" }).tap();
+            await expect(phoneList(page)).toBeVisible();
+          }
+        }
+        await page.context().close();
+      }
+    } finally {
+      await call(people.admin.request, `plugins/${installed.id}`, "DELETE");
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("short Settings: More on the full sidebar and hiding Keys on the short list", async ({ browser, playwright, baseURL }) => {
+  const { prefix } = await company(playwright, baseURL!, { member: true });
+  const app = await restartableApp();
+  const root = `${app.origin}/${prefix}`;
+  try {
+    // More → Settings exists only in the full sidebar. In the short one More is
+    // solely for unpinned pages; the account menu is the way into Settings.
+    await app.start(false);
+    for (const size of [COMPUTER, PHONE]) {
+      for (const who of ["admin", "member"] as const) {
+        const page = await visit(browser, who, size);
+        await page.goto(`${root}/chats`);
+        if (size === PHONE) await page.getByRole("button", { name: "Open sidebar" }).tap();
+        await page.getByRole("button", { name: "More workspace pages" }).click();
+        await page.getByRole("dialog", { name: "More workspace pages" }).getByRole("link", { name: "Settings" }).click();
+        await expect(title(page, "General")).toBeVisible();
+        expect(at(page)).toBe(`/${prefix}${settings}`);
+        await page.goto(`${root}${settings}/secrets?tab=vaults`);
+        const tabs = secretTabs(page, size === PHONE);
+        await tabs.expectSelected("Secrets");
+        await tabs.select("Vaults");
+        await tabs.expectSelected("Vaults");
+        await tabs.select("Secrets");
+        await tabs.expectSelected("Secrets");
+        expect(at(page)).toBe(`/${prefix}${settings}/secrets?tab=vaults`);
+        await page.context().close();
+      }
+    }
+    await app.start("navigation.advanced,company.secrets");
+    for (const size of [COMPUTER, PHONE]) {
+      const page = await visit(browser, "admin", size);
+      await openSettings(page, root, size === PHONE);
+      const visible = ROWS.filter((row) => row !== "Keys");
+      if (size === PHONE) await expect(phoneList(page).getByRole("link")).toHaveText(starting(visible));
+      else await expect(sideList(page).getByRole("link")).toHaveText(starting([...visible, "Server"]));
+      await page.getByRole("link", { name: /^Server/ }).click();
+      await expect(serverList(page).getByRole("link")).toHaveText(starting(SERVER_ROWS_ADMIN.filter((row) => row !== "Outside vaults")));
+      await page.context().close();
+    }
+  } finally {
+    await app.close();
+  }
+});
+
 test.describe("computer", () => {
   test.use(COMPUTER);
 
@@ -183,7 +549,7 @@ test.describe("computer", () => {
     await test.step("The theme is the person's own and stays", async () => {
       const own = await visit(browser, "admin", COMPUTER);
       await own.goto(`${root}/company/settings/instance/profile`);
-      const theme = main(own).getByRole("group", { name: "Theme" });
+      const theme = main(own).getByRole("group", { name: "Appearance" });
       await theme.getByRole("button", { name: "Dark" }).click();
       await expect(own.locator("html")).toHaveClass(/dark/);
       await own.reload();
@@ -255,13 +621,13 @@ test.describe("computer", () => {
       await expect(serverList(page).getByRole("link")).toHaveText(starting(SERVER_ROWS_ADMIN));
       await picture(page, "admin-server");
       const addresses = [
-        "company/settings/server/general", "skills", "company/settings/instance/environments",
+        "company/settings/instance/server/general", "skills", "company/settings/instance/environments",
         "company/settings/instance/access", "company/settings/instance/experimental",
         "company/settings/instance/plugins", "company/settings/instance/adapters",
         "company/settings/connections", "company/settings/secrets?tab=vaults", "company/export", "company/import",
       ];
       for (const [index, address] of addresses.entries()) {
-        await page.goto(`${root}/company/settings/server`);
+        await page.goto(`${root}/company/settings/instance/server`);
         await serverList(page).getByRole("link").nth(index).click();
         await expect.poll(() => at(page), SERVER_ROWS_ADMIN[index]).toContain(`/${org.prefix}/${address}`);
         await expect(main(page).getByText("Page not found")).toHaveCount(0);
@@ -269,7 +635,7 @@ test.describe("computer", () => {
     });
 
     await test.step("Server, General holds the server's part, without what is gone", async () => {
-      await page.goto(`${root}/company/settings/server/general`);
+      await page.goto(`${root}/company/settings/instance/server/general`);
       await expect(title(page, "General")).toBeVisible();
       for (const text of ["Budget owner", "Instructions prefix for new agents", "Deployment and auth", "Backup retention", "Censor username in logs"]) {
         await expect(main(page).getByText(text, { exact: true })).toBeVisible();
@@ -281,7 +647,7 @@ test.describe("computer", () => {
     });
 
     await test.step("Outside vaults opens from the door", async () => {
-      await page.goto(`${root}/company/settings/server`);
+      await page.goto(`${root}/company/settings/instance/server`);
       await serverList(page).getByRole("link", { name: /^Outside vaults/ }).click();
       await expect(main(page).getByRole("tab", { name: "Vaults" })).toHaveAttribute("aria-selected", "true");
       await picture(page, "admin-vaults");
@@ -294,24 +660,6 @@ test.describe("computer", () => {
       await expect.poll(() => at(page)).not.toMatch(/\/(company|chats)(\/|$)/);
     });
     await page.context().close();
-  });
-
-  test("a page that a plug-in adds to Settings stands below Connections", async ({ browser, playwright, baseURL }) => {
-    const org = await company(playwright, baseURL!);
-    const example = "packages/plugins/examples/plugin-kitchen-sink-example";
-    execFileSync("pnpm", ["--filter", "@paperclipai/plugin-kitchen-sink-example", "build"], { stdio: "ignore" });
-    const installed = await call(people.admin.request, "plugins/install", "POST", { packageName: path.resolve(example), isLocalPath: true });
-    try {
-      const page = await visit(browser, "admin", COMPUTER);
-      await page.goto(`${baseURL}/${org.prefix}/company/settings/kitchen-sink`);
-      await expect(sideList(page).getByRole("link")).toHaveText(
-        starting(["You", "Org", "People", "Keys", "Connections", "Kitchen Sink", "Activity and costs", "Server"]),
-      );
-      await picture(page, "admin-plugin-page");
-      await page.context().close();
-    } finally {
-      await call(people.admin.request, `plugins/${installed.id}/disable`, "POST", {});
-    }
   });
 
   test("an owner who does not run the server, and an ordinary member", async ({ browser, playwright, baseURL }) => {
