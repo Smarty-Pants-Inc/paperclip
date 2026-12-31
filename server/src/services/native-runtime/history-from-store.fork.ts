@@ -51,7 +51,7 @@ async function verifiedTail(input: StoreClaim, backupRoot: string, directory: st
   for (const piece of tip.pieces) {
     if (piece.start !== end || !Number.isSafeInteger(piece.end) || piece.end <= end || piece.end > tip.end
       || piece.prefixSha256 !== through || typeof piece.dataBase64 !== "string" || !Number.isSafeInteger(piece.part) || piece.part < 1
-      || typeof piece.runId !== "string" || !piece.runId || piece.runId === input.runId
+      || typeof piece.runId !== "string" || !piece.runId || piece.runId === input.runId || pin.openingRunIds?.includes(piece.runId)
       || typeof piece.receiptVersionId !== "string" || !piece.receiptVersionId.trim() || piece.receiptVersionId.length > 1024) return null;
     const chunk = Buffer.from(piece.dataBase64, "base64");
     if (chunk.toString("base64") !== piece.dataBase64 || chunk.length !== piece.end - end || sum(chunk) !== piece.sha256) return null;

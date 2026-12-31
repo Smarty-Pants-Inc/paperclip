@@ -22,7 +22,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
-import { conversationsGoBack, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { conversationsGoBack, readLastSavedTurnPin, runsPassedOver } from "./last-saved-turn-pin.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
@@ -468,7 +468,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   // Fork: this run goes on from the last saved turn. The turns behind it are neither resumed from nor searched again.
   const back = conversationsGoBack() && input.currentRunId ? await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId }) : null;
   if (back) {
-    const saved = await selectNativeSessionResumeBarrier(db, input, back.missingRunIds);
+    const saved = await selectNativeSessionResumeBarrier(db, input, runsPassedOver(back));
     if (!saved || saved.id !== back.savedRunId) return null;
     return back.retry ? { ...saved, [retriedOpening]: back.retry.failedRunId } : saved;
   }

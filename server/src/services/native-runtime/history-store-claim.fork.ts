@@ -1,15 +1,14 @@
-// A save, one cut and its immediate successor only. The step back can skip more runs than this.
+// A save, one cut and its next turn only. The step back can skip more turns than this.
 import { and, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { agentTaskSessions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { nativeSha256 } from "./canonical.js";
 import { firstTurnClaimedCommentIds } from "./first-turn-queued-input.js";
-import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { acknowledgedSteering } from "./native-steered-chat-replies.js";
 import type { NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
 import { onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
-import { newestRealTurn } from "./last-saved-turn.fork.js";
+import { fellBeforeTurn, newestRealTurn, TURN_START_EVENTS } from "./last-saved-turn.fork.js";
 
 export type StoreClaim = {
   companyId: string; agentId: string; issueId: string; runId: string; normalizedSessionId: string; providerSessionId: string;
@@ -19,7 +18,9 @@ export type StoreClaim = {
 // Take the same short locks before asking for private bytes and when naming them. No network or file work under locks.
 export async function historyStoreClaim(db: Db, input: StoreClaim, commit?: { expected: string; place: Record<string, unknown> }) {
   const { companyId, agentId, issueId, runId, normalizedSessionId: sessionId, providerSessionId, pin } = input;
-  if (pin.missingRunIds.length !== 1 || pin.missingRunIds[0] !== pin.lostRunId || pin.answers || pin.rememberedRunIds?.length) return null;
+  const openings = pin.openingRunIds ?? [];
+  if (pin.missingRunIds.length !== 1 || pin.missingRunIds[0] !== pin.lostRunId || pin.answers || pin.rememberedRunIds?.length
+    || pin.retry && !openings.includes(pin.retry.failedRunId)) return null;
   return db.transaction(async tx => {
     const { owner } = input;
     const [controller] = await tx.select({ expires: nativeRunFinalizations.leaseExpiresAt }).from(nativeRunFinalizations).where(and(
@@ -29,39 +30,48 @@ export async function historyStoreClaim(db: Db, input: StoreClaim, commit?: { ex
       eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId), gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
     )).for("update");
     if (!controller?.expires) return null;
-    const [prior] = await tx.select({ owner: nativeRunFinalizations.leaseOwner, result: nativeRunFinalizations.resultId,
+    const prior = await tx.select({ owner: nativeRunFinalizations.leaseOwner, result: nativeRunFinalizations.resultId,
       recovery: nativeRunFinalizations.recoveryState, phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
-      .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, pin.lostRunId))).for("share");
-    if (prior && (prior.owner !== null || prior.result !== null || prior.recovery !== null
-      && !(prior.recovery === "blocked" && prior.phase === "terminal_failure"))) return null;
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.runId, [pin.lostRunId, ...openings]))).for("share");
+    if (prior.some(row => row.owner !== null || row.result !== null || row.recovery !== null
+      && !(row.recovery === "blocked" && row.phase === "terminal_failure"))) return null;
     const [issue] = await tx.select({ generation: issues.conversationSessionGeneration, chat: issues.conversationAgentId, epoch: issues.claimEpoch,
       user: issues.conversationUserId, version: issues.statusVersion }).from(issues).where(and(
       eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId), eq(issues.executionRunId, runId),
       or(isNull(issues.checkoutRunId), eq(issues.checkoutRunId, runId)), isNull(issues.hiddenAt), notInArray(issues.status, ["cancelled", "done"]),
     )).for("no key update");
     if (!issue || issue.chat && issue.chat !== agentId) return null;
-    const ids = [pin.savedRunId, pin.lostRunId, runId];
+    // Recheck exactly the openings whose IDs are checked against the writer's pieces. An unpinned start still blocks.
+    const ids = [pin.savedRunId, pin.lostRunId, runId, ...openings];
     const runs = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, started: heartbeatRuns.startedAt,
       person: heartbeatRuns.responsibleUserId, context: heartbeatRuns.contextSnapshot, result: heartbeatRuns.resultJson,
       checkpoint: sql<{ sessionId: string; providerSessionId: string; identity: Record<string, string> }>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
     }).from(heartbeatRuns).where(and(inArray(heartbeatRuns.id, ids), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
       eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.runtimeMode, "native"),
+      openings.length ? or(notInArray(heartbeatRuns.id, openings), and(fellBeforeTurn,
+        sql`${heartbeatRuns.runnerProfileJson}#>>'{historyContinueAfter,runId}' is distinct from ${pin.lostRunId}`)) : undefined,
       or(sql`${heartbeatRuns.id} <> ${runId}`, sql`${heartbeatRuns.runnerProfileJson}->'lastSavedTurn' = ${JSON.stringify(pin)}::jsonb
         and ${heartbeatRuns.runnerProfileJson}->'historyContinueAfter' = ${JSON.stringify(input.save)}::jsonb
         and ${heartbeatRuns.runnerProfileJson}->>'historyRecovery' = 'save'`),
     )).orderBy(heartbeatRuns.id).for("update");
     const [saved, cut, next] = ids.map(id => runs.find(row => row.id === id));
-    if (!saved?.started || !cut?.started || !next?.started || !(saved.started < cut.started && cut.started < next.started)
+    if (runs.length !== ids.length || !saved?.started || !cut?.started || !next?.started || !(saved.started < cut.started && cut.started < next.started)
       || saved.status !== "succeeded" || !["failed", "timed_out", "interrupted"].includes(cut.status) || next.status !== "running"
       || !next.person?.trim() || issue.user && issue.user !== next.person || !saved.checkpoint?.sessionId
       || next.result?.firstTurnDispatchCommitted || next.result?.executionCancellation || next.result?.nativeCancellation || next.result?.cancellation
       || next.context?.refusedBackupSourceRunId || next.context?.forceFreshSession === true && !onlyAfterUnfinishedRun(next.context)) return null;
-    for (const { id, checkpoint, person, context, result } of runs) {
-      const identity = checkpoint?.identity;
+    for (const { id, checkpoint, person, context, result, started } of runs) {
+      // An opening may have no checkpoint yet, or just a staged copy. It never supplies the restore identity.
+      if (openings.includes(id)) {
+        if (!started || started <= saved.started || started >= next.started
+          || checkpoint?.providerSessionId != null && checkpoint.providerSessionId !== providerSessionId) return null;
+      } else {
+        const identity = checkpoint?.identity;
+        if (identity?.companyId !== companyId || identity.agentId !== agentId || identity.issueId !== issueId || identity.runId !== id
+          || identity.sessionId !== sessionId || checkpoint.sessionId !== saved.checkpoint.sessionId || checkpoint.providerSessionId !== providerSessionId) return null;
+      }
       if (person !== next.person || context?.issueId && context.issueId !== issueId || issue.chat && context?.conversationSessionGeneration !== issue.generation
-        || identity?.companyId !== companyId || identity.agentId !== agentId || identity.issueId !== issueId || identity.runId !== id
-        || identity.sessionId !== sessionId || checkpoint.sessionId !== saved.checkpoint.sessionId || checkpoint.providerSessionId !== providerSessionId
         || result?.contentDeletedAt || result?.personStop || result?.personStopHeld || result?.startupCancellation || readRunCancellation(result)?.initiator.type === "user"
         || context?.handedOnFor && context.handedOnFor !== person || context?.annotationReactionUserId && context.annotationReactionUserId !== person
         || context?.interactionId || Array.isArray(context?.interactionIds) && context.interactionIds.length) return null;
@@ -70,7 +80,8 @@ export async function historyStoreClaim(db: Db, input: StoreClaim, commit?: { ex
       .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
         eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
         sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${sessionId}`)).for("share");
-    if (!session || session.last !== saved.id && session.last !== cut.id) return null;
+    // In particular, exact watchdog delivery keeps the task pointer on the failed opening, not the archive writer.
+    if (!session?.last || session.last !== saved.id && session.last !== cut.id && !openings.includes(session.last)) return null;
     const [other] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId)), notInArray(heartbeatRuns.id, ids),
       or(gte(heartbeatRuns.startedAt, saved.started), inArray(heartbeatRuns.status, ["queued", "running"]),
@@ -78,7 +89,7 @@ export async function historyStoreClaim(db: Db, input: StoreClaim, commit?: { ex
     if (other) return null;
     const [begun] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
-      inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES, "turn.accepted"]))).limit(1);
+      inArray(heartbeatRunEvents.eventType, TURN_START_EVENTS))).limit(1);
     if (begun) return null;
     const turn = await newestRealTurn(tx as unknown as Db, { companyId, issueId, agentId, runId, sessionId });
     if (turn?.id !== cut.id || turn.turn !== "turn.started") return null;

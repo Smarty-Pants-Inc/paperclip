@@ -6,11 +6,14 @@ import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, agentTaskSessions, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRunEvents,
-  heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+  heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
+import { goOnFromCrashedTurn, lastSavedTurn } from "./last-saved-turn.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
+import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 
 const sum = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -36,11 +39,17 @@ describe("a verified save after a cut", () => {
   });
   afterEach(async () => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); });
 
-  async function scene() {
+  async function scene(openings: number | "retry" = 0, eventType?: string) {
     const issueId = randomUUID(), runId = randomUUID(), savedRunId = randomUUID(), lostRunId = randomUUID(), sessionId = randomUUID();
     const providerSessionId = randomUUID(), sourceInstanceId = randomUUID(), completionContractId = randomUUID();
     const identity = { companyId, agentId, issueId, sessionId, runId };
-    const pin = { schema: "paperclip.last-saved-turn.v1", sandbox: "restarted", savedRunId, lostRunId, missingRunIds: [lostRunId], answers: 0 };
+    const backupRoot = join(root, "backup"), stateDirectory = join(root, "new", "runner"), member = join("pi-sessions", sum(sessionId));
+    const live = join(stateDirectory, member), archive = join(backupRoot, "runner", member);
+    const stamp = { sessionId: providerSessionId, runId: savedRunId, part: 2, receiptVersionId: "save" };
+    const retry = openings === "retry";
+    const openingIds = Array.from({ length: retry ? 1 : openings }, () => randomUUID());
+    const pin = { schema: "paperclip.last-saved-turn.v1", sandbox: "restarted", savedRunId, lostRunId,
+      missingRunIds: eventType ? [openingIds[0]!, lostRunId] : [lostRunId], answers: 0 };
     const binding = { ...identity, sourceInstanceId, completionContractId, completionContractSha256: "fixture", controlPlaneSourceInstanceId: "control" };
     await db.insert(issues).values({ id: issueId, companyId, title: "Resume", status: "in_progress", assigneeAgentId: agentId });
     await db.insert(completionContracts).values({ id: completionContractId, companyId, issueId, revision: 1,
@@ -50,17 +59,49 @@ describe("a verified save after a cut", () => {
     const common = { companyId, issueId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue" as const,
       runtimeMode: "native", driverKind: "pi_rpc", responsibleUserId: "reader", runnerInstanceId: sourceInstanceId,
       completionContractId, completionContractSha256: binding.completionContractSha256 };
-    for (const [i, id] of [savedRunId, lostRunId, runId].entries()) {
+    const stepBack = async (currentRunId: string) => {
+      const found = await lastSavedTurn(db, { ...identity, currentRunId, newestRunId: lostRunId, cut: true });
+      expect(found).not.toBeNull();
+      expect(await goOnFromCrashedTurn(db, { ...identity, runId: currentRunId }, { ...found!, cutRunId: lostRunId })).toBe(true);
+    };
+    for (const [i, id] of [savedRunId, lostRunId, ...openingIds, runId].entries()) {
       const at = new Date(Date.UTC(2026, 0, 1, i));
-      await db.insert(heartbeatRuns).values({ ...common, id, status: i === 0 ? "succeeded" : i === 1 ? "failed" : "running",
-        startedAt: at, createdAt: at, finishedAt: i < 2 ? new Date(+at + 500) : null, contextSnapshot: { issueId },
+      const running = id === runId || retry && id === openingIds[0];
+      await db.insert(heartbeatRuns).values({ ...common, id, status: id === savedRunId ? "succeeded" : running ? "running" : "failed",
+        startedAt: at, createdAt: at, finishedAt: running ? null : new Date(+at + 500), contextSnapshot: { issueId },
         runnerProfileJson: { sessionCheckpoint: { sessionId: providerSessionId, providerSessionId, identity: { ...identity, runId: id } },
-          ...(i === 2 ? { lastSavedTurn: pin } : {}) } });
+          ...(openings && id === lostRunId ? { nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm" } } } } : {}),
+          ...(id === runId && !openings ? { lastSavedTurn: pin } : {}) } });
+      if (id === lostRunId) {
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: id, seq: 1, eventType: "turn.started" });
+        if (openings) {
+          await db.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId: savedRunId, part: "header", material: {} });
+          await db.insert(nativeHarnessBackups).values({ companyId, issueId, runId: savedRunId, status: "current",
+            scopeDigest: sessionId, manifestSha256: "fixture", reference: {} });
+        }
+      }
+      if (retry && id === openingIds[0]) {
+        await stepBack(id);
+        await mkdir(archive, { recursive: true });
+        await writeFile(join(archive, "pi-history-settle.json"), JSON.stringify(stamp));
+        await db.insert(environmentLeases).values({ companyId, environmentId, issueId, heartbeatRunId: id, providerLeaseId: "box", status: "released" });
+        await continueHistoryAfterSave(db, { companyId, runId: id, normalizedSessionId: sessionId, backupRoot });
+        await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: id, seq: 2, eventType: "turn.failed",
+          payload: { error: { code: "notification_transport_failed" } } });
+        await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(+at + 500) }).where(eq(heartbeatRuns.id, id));
+      }
     }
-    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: lostRunId, seq: 1, eventType: "turn.started" });
+    if (openings) {
+      if (!retry) await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: openingIds[0]!, seq: 1, eventType: eventType ?? "lifecycle" });
+      await stepBack(runId);
+      // Even an opening that got no further than staging a checkpoint must not become the resume source.
+      const source = await findNativeSessionResumeRun(db, { ...identity, normalizedSessionId: sessionId, currentRunId: runId,
+        beforeCreatedAt: new Date(Date.UTC(2026, 0, 1, 2 + openingIds.length)) });
+      expect(source?.id).toBe(savedRunId);
+    }
     await db.update(issues).set({ checkoutRunId: runId, executionRunId: runId }).where(eq(issues.id, issueId));
     await db.insert(agentTaskSessions).values({ companyId, agentId, taskKey: issueId, adapterType: "paperclip_runner",
-      lastRunId: savedRunId, sessionParamsJson: { sessionId } });
+      lastRunId: retry ? openingIds[0]! : savedRunId, sessionParamsJson: { sessionId } });
     const owner = { leaseOwner: randomUUID(), controllerBootId: randomUUID(), controllerGeneration: 1, attempt: 1 }, leaseId = randomUUID();
     await db.insert(nativeRunFinalizations).values({ ...owner, companyId, issueId, runId, phase: "observed", leaseExpiresAt: new Date(Date.now() + 60_000) });
     await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, issueId, heartbeatRunId: runId, provider: "boat", providerLeaseId: "box" });
@@ -71,7 +112,6 @@ describe("a verified save after a cut", () => {
     const result = line({ type: "message", id: "b", parentId: "a", message: { role: "toolResult", content: [{ type: "text", text: "sent ✓" }] } });
     const call = line({ type: "message", id: "c", parentId: "b", message: { role: "assistant", content: [{ type: "toolCall", name: "post", id: "open" }] } });
     const whole = Buffer.concat([saved, result, call]);
-    const stamp = { sessionId: providerSessionId, runId: savedRunId, part: 2, receiptVersionId: "save" };
     const tip = { ...stamp, runId: lostRunId, receiptVersionId: "cut" };
     let prefix: Buffer = Buffer.alloc(0);
     const pieces = [header, answer, result, call].map((chunk, i) => {
@@ -84,8 +124,6 @@ describe("a verified save after a cut", () => {
       chapter: true, end: whole.length, throughSha256: sum(whole), pieces };
     const writer = vi.fn(async (_url: URL, _init: RequestInit) => new Response(JSON.stringify(snapshot)));
     vi.stubGlobal("fetch", writer);
-    const backupRoot = join(root, "backup"), stateDirectory = join(root, "new", "runner"), member = join("pi-sessions", sum(sessionId));
-    const live = join(stateDirectory, member), archive = join(backupRoot, "runner", member);
     for (const path of [archive, live]) {
       await mkdir(path, { recursive: true });
       await writeFile(join(path, "session.jsonl"), saved);
@@ -112,8 +150,57 @@ describe("a verified save after a cut", () => {
       expect((await readdir(live)).sort()).toEqual(["pi-history-settle.json", "session.jsonl"]);
       expect(await profile()).toMatchObject({ historyContinueAfter: stamp, historyRecovery: "save", lastSavedTurn: pin });
     };
-    return { restore, profile, checkSave, identity, binding, pin, lostRunId, common, tip, stamp, snapshot, writer, actions, fault, live, archive, whole, saved };
+    return { restore, profile, checkSave, identity, binding, pin, lostRunId, openingIds, common, tip, stamp, snapshot, writer, actions, fault, live, archive, whole, saved };
   }
+
+  it("opens the original save after a fallen step back and publishes the cut's sealed end once", async () => {
+    const s = await scene("retry");
+    expect(await readLastSavedTurnPin(db, s.identity)).toEqual({ ...s.pin, openingRunIds: s.openingIds,
+      retry: { failedRunId: s.openingIds[0], manifestSha256: "fixture" } });
+    await s.restore();
+    await expect(s.restore()).rejects.toThrow("runner_harness_state_mismatch");
+    expect(s.writer).toHaveBeenCalledOnce();
+    expect(s.actions.map(row => row.action)).toEqual(["prepare", "publish"]);
+    expect(await s.profile()).toMatchObject({ historyRecovery: "store", historyContinueAfter: { ...s.tip, boxId: "box" } });
+    expect(await readFile(join(s.live, "session.jsonl"))).toEqual(s.whole);
+    expect(await readFile(join(s.archive, "session.jsonl"))).toEqual(s.saved);
+    expect(await missingTurnsHandoff(db, s.identity)).toMatch(/^The connection broke.*You remember that turn[^\n]+$/);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, s.identity.issueId))).toHaveLength(0);
+  });
+
+  it.each([1, 2])("continues the cut turn (failed openings: %i)", async count => {
+    const s = await scene(count);
+    expect(await readLastSavedTurnPin(db, s.identity)).toEqual({ ...s.pin, openingRunIds: [...s.openingIds].reverse() });
+    await s.restore();
+    expect(s.writer).toHaveBeenCalledOnce();
+    expect(await s.profile()).toMatchObject({ historyRecovery: "store", historyContinueAfter: s.tip });
+    expect(await readFile(join(s.live, "session.jsonl"))).toEqual(s.whole);
+  });
+
+  it.each(["turn.started", "provider.event", "turn.accepted", "semantic_tool.input"])("keeps the later start in the pin and steps back on %s", async event => {
+    const s = await scene(1, event);
+    expect((await readLastSavedTurnPin(db, s.identity))?.missingRunIds).toEqual([s.openingIds[0], s.lostRunId]);
+    await s.restore();
+    expect(s.writer).not.toHaveBeenCalled();
+    await s.checkSave();
+  });
+
+  it.each(["late event", "committed dispatch", "active turn", "sealed part", "sealed prefix"])("rechecks a failed opening before staging: %s", async evidence => {
+    const s = await scene(1), runId = s.openingIds[0]!;
+    expect((await readLastSavedTurnPin(db, s.identity))?.missingRunIds).toEqual([s.lostRunId]);
+    s.writer.mockImplementationOnce(async () => {
+      if (evidence === "late event") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 2, eventType: "provider.event" });
+      else if (evidence === "committed dispatch") await db.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, runId));
+      else if (evidence === "active turn") await db.update(heartbeatRuns).set({ runnerProfileJson:
+        sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,activeTurnId}', '"active"')` }).where(eq(heartbeatRuns.id, runId));
+      else s.snapshot.pieces[evidence === "sealed prefix" ? 0 : 2]!.runId = runId;
+      return new Response(JSON.stringify(s.snapshot));
+    });
+    await s.restore();
+    expect(s.writer).toHaveBeenCalledOnce();
+    expect(s.actions).toHaveLength(0);
+    await s.checkSave();
+  });
 
   it.each(["", "after"])("keeps an open call, its exact receipt and the warning across a checkpoint (lost ack: %s)", async fault => {
     const s = await scene();

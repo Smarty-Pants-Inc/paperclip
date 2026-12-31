@@ -6,9 +6,12 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
   /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted";
-  /** Retry the original writer, never the archive made by its failed opening. */
+  /** Skip these staged checkpoints, but don't replay them as missing turns. */ openingRunIds?: string[];
+  /** Which opening went back to this save: retry its original writer, never the opening's archive. */
   retry?: { failedRunId: string; manifestSha256?: string };
   /** Those of missingRunIds that were made after the saved run but ran before it. The conversation knows them: they are only passed over. */ rememberedRunIds?: string[] };
+
+export const runsPassedOver = (pin: LastSavedTurnPin) => [...pin.missingRunIds, ...(pin.openingRunIds ?? [])];
 
 /** The one switch, read here and nowhere else. Until an operator sets it, no conversation goes back to an earlier turn: nothing of this is asked, written or said. */
 export const conversationsGoBack = () => process.env.PAPERCLIP_PI_HISTORY_STEPS_BACK === "1";

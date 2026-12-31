@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, desc, eq, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, environments, heartbeatRuns, type Db } from "@paperclipai/db";
-import { readLastSavedTurnPin, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { readLastSavedTurnPin, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import type { RestoredHistory } from "./history-from-store.fork.js";
 
 export const HISTORY_CONTINUE_AFTER_KEY = "historyContinueAfter";
@@ -31,10 +31,10 @@ async function stampOf(backupRoot: string, normalizedSessionId: string) {
 }
 
 /** What became of the sandbox with the turns that are left behind. The writer only writes it down. */
-async function leftBox(db: Db, companyId: string, { sandbox, missingRunIds }: LastSavedTurnPin) {
+async function leftBox(db: Db, companyId: string, pin: LastSavedTurnPin) {
   const [lease] = await db.select({ boxId: environmentLeases.providerLeaseId }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
-    inArray(environmentLeases.heartbeatRunId, missingRunIds), isNotNull(environmentLeases.providerLeaseId))).orderBy(desc(environmentLeases.createdAt)).limit(1);
-  return { box: sandbox === "destroyed" ? "gone" : "kept", ...(lease ? { boxId: lease.boxId } : {}) };
+    inArray(environmentLeases.heartbeatRunId, runsPassedOver(pin)), isNotNull(environmentLeases.providerLeaseId))).orderBy(desc(environmentLeases.createdAt)).limit(1);
+  return { box: pin.sandbox === "destroyed" ? "gone" : "kept", ...(lease ? { boxId: lease.boxId } : {}) };
 }
 
 /**
@@ -56,7 +56,7 @@ export async function continueHistoryAfterSave(db: Db, input: { companyId: strin
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "running"),
       sql`${heartbeatRuns.runnerProfileJson}->>'historyRecovery' is distinct from 'store'`,
       sql`${heartbeatRuns.startedAt} > all (select left_behind.started_at from ${heartbeatRuns} left_behind where left_behind.company_id = ${input.companyId}
-        and left_behind.id in (${sql.join(pin.missingRunIds.map(id => sql`${id}::uuid`), sql`, `)}) and left_behind.started_at is not null)`)).returning({ id: heartbeatRuns.id });
+        and left_behind.id in (${sql.join(runsPassedOver(pin).map(id => sql`${id}::uuid`), sql`, `)}) and left_behind.started_at is not null)`)).returning({ id: heartbeatRuns.id });
   if (!written) throw new Error("runner_harness_state_mismatch: the run is over, or not known to have started after the turns that it leaves behind");
   if (enabled && input.restored) {
     const { continueFromStore } = await import("./history-from-store.fork.js");

@@ -97,7 +97,8 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(runs).toHaveLength(5);
     if (who === "the server") expect(next).toMatchObject({ retryOfRunId: fallen.id, contextSnapshot: { requireSameSession: true } });
     expect(next, next.error ?? "second opening").toMatchObject({ status: "succeeded", nativeSessionId: saved.nativeSessionId,
-      runnerProfileJson: { lastSavedTurn: { savedRunId: saved.id, lostRunId: cut, missingRunIds: [fallen.id, cut], answers: 0 } } });
+      runnerProfileJson: { lastSavedTurn: { savedRunId: saved.id, lostRunId: cut, missingRunIds: [cut], openingRunIds: [fallen.id],
+        retry: { failedRunId: fallen.id }, answers: 0 } } });
     const turns = await t.turns();
     expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);

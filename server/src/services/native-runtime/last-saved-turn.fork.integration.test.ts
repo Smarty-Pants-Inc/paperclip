@@ -72,11 +72,11 @@ describe("the turn before a possible recovery", () => {
     expect(await turnBeforeWantsALook(db, input)).toBe(expected);
   });
 
-  it("looks through a failed step back only before dispatch and any provider turn event", async () => {
+  it.each(["turn.accepted", "provider.event"])("looks through a failed step back only before dispatch and %s", async eventType => {
     const input = await task(), runId = randomUUID(), lostRunId = randomUUID();
     const lastSavedTurn = { schema: "paperclip.last-saved-turn.v1", sandbox: "restarted", savedRunId: randomUUID(),
       lostRunId, missingRunIds: [lostRunId], answers: 0 };
-    await db.insert(heartbeatRuns).values({ ...cancelled, id: runId, issueId: input.issueId, status: "failed", runnerProfileJson: { lastSavedTurn } });
+    await db.insert(heartbeatRuns).values({ ...cancelled, id: runId, issueId: input.issueId, status: "failed", runtimeMode: "native", runnerProfileJson: { lastSavedTurn } });
     expect(await turnBeforeWantsALook(db, input)).toBe(true);
     await db.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, runId));
     expect(await turnBeforeWantsALook(db, input)).toBe(false);
@@ -84,7 +84,7 @@ describe("the turn before a possible recovery", () => {
     await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.failed",
       payload: { error: { code: "notification_transport_failed" } } });
     expect(await turnBeforeWantsALook(db, input)).toBe(true);
-    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 2, eventType: "turn.accepted" });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 2, eventType });
     expect(await turnBeforeWantsALook(db, input)).toBe(false);
   });
 

@@ -20,8 +20,9 @@ import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
-import { heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { readKeptPiCrash } from "./native-terminal-hold.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -33,13 +34,16 @@ const ranLast = [desc(sql`coalesce(heartbeat_runs.started_at, heartbeat_runs.cre
 
 // A turn.failed written by the server for a broken connection is not the provider's word.
 const ONLY_THE_CONNECTION = "notification_transport_failed";
-// Different from a refused seal: even the reservation to send the first message must be absent.
-const fellBeforeTurn = sql<boolean>`(${heartbeatRuns.status} in ('failed', 'interrupted', 'timed_out')
-  and ${heartbeatRuns.runnerProfileJson}#>>'{lastSavedTurn,schema}' = 'paperclip.last-saved-turn.v1'
+export const TURN_START_EVENTS = [...NATIVE_SESSION_PROVIDER_EVENT_TYPES, "turn.accepted"];
+// A copied checkpoint or a step-back pin isn't a turn. Ask the same question again on every store claim;
+// only the writer can also rule out a sealed piece from one of these runs.
+export const fellBeforeTurn = sql<boolean>`(${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} in ('failed', 'interrupted', 'timed_out')
   and ${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted' is distinct from 'true'
   and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,activeTurnId}' is null
+  and not exists (select 1 from native_run_results r where r.company_id = heartbeat_runs.company_id and r.run_id = heartbeat_runs.id)
   and not exists (select 1 from heartbeat_run_events work where work.company_id = heartbeat_runs.company_id and work.run_id = heartbeat_runs.id
-    and (work.event_type like 'turn.%' or work.event_type like 'item.%' or work.event_type like 'tool.%' or work.event_type like 'semantic_tool.%')
+    and (work.event_type in (${sql.join(TURN_START_EVENTS.map(type => sql`${type}`), sql`, `)})
+      or work.event_type like 'turn.%' or work.event_type like 'item.%' or work.event_type like 'tool.%' or work.event_type like 'semantic_tool.%')
     and not (work.event_type = 'turn.failed' and coalesce(work.payload#>>'{error,code}', work.payload#>>'{prpEvent,payload,error,code}', '') = ${ONLY_THE_CONNECTION})))`;
 
 /** The runs whose turn this server holds a copy of, the newest copy first. A copy is checked when it is opened, not here. */
@@ -57,7 +61,7 @@ async function copiesOfThisServer(profile: Record<string, unknown>): Promise<str
  * nothing is, or the runs of this session leave it open.
  */
 export async function lastSavedTurn(db: Db, session: Session & { currentRunId: string; newestRunId: string; /** The newest turn never ended. */ cut?: boolean }):
-  Promise<Pick<LastSavedTurnPin, "savedRunId" | "missingRunIds" | "rememberedRunIds" | "answers" | "retry"> & { from: "store" | "server" } | null> {
+  Promise<Pick<LastSavedTurnPin, "savedRunId" | "missingRunIds" | "openingRunIds" | "rememberedRunIds" | "answers" | "retry"> & { from: "store" | "server" } | null> {
   const runs = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, heardNothing, fellBeforeTurn, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, profile: heartbeatRuns.runnerProfileJson,
     phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,
     recoveryState: nativeRunFinalizations.recoveryState, journal: nativeRunnerCheckpoints.part, scope: nativeHarnessBackups.scopeDigest, manifest: nativeHarnessBackups.manifestSha256 })
@@ -82,7 +86,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   let retry: LastSavedTurnPin["retry"];
   if (opening) {
     const pin = record(opening.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin;
-    if (!opening.fellBeforeTurn || opening.resultId || pin.sandbox !== "restarted"
+    if (!opening.fellBeforeTurn || pin.schema !== "paperclip.last-saved-turn.v1" || pin.sandbox !== "restarted"
       || !Array.isArray(pin.missingRunIds) || !pin.missingRunIds.includes(newest.id)) return null;
     // Its Runner can save a different journal, even a shorter transcript. Use the original pair or neither.
     const original = earlier.findIndex(run => run.id === pin.savedRunId);
@@ -103,7 +107,8 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   const saved = earlier[at];
   // A start that went back and was refused saves the place that it went back to. What was missing there still is.
   const place = saved?.heardNothing ? record(saved.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin | undefined : undefined;
-  const missing = earlier.filter((run, i) => i < at || place?.missingRunIds.includes(run.id) && !place.rememberedRunIds?.includes(run.id));
+  const carried = place ? runsPassedOver(place).filter(id => !place.rememberedRunIds?.includes(id)) : [];
+  const missing = earlier.filter((run, i) => i < at || carried.includes(run.id));
   if (!saved || !missing.includes(newest) || !saved.journal || saved.runtimeMode !== "native") return null;
   // The run to resume is looked for by when it was made (findNativeSessionResumeRun).
   const remembered = earlier.slice(at + 1).filter(run => run.createdAt >= saved.createdAt && !missing.includes(run)).map(run => run.id);
@@ -117,8 +122,14 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   const conversation = (run: typeof newest) => record(record(run.profile).sessionCheckpoint).providerSessionId;
   if (typeof conversation(saved) !== "string" || conversation(saved) !== conversation(newest)
     || opening && conversation(opening) != null && conversation(opening) !== conversation(saved)) return null;
-  // A start that failed before it had a turn, or before the agent heard anything, is one of the runs, not one of the answers.
-  return { savedRunId: saved.id, missingRunIds: [...missing.map(run => run.id), ...remembered], ...(remembered.length ? { rememberedRunIds: remembered } : {}),
+  // All the runs must be settled, but only the missing turns need a handoff.
+  const missingRunIds: string[] = [], openingRunIds: string[] = [];
+  for (const run of missing) {
+    if (session.cut && run !== newest && run.fellBeforeTurn) openingRunIds.push(run.id);
+    else missingRunIds.push(run.id);
+  }
+  return { savedRunId: saved.id, missingRunIds: [...missingRunIds, ...remembered],
+    ...(openingRunIds.length ? { openingRunIds } : {}), ...(remembered.length ? { rememberedRunIds: remembered } : {}),
     answers: missing.filter(run => run.resultId && !run.heardNothing).length,
     ...(retry ? { retry } : {}), from: saved.scope !== null || retry?.manifestSha256 ? "store" : "server" };
 }
