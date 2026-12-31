@@ -9,54 +9,21 @@ const HEARTBEAT_RUN_SUMMARY_SECRET_PREVIEW_MAX_CHARS = 8192;
 const csHasSecretRedactionsSql = sql`jsonb_typeof("cs"."paperclip_secret_redactions") = 'array' and jsonb_array_length("cs"."paperclip_secret_redactions") > 0`;
 
 export function buildContextSnapshotLateral(safeForLegacyEncoding: boolean) {
-  if (safeForLegacyEncoding) {
-    return sql`lateral (
-      select
-        max(e.value #>> '{}') filter (where e.key = 'issueId') as "issue_id",
-        max(e.value #>> '{}') filter (where e.key = 'taskId') as "task_id",
-        max(e.value #>> '{}') filter (where e.key = 'taskKey') as "task_key",
-        max(e.value #>> '{}') filter (where e.key = 'commentId') as "comment_id",
-        max(e.value #>> '{}') filter (where e.key = 'wakeCommentId') as "wake_comment_id",
-        max(e.value #>> '{}') filter (where e.key = 'wakeReason') as "wake_reason",
-        max(e.value #>> '{}') filter (where e.key = 'wakeSource') as "wake_source",
-        max(e.value #>> '{}') filter (where e.key = 'wakeTriggerDetail') as "wake_trigger_detail",
-        max(e.value #>> '{}') filter (where e.key = 'source') as "source"
-      from jsonb_each(
-        case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-          then ${heartbeatRuns.contextSnapshot}
-          else '{}'::jsonb
-        end
-      ) as e(key, value)
-      where e.key in (
-        'issueId', 'taskId', 'taskKey', 'commentId', 'wakeCommentId',
-        'wakeReason', 'wakeSource', 'wakeTriggerDetail', 'source'
-      )
-    ) as "cs"`;
-  }
-
+  // Fork: jsonb_each spools even the large fields the page discards. The empty path
+  // opens the context once below OFFSET 0; named lookups on non-objects return null.
   return sql`lateral (
     select
-      max(e.value #>> '{}') filter (where e.key = 'issueId') as "issue_id",
-      max(e.value #>> '{}') filter (where e.key = 'taskId') as "task_id",
-      max(e.value #>> '{}') filter (where e.key = 'taskKey') as "task_key",
-      max(e.value #>> '{}') filter (where e.key = 'commentId') as "comment_id",
-      max(e.value #>> '{}') filter (where e.key = 'wakeCommentId') as "wake_comment_id",
-      max(e.value #>> '{}') filter (where e.key = 'wakeReason') as "wake_reason",
-      max(e.value #>> '{}') filter (where e.key = 'wakeSource') as "wake_source",
-      max(e.value #>> '{}') filter (where e.key = 'wakeTriggerDetail') as "wake_trigger_detail",
-      max(e.value #>> '{}') filter (where e.key = 'source') as "source",
-      (array_agg(e.value) filter (where e.key = 'paperclipSecretRedactions'))[1] as "paperclip_secret_redactions"
-    from jsonb_each(
-      case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-        then ${heartbeatRuns.contextSnapshot}
-        else '{}'::jsonb
-      end
-    ) as e(key, value)
-    where e.key in (
-      'issueId', 'taskId', 'taskKey', 'commentId', 'wakeCommentId',
-      'wakeReason', 'wakeSource', 'wakeTriggerDetail', 'source',
-      'paperclipSecretRedactions'
-    )
+      doc ->> 'issueId' as "issue_id",
+      doc ->> 'taskId' as "task_id",
+      doc ->> 'taskKey' as "task_key",
+      doc ->> 'commentId' as "comment_id",
+      doc ->> 'wakeCommentId' as "wake_comment_id",
+      doc ->> 'wakeReason' as "wake_reason",
+      doc ->> 'wakeSource' as "wake_source",
+      doc ->> 'wakeTriggerDetail' as "wake_trigger_detail",
+      doc ->> 'source' as "source"
+      ${safeForLegacyEncoding ? sql`` : sql`, doc -> 'paperclipSecretRedactions' as "paperclip_secret_redactions"`}
+    from (select ${heartbeatRuns.contextSnapshot} #> '{}' as doc offset 0) snapshot
   ) as "cs"`;
 }
 
