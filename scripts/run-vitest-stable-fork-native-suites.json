@@ -398,5 +398,6 @@
   "server/src/services/heartbeat/blocker-removed-while-claiming.fork.integration.test.ts",
   "server/src/services/native-runtime/message-after-stop-on-first-start.fork.integration.test.ts",
   "server/src/services/native-runtime/withdrawn-try-keeps-conversation.fork.integration.test.ts",
-  "server/src/services/native-runtime/warm-hire.fork.integration.test.ts"
+  "server/src/services/native-runtime/warm-hire.fork.integration.test.ts",
+  "server/src/services/native-runtime/chat-start-fell-in-setup.fork.integration.test.ts"
 ]
