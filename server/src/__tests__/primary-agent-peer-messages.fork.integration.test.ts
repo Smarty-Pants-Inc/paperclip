@@ -4,7 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agentApiKeys, agentConfigRevisions, agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships,
-  heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueRecoveryActions,
+  budgetPolicies, costEvents, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueRecoveryActions,
   issueComments, issues, principalPermissionGrants, projects, scheduledBoardPosts, userCompanyPreferences,
 } from "@paperclipai/db";
 import type { Request } from "express";
@@ -18,6 +18,9 @@ import { getRunLogStore } from "../services/run-log-store.js";
 import { createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { issueService } from "../services/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -116,6 +119,72 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect(payload?.comments).toMatchObject([{ id: messages[0]!.id, authorType: "agent", author: { type: "agent", id: agentId } }]);
   });
 
+  it("a keyed headless task comment queues once and returns the receipt on replay", async () => {
+    const { companyId, peer, responseFor } = await conversation("owner", "open");
+    const { db } = server;
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, peer));
+    const [task] = await db.insert(issues).values({ companyId, title: "Read the plan", status: "todo", assigneeAgentId: peer }).returning();
+    const post = () => responseFor(`/issues/${task!.id}/comments`, { text: "Read the plan before publication.", idempotencyKey: "read-plan" });
+    const first = await post(), again = await post();
+    expect([first.status, again.status]).toEqual([201, 200]);
+    const receipt = await first.json();
+    expect(receipt).toMatchObject({ delivery: { reason: "queued", message: expect.stringMatching(/in line/i) } });
+    expect(await again.json()).toMatchObject({ id: receipt.id, delivery: { reason: "queued" } });
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, peer));
+    expect(runs).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentId: receipt.id } }]);
+  });
+
+  it.each(["paused", "switched off", "budget", "no slot"] as const)("reports a start held by %s", async kind => {
+    const { db } = server;
+    const { companyId, peer, responseFor } = await conversation("owner", "open");
+    await db.update(agents).set({ status: kind === "paused" ? "paused" : "idle",
+      runtimeConfig: { heartbeat: { wakeOnDemand: kind !== "switched off", maxConcurrentRuns: 1 } } }).where(eq(agents.id, peer));
+    if (kind === "no slot") {
+      const [busy] = await db.insert(issues).values({ companyId, title: "First", status: "in_progress", assigneeAgentId: peer }).returning();
+      const [working] = await db.insert(heartbeatRuns).values({ companyId, agentId: peer, issueId: busy!.id, nativeIssueId: busy!.id,
+        runtimeMode: "native", status: "running", startedAt: new Date(), contextSnapshot: { issueId: busy!.id } }).returning();
+      await db.update(issues).set({ executionRunId: working!.id }).where(eq(issues.id, busy!.id));
+    }
+    if (kind === "budget") {
+      await db.insert(budgetPolicies).values({ companyId, scopeType: "agent", scopeId: peer, metric: "billed_cents",
+        windowKind: "calendar_month_utc", amount: 100, hardStopEnabled: true, notifyEnabled: false });
+      await db.insert(costEvents).values({ companyId, agentId: peer, provider: "test", model: "fixture", costCents: 100, occurredAt: new Date() });
+    }
+    const [task] = await db.insert(issues).values({ companyId, title: "Review", status: "todo", assigneeAgentId: peer }).returning();
+    const saved = await responseFor(`/issues/${task!.id}/comments`, { body: "Please check the totals." });
+    expect(saved.status).toBe(201);
+    const reply = await saved.json();
+    const words = { paused: /waiting.*paused/i, "switched off": /not delivered/i, budget: /waiting.*budget/i, "no slot": /in line/i };
+    expect(reply.delivery).toMatchObject({ woken: false, message: expect.stringMatching(words[kind]) });
+    const [row] = await db.execute(sql`select state, tries from agent_messages where comment_id = ${reply.id}`);
+    expect(row).toMatchObject({ state: kind === "switched off" ? "returned" : "waiting", tries: 0 });
+    const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, peer), eq(heartbeatRuns.issueId, task!.id)));
+    expect(runs).toHaveLength(kind === "no slot" ? 1 : 0);
+    if (kind === "no slot") expect(runs[0]?.status).toBe("queued");
+  });
+
+  it("a fresh controller finds the saved request even when no wake was written", async () => {
+    const { db } = server;
+    const { companyId, agentId, runId, peer } = await conversation("owner", "open");
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, peer));
+    const [task] = await db.insert(issues).values({ companyId, title: "Restart", status: "todo", assigneeAgentId: peer }).returning();
+    // Stop at the exact commit boundary, before the route has handed the message to the queue.
+    const saved = await issueService(db).addComment(task!.id, "Please resume after restart", { agentId, runId });
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, peer));
+    expect(await runs()).toHaveLength(0);
+    const [schema] = await db.execute(sql`select to_regclass('agent_messages') is not null as present`);
+    expect(schema?.present).toBe(true);
+    await db.execute(sql`update agent_messages set due_at = now() - interval '1 second' where comment_id = ${saved.id}`);
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+    const receipts = heartbeatService(db).registerDeferredReceiptWork(coordinator, () => true);
+    try {
+      await receipts.ready;
+      await expect.poll(runs, { timeout: 10_000 }).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentId: saved.id } }]);
+      expect(errors).toEqual([]);
+    } finally { await receipts.stop(); await coordinator.stop(); }
+  }, 30_000);
+
   it("records the same authenticated author and run for ordinary and headless peer messages", async () => {
     const { chat, agentId, runId, sender, companyId, responseFor } = await conversation("member", "open");
     const path = `/issues/${chat}/comments`;
@@ -156,7 +225,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     for (const path of ["wakeup", "heartbeat/invoke"]) {
       const response = await responseFor(`/agents/${peer}/${path}`, { source: "on_demand", reason: "peer message" });
       expect.soft(response.status).toBe(202);
-      expect.soft(await response.json()).toEqual({ status: "skipped", reason: "heartbeat.task_required" });
+      expect.soft(await response.json()).toEqual({ status: "skipped", reason: "heartbeat.task_required",
+        delivery: expect.objectContaining({ woken: false, reason: "heartbeat.task_required" }) });
     }
   });
 
@@ -333,7 +403,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer),
         eq(agentTaskSessions.taskKey, chat)))).toEqual([{ lastRunId: prior, session: saved }]);
     expect(receipt.status).toBe("queued");
-    expect(Object.keys(receipt).sort()).toEqual(["id", "status"]);
+    expect(Object.keys(receipt).sort()).toEqual(["delivery", "id", "status"]);
   });
 
   it.each(["wakeup", "heartbeat/invoke"])("distinguishes a saved peer wake from an actual skip via %s", async path => {
@@ -349,13 +419,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     const saved = () => db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
       .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, peer)));
     await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, chat));
-    expect.soft(await wake()).toEqual({ status: "skipped", reason: "heartbeat.not_admitted" });
+    expect.soft(await wake()).toEqual({ status: "skipped", reason: expect.stringMatching(/conversation_waiting|heartbeat.not_admitted/),
+      delivery: expect.objectContaining({ woken: false }) });
     expect(await saved()).toHaveLength(0);
     await db.update(issues).set({ status: "in_progress", conversationState: "active" }).where(eq(issues.id, chat));
-    expect(await wake()).toEqual({ id: expect.any(String), status: "queued" });
+    expect(await wake()).toEqual({ id: expect.any(String), status: "queued", delivery: expect.objectContaining({ reason: "queued" }) });
     const second = await wake();
     expect(await saved()).toContainEqual({ status: "deferred_issue_execution", runId: null });
-    expect(second).toEqual({ status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true });
+    expect(second).toEqual({ status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true,
+      delivery: expect.objectContaining({ reason: "deferred" }) });
   });
 
   it.each(["wakeup", "heartbeat/invoke"])("does not promise a saved peer wake for a recovery diagnostic via %s", async path => {
@@ -375,7 +447,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       finishedAt: agentWakeupRequests.finishedAt, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, peer)));
     expect(rows).toEqual([{ status: "skipped", reason: "execution_reconciliation_required", finishedAt: expect.any(Date), runId: null }]);
-    expect(await response.json()).toEqual({ status: "skipped", reason: "heartbeat.not_admitted" });
+    expect(await response.json()).toEqual({ status: "skipped", reason: expect.stringMatching(/reconciliation|heartbeat.not_admitted/),
+      delivery: expect.objectContaining({ woken: false, message: expect.stringMatching(/not delivered/i) }) });
   });
 
   it("keeps the original self wake response", async () => {

@@ -1,8 +1,8 @@
 // test-budget:allow-standalone-db: check the sender's actual Runner and HTTP receipts alongside persisted wakes.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentTaskSessions, agentWakeupRequests, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -33,6 +33,8 @@ describe("a peer asking for a second read", () => {
       adapterType: "process", adapterConfig: { command: "/usr/bin/true" } });
     await db.insert(issues).values({ id: taskId, companyId: f.companyId, assigneeAgentId: target, title: "Check plan", status,
       completedAt: status === "done" ? new Date() : null, cancelledAt: status === "cancelled" ? new Date() : null });
+    if (resume && sender !== "board") await db.insert(agentTaskSessions).values({ companyId: f.companyId,
+      agentId: target, taskKey: taskId, adapterType: "process", sessionDisplayId: "plan-review" });
     const body = { body: "Can you check the revised plan and reply?", ...(resume ? { resume: true } : {}) };
     const send = async () => {
       if (sender !== "board") return f.authority.execute({ tool: sender, callId: randomUUID(), arguments: sender === "comment_on_task"
@@ -53,7 +55,15 @@ describe("a peer asking for a second read", () => {
       await expect.poll(wakes, { timeout: 5_000 }).toEqual([reopened ? "issue_reopened_via_comment" : "issue_commented"]);
     }
     await heartbeatService(db).drainActiveRunExecutions();
-    if (status === "in_progress" || reopened || sender === "board") expect(result).not.toHaveProperty("data.delivery");
+    if (sender === "board") expect(result).not.toHaveProperty("data.delivery");
+    else if (status === "in_progress" || reopened) {
+      expect(result).toMatchObject({ data: { delivery: { reason: expect.any(String), woken: expect.any(Boolean),
+        message: reopened ? expect.stringMatching(/open again/i) : expect.any(String) } } });
+      if (reopened) {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, target));
+        expect(run).toMatchObject({ sessionIdBefore: "plan-review", contextSnapshot: { wakeCommentId: saved!.id } });
+      }
+    }
     if (status !== "in_progress" && !reopened) {
       const [after] = await db.select().from(issues).where(eq(issues.id, taskId));
       expect(after?.status).toBe(status);
@@ -179,7 +189,37 @@ describe("a peer asking for a second read", () => {
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, target))).toEqual([]);
     }, 30_000);
 
-  // "told" = the answer says that nobody was woken; "woken" = the owner is woken once; "silent" = neither.
+  it.each(["done", "in_progress"] as const)("a marked note on %s starts nobody, even by tool", async status => {
+    const { db } = server;
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    const target = randomUUID(), taskId = randomUUID();
+    await db.insert(agents).values({ id: target, companyId: f.companyId, name: "Reader", adapterType: "process",
+      adapterConfig: { command: "/usr/bin/true" } });
+    await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Results", status, assigneeAgentId: target });
+    const reply = await f.authority.execute({ tool: "comment_on_task", callId: randomUUID(),
+      arguments: { taskId, note: true, body: "For the record, the figures agree." } });
+    expect(reply).toMatchObject({ ok: true, data: { delivery: { woken: false, message: expect.stringMatching(/note/i) } } });
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, target))).toHaveLength(0);
+    expect(await db.execute(sql`select kind, state from agent_messages where issue_id = ${taskId}`))
+      .toMatchObject([{ kind: "note", state: "withdrawn" }]);
+  });
+
+  it("a lead's completion and thanks are one act, not a new request", async () => {
+    const { db } = server;
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    const target = randomUUID(), taskId = randomUUID();
+    await db.insert(agents).values({ id: target, companyId: f.companyId, name: "Author", adapterType: "process", reportsTo: f.agentId });
+    await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Check", status: "in_review",
+      assigneeAgentId: target, createdByAgentId: f.agentId });
+    const reply = await f.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+      operationId: "PATCH /api/issues/{id}", pathParams: { id: taskId }, body: { status: "done", comment: "Checked, thanks" } } });
+    expect(reply).toMatchObject({ ok: true, data: { status: "done", delivery: { woken: false, message: expect.stringMatching(/note/i) } } });
+    expect(await db.execute(sql`select kind from agent_messages where issue_id = ${taskId}`)).toMatchObject([{ kind: "note" }]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, target))).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, taskId)))[0]?.status).toBe("done");
+  });
+
+  // "told" = the answer describes a closed task; "woken" = the owner is woken once; "silent" = no wake.
   it.each([
     ["done", "other", "told", {}], ["cancelled", "other", "told", {}], ["done", "other", "told", { priority: "high" }],
     ["done", "handed over", "told", {}], ["done", "nobody", "told", {}],
@@ -213,7 +253,8 @@ describe("a peer asking for a second read", () => {
     if (expected === "woken") await expect.poll(wakes, { timeout: 5_000 }).toBe(1);
     await heartbeatService(db).drainActiveRunExecutions();
     expect(await wakes()).toBe(expected === "woken" ? 1 : 0);
-    if (expected !== "told") return expect(result).not.toHaveProperty("data.delivery");
+    if (whose === "person") return expect(result).not.toHaveProperty("data.delivery");
+    if (expected !== "told") return expect(result).toHaveProperty("data.delivery.message");
     const [after] = await db.select().from(issues).where(eq(issues.id, taskId));
     expect(after?.status).toBe(status);
     expect(result).toMatchObject({ data: { delivery: { woken: false, reason: `issue_${status}`, message: expect.stringMatching(/nobody was woken/) } } });

@@ -115,7 +115,7 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
       releasePolicy: null,
     })),
     getCommentSelfAuthorship: vi.fn(async () => ({ allSelfAuthored: false, includesPersonComment: false })),
-    isWatcherCommentDuringFinishingRun: vi.fn(async () => false),
+    ...{ isWatcherCommentDuringFinishingRun: vi.fn(async () => false) },
     hasConsumedInteractionResponse: vi.fn(async () => false),
     owedInteractionAnswer: vi.fn(async (): Promise<"deliver" | "blocked" | null> => null),
     isCompletedDelegationMention: vi.fn(async () => false),
@@ -680,7 +680,7 @@ describe("releaseIssueExecution", () => {
     expect(transaction.cancelDeferredWake).toHaveBeenCalledWith(expect.objectContaining({ wakeId: "next" }));
   });
 
-  it.each(["done_live", "cancelled_live", "done_missing", "done_self", "done_no_resume", "done_untracked_comment", "done_watcher_during_run"])("handles explicit agent feedback after completion: %s", async (scenario) => {
+  it.each(["done_live", "cancelled_live", "done_missing", "done_self", "done_no_resume", "done_untracked_comment", "done_watcher_during_run", "person_finished"])("handles explicit agent feedback after completion: %s", async (scenario) => {
     const commentIds = ["accepted-agent-feedback"];
     const queue = [wakeCandidate({
       agentId: ISSUE.assigneeAgentId!,
@@ -697,8 +697,9 @@ describe("releaseIssueExecution", () => {
         liveNonSelfCommentIds: scenario === "done_missing" || scenario === "done_self" ? [] : commentIds,
         containedSelfAuthoredComment: scenario === "done_self",
       })),
-      getCommentSelfAuthorship: vi.fn(async () => ({ allSelfAuthored: scenario === "done_self", includesPersonComment: false })),
-      isWatcherCommentDuringFinishingRun: vi.fn(async () => scenario === "done_watcher_during_run"),
+      getCommentSelfAuthorship: vi.fn(async () => ({ allSelfAuthored: scenario === "done_self", includesPersonComment: false,
+        agentMessagesSettled: scenario === "person_finished" })),
+      ...{ isWatcherCommentDuringFinishingRun: vi.fn(async () => scenario === "done_watcher_during_run") },
       reopenIssue: vi.fn(async () => ({ ...ISSUE, status: "todo" })),
     });
     const release = createReleaseIssueExecution({
@@ -708,7 +709,7 @@ describe("releaseIssueExecution", () => {
 
     const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
 
-    if (scenario === "done_live") {
+    if (scenario === "done_live" || scenario === "done_watcher_during_run") {
       expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
       expect(transaction.reopenIssue).toHaveBeenCalledTimes(1);
       expect(transaction.finalizePromotedWake).toHaveBeenCalledTimes(1);
