@@ -4900,13 +4900,10 @@ describe("TaskChatThread runtime transcript selection", () => {
         },
       });
 
-      expect(
-        container.querySelector('[data-testid="task-chat-live-run-pill"]'),
-      ).not.toBeNull();
-      expect(
-        container.querySelector('[data-testid="task-chat-phase-interstitial"]')
-          ?.textContent,
-      ).toContain(`Active ${adapterType} output`);
+      expect(taskStatusLine()?.getAttribute("data-state")).toBe("working");
+      expect(container.querySelector('[data-testid="task-chat-live-run-pill"]')).toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')?.textContent)
+        .toContain(`Active ${adapterType} output`);
       expect(
         container.querySelector('[data-testid="task-chat-runner-turn"]'),
       ).toBeNull();
@@ -4996,10 +4993,9 @@ describe("TaskChatThread runtime transcript selection", () => {
           },
       });
 
-      const tail = container.querySelector(
-        '[data-testid="task-chat-live-transcript"]',
-      );
-      expect(tail?.textContent).toContain("Preparing direct runtime");
+      expect(taskActivity()?.textContent).toBe("Starting");
+      expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
+      expect(container.textContent).not.toContain("Preparing direct runtime");
       expect(
         container.querySelector('[data-testid="task-chat-runner-turn"]'),
       ).toBeNull();
@@ -7197,7 +7193,7 @@ describe("TaskChatThread live transcript", () => {
     ).not.toBeNull();
   });
 
-  it("surfaces the live runtime status while no transcript has streamed yet", () => {
+  it("shows one startup status instead of raw runtime text before a transcript arrives", () => {
     // Sandbox runs spend their first minutes in preparation phases (config
     // seed, workspace sync) with zero transcript entries. The tail must show
     // the run's runtime-progress status instead of an opaque wait message.
@@ -7225,25 +7221,21 @@ describe("TaskChatThread live transcript", () => {
       },
     });
 
-    const tail = container.querySelector(
-      '[data-testid="task-chat-live-transcript"]',
-    );
-    expect(tail).not.toBeNull();
-    expect(tail!.textContent).toContain("Syncing workspace to environment");
-    expect(tail!.textContent).not.toContain("Waiting for transcript...");
+    expect(taskActivity()?.textContent).toBe("Starting");
+    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
+    expect(container.textContent).not.toContain("Syncing workspace to environment");
+    expect(container.textContent).not.toContain("Waiting for transcript...");
 
-    // Without a runtime status, the working indicator remains the only visible activity.
+    // A new run without a runtime message has the same single status.
     renderThread({
       comments: [],
       onAdd: async () => {},
       issueStatus: "in_progress",
       activeRun: { ...baseRun, id: "run-prep-2" },
     });
-    const tail2 = container.querySelector(
-      '[data-testid="task-chat-live-transcript"]',
-    );
-    expect(tail2!.textContent).toContain("Working");
-    expect(tail2!.textContent).not.toContain("Waiting for transcript...");
+    expect(taskActivity()?.textContent).toBe("Starting");
+    expect(container.querySelector('[data-testid="task-chat-live-transcript"]')).toBeNull();
+    expect(container.textContent).not.toContain("Waiting for transcript...");
   });
 
   it("does not send a workspace bootstrap failure to connection settings", () => {
