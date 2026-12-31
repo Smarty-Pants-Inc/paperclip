@@ -6,6 +6,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { modelWaitOf } from "@/lib/agent-queue-wait";
 import { isContinuationWait, pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { CONTINUATION_WAIT_LABEL } from "@/lib/runRetryState";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
@@ -5946,7 +5947,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !isUserStop(observedRunId) && isConversationRecovery(props.interruption,
     terminalStatuses.get(observedRunId) ?? linkedRunMetaById.get(observedRunId)?.status);
   const requestLabel = recoveryOwnsStatus ? "Preparing your reply…"
-    : requestWait?.message ?? (requestStatus === "queued" ? requestExecution?.cause ? requestExecution.label : "Queued" : undefined) ?? "Starting…";
+    : requestWait?.message ?? (requestStatus === "queued"
+      ? requestExecution?.cause ? modelWaitOf(requestExecution) ?? requestExecution.label : "Queued"
+      : "Starting…");
   // While the task offers Retry nothing is on its way by itself: words, no working sign.
   const requestWorking = !(recoveryOwnsStatus && props.interruption?.state === "failed" && props.interruption.canRetry) &&
     (HELD_BY_RECOVERY_REASONS.has(requestWait?.reason ?? requestExecution?.cause ?? "") ||

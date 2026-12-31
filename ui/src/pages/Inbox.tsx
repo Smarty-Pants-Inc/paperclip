@@ -3185,6 +3185,7 @@ function StreamlinedInbox({
                   const originatingViaAgentId =
                     originatingActor?.kind === "user" ? originatingActor.viaAgentId ?? null : null;
                   const isLive = liveIssueIds.has(issue.id);
+                  const waiting = issueWaitingOf(liveIssueIds, issue.id);
                   const loadedSubtreeLiveCount = subtreeLiveCounts.get(issue.id) ?? 0;
                   const runningDescendantCount = resolveIssueRunningDescendantCount(issue, subtreeCounts.running.get(issue.id) ?? 0);
                   const blockerAttention = resolveInboxIssueBlockerAttention(issue, {
@@ -3233,11 +3234,12 @@ function StreamlinedInbox({
                         <span data-slot="task-row-disclosure-spacer" className={cn("h-4 w-4 shrink-0", !nestingEnabled && "hidden sm:block")} aria-hidden="true" />
                       ) : undefined}
                       statusSlot={streamlinedUiEnabled ? rowStatusIcon : undefined}
+                      metadataWithTitle={Boolean(waiting?.modelWait)}
                       metadata={streamlinedUiEnabled ? (
                         <InboxIssueMetaLeading
                           issue={issue}
                           isLive={isLive}
-                          waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                          waiting={waiting}
                           subtreeLiveCount={runningDescendantCount}
                           showSubtreeLiveChip={showSubtreeLiveChip}
                           showStatus={false}
@@ -3271,7 +3273,7 @@ function StreamlinedInbox({
                           <InboxIssueMetaLeading
                             issue={issue}
                             isLive={isLive}
-                          waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                            waiting={waiting}
                             subtreeLiveCount={runningDescendantCount}
                             showSubtreeLiveChip={showSubtreeLiveChip}
                             showStatus={showStatus}

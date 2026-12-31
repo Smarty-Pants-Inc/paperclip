@@ -10,7 +10,7 @@ import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { formatAnswerDuration } from "./TaskChatAnswerFooter";
 import { taskChatAnswerElapsed } from "./answer-clock";
 import { cn } from "@/lib/utils";
-import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
+import { agentQueueWaitOf, compactModelWait, modelWaitOf } from "@/lib/agent-queue-wait";
 import type { TaskChatItem } from "./task-chat-model";
 import { toolActivityPresentation } from "./tool-taxonomy";
 
@@ -56,6 +56,7 @@ const activityLabels: Readonly<Record<string, string>> = {
 export interface TaskChatLineState {
   label: string;
   working: boolean;
+  modelWait?: string;
 }
 
 /** A taken run slot in plain words: no queue arithmetic and no settings link in the chat. */
@@ -81,6 +82,8 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   if (stopping) return { label: "Stopping", working: true };
   const agentQueue = status === "queued" ? agentQueueWaitOf(execution) : null;
   if (agentQueue) return { label: slotWaitLabel(agentQueue), working: false };
+  const modelWait = modelWaitOf(execution);
+  if (modelWait) return { label: compactModelWait(modelWait), working: false, modelWait };
   if (execution && (execution.cause || ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(execution.phase))) {
     return { label: normalize(execution.label), working: false };
   }
@@ -136,8 +139,9 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
     data-wrap={wrap || undefined} data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className={cn("@container min-w-0 flex-1", !wrap && "truncate")} title={state.label}>
-      <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}{state.working
+    <span role="status" aria-live="polite" aria-atomic="true" title={state.modelWait ?? state.label}
+      className={cn("@container min-w-0 flex-1", state.modelWait ? "text-balance leading-4" : !wrap && "truncate")}>
+      <span className={cn("task-chat-status-label", state.modelWait && "whitespace-normal!", state.working && "task-chat-status-shimmer")}>{state.label}{state.working
         ? <span aria-hidden="true" className="task-chat-status-band"><span data-label={state.label} /></span> : null}</span>
     </span>
     {duration != null ? <span className="task-chat-status-clock ml-auto shrink-0 pl-2 tabular-nums"

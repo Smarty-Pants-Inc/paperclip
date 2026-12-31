@@ -6,7 +6,7 @@ import { useTaskChatExpansion } from "./expansion-state";
 import { useTaskChatReaderAway } from "./reader-position";
 import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
-import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
+import { agentQueueWaitOf, modelWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
@@ -193,7 +193,9 @@ function runnerWaitingLabel({ runId, status, execution, preparationLabel }: Runn
   if (status === "stopping") return "Stopping…";
   if (isTerminalRunStatus(status)) return null;
   if (status === "running" && execution?.phase === "retry_scheduled") return null;
-  if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) return execution.label;
+  if (execution && (execution.cause || !["working", "reconnecting", "queued"].includes(execution.phase))) {
+    return modelWaitOf(execution) ?? execution.label;
+  }
   if (preparationLabel) return preparationLabel === "Starting…"
     ? waitingToStart ? WAITING_TO_START_LABEL : "Getting ready"
     : preparationLabel;

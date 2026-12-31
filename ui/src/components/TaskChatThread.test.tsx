@@ -35,6 +35,7 @@ import type {
 import { heartbeatsApi } from "@/api/heartbeats";
 import * as nativeTranscripts from "./transcript/useNativeRunTranscripts";
 import { nativeRunEventsToTranscript } from "./transcript/native-run-events";
+import { modelWait } from "@/fixtures/modelWait";
 import { genericPendingRequestConfirmationInteraction, pendingConnectionIntentInteraction } from "@/fixtures/issueThreadInteractionFixtures";
 import { TaskChatScrollNavigation, useTaskChatScrollNavigation } from "./task-chat/scroll-navigation";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -2153,6 +2154,17 @@ describe("TaskChatThread runtime transcript selection", () => {
     renderThread({ ...props, activeRun: { ...run, startupStage: "starting_agent" } });
     expect(container.textContent).not.toContain("Starting agent");
     expect(container.textContent).not.toContain("Resuming session");
+  });
+
+  it.each([false, true])("explains a model wait in chat (mobile=%s)", (mobile) => {
+    sidebarState.isMobile = mobile;
+    renderThread({
+      comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+      activeRun: { ...nativeRunningRun(), status: "queued", startedAt: null, execution: modelWait("GPT") },
+    });
+    const line = container.querySelector('[data-testid="task-chat-status-line"] [role="status"]');
+    expect(line?.textContent).toBe("Waiting for a free place on GPT");
+    expect(container.textContent).not.toContain("Waiting for GPT");
   });
 
   it("does not name a startup stage for a queued run", () => {
