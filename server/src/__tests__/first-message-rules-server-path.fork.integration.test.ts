@@ -9,10 +9,13 @@ import { startServer, terminal, until, type Server } from "./helpers/real-server
 // Fork. The real server as its own process, with the real runner daemon. Only the provider is scripted. Avery works
 // through the server's HTTP routes, and the test reads what the provider received and what Avery can open afterwards:
 // - the first message of a run holds the task rules, on a new session and on one that stays warm between two messages;
-// - an agent that reports a file it did not register is told the exact register_deliverable call, and that call works.
+// - an agent that reports a file it did not register is told the exact register_deliverable call, and that call works;
+//   for a name that the tool refuses, the agent gets the general advice and no call.
 
 const FILE_RULE = "When the requested result is a file, use register_deliverable before paperclip_finish.";
 const CSV = "month,total\nmarch,42\n";
+// A plain name that a command can take for an option, and one that register_deliverable refuses.
+const NAME = "-march.csv", BROKEN = "./out/ma\nrch.csv";
 
 /** The fixture, that logs each turn's message. In a turn about march.csv it acts as an agent: it writes the file,
  * reports it unregistered, follows the refusal to the letter, and reports again. */
@@ -42,8 +45,9 @@ async function act(turnId) {
       criteria: criteria.map(({ id }) => ({ criterionId: id, status: "satisfied", evidenceRefs: [] })) },
     evidence: [], verification: [], attentionRequests: [], artifacts: [{ kind: "file", ref }] });
   mkdirSync(cwd + "/out", { recursive: true });
-  writeFileSync(cwd + "/out/march.csv", ${JSON.stringify(CSV)});
-  const refusal = (await finish("out/march.csv")).text;
+  for (const name of [${JSON.stringify(BROKEN)}, ${JSON.stringify(NAME)}]) writeFileSync(cwd + "/" + name, ${JSON.stringify(CSV)});
+  await finish(${JSON.stringify(BROKEN)});
+  const refusal = (await finish(${JSON.stringify(NAME)})).text;
   const told = /Run: (.+?)\\. Call register_deliverable with (\\{.+?\\})\\. /.exec(refusal);
   if (!told) return;
   const [bytes, sha256] = execFileSync("sh", ["-c", told[1]], { cwd, encoding: "utf8" }).split(/\\s+/);
@@ -92,7 +96,7 @@ describe("the first message of a run holds the task rules, on the real server (f
   };
   const rules = (message: string) => (JSON.parse(message) as { constraints?: string[] }).constraints ?? [];
   const settled = (issueId: string, runs: number) => until(`${runs} finished runs`, async () => {
-    const rows = await server!.avery<Array<{ status: string }>>("list task runs", "GET", `/api/issues/${issueId}/runs`);
+    const rows = await server!.avery<Array<{ runId: string; status: string; startedAt: string }>>("list task runs", "GET", `/api/issues/${issueId}/runs`);
     return rows.length >= runs && rows.every(row => terminal.includes(row.status)) ? rows : null;
   }, 240_000);
 
@@ -104,23 +108,42 @@ describe("the first message of a run holds the task rules, on the real server (f
     const answers = saved("answers.jsonl");
     process.stdout.write(`OBS ${JSON.stringify({ rules: rules(saved("turns.jsonl")[0]), answers })}\n`);
     expect(rules(saved("turns.jsonl")[0])).toContainEqual(expect.stringContaining(FILE_RULE));
-    expect(answers.map(answer => [answer.tool, answer.success])).toEqual([["paperclip_finish", false], ["register_deliverable", true], ["paperclip_finish", true]]);
+    expect(answers.map(answer => [answer.tool, answer.success])).toEqual([["paperclip_finish", false], ["paperclip_finish", false],
+      ["register_deliverable", true], ["paperclip_finish", true]]);
+    expect(answers[0].text).toContain("workspace-only file");
+    expect(answers[0].text).not.toContain("Run: ");
     const [file] = await avery<Array<{ originalFilename: string; contentType: string; contentPath: string }>>("list files", "GET", `/api/issues/${id}/attachments`);
-    expect(file).toMatchObject({ originalFilename: "march.csv", contentType: "text/csv", byteSize: CSV.length });
+    expect(file).toMatchObject({ originalFilename: NAME, contentType: "text/csv", byteSize: CSV.length });
     await until("the task to be done", async () => (await avery("read task", "GET", `/api/issues/${id}`)).status === "done");
   }, 600_000);
 
-  realProcessIt("a chat with an agent that stays warm has the rules in both messages", async () => {
+  realProcessIt("a chat with an agent that stays warm has the rules of its own run in every message", async () => {
     const { avery, agents, companyId } = server!;
     const before = saved("turns.jsonl").length;
     const { id } = await avery("open chat", "POST", `/api/companies/${companyId}/chats/${agents.warm}`, {});
-    for (const [index, body] of ["How was March?", "And April?"].entries()) {
-      await avery("send message", "POST", `/api/issues/${id}/comments`, { body, clientRequestId: randomUUID() });
-      await settled(id, index + 1);
-    }
+    const say = (body: string) => avery("send message", "POST", `/api/issues/${id}/comments`, { body, clientRequestId: randomUUID() });
+    await say("How was March?");
+    await settled(id, 1);
+    // The run that an answered question starts gets one rule more, about that answer.
+    const question = await avery("ask", "POST", `/api/issues/${id}/interactions`, { kind: "ask_user_questions", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "month", prompt: "Which month?", selectionMode: "single", required: true,
+        options: [{ id: "april", label: "April" }, { id: "may", label: "May" }] }] } });
+    await avery("answer", "POST", `/api/issues/${id}/interactions/${question.id}/respond`, { answers: [{ questionId: "month", optionIds: ["april"] }] });
+    await settled(id, 2);
+    await say("Thank you.");
+    const runs = await settled(id, 3);
+    // Each later run attached directly to the session that the first one had opened.
+    const direct = await Promise.all(runs.map(async run => {
+      const events = await avery<Array<{ payload: { span?: string; fastPathHit?: boolean } | null }>>("read events", "GET", `/api/heartbeat-runs/${run.runId}/events?limit=1000`);
+      return { startedAt: run.startedAt, hit: events.find(event => event.payload?.span === "native.controller.backend_setup")?.payload?.fastPathHit };
+    }));
+    const hits = direct.sort((a, b) => a.startedAt.localeCompare(b.startedAt)).map(run => run.hit);
     const messages = saved("turns.jsonl").slice(before);
-    process.stdout.write(`OBS ${JSON.stringify(messages.map(message => ({ schema: JSON.parse(message).schema, rules: rules(message).length })))}\n`);
-    expect(messages).toHaveLength(2);
+    const answered = messages.map(message => rules(message).some(rule => rule.includes("already authoritatively answered")));
+    process.stdout.write(`OBS ${JSON.stringify({ attachedDirectly: hits, rules: messages.map(message => rules(message).length), ruleAboutTheAnswer: answered })}\n`);
+    expect(hits).toEqual([false, true, true]);
+    expect(messages).toHaveLength(3);
     for (const message of messages) expect(rules(message)).toContainEqual(expect.stringContaining(FILE_RULE));
+    expect(answered).toEqual([false, true, false]);
   }, 600_000);
 });
