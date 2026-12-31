@@ -468,8 +468,8 @@ export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new J
 
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
-export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
-  const storage = createMaintenanceS3Boundary();
+export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>, options?: Parameters<typeof createMaintenanceS3Boundary>[0]) {
+  const storage = createMaintenanceS3Boundary(options);
   /** True: this request to the storage gets no answer of use. A number is the answer: 404 for a file that is gone. */
   // Called, it says what the storage was asked for.
   const control = Object.assign(() => storage.snapshot(), {} as { refuse?: (method: string, path: string) => boolean | number });

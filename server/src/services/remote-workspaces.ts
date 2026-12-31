@@ -1,4 +1,5 @@
 import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside } from "./remote-workspace-delta-save.fork.js";
+import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
@@ -895,6 +896,10 @@ export async function prepareRemoteWorkspace(input: {
             throw gone;
           }
         }
+        // Fork: the folder's sandbox, if it still has one, is the only place left with all its files. The record keeps it there (sandbox-removal-saves.fork.ts).
+        if (error instanceof Error && error.message === BASE_INVALID && saved?.base) await recordLostBase(input.db, { companyId: saved.companyId, workspaceId: input.workspace.id,
+          runId: input.runId, epoch: initial.epoch, base: saved.base })
+          .catch((failure: unknown) => logger.warn({ err: failure, runId: input.runId }, "The loss of a workspace save's base could not be recorded"));
         // Server /tmp exhaustion during snapshot download is not a storage provider outage
         // and retrying into the same full /tmp will fail again.
         if (step === "snapshot_download" && isLocalDiskFullError(error)) {
