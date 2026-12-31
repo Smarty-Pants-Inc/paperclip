@@ -100,7 +100,7 @@ import {
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterRuntimeEvent } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
-import { answersNotBrought, answersOnTheWay } from "../answers-not-brought.fork.js";
+import { answersMaybeUsed, answersNotBrought, answersOnTheWay } from "../answers-not-brought.fork.js";
 import { EXTERNAL_CHAT_QUESTION_RESPONSE_KEY } from "../native-runtime/external-chat-question-response.js";
 import {
   materializeExternalChatQuestionResponseInput,
@@ -116,7 +116,7 @@ import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-w
 import { refusedTurnGoesOn } from "../native-runtime/refused-conversation.fork.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
-import { failRefusedWakeAnswers } from "../question-response-delivery.js";
+import { answerCustody, failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
@@ -1027,6 +1027,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           // answer has a delivery of its own.
           const owed = context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY] ? null : await answersNotBrought(db,
             { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id });
+          if (owed?.ownTurnCardIds.length) await db.transaction(tx => answerCustody.giveOwnTurn(tx as unknown as Db, { companyId: agent.companyId, issueId: issueRef.id }, owed.ownTurnCardIds));
           if (owed?.messageIds.length) {
             const own = Array.isArray(context.carriedQuestionCommentIds) ? context.carriedQuestionCommentIds : [];
             context.carriedQuestionCommentIds = [...new Set([...own, ...owed.messageIds])];
@@ -1326,7 +1327,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         });
       }
       // Ours: as it stands now, not when this run was made: it can have waited long for its machine.
-      const onTheWay = await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id });
+      const onTheWay = [
+        await answersMaybeUsed(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, cardIds: interactionResponses.map(response => response.interactionId) }),
+        await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id }),
+      ].filter(Boolean).join("\n") || null;
       if (onTheWay || parseObject(context.paperclipWake).answersOnTheWay) context.paperclipWake = { ...parseObject(context.paperclipWake), answersOnTheWay: onTheWay };
       // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
       // connected app's output, the project repositories prepared as this run's person) marks the run before the prompt

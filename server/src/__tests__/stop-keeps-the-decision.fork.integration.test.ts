@@ -7,6 +7,8 @@ import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtim
 import { chatCardTurns } from "./helpers/chat-card-turns.fork.js";
 import { describeEmbeddedPostgres, waitForCondition } from "./helpers/native-restart.js";
 
+vi.mock("../services/heartbeat.js", async load => (await import("./helpers/chat-stand-in.fork.js")).withStandIn(await load<typeof import("../services/heartbeat.js")>()));
+
 // The provider takes its time with a sandbox: a start waits for its word.
 const sandboxes = vi.hoisted(() => ({ asked: 0, word: null as null | Promise<void> }));
 vi.mock("../services/environment-run-orchestrator.js", async load => {

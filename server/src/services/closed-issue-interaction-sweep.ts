@@ -5,6 +5,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { historicalQuestionCondition } from "./issue-question-context.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { staysOpenOnDone } from "./question-answer-mark.fork.js";
 
 const SWEEP_SOURCE = "attention.closed_issue_sweep";
 
@@ -16,7 +17,8 @@ const SWEEP_SOURCE = "attention.closed_issue_sweep";
  *
  * Each issue goes through `expirePendingInteractionsForTerminalIssue`, so the
  * rules stay in one place: a cancelled issue expires every pending card, and a
- * done issue keeps its ordinary historical questions answerable. The candidate
+ * done issue keeps its ordinary historical questions answerable. (Ours: also a
+ * question its own agent left open when it finished the task.) The candidate
  * query uses the same conditions, so a second run finds nothing and changes
  * nothing. It runs once per server start; it recovers durable rows and is not
  * a polling loop.
@@ -38,7 +40,7 @@ export async function expirePendingInteractionsOnClosedIssues(db: Db) {
       eq(issueThreadInteractions.status, "pending"),
       or(
         eq(issues.status, "cancelled"),
-        and(eq(issues.status, "done"), sql`not ${historicalQuestionCondition()}`),
+        and(eq(issues.status, "done"), sql`not ${historicalQuestionCondition()}`, sql`not ${staysOpenOnDone({})}`),
       ),
     ));
 

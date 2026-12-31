@@ -94,6 +94,7 @@ import {
   resolveIssueCreationSource,
 } from "../services/issue-creation-source.js";
 import { activeIssueInteractionCondition, readTaskQuestionContext } from "../services/issue-question-context.js";
+import { signedInOnPage } from "../services/outside-chat-answers.fork.js";
 import { ownCardInstruction } from "../services/answer-first-cards.fork.js";
 import { setIssueTitle } from "../services/issue-title.js";
 import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
@@ -21723,8 +21724,9 @@ export function issueRoutes(
           );
       }
 
-      // Ours: tell the agent what its card in its own chat means for the turn it is in.
-      const instruction = agentSourceRunId && issue.conversationAgentId === actor.agentId ? ownCardInstruction(interaction, issue) : null;
+      // Ours: tell the agent what its card in its own chat, or on its task, means for the turn it is in.
+      const instruction = agentSourceRunId && (issue.conversationAgentId ?? issue.assigneeAgentId) === actor.agentId
+        ? await ownCardInstruction(db, interaction, agentSourceRunId, issue) : null;
       const shown = await agentVisibleCard(req, interaction);
       res.status(201).json(instruction ? { ...shown, instruction } : shown);
     },
@@ -22297,6 +22299,7 @@ export function issueRoutes(
           runId: actor.runId,
           source: actor.actorSource,
           userId: actor.actorType === "user" ? actor.actorId : null,
+          answeredOnPage: signedInOnPage(req.actor),
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
         },

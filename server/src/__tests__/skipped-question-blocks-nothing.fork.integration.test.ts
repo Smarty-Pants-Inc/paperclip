@@ -1,13 +1,15 @@
 // Fork: a program skips the agent's question over POST /api/issues/:id/reject. The run for that skip has nothing to bring and may fail. The person's
 // next ordinary message is answered all the same. Control: a yes whose own start fell still comes with the next turn.
 import { and, asc, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { heartbeatRuns, issueThreadInteractions } from "@paperclipai/db";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
 import { chatCardTurns } from "./helpers/chat-card-turns.fork.js";
 import { describeEmbeddedPostgres } from "./helpers/native-restart.js";
+
+vi.mock("../services/heartbeat.js", async load => (await import("./helpers/chat-stand-in.fork.js")).withStandIn(await load<typeof import("../services/heartbeat.js")>()));
 
 describeEmbeddedPostgres("a question that a program skips", () => {
   const t = chatCardTurns();

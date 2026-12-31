@@ -10,7 +10,6 @@ import {
   agentWakeupRequests,
   agents,
   activityLog,
-  chatPublications,
   heartbeatRuns,
   heartbeatRunEvents,
   issueComments,
@@ -36,7 +35,9 @@ import { nativeSha256 } from "./native-runtime/canonical.js";
 import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
-import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { mayBeBroughtBy, outsideChatOfAnswer, STAYS_HERE } from "./outside-chat-answers.fork.js";
+import { reopenForAnswer } from "./question-answer-reopens.fork.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
@@ -436,16 +437,6 @@ function sourceCommentIdFromRun(
   );
 }
 
-function hasExternalChatOrigin(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot"> | null,
-) {
-  const source = compactLine(record(run?.contextSnapshot).source);
-  return (
-    source?.startsWith("chat:") === true ||
-    source === "external_chat.interaction.resolve"
-  );
-}
-
 function actorForInteraction(interaction: QuestionInteractionRow) {
   if (interaction.resolvedByUserId) {
     return {
@@ -755,6 +746,20 @@ async function release(tx: Store, run: Pick<typeof heartbeatRuns.$inferSelect, "
   }
 }
 
+/**
+ * Ours: these answers stay here (outside-chat-answers.fork.ts), and a turn whose words go to an outside chat would have taken them along: their person has written
+ * after a Stop had held them, or their own start had failed. Each has a turn of its own instead: its delivery begins anew, as if the person had just answered.
+ */
+async function giveOwnTurn(tx: Store, scope: Scope, interactionIds: string[]) {
+  if (!interactionIds.length) return;
+  const rows = await tx.update(delivery).set({ status: "pending", deliveryMode: null, heldAt: null, targetRunId: null, targetTurnId: null, authorizingReceiptId: null,
+    acknowledgedAt: null, errorCount: 0, attemptCount: nextGeneration, updatedAt: new Date() })
+    .where(and(scoped(scope), inArray(delivery.interactionId, interactionIds), inArray(delivery.status, ["held", "fallback_queued"]))).returning();
+  for (const row of rows) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: "The answer's delivery began anew" })
+    .where(and(projection(row), inArray(agentWakeupRequests.status, [...DURABLE_WAKE_REQUEST_STATUSES])));
+  if (rows.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+}
+
 async function reserve(tx: Store, target: Target, userId: string, receiptId: string, commentId?: string, steerTurnId?: string,
   options: { treeResumeFromRunId?: string } = {}) {
   const treeResumeFrom = options.treeResumeFromRunId;
@@ -800,13 +805,16 @@ async function reserve(tx: Store, target: Target, userId: string, receiptId: str
   // A first turn is authorized by its wake. A live steer is authorized by
   // one specific Send within a possibly batched wake: that comment is also
   // the provider's correlation id, never the whole batch.
+  const theirs = and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
+    inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
+    lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
+      and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`);
   const rows = await tx.update(delivery).set({ status: "reserved", targetRunId: target.runId, targetTurnId: steerTurnId ?? null,
     authorizingReceiptId: steerTurnId ? commentId : receiptId, deliveryMode: steerTurnId ? "steered" : "coalesced",
     attemptCount: nextGeneration, updatedAt: new Date() })
-    .where(and(scoped(target), eq(delivery.status, "held"), eq(delivery.answeringUserId, userId),
-      inCurrentConversationGeneration, targetRunInCurrentConversationGeneration(target),
-      lte(delivery.heldAt, comment?.at ?? receipt.requestedAt), sql`exists (select 1 from ${issues} where ${issues.id} = ${target.issueId}
-        and ${issues.companyId} = ${target.companyId} and ${issues.assigneeAgentId} = ${target.agentId})`)).returning();
+    .where(and(theirs, sql`exists (select 1 from ${issueThreadInteractions} where ${cardScope} and ${mayBeBroughtBy(sql`${target.runId}::uuid`)})`)).returning();
+  const notHere = await tx.select({ id: delivery.interactionId }).from(delivery).where(theirs);
+  await giveOwnTurn(tx, target, notHere.map(row => row.id));
   if (steerTurnId) return rows.map(row => row.interactionId);
   return projectRun(tx, target, rows);
 }
@@ -1052,7 +1060,8 @@ async function accept(tx: Store, event: Evidence) {
           eq(delivery.companyId, event.companyId), eq(delivery.issueId, run.issueId),
           isNull(delivery.heldAt), inArray(delivery.status, ["pending", "delivering", "fallback_queued"]),
           inArray(delivery.interactionId, witnessIds),
-          eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered")))
+          eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
+          mayBeBroughtBy(sql`${event.runId}::uuid`)))
         .orderBy(delivery.id).for("update", { of: delivery });
       for (const { row, card } of carried) {
         if (witness[card.id] !== openingAnswerRevision(card, opening.branch === "bootstrap")) continue;
@@ -1084,7 +1093,7 @@ async function accept(tx: Store, event: Evidence) {
   } else await settleSteers(tx, event, turnId);
 }
 
-export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, steer, refuseSteer, resetConversation };
+export const answerCustody = { hold, reserve, inherit, seal, settle, release, reproject, queuedSteer, accept, savedAnswer, steer, refuseSteer, resetConversation, giveOwnTurn };
 
 /**
  * Ours: an answer that went to the agent by a wake is read and masked again by the run that wake starts, in its preparation
@@ -1608,7 +1617,7 @@ export function questionResponseDeliveryService(
       });
     }
 
-    const [issue, agent, sourceRun, externalInteractionPublication] =
+    const [savedIssue, agent, sourceRun] =
       await Promise.all([
         db
           .select()
@@ -1647,23 +1656,20 @@ export function questionResponseDeliveryService(
               .limit(1)
               .then((rows) => rows[0] ?? null)
           : Promise.resolve(null),
-        db
-          .select({ id: chatPublications.id })
-          .from(chatPublications)
-          .where(
-            and(
-              eq(chatPublications.companyId, interaction.companyId),
-              eq(chatPublications.issueId, interaction.issueId),
-              eq(
-                sql<string>`${chatPublications.payload}->>'interactionId'`,
-                interaction.id,
-              ),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows[0] ?? null),
       ]);
     const adapter = agent?.adapterType ?? "unknown";
+    // Ours: the agent has finished its task while its question was open, or while this answer was on its way.
+    let issue = savedIssue;
+    if (savedIssue?.status === "done") try {
+      issue = await reopenForAnswer(db, { companyId: interaction.companyId, issueId: interaction.issueId, interactionId: interaction.id }) ?? savedIssue;
+    } catch (error) {
+      // The task can't be opened again, for example because nobody can give its agent work any more. As for a wake that fails: this answer is tried
+      // again a few times and is then over, and the answers behind it in the same sweep go on.
+      const errorCode = (error instanceof Error && compactLine(error.message)?.slice(0, 160)) || "question_response_reopen_failed";
+      const exhausted = await releaseForRetry(claimed, errorCode);
+      logger.warn({ err: error, deliveryId: claimed.id, interactionId, errorCount: claimed.errorCount + 1, exhausted }, "question response could not open its finished task again");
+      return exhausted ? recordTerminal({ delivery: claimed, interaction, status: "failed", mode: null, targetRunId: null, adapter, errorCode }) : null;
+    }
     if (
       !issue ||
       !issue.assigneeAgentId ||
@@ -1734,92 +1740,12 @@ export function questionResponseDeliveryService(
       (run) => issueIdFromRun(run) === interaction.issueId,
     );
     const issueRunIds = issueRuns.map((run) => run.id);
-    const interactionIdsFromRunContext = issueRuns
-      .map((run) => compactLine(record(run.contextSnapshot).interactionId))
-      .filter((value): value is string => Boolean(value));
-    const deliveryDerivedRuns =
-      issueRunIds.length > 0
-        ? await db
-            .select({
-              interactionId: issueQuestionResponseDeliveries.interactionId,
-              targetRunId: issueQuestionResponseDeliveries.targetRunId,
-            })
-            .from(issueQuestionResponseDeliveries)
-            .where(
-              and(
-                eq(
-                  issueQuestionResponseDeliveries.companyId,
-                  interaction.companyId,
-                ),
-                inArray(
-                  issueQuestionResponseDeliveries.targetRunId,
-                  issueRunIds,
-                ),
-                inArray(issueQuestionResponseDeliveries.status, [
-                  "delivering",
-                  "delivered",
-                  "fallback_queued",
-                ]),
-              ),
-            )
-        : [];
-    const derivedInteractionIds = [
-      ...new Set([
-        ...interactionIdsFromRunContext,
-        ...deliveryDerivedRuns.map((row) => row.interactionId),
-      ]),
-    ];
-    const externallyPublishedInteractions =
-      derivedInteractionIds.length > 0
-        ? await db
-            .select({
-              interactionId: sql<string>`${chatPublications.payload}->>'interactionId'`,
-            })
-            .from(chatPublications)
-            .where(
-              and(
-                eq(chatPublications.companyId, interaction.companyId),
-                eq(chatPublications.issueId, interaction.issueId),
-                inArray(chatPublications.state, [
-                  "published",
-                  "streaming",
-                  "delivery_unknown",
-                ]),
-                inArray(
-                  sql<string>`${chatPublications.payload}->>'interactionId'`,
-                  derivedInteractionIds,
-                ),
-              ),
-            )
-        : [];
-    const externalInteractionIds = new Set(
-      externallyPublishedInteractions.map((row) => row.interactionId),
-    );
-    const externallyDerivedRunIds = new Set([
-      ...issueRuns
-        .filter((run) => {
-          const interactionId = compactLine(
-            record(run.contextSnapshot).interactionId,
-          );
-          return Boolean(
-            interactionId && externalInteractionIds.has(interactionId),
-          );
-        })
-        .map((run) => run.id),
-      ...deliveryDerivedRuns
-        .filter((row) => externalInteractionIds.has(row.interactionId))
-        .map((row) => row.targetRunId)
-        .filter((runId): runId is string => Boolean(runId)),
-    ]);
     // A run already carrying any external-chat turn is not a safe target for
     // another interaction's answer. Without per-output causality, steering or
     // coalescing would mix both turns and could disclose one provider's work
     // through another provider bot. Use a dedicated continuation instead.
-    const externalChatBoundary =
-      Boolean(externalInteractionPublication) ||
-      hasExternalChatOrigin(sourceRun) ||
-      issueRuns.some(hasExternalChatOrigin) ||
-      externallyDerivedRunIds.size > 0;
+    // Ours: the turn that asks looks at the same reasons, so both are in one place.
+    const { meets: externalChatBoundary, staysHere } = await outsideChatOfAnswer(db, interaction, issueRunIds);
     // `executionRunId` is the issue's authoritative active-run pointer. Fall
     // back to the newest matching running row only for legacy/racy rows where
     // the pointer has not been populated yet; choosing the oldest stale row
@@ -2033,7 +1959,8 @@ export function questionResponseDeliveryService(
                   interactionStatus: interaction.status,
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
-                  externalChatContinuation: externalChatBoundary,
+                  externalChatContinuation: externalChatBoundary && !staysHere,
+                  ...(staysHere ? { [STAYS_HERE]: true } : {}),
                   ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
                   ...(freshSourceCommentId
                     ? {
@@ -2056,7 +1983,8 @@ export function questionResponseDeliveryService(
                   mutation: "interaction",
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
-                  externalChatContinuation: externalChatBoundary,
+                  externalChatContinuation: externalChatBoundary && !staysHere,
+                  ...(staysHere ? { [STAYS_HERE]: true } : {}),
                   ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
                   ...(freshSourceCommentId
                     ? {

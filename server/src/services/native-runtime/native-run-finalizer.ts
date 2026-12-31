@@ -153,7 +153,9 @@ import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publi
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
 import { chatCommentaryBeforeCardEnabled, chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD, runHasOwnWaitingCard } from "../chat-prose-beside-card.js";
-import { finalFollowsOwnCard } from "../answer-first-cards.fork.js";
+import { finalFollowsOwnCard, withoutNoticeOfOwnQuestion } from "../answer-first-cards.fork.js";
+import { ownAnswerOnTheWay } from "../answers-not-brought.fork.js";
+import { PLAN_NOT_PRODUCED_REASON } from "./plan-mode-status.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
@@ -2382,6 +2384,12 @@ export async function finalizeNativeRun(input: {
           unblockDescriptor: { owner: "board", action }, effects: [{ kind: "bind_blocker", owner: "board", action }] };
       }
     }
+    // Ours: the turn waits for the answer to its own question, and the answer came before the turn had ended. It starts the next turn; no other is needed.
+    if (["completion_evidence_incomplete", PLAN_NOT_PRODUCED_REASON].includes(proposedDecision.reasonCode ?? "") && proposedDecision.statusAction === "in_progress" && !isConversation(authoritativeIssue)
+        && assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "response_wake"
+        && await ownAnswerOnTheWay(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id }))
+      proposedDecision = { ...proposedDecision, reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, effects: [{ kind: "release_checkout" }] };
+    proposedDecision = await withoutNoticeOfOwnQuestion(input.db, proposedDecision, run);
     if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
       if (authoritativeIssue.resultSchemaRef) {
         const priorRunComments = await input.db

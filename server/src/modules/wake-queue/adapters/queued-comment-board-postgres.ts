@@ -27,6 +27,7 @@ import {
   steeredOpeningInstruction,
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
+import { answerStaysHere, shownOutside, STAYS_HERE } from "../../../services/outside-chat-answers.fork.js";
 import { rejectOwnPlace } from "../../../services/open-steering-acceptance.fork.js";
 import { acceptSteeredIdentity, isStillCallersPlace, keepsSteeredPlace, PendingSteeredIdentityError, placedByCaller, rejectSteeredIdentity, reserveSteeredIdentity,
   reserveSteeredIdentityWithTaskLock, storedSteeringAcknowledgement, type RunIdentityContext } from "../../../services/run-identity.js";
@@ -128,7 +129,10 @@ async function findQueuedCommentWake(
         'issueId', ${agentWakeupRequests.payload}->'issueId',
         'mutation', ${agentWakeupRequests.payload}->'mutation',
         'interactionStatus', ${agentWakeupRequests.payload}->'interactionStatus',
+        'interactionKind', ${agentWakeupRequests.payload}->'interactionKind',
+        'sourceRunId', ${agentWakeupRequests.payload}->'sourceRunId',
         'externalChatContinuation', ${agentWakeupRequests.payload}->'externalChatContinuation',
+        ${sql.raw(`'${STAYS_HERE}'`)}, ${agentWakeupRequests.payload}->${sql.raw(`'${STAYS_HERE}'`)},
         'pendingManualSteers', ${agentWakeupRequests.payload}->'pendingManualSteers',
         'executionWait', jsonb_build_object(
           'reason', ${agentWakeupRequests.payload}->'executionWait'->'reason',
@@ -253,9 +257,13 @@ type AutomaticSteeringIssue = Pick<IssueRow, "id" | "companyId" | "assigneeAgent
  * One rule, read by every gate: an Agent Chat's saved card answer goes as the chat's next turn, never into a working reply. Its receipt is the card, not a stored comment, so a second final that names
  * it after the opening's own final loses the opening's reply (native-steered-chat-replies.ts). The tray does not offer it, the locked admission refuses it for a person's Steer and an automatic send
  * alike, and the automatic head search leaves it. Keep the three on this predicate.
+ * On a task the same holds for the answer to a question of the turn that is running. That turn goes on after its question and is told that the answer starts the next one; an answer put into it
+ * would count as heard, whatever its last words are about.
+ * And for an answer that stays here though an outside chat has to do with the task: the turn at work can be that chat's, and its reply goes there.
  */
-function chatAnswerGoesAsNextTurn(issue: { conversationAgentId?: string | null }, wake: Pick<IssueQueueWake, "payload"> | null | undefined) {
-  return Boolean(issue.conversationAgentId) && Boolean(wake) && Boolean(queuedInteractionId(wake!.payload));
+function chatAnswerGoesAsNextTurn(issue: { conversationAgentId?: string | null }, wake: Pick<IssueQueueWake, "payload"> | null | undefined, liveRunId?: string | null) {
+  return Boolean(wake) && Boolean(queuedInteractionId(wake!.payload)) &&
+    (Boolean(issue.conversationAgentId) || answerStaysHere(wake!.payload) || (Boolean(liveRunId) && wake!.payload?.interactionKind === "ask_user_questions" && wake!.payload?.sourceRunId === liveRunId));
 }
 
 function isInteractionWake(wake: Pick<IssueQueueWake, "payload">) {
@@ -314,7 +322,7 @@ async function automaticAnswerDisposition(executor: IssueQueueDb, issue: Automat
   const wakeContext = parseObject(wake.payload?._paperclipWakeContext);
   const result = parseObject(run.resultJson);
   // A chat's card answer goes as the chat's next turn (chatAnswerGoesAsNextTurn); the person's messages saved behind it are still steered (the search goes on past it).
-  if (chatAnswerGoesAsNextTurn(issue, wake) ||
+  if (chatAnswerGoesAsNextTurn(issue, wake, run.id) ||
       !chatMessageSteers({ agent: receiver, inChat: Boolean(issue.conversationAgentId), source: "person" }) ||
       run.runtimeMode !== "native" || !run.runnerInstanceId || !run.nativeSessionId || issue.executionRunId !== run.id ||
       issue.status === "done" || issue.status === "cancelled" || agentRunWritesRevoked(run) || result.personStop ||
@@ -601,6 +609,8 @@ export async function findAutomaticSteeringHead(
       ? await parkedInCurrentSession(executor, issue, wake, ordered.map(comment => comment.id)) : null;
     if (parkedCurrent && parkedCurrent.size === 0) continue;
     if (issue.conversationAgentId && await heldFromRun(executor, activeRun, wake)) return null;
+    // Ours: what this turn says stays here (outside-chat-answers.fork.ts). A comment that is shown in the outside chat has a turn of its own, so that its reply goes there.
+    if (mode === "automatic" && answerStaysHere(activeRun.contextSnapshot) && await shownOutside(executor, issue.companyId, ordered.map(comment => comment.id))) continue;
     if (issue.conversationAgentId && chatBoundary === undefined) chatBoundary = mode === "manual"
       ? activeRun.createdAt.getTime() : await chatSteeringBoundary(executor, issue, activeRun);
     if (pauseSaved(wake)) {
@@ -854,7 +864,7 @@ export async function readBoardQueuedComments(input: {
   if (wake && queuedInteractionId(wake.payload)) {
     // A chat's card answer goes as the chat's next turn (a person's own Steer included): the tray does not offer it.
     if (response?.source.requiresFreshSession || isPersonStopHeldAnswer(wake.payload)
-        || chatAnswerGoesAsNextTurn(input.issue, wake)) queue.steeringDisposition = "unsupported";
+        || chatAnswerGoesAsNextTurn(input.issue, wake, activeRun?.id)) queue.steeringDisposition = "unsupported";
     const entry = response && comments.some(comment => comment.id === response.comment.id) ? queuedInteractionEntry(response, input.actor) : null;
     // An agent's read withholds an answer the person's Stop held until a turn takes it, as its prompt does.
     const withheld = entry && input.actor.actorType === "agent"
@@ -1128,9 +1138,9 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
           }),
           async readPendingQueue() {
             // The same rule at admission, for a person's Steer and an automatic send alike (chatAnswerGoesAsNextTurn).
-            if (chatAnswerGoesAsNextTurn(issue, wake)) {
-              throw new QueuedCommentMutationError("queued_response_requires_fresh_session",
-                "This answer goes as the chat's next turn. Wait for the current reply to finish.");
+            if (chatAnswerGoesAsNextTurn(issue, wake, run?.id)) {
+              throw new QueuedCommentMutationError("queued_response_requires_fresh_session", issue.conversationAgentId
+                ? "This answer goes as the chat's next turn. Wait for the current reply to finish." : "This answer starts the agent's next turn. Wait for the current one to finish.");
             }
             const group = options.validateChatGroup && isChatDispatchRevision(input.revision)
               ? await lockChatDispatchGroup(tx, issue, input) : null;

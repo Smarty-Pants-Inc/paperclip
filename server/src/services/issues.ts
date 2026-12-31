@@ -106,6 +106,7 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, recordUnblockAction, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
+import { answeredHere, answerStaysHere, STAYS_HERE } from "./outside-chat-answers.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
@@ -1284,7 +1285,7 @@ const chatOriginRunLineageStatement = preparedStatement<any, Db>((db) =>
           (select coalesce(jsonb_object_agg(entry.key, entry.value), '{}'::jsonb)
            from jsonb_each(${heartbeatRuns.contextSnapshot}) as entry
            where entry.key in ('issueId', 'taskId', 'wakeCommentIds', 'wakeCommentId',
-                               'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId'))
+                               'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId', ${sql.raw(`'${STAYS_HERE}'`)}))
         else ${heartbeatRuns.contextSnapshot} end`,
     })
     .from(heartbeatRuns)
@@ -1390,6 +1391,8 @@ const steeredQuestionParentsStatement = preparedStatement<any, Db>((db) =>
         ]),
         eq(issueThreadInteractions.kind, "ask_user_questions"),
         eq(issueThreadInteractions.status, "answered"),
+        // Ours: an answer that stays here is no reason to send a turn's words out, whichever turn has taken it along.
+        sql`not ${answeredHere()}`,
       ),
     )
     .prepare("chat_origin_steered_question_parents"),
@@ -1485,6 +1488,9 @@ export async function resolveChatOriginPublicationBindings(
       readStringFromRecord(snapshot, "taskId");
     if (snapshotIssueId && snapshotIssueId !== issueId) return [];
 
+    // Ours: a person has answered here what a turn that was started here had asked. That the question stood in an outside chat as well doesn't send the reply there,
+    // nor does the comment that had started the turn that asked, though it was shown there: this run names it, too.
+    if (answerStaysHere(snapshot)) return [];
     const boardBindings = await slackBoardReplyBindings(dbOrTx, {
       companyId, issueId, agentId: lineageAgentId!,
       commentIds: readChatWakeCommentIds(snapshot), userId: run.responsibleUserId,

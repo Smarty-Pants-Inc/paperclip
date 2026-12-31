@@ -349,6 +349,7 @@ export type DeferredIssueContext = {
   companyId: string;
   status: string;
   executionWorkspaceId: string | null;
+  assigneeAgentId: string | null;
   project: AttentionProjectRef | null;
   workspace: AttentionWorkspaceRef | null;
 };
@@ -375,6 +376,7 @@ export async function loadIssueContextByIds(
       companyId: issues.companyId,
       status: issues.status,
       executionWorkspaceId: issues.executionWorkspaceId,
+      assigneeAgentId: issues.assigneeAgentId,
       projectId: projects.id,
       projectName: projects.name,
       projectColor: projects.color,
@@ -397,6 +399,7 @@ export async function loadIssueContextByIds(
     companyId: row.companyId,
     status: row.status,
     executionWorkspaceId: row.executionWorkspaceId,
+    assigneeAgentId: row.assigneeAgentId,
     project: row.projectId && row.projectName
       ? {
           id: row.projectId,

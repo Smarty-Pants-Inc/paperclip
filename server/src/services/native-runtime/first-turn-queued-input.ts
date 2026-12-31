@@ -6,6 +6,7 @@ import { agentWakeupRequests, agents, assets, environmentLeases, heartbeatRunEve
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { answerCustody, type SealedAnswer } from "../question-response-delivery.js";
+import { answerStaysHere, STAYS_HERE } from "../outside-chat-answers.fork.js";
 import { usersWithStopHeldAnswers } from "../../lib/person-stop-answer-hold.js";
 import { HANDED_ON_FOR } from "../../lib/queued-comment-context.js";
 import { isConversationReset } from "../agent-conversations.js";
@@ -161,6 +162,9 @@ export function quotaInputHasOtherAuthor(companyId: string, issueId: string, use
  * message sent before that run's first turn would otherwise wait for the whole
  * report run and then a run of its own. Every other chat run keeps the message on
  * its own delivery.
+ *
+ * Ours: the run of an answer that stays here takes none. What it says isn't sent to the
+ * outside chat, and a person's message on such a task is shown there (outside-chat-answers.fork.ts).
  */
 export function deferredWakeJoinsFirstTurn(
   wake: { agentId: string; status: string; requestedByActorType: string | null; requestedByActorId: string | null; reason: string | null; payload: unknown },
@@ -185,7 +189,7 @@ export function deferredWakeJoinsFirstTurn(
     // A /swarm request selects its own run (a different provider route).
     // (Lean projections carry an absent marker as JSON null.)
     context.antigravitySwarmCommentId == null &&
-    !deferredWakeIsChatRequest(payload) &&
+    !deferredWakeIsChatRequest(payload) && !answerStaysHere(record(run.contextSnapshot)) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -726,6 +730,7 @@ export async function firstTurnQueuedCommentIds(
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
     wakeReason: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeReason'`,
     chatCompletionDeliveryIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds'`,
+    staysHere: sql<unknown>`${heartbeatRuns.contextSnapshot}->${STAYS_HERE}`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
     conversationSessionGeneration: issues.conversationSessionGeneration,
@@ -735,7 +740,7 @@ export async function firstTurnQueuedCommentIds(
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
     contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
-      wakeReason: row.wakeReason, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
+      wakeReason: row.wakeReason, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds, [STAYS_HERE]: row.staysHere,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {
