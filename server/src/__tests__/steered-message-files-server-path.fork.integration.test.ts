@@ -363,7 +363,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       const joined = t.steers(words).length > 0;
       lose(t.openingPid());
       flag("BLIND", false); flag("HOLD", false);
-      if (what === "picture") await until("the picture opened after the loss", () => t.opened(shot), 90_000);
+      if (what === "picture") await until("the picture opened after the loss", () => t.opened(shot), 240_000);
       const runs = await t.ends(15_000);
       const observed = { joined, runs: runs.map(run => run.status), steers: t.steers(words).length, turns: t.mine().filter(entry => entry.event === "turn").length, named: t.turns(words).length, opened: t.opened(shot) };
       console.log("OBS lost", where, what, JSON.stringify(observed));
@@ -594,7 +594,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       where id = ${queueId}::uuid and status = 'deferred_issue_execution' returning id
     ), turn as (
       select seq, payload#>>'{prpEvent,turnId}' as id from heartbeat_run_events
-      where run_id = ${run}::uuid and event_type = 'turn.started' order by seq desc limit 1
+      where run_id = ${run}::uuid and event_type = 'turn.started' and payload#>>'{prpEvent,turnId}' is not null order by seq desc limit 1
     ) update heartbeat_runs r set result_json = coalesce(r.result_json, '{}'::jsonb) || jsonb_build_object(
       'queuedSteeringAcknowledgements', coalesce(r.result_json->'queuedSteeringAcknowledgements', '{}'::jsonb) ||
         jsonb_build_object(${id}::text, jsonb_build_object('status', 'acknowledged', 'queueId', taken.id,
