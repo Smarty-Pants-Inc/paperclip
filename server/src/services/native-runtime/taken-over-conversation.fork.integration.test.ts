@@ -345,29 +345,70 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
   }, 300_000);
 
   // The last step is two moves: the Runner's folder aside, the save into its place. The sandbox can end the command in between, and one that was
-  // paused there goes on when it is woken.
-  boxIt.each(["never goes on", "goes on while the next start is at work"])("goes on at the next start when the last step is cut between its two moves and %s", async then => {
+  // paused there goes on when it is woken. The next start can also find a sandbox that doesn't answer yet.
+  boxIt.each([["never goes on", 2], ["goes on just before the next start undoes it", 2], ["goes on while the next start is at work", 2],
+    ["the sandbox leaves the next start's first command without an answer", 2], ["the sandbox answers nothing of it in the whole next start", 3]] as const)(
+    "goes on in the same conversation when the last step is cut between its two moves: %s", async (then, starts) => {
     const first = await leftBehind();
-    let cut: string[] | undefined, late: { stdout: string } | undefined;
-    const rest = () => inBox({ command: "sh", args: ["-c", 'mv -- "$2" "$1" 2>&1 || mv -- "$3" "$1" 2>&1 || true', "test", ...cut!.slice(3)] });
+    let cut: string[] | undefined, late: { stdout: string } | undefined, silent = then.includes("whole next start") ? 3 : then.includes("without an answer") ? 1 : 0;
+    const rest = async () => { late ??= await inBox({ command: "sh", args: ["-c", 'mv -T -- "$2" "$1" 2>&1 || mv -T -- "$3" "$1" 2>&1 || true', "test", ...cut!.slice(3)] }); };
     t.provider.around = async (args, run) => {
       if (args[2] === "paperclip-runner-save-in-place" && !cut) {
         cut = args;
         await inBox({ command: "sh", args: ["-c", 'mv -- "$1" "$3"', "test", ...args.slice(3)] });
         return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
       }
+      const undoes = cut && /^paperclip-runner-(?:undo-cut|clear)-save$/.test(args[2] ?? "");
+      if (undoes && silent-- > 0) return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
+      if (undoes && then.includes("just before")) await rest();
       const answer = await run();
-      if (then.startsWith("goes on") && cut && !late && args[2] === "paperclip-runner-clear-save") late = await rest();
+      if (undoes && then.includes("at work")) await rest();
       return answer;
     };
     await t.say(WORDS);
     const later = await untilHeard();
     expect(cut, "the last step was cut").toBeDefined();
-    if (then.startsWith("goes on")) expect(late?.stdout, "its second move came too late").toContain("No such file");
-    expect(later.map(run => [run.status, run.nativeSessionId]), story(later)).toEqual([["failed", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
+    if (then.includes("at work")) expect(late?.stdout, "its second move came too late").toContain("No such file");
+    expect(later.map(run => [run.status, run.nativeSessionId]), story(later)).toEqual([...Array.from({ length: starts - 1 }, () => ["failed", first.nativeSessionId]), ["succeeded", first.nativeSessionId]]);
     expect((await t.turns()).map(turn => turn.before), story(later)).toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
     expect((await lying()).filter(path => path.includes("save-for")), "what came of the first upload").toEqual([]);
+    expect((await lying()).filter(path => path.split(".crashed-before-").length > 2 || /\/[0-9a-f]{64}\/.*crashed-before/.test(path)), "one folder inside the other").toEqual([]);
+  }, 300_000);
+
+  // Another server can take the run over at any moment. From then on the files are its own to change.
+  boxIt.each(["just before the last step", "while the last step is at work"])("another server takes the start over %s: the two never change the files at once", async when => {
+    await leftBehind();
+    const [file] = await inSandbox("/runner/runner-state.json"), before = await readFile(file!, "utf8");
+    let start: Run | undefined, takenAt = 0, stepEnded = 0, uploaded = false, taking: Promise<unknown> | undefined;
+    const takesOver = async () => {
+      start = (await t.runs()).find(run => run.status === "running")!;
+      await t.db.update(nativeRunFinalizations).set({ leaseOwner: "another-server" }).where(eq(nativeRunFinalizations.runId, start.id));
+      takenAt = performance.now();
+    };
+    t.provider.refuse = async ({ direction, to }) => { uploaded ||= direction === "in" && to.includes(".save-for-"); return false; };
+    t.provider.around = async (args, run) => {
+      if (when.startsWith("just before") && uploaded && !start && args[2] === "paperclip-runner-left-in-sandbox") {
+        const answer = await run();
+        await takesOver();
+        return answer;
+      }
+      if (args[2] !== "paperclip-runner-save-in-place") return run();
+      if (when.startsWith("while")) { taking = takesOver(); await new Promise(done => setTimeout(done, 1_500)); }
+      const answer = await run();
+      stepEnded = performance.now();
+      return answer;
+    };
+    await t.say(WORDS);
+    await t.drain();
+    await taking;
+    expect(start, "it was taken over").toBeDefined();
+    if (when.startsWith("while")) expect(takenAt, "the taking over waited for the end of the step").toBeGreaterThan(stepEnded);
+    else {
+      expect(await readFile(file!, "utf8")).toBe(before);
+      expect((await lying()).filter(path => path.includes("crashed-before"))).toEqual([]);
+    }
+    expect(await t.heard(WORDS), "the start that lost its run sends nothing").toBe(0);
   }, 300_000);
 
   // The order seen in use has two conversations: the second start's one has answered since, and the task still names the first. That answer was over

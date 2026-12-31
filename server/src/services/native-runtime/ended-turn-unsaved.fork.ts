@@ -180,27 +180,49 @@ export async function saveUploadsThatFell(db: Pick<Db, "select">, start: Start, 
   return (await saveUploads(db, start)).filter(upload => upload.save === save).length;
 }
 
+/** Fork: the last step of a start that goes on from the save, as two renames. A rename is done whole or not at all, and never puts a folder into another one. */
+export const SAVE_INTO_PLACE = 'const fs=require("node:fs"),[live,save,aside]=process.argv.slice(1);fs.renameSync(live,aside);try{fs.renameSync(save,live)}catch(error){fs.renameSync(aside,live);throw error}';
+
 /**
- * Removes them, each `<session>.save-for-<run>-<try>`. The last step of that run's start may have been cut between its two moves: what the Runner had
- * left is already aside, in `<session>.crashed-before-<run>`, and the save isn't in its place yet. Then that folder goes back first, and the next start
- * finds what the cut one found. The cut command can still go on. So the upload gets another name before anything else: from then on its second move
- * finds nothing to move. A home can hold folders that nobody may write into.
+ * That step can have been cut between its two renames: what the Runner had left is aside, in `<session>.crashed-before-<run>`, and nothing is in its place.
+ * The cut command can still go on. So the upload, `<session>.save-for-<run>-<try>`, gets another name first: either the second rename was quicker, and the
+ * save is in its place, or it finds nothing from now on. Only then does the folder go back, and this start finds what the cut one had found.
  */
+const UNDO_CUT_SAVE = 'const fs=require("node:fs"),there=path=>{try{return Boolean(fs.lstatSync(path))}catch(error){if(error.code==="ENOENT")return false;throw error}};'
+  + 'for(const upload of process.argv.slice(1)){const at=upload.lastIndexOf(".save-for-"),session=upload.slice(0,at),aside=session+".crashed-before-"+upload.slice(at+10,upload.lastIndexOf("-"));'
+  + 'try{fs.renameSync(upload,upload+".cleared-"+Date.now())}catch(error){if(error.code!=="ENOENT")throw error}'
+  + 'if(!there(session)&&there(aside))try{fs.renameSync(aside,session)}catch(error){if(!there(session))throw error}}';
+
+/** A home can hold folders that nobody may write into. */
 export async function removeSaveUploads(runner: CommandManagedRuntimeRunner, folders: string[]): Promise<boolean> {
-  const removed = await runner.execute({ command: "sh", args: ["-c",
-    'ok=0; for upload in "$@"; do session=${upload%.save-for-*}; run=${upload##*.save-for-}; aside=$session.crashed-before-${run%-*}; cut=; '
-    + 'if test ! -e "$session" && test ! -L "$session" && test -d "$aside" && test ! -L "$aside"; then if test -d "$upload" || test -d "$upload.cleared"; then cut=1; fi; fi; '
-    + 'if test -e "$upload"; then mv -- "$upload" "$upload.cleared" 2>/dev/null; fi; '
-    + 'if test -n "$cut"; then mv -- "$aside" "$session" 2>/dev/null; test -d "$session" || { ok=1; continue; }; fi; '
-    + 'chmod -R u+rwX -- "$upload" "$upload.cleared" 2>/dev/null; rm -rf -- "$upload" "$upload.cleared" || ok=1; done; exit $ok',
-    "paperclip-runner-clear-save", ...folders], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
+  const removed = await runner.execute({ command: "sh", args: ["-c", 'left=0; for upload in "$@"; do chmod -R u+rwX -- "$upload" "$upload".cleared-* 2>/dev/null; '
+    + 'rm -rf -- "$upload" "$upload".cleared-* || left=1; done; exit $left', "paperclip-runner-clear-save", ...folders], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
   return removed?.exitCode === 0 && !removed.timedOut;
 }
 
-/** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. */
+/** This start ends before its first attempt, and has only asked the sandbox. Without that word nobody knows, and the next start would give the conversation up. */
+async function noteNothingTakenOver(db: Pick<Db, "update">, { companyId, runId }: Pick<Start, "companyId" | "runId">): Promise<void> {
+  await db.update(nativeRunFinalizations).set({ failureDetail: { beforeFirstTurn: true, providerEventsExist: false }, updatedAt: new Date() }).where(and(
+    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "observed"),
+    eq(nativeRunFinalizations.attempt, 0), sql`${nativeRunFinalizations.resultId} is null`));
+}
+
+/** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. Throws while nobody knows whether the session's
+ * folder is in its place: a start that went on would take the Runner's files for lost. */
 export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start: Start, { sandbox, runner }: { sandbox: string | null; runner: CommandManagedRuntimeRunner }): Promise<void> {
   const left = (await saveUploads(db, start)).filter(upload => upload.lies && upload.sandbox === sandbox && (upload.runId === start.runId || !["queued", "running"].includes(upload.status)));
   if (!left.length) return;
-  if (!await removeSaveUploads(runner, left.map(({ folder }) => folder))) return logger.warn({ runId: start.runId, folders: left.length }, "could not clear what an upload of a save had left in the sandbox; the next start tries again");
+  const folders = left.map(({ folder }) => folder);
+  for (let tries = 1; ; tries += 1) {
+    const undone = await runner.execute({ command: "sh", args: ["-c", `exec node -e '${UNDO_CUT_SAVE}' "$@"`, "paperclip-runner-undo-cut-save", ...folders],
+      bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+    if (undone?.exitCode === 0 && !undone.timedOut) break;
+    if (tries === 3) {
+      await noteNothingTakenOver(db, start);
+      throw new Error(`runner_remote_state_unavailable: exit=${undone?.exitCode ?? null} timedOut=${undone?.timedOut ?? true} step=undo_cut_save`);
+    }
+    await delay(tries * 1_000);
+  }
+  if (!await removeSaveUploads(runner, folders)) return logger.warn({ runId: start.runId, folders: left.length }, "could not clear what an upload of a save had left in the sandbox; the next start tries again");
   for (const { runId, status: _status, ...upload } of left) await noteSaveUpload(db, { companyId: start.companyId, runId }, { ...upload, lies: false });
 }
