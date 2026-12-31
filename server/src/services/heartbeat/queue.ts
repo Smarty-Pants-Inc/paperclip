@@ -6201,8 +6201,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
             // Fork: the answer keeps its own wake, with its key: another pause or a Stop before its run begins finds it by that key.
-            if (!savedPerson && !savedResultAnswerId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !wakeCommentId &&
-                pending.idempotencyKey?.startsWith("question-response:")) pausedAnswerId = pending.id;
+            // Its card tells it: on a task the answer's wake also names the message that the card asks about.
+            if (!savedPerson && !savedResultAnswerId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId &&
+                pending.idempotencyKey === `question-response:${enrichedContextSnapshot.interactionId}`) pausedAnswerId = pending.id;
             // Fork: by-id workers can race the task-wide drain. Only the
             // reauthorized live review may take this reserved dispatch slot.
             const selected = await pendingHeldReview(tx as unknown as Db, agent.companyId, issueId, agentId);
@@ -8494,7 +8495,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
-            queuedCommentRequestId: opts.queuedCommentRequestId ?? pausedAnswerId,
+            queuedCommentRequestId: opts.queuedCommentRequestId,
+            keptAnswerId: pausedAnswerId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
             heldInputAuthorId,
