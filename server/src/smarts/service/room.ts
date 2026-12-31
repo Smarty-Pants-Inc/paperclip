@@ -35,6 +35,7 @@ import { deletesNothing, Known, reaches } from "./known.ts";
 import * as memory from "./memory.ts";
 import { metrics } from "./metrics.ts";
 import { type MissedEdits, Outbox } from "./packets.ts";
+import { MESSAGE, type Share, shareOf } from "./share.ts";
 import { BaseReplaced, type CommittedUpdate, CommitWithdrawn, DocumentClosed, type Outline, SLICE, type StoredUpdate, type SmartStore } from "./store.ts";
 import { CLOSE, type Close, type May, sayRefused } from "./words.ts";
 
@@ -61,6 +62,8 @@ export type Conn = {
   id: string;
   ws: WebSocket;
   user: Person;
+  /** What this person may ask of the service, over all their connections. */
+  share: Share;
   awarenessClients: Set<number>;
   /** Set by Room.cut: this person's access ended; nothing more is read from or sent to them. */
   cut?: boolean;
@@ -90,6 +93,9 @@ export type Conn = {
 
 /** `group`: what is saved together or not at all: the edits of one message. */
 type PendingPush = { bytes: number; conn: Conn; reqId: number; docId: string; opId: string; update: Uint8Array; clientIds: number[]; group: object };
+
+/** What an edit counts among what its page has unanswered (packets.ts), however small it is. */
+const costOf = (p: PendingPush) => p.bytes + MESSAGE;
 
 /** What the front thread keeps of a document. `known`: what the log holds; null if that can't be told cheaply, undefined if not looked up yet. */
 type LiveDoc = { lastSeq: string; snapshotSeq: string; copyBytes: number; updatesSinceSnapshot: number; bytesSinceSnapshot: number; snapshotTimer: NodeJS.Timeout | null; due: boolean; notBefore: number; known: Known | null | undefined };
@@ -123,6 +129,14 @@ type Stored = Shared & {
 type Asked<T> = { from: number; read: Promise<T>; timer: NodeJS.Timeout | null };
 
 const DOC_ID = /^[\w:.\-]{1,128}$/;
+/** A Smart has two parts, its page and its root. Each part costs a look at the store whenever the document opens. */
+const PARTS_MOST = 8;
+/** Of one connection: how many cursors it may show, and how much each may say. A larger one shows who is there, and no more. */
+const CURSORS_MOST = 4;
+const CURSOR_BYTES = 32 * 1024;
+/** What one more question of a page counts among what it has unanswered (packets.ts): a whole document is on its way for a pull. */
+const PULL_COST = 64 * 1024;
+const SEED_COST = 16 * 1024;
 /** The page's own name for an edit. It's kept with it. */
 const OP_ID_MAX = 200;
 const SNAPSHOT_QUIET_MS = Number(process.env.SMARTS_COPY_QUIET_MS ?? 15_000);
@@ -181,6 +195,7 @@ export function newConn(ws: WebSocket, user: Person): Conn {
     id: randomUUID(),
     ws,
     user,
+    share: shareOf(user.id),
     awarenessClients: new Set(),
     outbox,
     editedAt: 0,
@@ -234,6 +249,9 @@ function lacking(s: Stored, sv: Uint8Array): Buffer[] {
   return runs.flatMap((r, i) => [...(i ? [COMMA] : []), s.pages[r.page].subarray(r.from, r.to)]);
 }
 
+/** Documents that a thread has ended under: they get twice the room from the start. Else each time one of them is opened anew, it would end a thread again. */
+const tooMuch = new Set<string>();
+
 const idOf = (msg: Record<string, unknown>) => (typeof msg?.id === "number" ? msg.id : -1);
 
 export class Room implements memory.Tenant {
@@ -282,6 +300,7 @@ export class Room implements memory.Tenant {
 
   constructor(id: string, store: SmartStore, onEmpty: (room: Room) => void) {
     this.id = id;
+    this.deaths = tooMuch.has(id) ? 1 : 0;
     this.store = store;
     this.onEmpty = onEmpty;
   }
@@ -302,7 +321,7 @@ export class Room implements memory.Tenant {
     if (this.lost && this.inLine && !called) return null; // memory.ts calls when there may be room
     if (this.host) {
       // Its thread died. Any save it was waiting for has settled by now (same queue), so the store has everything.
-      this.deaths += 1;
+      this.threadDied();
       this.lost = true;
       this.closed();
     }
@@ -331,7 +350,7 @@ export class Room implements memory.Tenant {
       throw err;
     }
     if (host.dead) {
-      this.deaths += 1; // it ended while that was read
+      this.threadDied(); // it ended while that was read
       return this.open(true);
     }
     this.lost = this.inLine = false;
@@ -460,7 +479,12 @@ export class Room implements memory.Tenant {
   private caught: Promise<void> = Promise.resolve();
   private openBytes = 0;
   private structs = 0;
-  private deaths = 0;
+  private deaths: number;
+  private threadDied() {
+    this.deaths += 1;
+    if (tooMuch.size >= 1_000) tooMuch.delete(tooMuch.values().next().value!);
+    tooMuch.add(this.id);
+  }
   /** Its thread ended under it, and there is no other yet. People were let in, so their saves go on: only new stored copies wait. */
   private lost = false;
   private inLine = false;
@@ -540,6 +564,7 @@ export class Room implements memory.Tenant {
       presence: () => this.presenceFor(conn),
       missed: (seq) => this.missedBy(conn, seq),
     };
+    conn.share.joins(conn);
     if (this.presence.size) conn.outbox.cursors();
     if (!this.editing) conn.send({ t: "editing", on: false, why: "no-room" });
     else if (!this.host && this.jobs === 0) setImmediate(() => memory.openAhead(() => this.openAgain()));
@@ -629,6 +654,7 @@ export class Room implements memory.Tenant {
     this.parked = this.parked.filter((p) => p.conn !== conn);
     this.parkedSeeds = this.parkedSeeds.filter((s) => s.conn !== conn);
     conn.outbox.close();
+    conn.share.leaves(conn);
     let gone = false;
     for (const clientId of conn.awarenessClients) {
       const cur = this.presence.get(clientId);
@@ -668,6 +694,7 @@ export class Room implements memory.Tenant {
         // Someone came and left meanwhile, and their edit may be waiting behind this. Their leaving closes the room, after it.
         if (closing !== this.closings) return;
         memory.forget(this);
+        for (const p of this.presence.values()) this.countPresence(-p.encoded.byteLength);
         this.presence.clear();
         this.editing = true;
         this.forgetDocs();
@@ -746,13 +773,17 @@ export class Room implements memory.Tenant {
     } catch {
       return this.nack(conn, reqId, "bad state vector");
     }
+    // Until it has left: whoever asks again and again without reading the answers isn't read any more either.
+    conn.outbox.request(PULL_COST);
+    const left = () => conn.outbox.request(-PULL_COST);
     if (msg.parts === true) {
-      const answer = () => this.sendParts(conn, reqId, docId, sv);
+      const answer = () => this.sendParts(conn, reqId, docId, sv, left);
       memory.serve(() => answer().catch((err) => {
         if (!(err instanceof BaseReplaced)) throw err;
         this.dropStored(); // a newer copy took its place while it was read: that one, then
         return answer();
       })).catch((err) => {
+        left();
         this.nack(conn, reqId, "pull failed");
         console.error(`[smarts ${this.id}] pull failed`, err);
       });
@@ -762,7 +793,7 @@ export class Room implements memory.Tenant {
       .then((p) => {
         take(p);
         conn.outbox.document({
-          sent: () => letGo(p),
+          sent: () => (left(), letGo(p)),
           head: `{"t":"pulled","id":${reqId},"doc":${JSON.stringify(docId)},"data":"`,
           bodies: [bufferOf(p.data)],
           tail: `","sv":"${p.sv}","seq":${JSON.stringify(p.seq)}}`,
@@ -770,6 +801,7 @@ export class Room implements memory.Tenant {
         this.andAfter(conn, docId, p.seq);
       })
       .catch((err) => {
+        left();
         this.nack(conn, reqId, "pull failed");
         console.error(`[smarts ${this.id}] pull failed`, err);
       });
@@ -781,22 +813,22 @@ export class Room implements memory.Tenant {
    * however large the document is. `sv` is null if telling it would mean
    * reading the document: the receiver then takes it from what it got.
    */
-  private async sendParts(conn: Conn, reqId: number, docId: string, sv: Uint8Array) {
+  private async sendParts(conn: Conn, reqId: number, docId: string, sv: Uint8Array, left: () => void) {
     const head = `{"t":"pulled","id":${reqId},"doc":${JSON.stringify(docId)},"data":"`;
     if (sv.byteLength > 1) {
-      if (await this.sendMissing(conn, head, docId, sv)) return;
+      if (await this.sendMissing(conn, head, docId, sv, left)) return;
       // They lack part of the copy itself. Working out which part is dear: done if nobody else waits, else they get all of it.
       if ((this.live === "yes" && !this.host?.dead) || (memory.readerFree() && memory.buffersFit(memory.MERGE * (await this.sizeOf(docId))))) {
         const p = await this.readForSending(docId, sv);
         take(p);
-        conn.outbox.document({ sent: () => letGo(p), head, bodies: [bufferOf(p.data), MORE], tail: `],"sv":"${p.sv}","seq":${JSON.stringify(p.seq)}}` });
+        conn.outbox.document({ sent: () => (left(), letGo(p)), head, bodies: [bufferOf(p.data), MORE], tail: `],"sv":"${p.sv}","seq":${JSON.stringify(p.seq)}}` });
         this.andAfter(conn, docId, p.seq);
         return;
       }
     }
     const s = await this.ask(this.wholes, docId, () => this.readStoredParts(docId, true));
     take(s);
-    conn.outbox.document({ sent: () => letGo(s), head, bodies: [...(s.base ? [s.base] : []), MORE, ...s.pages], tail: this.ending(s) });
+    conn.outbox.document({ sent: () => (left(), letGo(s)), head, bodies: [...(s.base ? [s.base] : []), MORE, ...s.pages], tail: this.ending(s) });
     this.andAfter(conn, docId, s.seq);
   }
 
@@ -812,13 +844,13 @@ export class Room implements memory.Tenant {
   private readonly ending = (s: Stored) => `],"sv":${s.sv === null ? null : `"${s.sv}"`},"seq":${JSON.stringify(s.seq)}}`;
 
   /** For someone returning who has all of the copy but perhaps its deletions: those, and the edits after it that they may lack. False if they lack more. */
-  private async sendMissing(conn: Conn, head: string, docId: string, sv: Uint8Array): Promise<boolean> {
+  private async sendMissing(conn: Conn, head: string, docId: string, sv: Uint8Array, left: () => void): Promise<boolean> {
     const has = (o: Outline) => o.sv !== null && o.deletes !== null && reaches(sv, o.sv);
     if (!has(await this.ask(this.outlines, docId, () => this.store.outline(this.id, docId)))) return false;
     const s = await this.ask(this.tails, docId, () => this.readStoredParts(docId, false));
     if (!has(s.outline)) return false; // a newer copy meanwhile
     take(s);
-    conn.outbox.document({ sent: () => letGo(s), head, bodies: [s.deletes, MORE, ...lacking(s, sv)], tail: this.ending(s) });
+    conn.outbox.document({ sent: () => (left(), letGo(s)), head, bodies: [s.deletes, MORE, ...lacking(s, sv)], tail: this.ending(s) });
     this.andAfter(conn, docId, s.seq);
     return true;
   }
@@ -1080,7 +1112,12 @@ export class Room implements memory.Tenant {
     if (edits.length === 0) return;
     const bytes = edits.reduce((n, p) => n + p.bytes, 0);
     for (const p of edits) metrics.recordPush();
-    conn.outbox.request(bytes);
+    if (!conn.share.saves(edits.length, bytes)) {
+      for (const p of edits) this.nack(conn, p.reqId, "too-much");
+      return;
+    }
+    const cost = edits.reduce((n, p) => n + costOf(p), 0);
+    conn.outbox.request(cost);
     memory.traffic(4 * bytes); // as text, as bytes, and as text again for the others
     const enter = () => {
       this.pending.push(...edits);
@@ -1091,7 +1128,7 @@ export class Room implements memory.Tenant {
     const arrival: Promise<void> = conn.asked().then((yes) => {
       this.arriving.delete(arrival);
       if (yes && !conn.cut) enter();
-      else conn.outbox.request(-bytes);
+      else conn.outbox.request(-cost);
     });
     this.arriving.add(arrival);
   }
@@ -1126,7 +1163,7 @@ export class Room implements memory.Tenant {
       this.saving = [];
       // Answered or dropped. One set aside, or let go again since and waiting for the next save, is neither: it is counted off then, once.
       const waiting = new Set([...this.parked, ...this.pending]);
-      for (const p of batch) if (!waiting.has(p)) p.conn.outbox.request(-p.bytes);
+      for (const p of batch) if (!waiting.has(p)) p.conn.outbox.request(-costOf(p));
     }
   }
 
@@ -1142,6 +1179,8 @@ export class Room implements memory.Tenant {
         for (const p of batch) this.nack(p.conn, p.reqId, "no-room");
         return;
       }
+      batch = this.withoutNewParts(batch);
+      if (batch.length === 0) return;
       if (this.behindBytes > BEHIND_LIMIT) await this.caught;
       for (const docId of new Set(batch.map((p) => p.docId))) await this.learn(docId);
       batch = this.setHeldAside(batch.filter((p) => !p.conn.cut)); // asking takes time
@@ -1226,6 +1265,22 @@ export class Room implements memory.Tenant {
       if (!may || may.write) return true;
       if (!brings.has(p.group)) this.ackNothingNew(p);
       else this.nack(p.conn, p.reqId, may.why?.code ?? "read-only", may.why?.say);
+      return false;
+    });
+  }
+
+  /** Refuses what would give the document more parts than it may have. No page of ours makes any but its two. */
+  private withoutNewParts(batch: PendingPush[]): PendingPush[] {
+    const parts = new Set(this.docs.keys());
+    const refused = new Set<object>();
+    for (const p of batch) {
+      if (parts.size < PARTS_MOST) parts.add(p.docId);
+      else if (!parts.has(p.docId)) refused.add(p.group);
+    }
+    return batch.filter((p) => {
+      if (!refused.has(p.group)) return true;
+      metrics.limits.parts += 1;
+      this.nack(p.conn, p.reqId, "too many parts");
       return false;
     });
   }
@@ -1395,7 +1450,14 @@ export class Room implements memory.Tenant {
   // ---- presence: each person's newest cursor ----
 
   private setPresence(e: AwarenessEntry, from: Conn) {
+    this.countPresence(-(this.presence.get(e.clientId)?.encoded.byteLength ?? 0));
     this.presence.set(e.clientId, { clock: e.clock, state: e.state, conn: e.state === null ? null : from, from, version: ++this.presenceVersion, encoded: encodeEntry(e) });
+    this.countPresence(this.presence.get(e.clientId)!.encoded.byteLength);
+  }
+
+  /** Each cursor is kept twice, as it is and as it is sent. */
+  private countPresence(bytes: number) {
+    memory.records(2 * bytes);
   }
 
   /** What changed since this connection's last packet, as one message, or null. */
@@ -1418,7 +1480,10 @@ export class Room implements memory.Tenant {
   private dropSeenDepartures() {
     let least = this.presenceVersion;
     for (const c of this.conns) least = Math.min(least, this.presenceSeen.get(c) ?? 0);
-    for (const [id, p] of this.presence) if (p.state === null && p.version <= least) this.presence.delete(id);
+    for (const [id, p] of this.presence) if (p.state === null && p.version <= least) {
+      this.presence.delete(id);
+      this.countPresence(-p.encoded.byteLength);
+    }
   }
 
   private awareness(conn: Conn, msg: Record<string, unknown>) {
@@ -1436,9 +1501,19 @@ export class Room implements memory.Tenant {
       // A connection speaks only for itself: presence must name the signed-in person,
       // and a client id introduced by another connection is not this one's to change.
       if (cur?.conn && cur.conn !== conn) continue;
+      if (!cur && e.state === null) continue; // nobody was told of it
+      if (!conn.awarenessClients.has(e.clientId) && conn.awarenessClients.size >= CURSORS_MOST) {
+        metrics.limits.cursors += 1;
+        continue;
+      }
       const user = (e.state?.user ?? null) as { id?: string } | null;
       if (e.state !== null && user?.id !== conn.user.id) continue;
       if (e.state !== null) e.state = { ...e.state, user: { ...user, name: conn.user.name } }; // as Paperclip knows them, not as the page says
+      if (e.state !== null && JSON.stringify(e.state).length > CURSOR_BYTES) {
+        const { color } = e.state;
+        metrics.limits.cursors += 1;
+        e.state = { user: conn.user, ...(typeof color === "string" && color.length < 100 ? { color } : {}) };
+      }
       const curClock = cur?.clock ?? -1;
       if (curClock < e.clock || (curClock === e.clock && e.state === null && cur?.state !== null)) {
         moved ||= JSON.stringify(cur?.state ?? null) !== JSON.stringify(e.state);
@@ -1454,8 +1529,14 @@ export class Room implements memory.Tenant {
     }
   }
 
+  /** Runs what a page asked for about the first content, and counts it among what it has unanswered until then. */
+  private runSeed(conn: Conn, fn: () => Promise<void>) {
+    conn.outbox.request(SEED_COST);
+    return this.run(fn).finally(() => conn.outbox.request(-SEED_COST));
+  }
+
   private seed(conn: Conn, reqId: number) {
-    void this.run(async () => {
+    void this.runSeed(conn, async () => {
       const mayClaim = () => {
         if (this.conns.has(conn) && conn.held?.()) this.parkedSeeds.push({ conn, again: () => this.seed(conn, reqId) });
         return this.conns.has(conn) && !conn.held?.();
@@ -1475,7 +1556,7 @@ export class Room implements memory.Tenant {
   }
 
   private seeded(conn: Conn, reqId: number) {
-    void this.run(async () => {
+    void this.runSeed(conn, async () => {
       if (conn.cut) return;
       if (conn.held?.()) {
         if (this.conns.has(conn)) this.parkedSeeds.push({ conn, again: () => this.seeded(conn, reqId) });

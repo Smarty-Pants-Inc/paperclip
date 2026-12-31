@@ -20,6 +20,9 @@ const QUIET_MS = 5 * 60_000;
 const STEADY_MS = 30 * 60_000;
 const LATEST_MS = 5 * 60_000;
 const PAUSE_MS = 3_000;
+/** After a page that took so long, the next one waits this many times as long, up to a limit: whoever opens and leaves pages again and again keeps nobody else waiting. */
+const REST = 3;
+const REST_MAX_MS = 5_000;
 /** After a failure: again after this long. */
 const AGAIN_MS = 30_000;
 
@@ -35,6 +38,8 @@ export class Finisher {
   /** People who typed and then lost their connection, by document. */
   private readonly lost = new Map<string, Set<string>>();
   private readonly turns = new Map<string, Promise<boolean>>();
+  /** Until the next page may be made a version of, if nobody waits for it. */
+  private line: Promise<unknown> = Promise.resolve();
   private over = false;
 
   /**
@@ -77,7 +82,7 @@ export class Finisher {
   /** Everything, now. */
   async all() {
     await this.catchUp();
-    await Promise.all([...this.unfinished.keys()].map((id) => this.finish(id)));
+    await Promise.all([...this.unfinished.keys()].map((id) => this.finish(id, true)));
   }
 
   end() {
@@ -98,11 +103,26 @@ export class Finisher {
     u.timer.unref();
   }
 
-  /** Makes a version of what is saved now. One after the other for each document. False if it couldn't be made. */
-  finish(documentId: string): Promise<boolean> {
+  /** Makes a version of what is saved now. False if it couldn't be made. `now`: somebody waits for it, so it doesn't wait for its place. */
+  finish(documentId: string, now = false): Promise<boolean> {
+    return now ? this.inTurn(documentId) : this.inLine(() => this.inTurn(documentId));
+  }
+
+  /** One after the other for each document. */
+  private inTurn(documentId: string): Promise<boolean> {
     const mine = (this.turns.get(documentId) ?? Promise.resolve(true)).then(() => this.finishNow(documentId));
     this.turns.set(documentId, mine);
     void mine.then(() => this.turns.get(documentId) === mine && this.turns.delete(documentId));
+    return mine;
+  }
+
+  private inLine(make: () => Promise<boolean>): Promise<boolean> {
+    let took = 0;
+    const mine = this.line.then(() => {
+      const since = performance.now();
+      return make().finally(() => (took = performance.now() - since));
+    });
+    this.line = mine.catch(() => undefined).then(() => new Promise((go) => setTimeout(go, Math.min(REST_MAX_MS, REST * took)).unref()));
     return mine;
   }
 
