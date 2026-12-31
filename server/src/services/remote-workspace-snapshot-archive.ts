@@ -87,6 +87,8 @@ export async function workspaceArchive(input: {
   basePath?: string;
   baseListPath?: string;
   outputPath?: string;
+  /** Rebuild only: write nothing, and compare what the two parts make with this whole archive of the same moment, file by file. */
+  wholePath?: string;
   /** Restore only: count each repository's objects again, if the archive says how many there were. This runs Git. */
   countGitObjects?: boolean;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2" | "paperclip.remote-workspace-archive.v3"; manifestDigest: string; byteSize: number; sha256: string; entries: number;
@@ -1262,7 +1264,7 @@ export async function workspaceArchive(input: {
       await fs.rm(scratch, { recursive: true, force: true });
     }
   }
-  if (!/^[a-f0-9]{64}$/.test(input.expectedManifestDigest ?? "") || (input.kind === "restore" ? !input.targetDir : !input.outputPath !== !(input.basePath ?? input.delta))) fail("restore_binding_invalid");
+  if (!/^[a-f0-9]{64}$/.test(input.expectedManifestDigest ?? "") || (input.kind === "restore" ? !input.targetDir : !(input.outputPath ?? input.wholePath) !== !(input.basePath ?? input.delta))) fail("restore_binding_invalid");
   if (input.maxEntries !== undefined && (!Number.isSafeInteger(input.maxEntries) || input.maxEntries < 0)) fail("restore_binding_invalid");
   if (input.maxManifestBytes !== undefined && (!Number.isSafeInteger(input.maxManifestBytes) || input.maxManifestBytes < 0)) fail("restore_binding_invalid");
   type Stored = { offset: number; size: number; deflated: boolean };
@@ -1464,7 +1466,7 @@ export async function workspaceArchive(input: {
   }
   if (input.kind === "rebuild") {
     // A refusal says which of the two is wrong. A full disk, a cancel or a failing read is neither.
-    const blame = (which: "base" | "delta") => (error: unknown): never => {
+    const blame = (which: "base" | "delta" | "whole") => (error: unknown): never => {
       throw error instanceof SyntaxError || error instanceof Error && error.message.startsWith("remote_workspace_archive_")
         ? new Error(`remote_workspace_snapshot_${which}_invalid`, { cause: error }) : error;
     };
@@ -1488,6 +1490,11 @@ export async function workspaceArchive(input: {
       // size for this output. Do not let re-encoding noncanonical notes break that bound.
       const content = await writeSources(input.outputPath, delta, sources, Buffer.from(JSON.stringify({ ...delta.notes, base: null })),
         base ? base.archiveSize + delta.archiveSize : Infinity, source => blame(source.from === delta ? "delta" : "base"));
+      if (input.wholePath) {
+        // Both lists have the expected digest, so they are the same, and the two parts were just checked against it, file by file. Now the other side.
+        const whole = await openArchive(input.wholePath, "r", input.expectedManifestDigest!).catch(blame("whole"));
+        try { for (const entry of whole.files) await whole.readBody(entry).catch(blame("whole")); } finally { await whole.archive.close(); }
+      }
       return { schema: deltaSchema, manifestDigest: input.expectedManifestDigest!, ...content, entries: delta.manifest.entries.length };
     } finally { await base?.archive.close(); await delta.archive.close(); }
   }
@@ -1704,6 +1711,12 @@ export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targ
 
 /** Writes the full archive of one that needs a base. Everything is checked against the list before the file counts as written. */
 export function rebuildRemoteWorkspaceArchive(input: { archivePath: string; basePath: string; outputPath: string; expectedManifestDigest: string;
+  baseSnapshotId: string; signal?: AbortSignal }) {
+  return runArchiveWorker({ ...input, kind: "rebuild" });
+}
+
+/** Compares an archive that needs a base, together with it, with the whole archive of the same folder at the same moment: the list, and every file's bytes. */
+export function compareRemoteWorkspaceArchives(input: { archivePath: string; basePath: string; wholePath: string; expectedManifestDigest: string;
   baseSnapshotId: string; signal?: AbortSignal }) {
   return runArchiveWorker({ ...input, kind: "rebuild" });
 }
