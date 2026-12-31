@@ -7,7 +7,7 @@ import base from "./playwright.config";
 // Fork config for the composer-stop native arm. It runs a fork copy of the
 // upstream spec (identical scenario and arms; one stale UI label assertion
 // adapted to this fork's person-Stop footer, see the comment in
-// composer-stop.fork.spec.ts) with a fork wrapper around the deterministic
+// composer-stop.fork.journey.ts) with a fork wrapper around the deterministic
 // Codex protocol fixture. The wrapper answers the agent setup hello probe
 // normally and passes --hold-turn only to the run's real turn. The upstream
 // config holds every turn, including the setup probe, so the agent stays in
@@ -43,7 +43,7 @@ if (fixture) {
 const server = base.webServer as Exclude<typeof base.webServer, unknown[] | undefined>;
 export default defineConfig({
   ...base,
-  testMatch: "composer-stop.fork.spec.ts",
+  testMatch: "composer-stop.fork.journey.ts",
   timeout: 90_000,
   webServer: {
     ...server,

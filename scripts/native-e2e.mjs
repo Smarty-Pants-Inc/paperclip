@@ -35,17 +35,11 @@ function readList() {
   return list.configs;
 }
 
-function forkSibling(name) {
-  return name.replace(/\.config\.ts$/, ".fork.config.ts");
-}
-
 function check(configs) {
   const listed = configs.map((entry) => entry.config);
   const present = readdirSync(E2E).filter((name) => /^playwright-.+\.config\.ts$/.test(name));
   const problems = [
-    // A listed fork config runs its sibling upstream suite unchanged, so the
-    // upstream config itself no longer needs its own listing.
-    ...present.filter((name) => !listed.includes(name) && !listed.includes(forkSibling(name))).map((name) => `${name} is not listed in tests/e2e/native-configs.json, so no CI job runs it`),
+    ...present.filter((name) => !listed.includes(name)).map((name) => `${name} is not listed in tests/e2e/native-configs.json, so no CI job runs it`),
     ...listed.filter((name) => !present.includes(name)).map((name) => `${name} is listed but missing`),
     ...listed.filter((name, i) => listed.indexOf(name) !== i).map((name) => `${name} is listed twice`),
     ...listed.filter((name) => name === SHARD_CONFIG).map((name) => `${name} belongs to the e2e shards`),

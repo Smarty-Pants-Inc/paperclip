@@ -1,6 +1,9 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { json } from "./agent-chat.shared";
 
+// Run it with playwright-transcript-delivery-events-error.fork.config.ts. The Fork journeys job builds no runnerd.
+test.skip(!process.env.PAPERCLIP_STOP_FAKE_CODEX, "Set PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY for real runnerd.");
+
 async function setupCompletedRun(page: Page, request: APIRequestContext, companyName: string) {
   const company = await json(await request.post("/api/companies", { data: { name: companyName } }));
   const original = await json(await request.get("/api/instance/settings/experimental"));

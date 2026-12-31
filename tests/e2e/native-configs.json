@@ -64,6 +64,12 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-composer-stop.config.ts",
+      "mode": "report",
+      "native": true,
+      "reason": "upstream suite, Runner case: the config holds every fixture turn, the agent setup check too, so the agent never gets ready and its run is not claimed (composer-stop.spec.ts:49). The spec also expects 'Run cancelled' where this fork shows 'Stopped after Ns'. playwright-composer-stop.fork.config.ts covers it"
+    },
+    {
       "config": "playwright-composer-stop.fork.config.ts",
       "mode": "strict",
       "native": true
@@ -80,7 +86,7 @@
       "native": true
     },
     {
-      "config": "playwright-multiuser-settings.fork.config.ts",
+      "config": "playwright-multiuser-settings.config.ts",
       "mode": "strict",
       "server": "local_trusted",
       "port": 3107
@@ -90,7 +96,7 @@
       "mode": "report",
       "server": "local_trusted",
       "port": 3104,
-      "reason": "7 of 20 upstream cases fail in local_trusted on fix-line 4733e2b8; the four stale settings and invite-landing cases are checked by multiuser-settings.fork.journey.ts (playwright-multiuser-settings.fork.config.ts)"
+      "reason": "upstream suite, 7 stale cases: 4 expect the old invite screens (multiuser-settings.fork.journey.ts covers today's); 3 change the caller's own role or status, which the server refuses on purpose (that journey and access-routes-permissions-upgrade.test.ts cover the refusal)"
     },
     {
       "config": "playwright-multiuser-authenticated.config.ts",

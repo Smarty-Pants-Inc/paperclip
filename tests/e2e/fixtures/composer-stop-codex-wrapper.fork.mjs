@@ -1,14 +1,14 @@
 // Fork wrapper around the deterministic Codex protocol fixture used by the
 // composer-stop native arm. The upstream config passes --hold-turn to every
 // fixture process, including the agent setup hello probe. That probe runs its
-// own Codex process and waits for turn.completed (see
-// packages/paperclip-runner/src/live/runnerd-codex-transport.ts:11294 and
-// :11296-11318), so holding it leaves the agent in setup verification and the
+// own Codex process and waits for turn.completed (see the "Respond only with
+// hello" turn in packages/paperclip-runner/src/live/runnerd-codex-transport.ts),
+// so holding it leaves the agent in setup verification and the
 // queued run is never claimed.
 //
 // This wrapper answers the setup probe normally and applies --hold-turn only
 // to the run's real turn. It tells the two apart from the turn/start prompt:
-// the probe sends exactly the text from runnerd-codex-transport.ts:11294 in
+// the probe sends exactly that text from runnerd-codex-transport.ts in
 // params.input[].text (constructed by codex-harness-session.ts startTurn),
 // while real run turns carry the task text. Until the first turn/start arrives
 // the protocol only has startup handshake traffic, which this wrapper forwards

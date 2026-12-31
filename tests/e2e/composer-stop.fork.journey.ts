@@ -1,3 +1,6 @@
+// Fork journey: a copy of composer-stop.spec.ts for this fork (see playwright-composer-stop.fork.config.ts).
+// Run it with that config, PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY. The e2e shards run
+// the upstream spec, so the whole file is skipped where the built fixture is not named.
 import { readFile, writeFile } from "node:fs/promises";
 import {
   test,
@@ -132,7 +135,10 @@ function processAlive(pid: number) {
 
 test.setTimeout(120_000);
 
-for (const adapter of ["process", "paperclip_runner"] as const) {
+test.skip(!process.env.PAPERCLIP_STOP_FAKE_CODEX, "Set PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY for real runnerd.");
+
+// The Runner's case only. The e2e shards run the process case from the upstream spec.
+for (const adapter of ["paperclip_runner"] as ("process" | "paperclip_runner")[]) {
   test(`${adapter}: queue, composer Stop, subtree pause/cancel, and resume`, async ({
     page,
     request,
