@@ -5,6 +5,7 @@ import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments,
   issueQuestionResponseDeliveries, issueRecoveryActions, issues,
 } from "@paperclipai/db";
+import { issueService } from "../services/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
@@ -109,6 +110,20 @@ describe("an answer in a state that this server doesn't know", () => {
     expect(after.runs).toHaveLength(runs.length + 1);
     expect(after.delivery).toEqual(before.delivery);
     expect(after.wakes.find(wake => wake.id === before.wakes[0]!.id)).toEqual(before.wakes[0]);
+  }, 60_000);
+
+  it.each(notOurs)("leaves %s untouched when the task and another waiting message move together", async status => {
+    const f = await seed(status), next = randomUUID();
+    await f.saveWake(false);
+    const before = await f.state();
+    await f.saveMessage();
+    await db.insert(agents).values({ id: next, companyId: f.companyId, name: "Next", status: "idle", adapterType: "process" });
+    await issueService(db).update(f.issueId, { assigneeAgentId: next });
+    const after = await f.state();
+    expect(after.delivery).toEqual(before.delivery);
+    expect(after.wakes.find(wake => wake.id === before.wakes[0]!.id)).toEqual(before.wakes[0]);
+    expect(after.wakes.filter(wake => wake.agentId === next)).toMatchObject([{ status: "deferred_issue_execution",
+      requestedByActorId: before.wakes[0]!.requestedByActorId, payload: { handedOnFor: before.wakes[0]!.requestedByActorId, mutation: "comment" } }]);
   }, 60_000);
 
   it.each(["held", "reserved"])("an answer that a person's Stop holds back is known, and nothing but that person starts it: %s", async status => {

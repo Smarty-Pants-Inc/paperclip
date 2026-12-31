@@ -282,6 +282,12 @@ async function ensureThread(tx: Db, link: PrimaryAgentLinkRow, primaryAgentId: s
       if (reopen && ["done", "cancelled"].includes(thread.status)) Object.assign(patch, { status: "todo", completedAt: null, cancelledAt: null });
       if (Object.keys(patch).length === 0) return thread;
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() }).where(issueIn(link.companyId, thread.id)).returning();
+      if (updated && thread.assigneeAgentId !== primaryAgentId) {
+        // Only local task input follows the new primary. Link traffic keeps its own generation and delivery key.
+        const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+        await transferTaskInput(tx, { companyId: link.companyId, issueId: thread.id, fromAgentId: thread.assigneeAgentId,
+          toAgentId: ["done", "cancelled"].includes(updated.status) ? null : primaryAgentId });
+      }
       return updated ?? thread;
     }
   }
@@ -410,9 +416,13 @@ registerPrimaryAgentLinkStopHandler(async (tx, { companyId, linkIds, reason }) =
   if (reason === "primary_agent_replaced" || reason === "membership_ended") {
     // The agent that was replaced lets go of the thread at once: it reads it no more, and a run that still waits for it is
     // not started. The next message after the link is made again gives the thread to the person's current primary agent.
-    await tx.update(issues).set({ assigneeAgentId: null, updatedAt: new Date() }).where(and(
+    const released = await tx.update(issues).set({ assigneeAgentId: null, updatedAt: new Date() }).where(and(
       eq(issues.companyId, companyId), eq(issues.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND), inArray(issues.originId, linkIds),
-    ));
+    )).returning({ id: issues.id });
+    for (const { id } of released) {
+      const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+      await transferTaskInput(tx, { companyId, issueId: id, fromAgentId: null, toAgentId: null });
+    }
   }
   const waiting = await tx.select().from(primaryAgentLinkMessages).where(and(
     eq(primaryAgentLinkMessages.companyId, companyId), inArray(primaryAgentLinkMessages.linkId, linkIds),

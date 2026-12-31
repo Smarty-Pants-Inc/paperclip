@@ -53,6 +53,7 @@ import type { QueuedCommentActor, QueuedCommentSteeringPort, QueuedCommentSteeri
 import { QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget,
   type SteerQueuedCommentResult } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
+import { HANDED_ON_FOR } from "../../../lib/queued-comment-context.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "../../../services/held-answer-reads.js";
@@ -494,6 +495,7 @@ export async function findAutomaticSteeringHead(
   target?: string,
 ): Promise<{ queueId: string; commentId: string; answeredByUserId?: string } | null> {
   if (!issue.assigneeAgentId || activeRun.status !== "running" || !runTargetsIssue(activeRun as IssueQueueRun, issue.id)) return null;
+  if (mode === "automatic" && activeRun.contextSnapshot?.[HANDED_ON_FOR]) return null;
   // The agent's own chat default 'queue' holds every message into its chat (a person's, another agent's) from automatic
   // delivery, as a person's own Queue choice does: it runs on its own after this run. Parked input (no other route) and a
   // person's explicit Steer for this run are not held; a person's own Steer (manual) is theirs to make.
@@ -518,7 +520,7 @@ export async function findAutomaticSteeringHead(
   for (const wake of wakes) {
     // A Stop projection never steers by itself. Its author's next eligible
     // Send can carry it, including in an Agent Chat.
-    if (isPersonStopHeldAnswer(wake.payload)) continue;
+    if (isPersonStopHeldAnswer(wake.payload) || wake.payload?.[HANDED_ON_FOR]) continue;
     if (steerAnswers && isInteractionWake(wake)) {
       const id = queuedInteractionId(wake.payload);
       if (id && !claimed.has(id) && !skip?.has(id)) {

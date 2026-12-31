@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { heldAndNotSettled } from "./question-response-delivery.js";
+import { HANDED_ON_FOR } from "../lib/queued-comment-context.js";
+import { isPersonStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
@@ -1120,13 +1122,18 @@ export async function buildExecutionContinuation(input: {
   // A card can be answered already but still have its own turn waiting behind this start. Leave it out
   // of both accounts of the history, not out of the checks on the trigger and its authority above.
   let visibleInteractions = interactions;
-  if (input.context.leavesWaitingMessages === true && interactions.length) {
+  if (interactions.length) {
     const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`));
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
+      input.context.leavesWaitingMessages === true ? undefined : sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
+    // Recovery leaves ordinary waiting cards behind. A transferred answer waits even on a normal assignment turn.
     const waitingCards = new Set(waiting.map(wake => queuedInteractionId(wake.payload)));
-    visibleInteractions = interactions.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
+    const transferred = new Set(waiting.filter(wake => wake.payload?.[HANDED_ON_FOR] && !isPersonStopHeldAnswer(wake.payload))
+      .map(wake => wake.payload?.interactionId));
+    visibleInteractions = interactions.filter(row => !transferred.has(row.id) &&
+      (input.context.leavesWaitingMessages !== true || row === triggerInteraction || !waitingCards.has(row.id)));
   }
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),

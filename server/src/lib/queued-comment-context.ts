@@ -5,6 +5,9 @@ export const CRASH_START_WAIT = "crash_continuation_pending";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
+/** Fork: marks a request that came along with its task from a former holder: whose words it carries. They get a turn of their own, on that
+ * person's access: no other start takes them in, and they join none. */
+export const HANDED_ON_FOR = "handedOnFor";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)

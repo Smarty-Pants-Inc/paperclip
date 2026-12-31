@@ -113,6 +113,17 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
     });
   }
   await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.agentId, id));
+  // Even an agent with no run history can hold a paused request, or the only receipt parked for a later holder.
+  // Its non-null agent reference cannot survive deletion. Leave the task and receipt together until reassignment.
+  const { KEPT_FOR_NEXT_HOLDER } = await import("../modules/wake-queue/index.js");
+  const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, id),
+    eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`${agentWakeupRequests.payload}->>'mutation' in ('comment', 'interaction', 'annotation_reaction')`,
+    or(eq(agentWakeupRequests.error, KEPT_FOR_NEXT_HOLDER),
+      sql`${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution') and ${agentWakeupRequests.runId} is null`),
+  )).limit(1);
+  if (waiting) throw conflict("Reassign this agent's waiting task messages before deleting it.", { code: "agent_waiting_task_input" });
   await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, id));
   await tx.delete(agentApiKeys).where(eq(agentApiKeys.agentId, id));
   await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.agentId, id));

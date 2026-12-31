@@ -545,6 +545,8 @@ export async function dispatchManagedChannelPool(
           .where(eq(issues.id, row.id))
           .returning({ id: issues.id, identifier: issues.identifier, kvLabels: issues.kvLabels });
         if (!updated) continue;
+        const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+        await transferTaskInput(tx as unknown as Db, { companyId, issueId: updated.id, fromAgentId: null, toAgentId: pool.agentId });
 
         const identifier = updated.identifier ?? updated.id;
         items.push({ id: updated.id, identifier });

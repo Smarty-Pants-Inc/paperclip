@@ -834,6 +834,12 @@ export function accessService(db: Db) {
         .set(assignmentPatch)
         .where(and(assignedOpenIssueWhere, ne(issues.status, "in_progress")))
         .returning({ id: issues.id });
+      if (assignmentPatch.assigneeAgentId) {
+        const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+        for (const { id } of [...resetInProgress, ...reassigned]) {
+          await transferTaskInput(tx as unknown as Db, { companyId, issueId: id, fromAgentId: null, toAgentId: assignmentPatch.assigneeAgentId });
+        }
+      }
 
       await tx
         .delete(principalPermissionGrants)

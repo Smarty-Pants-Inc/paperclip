@@ -1245,6 +1245,12 @@ export function headlessChannelsSchemasRoutes(
           .where(eq(issues.id, locked.id))
           .returning();
 
+        if (saved && saved.assigneeAgentId !== locked.assigneeAgentId) {
+          const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+          await transferTaskInput(tx as unknown as Db, { companyId: locked.companyId, issueId: locked.id,
+            fromAgentId: locked.assigneeAgentId, toAgentId: ["done", "cancelled"].includes(saved.status) ? null : saved.assigneeAgentId });
+        }
+
         // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
         // Fork: so is a replaced title.
         if ((locked.channelId && locked.visibility !== "private" && saved!.visibility === "private")

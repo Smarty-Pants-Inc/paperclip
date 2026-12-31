@@ -1117,17 +1117,22 @@ export function createPostgresRunDispatchAdapter(
     if (!row) return { applied: false };
 
     if (row.wakeupRequestId) {
+      const { notStopHeldAnswer } = await import("../../../lib/person-stop-answer-hold.js");
       await tx
         .update(agentWakeupRequests)
         .set({ status: "cancelled", finishedAt: input.now, error: input.reason, updatedAt: input.now })
         .where(
           and(
             eq(agentWakeupRequests.id, row.wakeupRequestId),
-            eq(agentWakeupRequests.companyId, row.companyId),
+            eq(agentWakeupRequests.companyId, row.companyId), notStopHeldAnswer,
           ),
         );
     }
 
+    if (input.issueId && input.errorCode === "issue_reassigned") {
+      const { recoverReassignedStart } = await import("../../wake-queue/index.js");
+      await recoverReassignedStart(tx, input.issueId, row);
+    }
     if (input.issueId) {
       await tx
         .update(issues)
@@ -1556,6 +1561,10 @@ export function createPostgresRunDispatchAdapter(
         executionRunId: null, executionAgentNameKey: null, executionLockedAt: null,
         updatedAt: wait ? sql`statement_timestamp()` : now,
       }).where(and(eq(issues.companyId, row.companyId), eq(issues.id, issueId), eq(issues.executionRunId, row.id)));
+      if (decision.errorCode === "issue_assignee_changed" && expectedStatus === "queued") {
+        const { recoverReassignedStart } = await import("../../wake-queue/index.js");
+        await recoverReassignedStart(tx, issueId, row);
+      }
       if (decision.errorCode === "issue_assignee_changed" || decision.errorCode === "interaction_addressee_cannot_run") {
         await notifyDeferredWakesForIssue(tx, { companyId: row.companyId, issueId });
       }

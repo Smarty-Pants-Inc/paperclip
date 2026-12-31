@@ -6,6 +6,7 @@ import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueAt
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { answerCustody, type SealedAnswer } from "../question-response-delivery.js";
+import { HANDED_ON_FOR } from "../../lib/queued-comment-context.js";
 import { usersWithStopHeldAnswers } from "../../lib/person-stop-answer-hold.js";
 import { isConversationReset } from "../agent-conversations.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
@@ -171,7 +172,7 @@ export function deferredWakeJoinsFirstTurn(
   const requester = wake.requestedByActorType === "user"
     ? wake.requestedByActorId === run.responsibleUserId
     : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
-  return wake.status === DEFERRED_WAKE_STATUS &&
+  return wake.status === DEFERRED_WAKE_STATUS && !payload[HANDED_ON_FOR] && !record(run.contextSnapshot)[HANDED_ON_FOR] &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
     (!issue?.conversationAgentId || chatReportRunTakesPersonMessage(wake, run, issue)) && payload.preDispatchInputOnly !== true &&
@@ -519,6 +520,7 @@ export const firstTurnWakeColumns = {
 /** The lean payload fields `deferredWakeJoinsFirstTurn` reads, for a `jsonb_build_object` projection. */
 export function firstTurnWakePayloadFields(payload: typeof agentWakeupRequests.payload) {
   return sql`'interactionId', ${payload}->'interactionId',
+    'handedOnFor', ${payload}->'handedOnFor',
     'preDispatchInputOnly', ${payload}->'preDispatchInputOnly',
     'queuedCommentInterrupt', ${payload}->'queuedCommentInterrupt'->'requestedAt',
     'externalChatProvider', ${payload}->'externalChatProvider'`;
@@ -565,6 +567,7 @@ export async function firstTurnQueuedCommentIds(
     otherQuotaAuthor: quotaInputHasOtherAuthor(input.companyId, input.issueId, heartbeatRuns.responsibleUserId),
     dispatchAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`,
     receipt: sql<unknown>`${heartbeatRuns.contextSnapshot}->${FIRST_TURN_QUEUED_INPUT_KEY}`,
+    transferred: sql<unknown>`${heartbeatRuns.contextSnapshot}->'handedOnFor'`,
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
     wakeReason: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeReason'`,
@@ -578,7 +581,7 @@ export async function firstTurnQueuedCommentIds(
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
     contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
-      wakeReason: row.wakeReason, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
+      [HANDED_ON_FOR]: row.transferred, wakeReason: row.wakeReason, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {

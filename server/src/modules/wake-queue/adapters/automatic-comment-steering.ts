@@ -17,6 +17,7 @@ import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering,
 import { settleLateSteers } from "./late-steering-receipt.fork.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
+import { HANDED_ON_FOR } from "../../../lib/queued-comment-context.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
 
 type SteeringScope = { companyId: string; issueId: string; agentId: string };
@@ -111,7 +112,8 @@ export async function steerCommittedQueuedComment(
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId), eq(issues.assigneeAgentId, scope.agentId)));
-  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
+  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop ||
+      row.run.contextSnapshot?.[HANDED_ON_FOR]) return;
   const split = crossProcessWorkEnabled();
   if (!split) {
     const manual = await resumePendingManualSteer(db, row.issue, row.run);

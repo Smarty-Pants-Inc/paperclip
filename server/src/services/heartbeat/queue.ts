@@ -219,6 +219,7 @@ import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
   CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
@@ -313,7 +314,9 @@ import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
-import { hasRetainedExternalChatRetry, type IssueAttributionSnapshot, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
+import { handOverWaitingStarts, hasRetainedExternalChatRetry, isForTheHolder, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS,
+  recoverReassignedStart, wordsWaitBehindTheStart, worksOnTheirAccess, type IssueAttributionSnapshot,
+  type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
@@ -3978,6 +3981,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ));
         }
       }
+      // A direct assignment can come without a start, even on a task with no earlier turn to release its queue.
+      if (!latest && wake.payload?.[HANDED_ON_FOR] && Date.now() - wake.requestedAt.getTime() > 30_000) {
+        await resumeSavedPersonWake(wake).catch(err => {
+          if (!(err instanceof PersistedExecutionWaitRefusal)) scope.onError?.(err);
+        });
+        continue;
+      }
       if (!latest || !latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
       if (latest.runtimeMode !== "legacy" && latest.runtimeMode !== "native") continue;
       // Fork: a chat's turn has ended, and its reply is being written down. Its own end releases what waits, once it is known what that reply answers.
@@ -5112,6 +5122,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     // The link person is server-owned: only a validated durable link request below may set it.
     delete contextSnapshot.primaryAgentLinkResponsibleUserId;
+    // Only a saved receipt under the issue lock can attest to a hand-over.
+    delete contextSnapshot[HANDED_ON_FOR];
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
     if (payload) delete payload[GROK_CHAT_FOLLOW_UP_RUN_KEY];
@@ -5120,6 +5132,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (payload) {
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
+      delete payload[HANDED_ON_FOR];
       delete payload.taskRetry;
       delete payload.runDetailRetryOfRunId;
       delete payload[WAKE_DISPATCH_SLOT];
@@ -5694,8 +5707,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const saveDeferredMessage = async (refusal: string, message: string, details: Record<string, unknown> = {}) => {
       const savedIssueId = issueId!;
       await db.transaction(async tx => {
-        await tx.execute(sql`select id from issues where id = ${savedIssueId} and company_id = ${agent.companyId} for update`);
+        const [task] = await tx.select({ holder: issues.assigneeAgentId, chat: issues.conversationAgentId, status: issues.status })
+          .from(issues).where(and(eq(issues.id, savedIssueId), eq(issues.companyId, agent.companyId))).for("update");
         await insertDeferredMessage(tx, savedIssueId, refusal, message, details);
+        // Temporary holds save before normal admission. The former holder may already have left.
+        if (task && !task.chat && task.holder !== agentId && isForTheHolder(opts.requestedByActorType, payload) && !opts.issueStateGuard) {
+          await handOverWaitingStarts(tx as unknown as Db, { companyId: agent.companyId, issueId: savedIssueId, fromAgentId: agentId,
+            toAgentId: ["done", "cancelled"].includes(task.status) ? null : task.holder });
+        }
       });
       publishQueuedCommentsUpdated(savedIssueId);
       return new PersistedExecutionWaitRefusal(message, details);
@@ -6120,9 +6139,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let savedPerson: SavedDecision | null = null;
           let afterSessionHandback = false;
           let savedResultAnswerId: string | undefined, cameBackAnswerId: string | undefined, pausedAnswerId: string | undefined;
+          let transferredId: string | undefined;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
-              eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId), notStopHeldAnswer,
+              eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId), notStopHeldAnswer, wakeOfNoUnknownAnswer,
               eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
               // A user message can join a queue originally created by a
               // system wake. Admission validates the saved user comment or board click.
@@ -6199,6 +6219,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 !((opts.queuedCommentInterruptId || isInteractionResolutionWakePayload(pending.payload ?? {})) &&
                   await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
+            }
+            // A transferred request still needs its author's access on a by-id Resume. A deliberate Interrupt has its own actor.
+            if (pending.payload?.[HANDED_ON_FOR] && !opts.queuedCommentInterruptId) {
+              if (!await worksOnTheirAccess(tx as unknown as Db, issueId, pending)) {
+                await notifyStrandedAgentStatus(tx, { companyId: agent.companyId, agentId });
+                await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: NOT_ON_THEIR_ACCESS })
+                  .where(and(eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer));
+                return { kind: "skipped" as const };
+              }
+              operatorResponsibleUserId = pending.requestedByActorId;
+              enrichedContextSnapshot[HANDED_ON_FOR] = pending.requestedByActorId;
+              payload = { ...payload, [HANDED_ON_FOR]: pending.requestedByActorId };
+              // A plain paused answer uses the existing keyed path below. Keep the same identity for batches too.
+              if (wakeCommentId || opts.queuedCommentRequestId || !pending.idempotencyKey?.startsWith("question-response:")) transferredId = pending.id;
             }
             // Fork: the answer keeps its own wake, with its key: another pause or a Stop before its run begins finds it by that key.
             if (!savedPerson && !savedResultAnswerId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !wakeCommentId &&
@@ -6538,6 +6572,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
               requestedAt: new Date(), finishedAt: new Date() });
             return { kind: "skipped" as const };
+          }
+
+          // Only a person's late input follows the holder. Agent comments and automatic retries keep the refusal rules above.
+          if (issue.assigneeAgentId !== agentId && isForTheHolder(opts.requestedByActorType, payload) && !isConversation(issue) &&
+              !durableRequest && !executionWaitRequestId && !taskRetryActorId && !opts.issueStateGuard && opts.requestedByActorId) {
+            await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason, payload: { ...payload, issueId: issue.id },
+              status: "cancelled", error: KEPT_FOR_NEXT_HOLDER, requestedByActorType: "user", requestedByActorId: opts.requestedByActorId,
+              idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
+            if (issue.assigneeAgentId && !["done", "cancelled"].includes(issue.status)) await handOverWaitingStarts(tx as unknown as Db,
+              { companyId: agent.companyId, issueId: issue.id, fromAgentId: null, toAgentId: issue.assigneeAgentId });
+            return { kind: "deferred" as const };
+          }
+          if (source === "assignment" && issue.assigneeAgentId === agentId) {
+            await wordsWaitBehindTheStart(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, agentId });
           }
 
           // Completion can settle the conversation while admission is outside
@@ -7105,9 +7153,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   updatedAt: now,
                 })
                 .where(
-                  eq(agentWakeupRequests.id, scheduledRun.wakeupRequestId),
+                  and(eq(agentWakeupRequests.id, scheduledRun.wakeupRequestId), notStopHeldAnswer, sql`not ${wakeHoldsUnsettledAnswer}`),
                 );
             }
+            if (!issueCancelled && !cap) await recoverReassignedStart(tx as unknown as Db, issue.id, cancelled);
 
             if (issue.executionRunId === scheduledRun.id) {
               await tx
@@ -7275,9 +7324,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   .where(and(
                     eq(agentWakeupRequests.id, holder.wakeupRequestId),
                     eq(agentWakeupRequests.companyId, issue.companyId),
-                    sql`not ${wakeHoldsUnsettledAnswer}`,
+                    notStopHeldAnswer, sql`not ${wakeHoldsUnsettledAnswer}`,
                   ));
               }
+              await recoverReassignedStart(tx as unknown as Db, issue.id, holder);
               return true;
             }
             return false;
@@ -8481,7 +8531,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               source,
               triggerDetail,
               reason,
-              payload: pausedAnswerId ? { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot } : payload,
+              payload: pausedAnswerId || transferredId ? { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
@@ -8489,12 +8539,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue) },
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
-            savedPersonId: savedPerson?.wakeId ?? savedResultAnswerId ?? cameBackAnswerId ?? pausedAnswerId,
+            savedPersonId: savedPerson?.wakeId ?? savedResultAnswerId ?? cameBackAnswerId ?? pausedAnswerId ?? transferredId,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
-            queuedCommentRequestId: opts.queuedCommentRequestId ?? pausedAnswerId,
+            queuedCommentRequestId: opts.queuedCommentRequestId ?? pausedAnswerId ?? transferredId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
             heldInputAuthorId,

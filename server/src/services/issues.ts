@@ -155,6 +155,7 @@ import {
 import { unionAll } from "drizzle-orm/pg-core";
 import { answerCustody } from "./question-response-delivery.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
+import { wakeOfNoUnknownAnswer } from "./answer-delivery-states.fork.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -14599,6 +14600,10 @@ export function issueService(db: Db) {
             const { invalidateReassignedCrash } = await import("./fresh-continuation-retry-fold.js");
             await invalidateReassignedCrash(tx as unknown as Db, receiptExisting.companyId, id, receiptExisting.assigneeAgentId);
           }
+          // Fork: whoever gets the task also gets what a person wrote on it before the former agent's turn began.
+          const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
+          const handedOver = await handOverWaitingStarts(tx as unknown as Db, { companyId: receiptExisting.companyId, issueId: id,
+            fromAgentId: receiptExisting.assigneeAgentId, toAgentId: ["done", "cancelled"].includes(lockedNextStatus) ? null : lockedNextAssigneeAgentId ?? null });
           // Invalidate human direction at the common assignment boundary, including
           // plugin/service writes that do not go through HTTP run cancellation.
           // Keep the requester attribution for audit; cancellation revokes its use.
@@ -14614,7 +14619,8 @@ export function issueService(db: Db) {
           await notifyChatInboundWakeNotices(tx, { companyId: receiptExisting.companyId });
           await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date() })
             .where(and(eq(agentWakeupRequests.companyId, receiptExisting.companyId),
-              eq(agentWakeupRequests.requestedByActorType, "user"), notStopHeldAnswer,
+              eq(agentWakeupRequests.requestedByActorType, "user"), notStopHeldAnswer, wakeOfNoUnknownAnswer,
+              notInArray(agentWakeupRequests.id, handedOver),
               sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));
@@ -15487,22 +15493,21 @@ export function issueService(db: Db) {
             throw conflict("Issue checkout conflict");
           }
         }
-        const checkoutPrevious = options.actorUserId
-          ? await tx
-              .select({
-                assigneeAgentId: issues.assigneeAgentId,
-                assigneeUserId: issues.assigneeUserId,
-                responsibleUserId: issues.responsibleUserId,
-                createdByUserId: issues.createdByUserId,
-                conversationAgentId: issues.conversationAgentId,
-                originKind: issues.originKind,
-              })
-              .from(issues)
-              .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
-              .for("update")
-              .then((rows) => rows[0] ?? null)
-          : null;
-        const claimedResponsibleUserId = checkoutPrevious
+        // A checkout can be the first assignment after a release to nobody.
+        const checkoutPrevious = await tx
+          .select({
+            assigneeAgentId: issues.assigneeAgentId,
+            assigneeUserId: issues.assigneeUserId,
+            responsibleUserId: issues.responsibleUserId,
+            createdByUserId: issues.createdByUserId,
+            conversationAgentId: issues.conversationAgentId,
+            originKind: issues.originKind,
+          })
+          .from(issues)
+          .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+        const claimedResponsibleUserId = options.actorUserId && checkoutPrevious
           ? resolveResponsibleUserIdForAssignmentUpdate({
               previousAssigneeAgentId: checkoutPrevious.assigneeAgentId,
               previousAssigneeUserId: checkoutPrevious.assigneeUserId,
@@ -15573,6 +15578,10 @@ export function issueService(db: Db) {
           )
           .returning()
           .then((rows) => rows[0] ?? null);
+        if (row && checkoutPrevious?.assigneeAgentId === null) {
+          const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+          await transferTaskInput(tx as unknown as Db, { companyId, issueId: id, fromAgentId: null, toAgentId: agentId });
+        }
         if (row && claimedResponsibleUserId !== undefined) {
           await ensurePreviousResponsibleUserAccessGrant(tx, row, checkoutPrevious, {
             userId: options.actorUserId ?? null,
@@ -15720,8 +15729,8 @@ export function issueService(db: Db) {
           }
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
-            await tx.execute(sql`select ${issues.id} from ${issues} where ${issues.id} = ${id}
-              and ${issues.companyId} = ${companyId} for update`);
+            const [before] = await tx.select({ holder: issues.assigneeAgentId }).from(issues)
+              .where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId, runId: staleExecutionRunId, issueId: id })) return null;
             await Promise.all([
@@ -15733,7 +15742,7 @@ export function issueService(db: Db) {
               notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
               notifyRoutineExecutionStatus(tx, id),
             ]);
-            return tx
+            const row = await tx
               .update(issues)
               .set(adoptionSet)
               .where(
@@ -15750,6 +15759,11 @@ export function issueService(db: Db) {
               )
               .returning()
               .then((rows) => rows[0] ?? null);
+            if (row && before?.holder === null) {
+              const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+              await transferTaskInput(tx as unknown as Db, { companyId, issueId: id, fromAgentId: null, toAgentId: agentId });
+            }
+            return row;
           });
           if (adopted) {
             return formatCheckedOutIssue(adopted);
@@ -16019,6 +16033,10 @@ export function issueService(db: Db) {
           .returning()
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;
+        if (!updated.conversationAgentId && existing.assigneeAgentId !== updated.assigneeAgentId) {
+          const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+          await transferTaskInput(tx as unknown as Db, { companyId: existing.companyId, issueId: id, fromAgentId: existing.assigneeAgentId, toAgentId: null });
+        }
         const [enriched] = await withIssueLabels(tx, [updated]);
         if (
           !updated.conversationAgentId &&
@@ -16057,6 +16075,7 @@ export function issueService(db: Db) {
           .select({
             id: issues.id,
             companyId: issues.companyId,
+            assigneeAgentId: issues.assigneeAgentId,
             checkoutRunId: issues.checkoutRunId,
             executionRunId: issues.executionRunId,
           })
@@ -16101,6 +16120,10 @@ export function issueService(db: Db) {
 
         const [enriched] = await withIssueLabels(tx, [updated]);
         if (options.clearAssignee && !updated.conversationAgentId) {
+          if (existing.assigneeAgentId) {
+            const { transferTaskInput } = await import("../modules/wake-queue/index.js");
+            await transferTaskInput(tx as unknown as Db, { companyId: existing.companyId, issueId: id, fromAgentId: existing.assigneeAgentId, toAgentId: null });
+          }
           const coordRes = await reconcileDependentsForEntityInTx({
             tx: tx as unknown as Db,
             companyId: updated.companyId,

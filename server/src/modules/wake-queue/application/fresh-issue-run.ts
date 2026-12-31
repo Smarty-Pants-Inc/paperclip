@@ -2,6 +2,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import {
   CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInRunContext,
@@ -144,7 +145,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
-    payload.preDispatchInputOnly !== true &&
+    payload.preDispatchInputOnly !== true && !payload[HANDED_ON_FOR] &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -242,7 +243,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       (wake.requestedByActorId === continuation?.userId && !continuation.retryId);
     const adopted = candidates.filter((wake) => wake.id !== savedId && !isPersonStopHeldAnswer(wake.payload) && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) && bringsNoHeldAnswer(wake) &&
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && !contextSnapshot[HANDED_ON_FOR] && isOrdinaryBoardComment(wake) && bringsNoHeldAnswer(wake) &&
         !(input.leavesWaitingMessages && wake.requestedByActorType === "user") &&
         (!onlyAuthorId || afterCrash && wake.requestedByActorType !== "user" || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
