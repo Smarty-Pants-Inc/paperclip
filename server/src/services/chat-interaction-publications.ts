@@ -1,5 +1,4 @@
 import { notifyChatContinuationWork } from "./chat-continuation-notifications.js";
-import { approvedPlanNeedsNewConversation } from "./native-runtime/approved-plan-conversation.js";
 import { chatInteractionForm } from "./chat-interaction-forms.js";
 import { slackInteractionRequiresBoard } from "./chat-channels/slack/cards.js";
 import {
@@ -795,8 +794,6 @@ export async function enqueueTerminalIssueInteractionChatPublications(
         interaction.resolvedByAgentId === issue.assigneeAgentId
       )
     ) {
-      const planNeedsNewConversation = !(interaction.status === "accepted" && planTarget)
-        || await approvedPlanNeedsNewConversation(db, interaction.companyId, issue.assigneeAgentId);
       await db.transaction(async tx => {
         await notifyChatContinuationWork(tx, { companyId: interaction.companyId, issueId: interaction.issueId });
         await tx
@@ -833,8 +830,7 @@ export async function enqueueTerminalIssueInteractionChatPublications(
                 : {}),
               ...(interaction.status === "accepted" && planTarget
                 ? {
-                    // Fork: a native Pi task goes on in the conversation that made the plan.
-                    forceFreshSession: planNeedsNewConversation,
+                    forceFreshSession: true,
                     workspaceRefreshReason: "accepted_plan_confirmation",
                   }
                 : {}),

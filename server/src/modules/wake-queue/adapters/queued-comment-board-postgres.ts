@@ -135,8 +135,7 @@ async function findQueuedCommentWake(
         '_paperclipWakeContext', jsonb_build_object(
           ${firstTurnWakeContextFields(agentWakeupRequests.payload)},
           'wakeCommentIds', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds',
-          'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession',
-          'workspaceRefreshReason', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'workspaceRefreshReason')
+          'forceFreshSession', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'forceFreshSession')
       )`,
     })
     .from(agentWakeupRequests)
