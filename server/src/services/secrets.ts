@@ -113,7 +113,7 @@ import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
 import { requestHeldNativeConfigurationEndForTargets, type HeldNativeConfigurationTarget } from "./native-runtime/held-native-turn.js";
 import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
 import { runtimeSecretBindingConfiguration } from "./runtime-secret-binding-configuration.js";
-import { isPolicyMadeBinding, isSecretMarkedForPerson, prunePolicyMadeBindings } from "./policy-made-bindings.js";
+import { isPolicyMadeBinding, policyMadeBindingRefusal, prunePolicyMadeBindings } from "./policy-made-bindings.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a
 // `local_encrypted` secret can ever name a Codex account-home directory. A
 // create or a rotate that writes a new `local_encrypted` value runs inside
@@ -2290,25 +2290,10 @@ function createSecretService(db: Db | DbTransaction) {
     if (preloadedPolicyMade === false) return;
     if (preloadedPolicyMade === undefined
       && !(await isPolicyMadeBinding(db, { companyId, agentId, configPath: consumer.configPath, secretId: secret.id }))) return;
-    if (await isSecretMarkedForPerson(db, { companyId, secretId: secret.id })) {
-      throw new HttpError(403, "A company admin marked this secret as needing a person, so a binding the policy made no longer delivers it", {
-        code: "secret_marked_for_person",
-        configPath: consumer.configPath,
-      });
-    }
-    if (secret.provider !== ONEPASSWORD_PROVIDER_ID) return;
-    // Loaded when first needed: the read check uses the tool access decision, which loads much more than secrets do.
-    const { onePasswordReadCheckService } = await import("./onepassword-read-check.js");
-    const outcome = await onePasswordReadCheckService(db as Db).checkSecretForAgent({
-      companyId,
-      agentId,
-      runId: consumer.heartbeatRunId ?? null,
-      secret,
-      mode: "delivery",
+    const refusal = await policyMadeBindingRefusal(db, {
+      companyId, agentId, runId: consumer.heartbeatRunId ?? null, secret, mode: "delivery",
     });
-    if (!outcome.allowed) {
-      throw new HttpError(403, outcome.reason, { code: outcome.code, configPath: consumer.configPath });
-    }
+    if (refusal) throw new HttpError(403, refusal.reason, { code: refusal.code, configPath: consumer.configPath });
   }
 
   async function resolveSecretValueInternal(

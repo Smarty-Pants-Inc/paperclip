@@ -68,8 +68,8 @@ import {
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { companySecretBindings, connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
-import { collectSecretRefs } from "../services/agent-secret-bindings.js";
+import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { unheldAddedSecretRefPaths } from "../services/agent-held-secrets.js";
 import { withCompanyInstructionsPrefix } from "../services/company-instructions-prefix.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
@@ -3384,31 +3384,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     previousAdapterConfig: unknown,
   ) {
     if (req.actor.type !== "agent") return;
-    const key = (id: string) => id.trim().toLowerCase();
-    const before = new Set(collectSecretRefs(previousAdapterConfig).map((ref) => key(ref.secretId)));
-    const added = collectSecretRefs(nextAdapterConfig).filter((ref) => !before.has(key(ref.secretId)));
-    if (added.length === 0) return;
-    // The caller is read within the target's company only.
-    const [caller] = req.actor.agentId
-      ? await db.select({ id: agentsTable.id, adapterConfig: agentsTable.adapterConfig }).from(agentsTable)
-        .where(and(eq(agentsTable.id, req.actor.agentId), eq(agentsTable.companyId, companyId)))
-      : [];
-    const held = new Set<string>();
-    if (caller) {
-      for (const ref of collectSecretRefs(caller.adapterConfig)) held.add(key(ref.secretId));
-      if (added.some((ref) => !held.has(key(ref.secretId)))) {
-        const rows = await db.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings).where(and(
-          eq(companySecretBindings.companyId, companyId),
-          eq(companySecretBindings.targetType, "agent"),
-          eq(companySecretBindings.targetId, caller.id),
-        ));
-        for (const row of rows) if (typeof row.secretId === "string") held.add(key(row.secretId));
-      }
-    }
-    const refused = [...new Set(added.filter((ref) => !held.has(key(ref.secretId))).map((ref) => ref.configPath))];
+    const refused = await unheldAddedSecretRefPaths(db, {
+      agentId: req.actor.agentId, runId: req.actor.runId, companyId, next: nextAdapterConfig, previous: previousAdapterConfig,
+    });
     if (refused.length === 0) return;
     throw forbidden(
-      `An agent can attach only a secret that it already holds itself (${refused.sort().join(", ")}). Nothing was changed. `
+      `An agent can attach only a secret that it already holds itself (${refused.join(", ")}). Nothing was changed. `
         + "What helps: ask a person to attach it in the agent's settings, or fetch the value where it is kept "
         + "(for example 1Password), inside the script that uses it. "
         + "Inside a heartbeat run, the run's own agent token can also ask for it with "

@@ -5,6 +5,7 @@ import {
   companySecretPolicyBindings,
   type Db,
 } from "@paperclipai/db";
+import { ONEPASSWORD_PROVIDER_ID } from "../secrets/onepassword-provider.js";
 
 type Executor = Pick<Db, "insert" | "delete">;
 
@@ -95,4 +96,38 @@ export async function isSecretMarkedForPerson(executor: Pick<Db, "select">, inpu
     ))
     .limit(1);
   return rows.length > 0;
+}
+
+/**
+ * Why an agent does not get the value of a secret through a binding the policy
+ * made, or null when it gets it. The delivery of a value asks here, and so does
+ * the question whether the agent holds the secret (agent-held-secrets.ts), so
+ * the two always agree. `delivery` counts against the rate limit of the read
+ * action, `preview` against none. `runId` null decides for the agent itself,
+ * with no run.
+ */
+export async function policyMadeBindingRefusal(db: Pick<Db, "select">, input: {
+  companyId: string;
+  agentId: string;
+  runId: string | null;
+  secret: { id: string; provider: string; externalRef: string | null };
+  mode: "preview" | "delivery";
+}): Promise<{ code: "secret_marked_for_person" | "connection_withholds"; reason: string } | null> {
+  if (await isSecretMarkedForPerson(db, { companyId: input.companyId, secretId: input.secret.id })) {
+    return {
+      code: "secret_marked_for_person",
+      reason: "A company admin marked this secret as needing a person, so a binding the policy made no longer delivers it",
+    };
+  }
+  if (input.secret.provider !== ONEPASSWORD_PROVIDER_ID) return null;
+  // Loaded when first needed: the read check uses the tool access decision, which loads much more than secrets do.
+  const { onePasswordReadCheckService } = await import("./onepassword-read-check.js");
+  const outcome = await onePasswordReadCheckService(db as Db).checkSecretForAgent({
+    companyId: input.companyId,
+    agentId: input.agentId,
+    runId: input.runId,
+    secret: input.secret as Parameters<ReturnType<typeof onePasswordReadCheckService>["checkSecretForAgent"]>[0]["secret"],
+    mode: input.mode,
+  });
+  return outcome.allowed ? null : { code: outcome.code, reason: outcome.reason };
 }
