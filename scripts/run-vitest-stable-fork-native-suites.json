@@ -389,5 +389,6 @@
   "server/src/services/native-runtime/idle-runner-permit-ended.fork.integration.test.ts",
   "server/src/services/native-runtime/agent-program-ended.fork.integration.test.ts",
   "server/src/services/heartbeat/blocker-removed-while-claiming.fork.integration.test.ts",
-  "server/src/services/native-runtime/message-after-stop-on-first-start.fork.integration.test.ts"
+  "server/src/services/native-runtime/message-after-stop-on-first-start.fork.integration.test.ts",
+  "server/src/services/native-runtime/withdrawn-try-keeps-conversation.fork.integration.test.ts"
 ]
