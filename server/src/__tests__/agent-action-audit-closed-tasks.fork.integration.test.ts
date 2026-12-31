@@ -57,12 +57,13 @@ describe("the log of what agents did, for a reader who may open one task and not
     for (const item of about) expect({ details: item.details, entity: item.entity }, item.action).toEqual({ details: null, entity: { issue: { id: task.closed, identifier: number.closed, title: null }, comment: null, document: null } });
   });
 
-  it("an entry about the open task names the closed one by its number, whether it was written today or before", async () => {
+  it("an entry about the open task names the closed one by its number, and an older entry's list of every named task reaches nobody", async () => {
     const linked = (text: string) => itemsOf(text).filter(item => item.entityId === task.open).flatMap(item => ["addedBlockedByIssues", "addedReferencedIssues", "currentReferencedIssues"].flatMap(member =>
       ((item.details?.[member] ?? []) as Array<{ id: string }>).map(named => ({ member, action: item.action, named }))));
     const [mine, others] = [linked((await request(owner, "GET", `${list}?actorScope=all&limit=200`)).text), linked((await request(operator, "GET", `${list}?actorScope=all&limit=200`)).text)];
-    expect(mine.filter(({ named }) => named.id === task.closed).length).toBeGreaterThanOrEqual(3);
-    expect(new Set(mine.map(({ member }) => member))).toEqual(new Set(["addedBlockedByIssues", "addedReferencedIssues", "currentReferencedIssues"]));
+    expect(mine.filter(({ named }) => named.id === task.closed).length).toBeGreaterThanOrEqual(2);
+    // The log leaves `currentReferencedIssues` out for every reader (see detailsWithoutTaskList).
+    expect(new Set(mine.map(({ member }) => member))).toEqual(new Set(["addedBlockedByIssues", "addedReferencedIssues"]));
     expect(others).toEqual(mine.map(entry => entry.named.id === task.closed ? { ...entry, named: { id: task.closed, identifier: number.closed } } : entry));
   });
 
