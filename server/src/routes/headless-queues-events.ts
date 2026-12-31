@@ -403,6 +403,7 @@ export function headlessQueuesEventsRoutes(
       heartbeat,
       authorizeTargetAssignee: (tx, targetAgentId) =>
         assertCanAssignTask(tx, req, issue, targetAgentId),
+      actorRunId: req.actor.type === "agent" ? req.actor.runId : null,
     });
     res.json(result);
   });
@@ -425,6 +426,7 @@ export function headlessQueuesEventsRoutes(
         heartbeat,
         authorizeTargetAssignee: (tx, targetAgentId) =>
           assertCanAssignTask(tx, req, issue, targetAgentId),
+        actorRunId: req.actor.type === "agent" ? req.actor.runId : null,
       },
     );
     res.json(result);
