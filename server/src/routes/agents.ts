@@ -265,7 +265,7 @@ import {
   NativeRuntimeRequestResolutionError,
   resolveNativeRuntimeRequest,
 } from "../services/native-runtime/native-session-executor.js";
-import { admitPersonStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
+import { admitPersonStop, keepReceiptOfLateStop, answerPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
 import { renderOrgChartSvg, renderOrgChartPng, type OrgNode, type OrgChartStyle, ORG_CHART_STYLES } from "./org-chart-svg.js";
 import {
   instanceSettingsService,
@@ -8781,6 +8781,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // separately fences retirement renewal if the failed run still owns the task claim.
       // Fork: also of a run that ended otherwise. The server continues a turn that a limit ended, whatever its status.
       if (["failed", "cancelled", "succeeded"].includes(existing.status)) {
+        if (existing.status === "cancelled") await keepReceiptOfLateStop(db, existing);
         const taken = await stopContinuationOf(db, existing, { pressedAt, userId: req.actor.userId ?? null });
         const withdrawn = await withdrawRetry(existing);
         // The same Stop pressed again: the first one is written and told already.
@@ -8802,11 +8803,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // A mark with no `pending` is a confirmed Stop (or one written before claims): a later press adds no claim to it.
       const claimId = randomUUID(), stopIssueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
       const pendingOf = sql`coalesce(${heartbeatRuns.resultJson}#>'{personStop,pending}', '[]'::jsonb)`;
-      const claim = () => db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
+      const claim = () => db.transaction(async tx => {
+        await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
             ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
-        .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
-          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
+            sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+        // Keep the claim visible before settlement waits for the task. If the run
+        // already ended, keep its receipt instead. An error rolls back both.
+        await keepReceiptOfLateStop(tx, existing);
+      });
       const settle = async (settlement: "turn" | "hold" | "startup" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement !== "missed" && settlement !== "release";
         // Fork: the first press found the answer already accepted. The mark says so: the rescue of a failed save still applies that answer.

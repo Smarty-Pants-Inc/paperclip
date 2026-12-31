@@ -1,5 +1,5 @@
 import { heartbeatRuns, type Db } from "@paperclipai/db";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 
 /** Seam 0233/0260: a turn-only Stop's outcome. Each press holds a claim in `pending` until it settles. A mark with no
  * `pending` is a confirmed Stop (or a bare mark written before claims existed): the person's move. An empty `pending`
@@ -15,6 +15,17 @@ export function personStopOutcome(result: unknown): "confirmed" | "pending" | nu
 export function personStoppedTurn(result: unknown): boolean {
   const marks = (result ?? {}) as Record<string, unknown>;
   return personStopOutcome(result) === "confirmed" && !marks.pauseTurnStop && !marks.treeHoldTurnStop && !marks.pauseStop;
+}
+
+/** Only a cancellation needs this extra evidence. A cut can overtake a pending local Stop
+ * or leave just a routed press or a receipt. An empty claim list only remembers returned
+ * messages, and Pause uses the same interrupt but has its own Resume. */
+export function stoppedAtCutSql(id: SQLWrapper, result: SQLWrapper) {
+  return sql<boolean>`(not coalesce(${result} ?| array['pauseTurnStop', 'treeHoldTurnStop', 'pauseStop'], false) and (
+    exists (select 1 from person_stop_receipts stop where stop.run_id = ${id})
+    or ${result} #> '{personStopPresses,0}' is not null
+    or (jsonb_typeof(${result}->'personStop') = 'object' and
+      (${result} #> '{personStop,pending}' is null or ${result} #> '{personStop,pending,0}' is not null))))`;
 }
 
 /** Seam 0260 for a decision made once, at run end. A confirmed Stop holds it for good. While a press is still settling,

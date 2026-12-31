@@ -1,7 +1,8 @@
-import { and, desc, eq, lt, sql } from "drizzle-orm";
+import { and, desc, eq, lt, or, sql } from "drizzle-orm";
 import { agentTaskSessions, agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups,
   statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { readProviderFailure } from "@paperclipai/shared";
+import { stoppedAtCutSql } from "../person-stop-result.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { hasOutput, lastTurnRefused } from "./native-provider-failure-evidence.js";
@@ -78,10 +79,10 @@ async function conversationStillWorks(tx: Db, run: typeof heartbeatRuns.$inferSe
 
 /** Ours. The caller holds the issue lock and has already authenticated the task Retry
  * (a person's click, or the sweeper pressing it under a board user's Retry grant).
- * True only when the stopped run is the assignee's failed Pi run of this task, its own checkpoint names its own
- * session, the task's saved session pointer was written by that run and names that same session, no exact resume of
- * it was refused, the task has no external chat, and no earlier resume of that session failed too, unless that
- * resume was the automatic continuation and it ended by process loss, or the session still works for the person who
+ * The assignee's Pi run of this task must have failed, or, for a person's own press, met a person's Stop as the provider cut the turn
+ * short. Its own checkpoint must name its own session, the task's saved session pointer must be written by that run and name that
+ * same session, no exact resume of it was refused, the task has no external chat, and no earlier resume of that session failed too,
+ * unless that resume was the automatic continuation and it ended by process loss, or the session still works for the person who
  * presses (conversationStillWorks). An empty or older pointer, or a session already refused as unusable, leaves Retry stock.
  * It only withdraws the Retry's own fresh request: stock preparation (workspace, configuration, credential identity,
  * deleted content), checkpoint selection, the sandbox and the provider still decide whether the session resumes. */
@@ -96,9 +97,14 @@ type RetrySource = { companyId: string; issueId: string; agentId: string; adapte
 export async function retrySessionDecision(tx: Db, input: RetrySource): Promise<boolean | "awaiting_publication"> {
   if (input.adapterType !== "paperclip_runner") return false;
   const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
+    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
+    // Retry after Stop and a provider cut may use the same verified save as the next
+    // message. Don't change other cancellations or the crash worker's decision.
+    or(eq(heartbeatRuns.status, "failed"), input.pressed ? and(eq(heartbeatRuns.status, "cancelled"),
+      sql`${heartbeatRuns.resultJson} #>> '{cancellation,source}' = 'unknown'`,
+      stoppedAtCutSql(heartbeatRuns.id, heartbeatRuns.resultJson)) : undefined))).limit(1);
   const sessionId = source?.nativeSessionId;
-  if (!source || !sessionId || source.status !== "failed" || source.driverKind !== "pi_rpc"
+  if (!source || !sessionId || source.driverKind !== "pi_rpc"
       || (source.nativeIssueId ?? source.issueId) !== input.issueId
       || SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
       // An exact resume of this session was already refused; `error` then holds a composite text, the refusal is kept apart.
