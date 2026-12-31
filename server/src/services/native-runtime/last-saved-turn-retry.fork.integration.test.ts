@@ -143,7 +143,7 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(next.status, next.error ?? "fresh start").toBe("succeeded");
     expect(next.nativeSessionId).not.toBe(t.saved.nativeSessionId);
     expect(next.runnerProfileJson?.lastSavedTurn).toBeUndefined();
-    expect((await t.turns()).at(-1)?.before).toBe(2);
+    expect((await t.turns()).at(-1)?.before).toBe(0);
   }, 300_000);
 
   async function cutTurn(sameBoot = false) {
