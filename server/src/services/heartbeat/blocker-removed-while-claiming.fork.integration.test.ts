@@ -8,7 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agents, agentWakeupRequests, createDb, heartbeatRunEvents, heartbeatRuns, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, budgetPolicies, createDb, heartbeatRunEvents, heartbeatRuns, issueRelations, issues, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -17,8 +17,6 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 
 const WORDS = "Please check March again before you answer.";
-/** What the removal waits for, once it has the task and has taken the blocker off it. */
-const GATE = 28_908;
 
 describeEmbeddedPostgres("a run whose task loses its last blocker while the run is taken up", () => {
   const fixture = nativeRestartFixture();
@@ -69,29 +67,29 @@ describeEmbeddedPostgres("a run whose task loses its last blocker while the run 
   const busy = async () => (await t.db.execute(sql`select coalesce(wait_event, query) as what from pg_stat_activity
     where datname = current_database() and state <> 'idle' and pid <> pg_backend_pid() order by 1`) as unknown as { what: string }[]).map(row => row.what);
 
-  /** The person takes the blocker off, the agent becomes free, and the claim meets the removal at the task: the removal stops
-   * after it took the blocker off and before it is committed. Returns what lets it go on, and what then runs. */
+  /** The agent becomes free, and the person takes the blocker off just after the claim has asked for the blockers. The company
+   * caps its runs, so the claim then takes the lock under which they are counted: it is held here until the removal is done.
+   * Returns what lets the claim go on, and what then runs. */
   async function claimMeetsRemoval(free: () => Promise<unknown>) {
+    await t.db.insert(budgetPolicies).values({ companyId: t.companyId, scopeType: "company", scopeId: t.companyId,
+      metric: "attempted_runs", windowKind: "calendar_month_utc", amount: 1_000 }).onConflictDoNothing();
     gate = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
-    await gate.execute(sql`select pg_advisory_lock(${GATE})`);
-    await t.db.execute(sql.raw(`create or replace function hold_removal() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${GATE}); return old; end $$`));
-    await t.db.execute(sql`create or replace trigger hold_removal after delete on issue_relations for each row execute function hold_removal()`);
-    const removal = patch({ blockedByIssueIds: [] });
-    await expect.poll(busy, { timeout: 10_000 }).toEqual(["advisory"]);
+    const count = sql`hashtextextended(${`budget_run_attempt:${t.companyId}`}, 0)`;
+    await gate.execute(sql`select pg_advisory_lock(${count})`);
     await free();
     const claimed = t.drain();
-    // The claim waits for the removal, and has had the answer to everything else it asked: ten looks find nothing more.
+    // The claim waits to be counted, and has had the answer to everything else it asked: ten looks find nothing more.
     let looks = 0;
-    await expect.poll(async () => looks = JSON.stringify(await busy()) === '["advisory","transactionid"]' ? looks + 1 : 0,
+    await expect.poll(async () => looks = JSON.stringify(await busy()) === '["advisory"]' ? looks + 1 : 0,
       { timeout: 20_000, interval: 50 }).toBe(10);
-    return { goOn: () => gate!.execute(sql`select pg_advisory_unlock(${GATE})`), removal, claimed };
+    await patch({ blockedByIssueIds: [] });
+    return { goOn: () => gate!.execute(sql`select pg_advisory_unlock(${count})`), claimed };
   }
 
   boxIt("goes on with the person's message, once", async () => {
     const { free, read } = await waitingMessage();
-    const { goOn, removal, claimed } = await claimMeetsRemoval(free);
+    const { goOn, claimed } = await claimMeetsRemoval(free);
     await goOn();
-    await removal;
     await claimed;
     await t.drain();
     expect(await read()).toEqual({ run: "succeeded", errorCode: null, wake: "completed" });
@@ -101,7 +99,7 @@ describeEmbeddedPostgres("a run whose task loses its last blocker while the run 
 
   boxIt("waits again when the person puts the blocker back before the run starts", async () => {
     const { run, free, read, blockerId } = await waitingMessage();
-    const { goOn, removal, claimed } = await claimMeetsRemoval(free);
+    const { goOn, claimed } = await claimMeetsRemoval(free);
     // The claim asks for the blockers once more while it holds the task. It stops there, and the blocker that comes back waits for the task.
     second = createDb(fixture.current.temporary.connectionString, { maxConnections: 1 });
     const { back } = await second.transaction(async tx => {
@@ -112,7 +110,7 @@ describeEmbeddedPostgres("a run whose task loses its last blocker while the run 
       await expect.poll(async () => (await busy()).filter(what => what === "transactionid" || what === "tuple"), { timeout: 20_000 }).toHaveLength(1);
       return { back };
     });
-    await Promise.all([removal, back, claimed]);
+    await Promise.all([back, claimed]);
     expect(await read(), "the blocker is back, so the run doesn't start").toEqual({ run: "cancelled", errorCode: "issue_dependencies_blocked", wake: "skipped" });
     expect(await t.heard(WORDS)).toBe(0);
     const [event] = await t.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
