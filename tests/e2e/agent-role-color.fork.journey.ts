@@ -256,6 +256,13 @@ test("an agent wears the colour of its role, and a chosen look is not lost", asy
       return agent;
     });
 
+    await test.step("a hire through the API gets the colour of its role, whatever palette came with it", async () => {
+      // The window above already sends the role's palette. This hire sends another one, so the colour comes from the server.
+      const agent = await make("Wren", otherRole, look("cap-v1", chosen));
+      expect.soft(await saved(agent.id), "the look the server saves for the hire").toMatchObject({ role: otherRole, appearance: look("cap-v1", other) });
+      await bothShow(listed, agent, "Wren", set, other, "05-hired-through-the-api");
+    });
+
     await test.step("a change of role gives the new role's colour", async () => {
       // No screen changes an agent's role, so this one change goes through the API with the page's own sign-in.
       await fromPage(page, `agents/${fern.id}`, { role: otherRole });
