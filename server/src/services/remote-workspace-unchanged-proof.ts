@@ -83,7 +83,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
 
   const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     nativeSessionId: heartbeatRuns.nativeSessionId, createdAt: heartbeatRuns.createdAt,
-    status: heartbeatRuns.status, processPid: heartbeatRuns.processPid,
+    status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt,
     sessionIdAfter: heartbeatRuns.sessionIdAfter, resultJson: heartbeatRuns.resultJson,
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
@@ -149,13 +149,15 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   if (commanded && !beforeProviderTurn) return { proven: false, reason: "runner_commanded" };
   // Fork: a start that a Stop ended before it asked for a Runner did nothing after its own first save either.
   const stoppedBeforeRunner = run.status === "cancelled" && await nativeRunAskedForNoRunner(tx, { companyId: workspace.companyId, runId });
+  // Fork: nor did one that fell while its sandbox was set up: it was never handed to a Runner.
+  const fellInSetup = run.status === "failed" && run.runtimeMode !== "native";
   // Provisioning and saves record their operation before they touch files.
   const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
     sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
     // Fork: workspace_config_freshness records a comparison only (heartbeat/workspaces.ts).
-    ...(input.retiredAttachmentOnly || neverHadRunner || stoppedBeforeRunner || await startCouldNotReadSave(tx, run)
+    ...(input.retiredAttachmentOnly || neverHadRunner || stoppedBeforeRunner || fellInSetup || await startCouldNotReadSave(tx, run)
       || await runNeverBeganAfterItsWait(tx, run) ? [sql`not (${workspaceOperations.phase} = 'workspace_config_freshness'
       and ${workspaceOperations.status} = 'succeeded')`] : []),
     // Fork: workspace_recovery_quarantine records a copy that was only read from the folder (workspace-recovery-fallback.ts).
