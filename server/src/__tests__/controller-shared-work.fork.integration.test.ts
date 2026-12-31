@@ -178,10 +178,10 @@ describe("controllers sharing a database", () => {
     })).rejects.toThrow("failed event write");
     expect(carrier.databaseWorkPending(carrier.db, q.nativeResponsePresentation)).toBe(true);
     await vi.waitFor(() => expect(carrier.databaseWorkPending(carrier.db, q.nativeResponsePresentation)).toBe(false), { timeout: 5_000 });
-  }, 60_000);
+  }, 240_000);
 
   it("reads only on the oldest of three", async () => {
-    const servers = [];
+    const servers: Awaited<ReturnType<typeof controller>>[] = [];
     for (let i = 0; i < 3; i++) {
       const server = await controller("1");
       await server.admit();

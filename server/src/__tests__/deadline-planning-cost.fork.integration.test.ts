@@ -21,7 +21,7 @@ it("measures CPU ms per 1,000 announcements", async () => {
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: e => errors.push(e) });
       const entries = rows.slice(0, count).map(({ id, company }) => ({ id, companyId: company, dueAt: Date.now() + 60_000 + Number(id) }));
-      const byCompany = Map.groupBy(entries, entry => entry.companyId);
+      const byCompany = new Map(Array.from({ length: 20 }, (_, i) => [String(i), entries.filter(entry => entry.companyId === String(i))]));
       const hints = Array.from({ length: 1000 }, (_, i) => JSON.stringify(i % 50
         ? { id: String(i * 73 % count), change: i } : { companyId: String(i / 50 % 20), change: i }));
       let loads = 0;
