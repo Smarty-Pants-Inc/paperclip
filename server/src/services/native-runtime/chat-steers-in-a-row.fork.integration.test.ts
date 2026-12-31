@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { steerCommittedQueuedComment } from "../../modules/wake-queue/index.js";
 import { unansweredHandedInputs } from "../conversation-owed-input.js";
+import { issueService } from "../issues.js";
 import { releaseUncoveredSteeredWakes } from "../steered-wake-release.js";
 import type { NativeExecutionInputV1, NativeSessionBackend } from "@paperclipai/paperclip-runner";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -92,6 +93,34 @@ describeEmbeddedPostgres("chat messages sent in a row during one live reply", ()
     const finish = async () => { await cancelNativeSession(runId, "test over").catch(() => undefined); release(); await running; };
     return { db, companyId, runId, issueId, alphaId, steered, send, steerNow, finish, at };
   }
+
+  // The run saves "Prepared <file> for this response." itself when the agent prepares a file. It answers nobody.
+  it.each([["names the joined message settles both", true], ["names nobody leaves both owed", false]] as const)(
+    "a note about a prepared file before a message joins: the opening is still named to the agent, and a reply that %s", async (_what, named) => {
+    const f = await startLiveTurn(named ? "file-note-answered" : "file-note-unanswered");
+    try {
+      const { companyId, issueId, runId } = f;
+      await issueService(f.db).addComment(issueId, "Prepared Spring.csv for this response.", { agentId: piAgentId, runId },
+        { authorizationReason: "paperclip_runner_protocol", metadata: { version: 1, sections: [], attachmentPreparation: { attachmentId: randomUUID() } } });
+      const kiwiId = await f.send("reply with KIWI", 2_000);
+      expect({ kiwi: await f.steerNow(), openingNamed: f.steered.map(text => text.includes("[Paperclip note")) }).toEqual({ kiwi: "sent", openingNamed: [true] });
+      const event = (seq: number, eventType: string, itemId: string, payload: Record<string, unknown>) => ({ companyId, runId, agentId: piAgentId, seq, eventType,
+        sourceEventId: `${runId}:${seq}`, payload: { prpEvent: { turnId: "turn-1", itemId, payload } } });
+      await f.db.insert(heartbeatRunEvents).values([
+        event(2_001, "item.started", "turn-1:input:opening", { kind: "userMessage" }),
+        event(2_002, "item.started", `turn-1:input:${kiwiId}`, { kind: "userMessage" }),
+        event(2_003, "item.completed", "turn-1:m3:b0", { kind: "agentMessage", channel: "final", answers: named ? [kiwiId] : [] }),
+      ]);
+      const [reply] = await f.db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: piAgentId,
+        createdByRunId: runId, body: named ? "ALPHA. KIWI." : "One moment.", createdAt: f.at(10_000) }).returning();
+      await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
+        presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id, sourceEventId: `${runId}:2003` } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+      const name = (id: string) => id === f.alphaId ? "ALPHA" : id === kiwiId ? "KIWI" : id;
+      expect({ owed: (await unansweredHandedInputs(f.db, companyId, issueId, [f.alphaId, kiwiId])).map(name),
+        released: (await releaseUncoveredSteeredWakes(f.db, { companyId, runId })).map(name) })
+        .toEqual(named ? { owed: [], released: [] } : { owed: ["ALPHA", "KIWI"], released: ["ALPHA", "KIWI"] });
+    } finally { await f.finish(); }
+  }, 120_000);
 
   it("steers both messages into the reply, and one reply that names both leaves nothing owed or released", async () => {
     const f = await startLiveTurn("two-in-a-row");

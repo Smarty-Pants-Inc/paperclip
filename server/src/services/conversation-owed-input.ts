@@ -143,6 +143,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
               when ${openedRun}
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
+                -- "Prepared <file> for this response" is a note the run saves itself, not the opening's reply.
+                and not coalesce(reply.metadata ? 'attachmentPreparation', false)
                 and (reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                     then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
