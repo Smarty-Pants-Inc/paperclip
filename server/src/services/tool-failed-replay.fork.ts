@@ -5,21 +5,43 @@
  * repeat used to answer "replayed" with its result, which is empty: the agent read `null`, no error, and nothing was done.
  *
  * - The earlier call certainly never ran: the repeat runs. That is only so when Paperclip never got as far as sending it,
- *   or when the server refused it before running it (an ended MCP session answers 404, and MCP forbids running that request).
+ *   or when the server refused it before running it (MCP answers 404 to an ended session, and forbids running that request).
  * - Anything else may have run (a mail, a payment, a GitHub entry): it is not sent again, and the agent reads the earlier error.
  */
 export const REMOTE_SESSION_EXPIRED_MESSAGE = "Remote MCP session expired. Retry the action explicitly to start a new session.";
+/** A 404 that does not name the session: an app may pass on its own "not found" after it did part of the work. */
+export const REMOTE_NOT_FOUND_IN_SESSION_MESSAGE = "Remote MCP server returned HTTP 404 to a call in a session. The session may have ended, or the app did not find something.";
 export const REMOTE_CALL_NOT_SENT_MESSAGE = "Remote MCP tool call failed before it was sent. Retry the action explicitly.";
 
-/** Where a remote call stood when it failed. "opening_session" ends before the tool call is sent. */
+/**
+ * Where a remote call stood when it failed. "opening_session" ends before the tool call is sent.
+ * A call that resumes an earlier one stays "other": that one was sent, so nothing may say it was not.
+ */
 export type RemoteCallPhase = "opening_session" | "sending_call" | "other";
 
-const NEVER_CONNECTED_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+/** The whole sentence, so an app's own "checkout session not found" does not count. */
+const SESSION_ENDED = /^(?:not found:\s*)?(?:mcp )?(?:session(?: id)? (?:(?:was |is )?(?:not found|unknown|invalid|expired|terminated)|has been terminated|has expired|does not exist)|(?:invalid|unknown|expired|no such) session(?: id)?)\.?$/i;
 
+/** Did the server say in its 404 that the session has ended? Only then is it certain that the call did not run. */
+export function saysSessionEnded(body: string): boolean {
+  let text: unknown = body;
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: unknown } | string; message?: unknown } | null;
+    text = typeof parsed?.error === "object" ? parsed.error?.message : parsed?.error ?? parsed?.message;
+  } catch { /* plain text */ }
+  return typeof text === "string" && SESSION_ENDED.test(text.trim());
+}
+
+/** These codes are only given before a connection exists. */
+const NEVER_CONNECTED_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+
+/** A code such as EHOSTUNREACH also comes from an open connection, after the call was sent: only `connect` proves it was not. */
 function neverConnected(error: unknown, depth = 0): boolean {
   if (typeof error !== "object" || error === null || depth > 5) return false;
-  const { code, cause } = error as { code?: unknown; cause?: unknown };
-  if (typeof code === "string") return NEVER_CONNECTED_CODES.has(code);
+  const { code, syscall, cause, errors } = error as { code?: unknown; syscall?: unknown; cause?: unknown; errors?: unknown };
+  // Node tries each address of a name and reports all failures together.
+  if (Array.isArray(errors) && errors.length) return errors.every((one) => neverConnected(one, depth + 1));
+  if (typeof code === "string") return syscall === "connect" || NEVER_CONNECTED_CODES.has(code);
   return neverConnected(cause, depth + 1);
 }
 
