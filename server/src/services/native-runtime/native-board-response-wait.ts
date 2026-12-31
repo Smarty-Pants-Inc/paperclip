@@ -3,6 +3,7 @@ import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { redactNativeReplyText } from "../../redaction.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { directHumanCommentCondition } from "../issue-participation.js";
 import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
@@ -559,6 +560,8 @@ async function receivedMessage(db: Db, binding: Binding, run: Pick<typeof heartb
   const steers = acknowledgedSteering(run.resultJson)
     .filter(ack => ack.turnId === turnId && finalSeq !== undefined && ack.seq < finalSeq);
   const [message] = await db.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt,
+    // Keep outside messages in delivery order and in earlierReplies, even though we never carry their answers onto the task.
+    direct: directHumanCommentCondition(),
     eligible: sql<boolean>`${unchangedPersonComment(binding)} and ${issueComments.authorUserId} = ${run.responsibleUserId}
       and btrim(${issueComments.body}) <> '/new' and ${issueComments.conversationSessionGeneration} is null` })
     .from(issueComments).innerJoin(heartbeatRuns, and(
@@ -808,7 +811,7 @@ export async function readNativeCarriedMessageReply(db: Db, binding: Binding) {
   if (!reply) return null;
   const received = await receivedMessage(db, binding, run, reply.accepted.result.turnId, reply.final?.seq);
   const comment = received === undefined ? await continuedMessage(db, binding, run.id) : received;
-  if (!comment || await hasNewerCauseOrGate(db, binding, comment.id)) return null;
+  if (!comment?.direct || await hasNewerCauseOrGate(db, binding, comment.id)) return null;
   return { parts: reply.parts, source: { sourceCommentId: comment.id }, carried: true };
 }
 
