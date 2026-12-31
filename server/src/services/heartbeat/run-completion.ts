@@ -156,8 +156,10 @@ import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagno
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer } from "../native-runtime/native-governance.js";
-import { readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, waitingTurnPresentsAnswer } from "../native-runtime/native-governance.js";
+import { hasYieldedSemanticResult, readAcceptedTaskContinuationSummary } from "../heartbeat-run-summary.js";
+import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
+import { nativeRunTurnStopRequested } from "../native-runtime/status-decision-committer.js";
 import { SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON } from "../recovery/stranded-notice.js";
 import { MAX_TURN_CONTINUATION_RETRY_REASON, allowsIssueInteractionWake, isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
@@ -1266,6 +1268,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
+      // Fork: this run's chosen answer is the closing message of a turn that ended waiting.
+      let waitingAnswerChosen = false;
       // A late live save must use the same locked reply and receipt as recovery,
       // never publish separately or bypass a cancellation or handoff.
       if (issueId && livenessRun.runtimeMode === "native" && adapterResult.nativeFinalization?.terminal.runTerminalState === "succeeded"
@@ -1309,6 +1313,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
             ))
           : null;
+        // Fork: a turn that a person stopped or paused keeps today's rule.
+        const waitingTurnFinished = Boolean(issueId) && !isConversation(issueContext) && !externalChatPresentationContext && livenessRun.status === "succeeded"
+          && !nativeRunTurnStopRequested(livenessRun.resultJson) && hasYieldedSemanticResult(responseResultJson ?? {})
+          && await measureRunPhase("response.resolve", () => waitingTurnPresentsAnswer({
+            db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id,
+            agentId: livenessRun.agentId,
+            finalizationPhase: persistedResultJson?.finalizationPhase,
+            finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
+          }));
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1326,12 +1339,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               finalizationPhase: persistedResultJson?.finalizationPhase,
               finalizationReasonCode: persistedResultJson?.finalizationReasonCode,
             })),
+          waitingTurnFinished,
+          finalTextAsSaved: waitingTurnFinished && finalAgentMessage && mayContainInventedHostLink(finalAgentMessage.text)
+            ? relativizeInventedHostLinks(finalAgentMessage.text, { companyPrefix: issueRef?.identifier?.split("-")[0] ?? null, ownOrigin: instancePublicOrigin() }) : null,
           nativeConversationFinalResponse: livenessRun.runtimeMode === "native" && isConversation(issueContext),
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && (chatProseBesideCardEnabled() || finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD ||
               (Boolean(finalAgentMessage) && Boolean(issueId) && await finalFollowsOwnCard(db, { companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id, finalSeq: finalAgentMessage!.seq }))),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
-          runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
+          runComments: issueId && (existingRunComment || waitingTurnFinished) && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
@@ -1351,6 +1367,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             externalChatPresentationAuthorization ===
               CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
         });
+        waitingAnswerChosen = waitingTurnFinished && resolved.decision.chosenSource === "final_agent_message";
         let presentationDecision = resolved.decision;
         // Prose written before the card is shown beside it and is no reply: no completion report, no decision comment.
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
@@ -1597,6 +1614,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         livenessRun,
         agent,
         resolvedPresentationDecision,
+        waitingAnswerChosen,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       // The next run may be admitted as soon as the issue is released: save the

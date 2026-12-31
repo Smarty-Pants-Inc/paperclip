@@ -1,0 +1,252 @@
+import { randomUUID } from "node:crypto";
+import { asc, eq, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issueRelations, issueThreadInteractions, issues } from "@paperclipai/db";
+import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { getRecoveryPostgresSupport } from "../../__tests__/helpers/recovery-postgres-fixture.js";
+import { nativeRestartFixture, waitForCondition } from "../../__tests__/helpers/native-restart-fixture.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { createAgentLifecycle } from "../agent-lifecycle.js";
+import { attentionService } from "../attention.js";
+import { heartbeatService, type HeartbeatServiceOptions } from "../heartbeat.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { closeIdleWarmNativeSessionsForRestart } from "./native-session-executor.js";
+import { nativeCompletionFeedback } from "./native-completion-feedback.js";
+import { readCurrentWakeComments, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+
+/**
+ * A task's turn that ends waiting (for a card, a message or another task) leaves its agent's closing message on the task: once, whole,
+ * and without a second run. Everything here is the server's own path: the wake, the run, its completion, the database and the Inbox
+ * query. Only the model is scripted, through the session it would speak in.
+ */
+const ANSWER = "**Yes to your order for January 13.** All the work goes on the first card, the bug list on the second.";
+const SUMMARY = "The order for January 13 is agreed.", NOTE = "I've started on this.";
+const around = (text: string) => `For the lead:\n\n${text}\n\nMore on the page.`;
+const link = (host: string) => `**The order is agreed.** The page is ${host}/NRR/issues/NRR-1 and the list comes next.`;
+const deferred = () => { let resolve!: (value: string) => void; const promise = new Promise<string>(done => { resolve = done; }); return { promise, resolve }; };
+const saved = "**The order is agreed.** The page is [/NRR/issues/NRR-1](/NRR/issues/NRR-1) and the list comes next.";
+
+type Turn = {
+  by?: "a person" | "an assignment";
+  /** What the turn says it waits for. It has ended for good without it. */
+  waits?: "a message" | "a check" | "a task";
+  /** "answered": its own card, and the person said yes while the turn was still ending. The answer then starts a second turn. */
+  card?: "earlier" | "own" | "answered";
+  posted?: string;
+  /** The closing message, or null for a turn without one. */
+  closing?: string | null;
+  summary?: string;
+  /** How often the database refuses the closing message. */
+  refused?: number;
+  review?: boolean;
+  another?: string;
+  extraEvents?: boolean;
+  channel?: "unknown";
+  pausedBeforeItEnds?: boolean;
+};
+type Left = { onTask: string[]; comment: string };
+let cardId: string;
+const cases: Array<[string, Turn, Left]> = [
+  // A direct user comment still started the turn if its response_wake also requests review.
+  // The card can predate that comment, still be open, or have been answered before the result commits.
+  ["a person's comment, earlier card, asks for review as well", { waits: "a message", card: "earlier", by: "a person", review: true }, { onTask: [], comment: "not_applicable" }],
+  ["a person's comment, no card, asks for review as well", { waits: "a message", by: "a person", review: true }, { onTask: [], comment: "not_applicable" }],
+  ["a person's comment, own card, asks for review as well", { waits: "a message", card: "own", by: "a person", review: true }, { onTask: [], comment: "not_applicable" }],
+  ["a person's comment, own card answered early, asks for review as well", { waits: "a message", card: "answered", by: "a person", review: true }, { onTask: [SUMMARY], comment: "not_applicable" }],
+  ["same shorter link in a longer report with a later note after it", { waits: "a message", by: "an assignment", closing: link("http://localhost:3100"), posted: around(link("http://localhost:3100")), another: NOTE }, { onTask: [around(saved), NOTE], comment: "not_applicable" }],
+  ["only the last final stands, not progress, unknown or summary", { waits: "a message", by: "an assignment", extraEvents: true }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["unknown channel alone does not count", { waits: "a message", by: "an assignment", channel: "unknown" }, { onTask: [], comment: "not_applicable" }],
+  ["server result JSON on final does not count", { waits: "a message", by: "an assignment", closing: '{"schema":"paperclip.run_result.v1","summary":"Try again"}' }, { onTask: [], comment: "not_applicable" }],
+  ["response before the end, refused comment must not start a third run", { waits: "a message", by: "an assignment", card: "answered", refused: 1 }, { onTask: [SUMMARY], comment: "not_applicable" }],
+  // The closing message was lost in each of these.
+  ["waits for a message, beside a card from before", { waits: "a message", card: "earlier" }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["waits for a message, no card", { waits: "a message", by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["waits for another task, after a short note", { waits: "a task", by: "an assignment", posted: NOTE }, { onTask: [NOTE, ANSWER], comment: "satisfied" }],
+  ["waits for another task, a person's message started it", { waits: "a task", by: "a person" }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["has booked a check, beside a card from before", { waits: "a check", card: "earlier", by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["puts up a card of its own", { waits: "a message", card: "own" }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["puts up a card of its own, and the yes comes before the turn has ended", { waits: "a message", card: "answered" }, { onTask: [ANSWER, SUMMARY], comment: "satisfied" }],
+  // The message already stands on the task: it isn't posted twice, and the agent isn't started again to write one.
+  ["had posted it inside a longer note", { waits: "a task", by: "an assignment", posted: around(ANSWER) }, { onTask: [around(ANSWER)], comment: "not_applicable" }],
+  ["had posted exactly it, with a link that saving shortens", { waits: "a message", by: "an assignment", closing: link("https://paperclip.local"),
+    posted: link("https://paperclip.local") }, { onTask: [saved], comment: "not_applicable" }],
+  ["had posted it inside a longer note, with a link to localhost", { waits: "a message", by: "an assignment", closing: link("http://localhost:3100"),
+    posted: around(link("http://localhost:3100")) }, { onTask: [around(saved)], comment: "not_applicable" }],
+  // It can't be saved: the agent isn't started again either.
+  ["the database refuses it once, no card", { waits: "a message", by: "an assignment", refused: 1 }, { onTask: [], comment: "not_applicable" }],
+  ["the database refuses it once, beside a card", { waits: "a check", card: "earlier", by: "an assignment", refused: 1 }, { onTask: [], comment: "not_applicable" }],
+  // As before.
+  ["a card of its own answers a person's message", { waits: "a message", card: "own", by: "a person" }, { onTask: [], comment: "not_applicable" }],
+  ["a card of its own answers a person's message, and the yes comes before the turn has ended", { waits: "a message", card: "answered", by: "a person" },
+    { onTask: [`${ANSWER}\n\n${SUMMARY}`, SUMMARY], comment: "satisfied" }],
+  ["only the summary, no closing message", { waits: "a message", card: "earlier", closing: null }, { onTask: [], comment: "not_applicable" }],
+  ["a finished turn", { by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
+  ["a finished turn beside a card, refused once, still counts as missing its comment", { card: "earlier", by: "an assignment", refused: 1 },
+    { onTask: [], comment: "retry_exhausted" }],
+  // Last, because the agent stays paused.
+  ["a person pauses the agent, only the server's word is left", { waits: "a message", closing: "Stopped.", pausedBeforeItEnds: true }, { onTask: [], comment: "not_applicable" }],
+];
+
+const support = await getRecoveryPostgresSupport({});
+describe.skipIf(!support.supported)("the closing message of a turn that ends waiting", () => {
+  const fixture = nativeRestartFixture({});
+  const userId = randomUUID(), peerId = randomUUID();
+  let number = 9000;
+  let db: ReturnType<typeof createDb>, heartbeat: ReturnType<typeof heartbeatService>;
+  let turn: Turn, during: (identity: NativeRunIdentity) => Promise<void>;
+
+  /** The model's side of one turn: it works (`during`), writes its closing message and says how it ended. */
+  const model: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = execution => {
+    const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    const contract = execution.completionContract.contract, waits = Boolean(turn.waits), summary = turn.summary ?? SUMMARY;
+    let identity: NativeRunIdentity, endedTurnId = "", source = "", turnId: string | null = null, started = deferred();
+    const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary, reportedWorkDisposition: waits ? "yielded" as const : "done" as const,
+      completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision, objectiveSatisfied: !waits,
+        ...(turn.waits === "a task" ? { remainingWork: [{ description: "The other task.", blocksCompletion: true }] } : {}),
+        criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: waits ? "not_satisfied" as const : "satisfied" as const, evidenceRefs: ["event:2"] })) },
+      ...(turn.review ? { attentionRequests: [{ kind: "review" as const, summary: "Please look at the order.", ownerClass: "human" as const }] } : {}),
+      ...(waits ? { continuation: { kind: turn.waits === "a check" ? "monitor" as const : "response_wake" as const, idempotencyKey: turn.card === "answered" ? `interaction-response:${cardId}` : randomUUID(), summary: "Goes on later." } } : {}) };
+    const session = {
+      identity: () => identity, capabilities: async () => capabilities, attachRun: async (input: { identity: NativeRunIdentity }) => { identity = input.identity; },
+      startTurn: async () => { const id = randomUUID(); turnId = endedTurnId = id; started.resolve(id); return { turnId: id }; },
+      async *events() {
+        const id = await started.promise;
+        const event = (sourceSeq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({ schema: "paperclip.prp.event.v1", sourceKind: "runner",
+          sourceInstanceId: source, sourceEventId: `${source}:${identity.runId}:${sourceSeq}`, sourceSeq, runId: identity.runId, normalizedSessionId: identity.sessionId,
+          turnId: id, schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
+        yield event(1, "turn.started", {});
+        const checkReport = turn.review;
+        await during(identity);
+        if (checkReport) {
+          const binding = await resolveCurrentWakeCommentsBinding(db, { companyId: fixture.current.companyId, issueId: execution.binding.issueId, runId: identity.runId, agentId: fixture.current.agentId });
+          if (binding) await readCurrentWakeComments(db, binding, {});
+          const feedback = await nativeCompletionFeedback(db, identity.runId, result as Parameters<typeof nativeCompletionFeedback>[2]);
+          expect(feedback).toContain("Completion report accepted");
+        }
+        const closing = turn.closing === undefined ? ANSWER : turn.closing;
+        let seq = 2;
+        if (turn.extraEvents) yield event(seq++, "item.completed", { kind: "agentMessage", channel: "final", text: NOTE });
+        if (closing) yield event(seq++, "item.completed", { kind: "agentMessage", channel: turn.channel ?? "final", text: closing });
+        if (turn.extraEvents) {
+          yield event(seq++, "item.completed", { kind: "agentMessage", channel: "unknown", text: "Not the answer." });
+          yield event(seq++, "item.completed", { kind: "agentMessage", channel: "progress", text: "Still not the answer." });
+        }
+        started = deferred();
+        turnId = null;
+        yield event(seq, "turn.completed", { status: "completed" });
+      },
+      cancel: () => ({ cleanup: Promise.resolve() }), interrupt: async () => {}, revokeTurnPublication: () => {},
+      result: async () => turn.pausedBeforeItEnds ? null : ({ result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: waits ? "yielded" : "done" }, turnId: endedTurnId }),
+      snapshot: async () => ({ backendKind: "mock", sessionId: "s", identity, providerSessionId: "p", cursor: null, activeTurnId: turnId, pendingRuntimeRequests: [], lineage: [] }),
+      close: async () => {},
+    } as unknown as NativeSession;
+    return {
+      descriptor: async () => {
+        source = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, execution.binding.runId)))[0]!.runnerInstanceId!;
+        return { kind: "mock", name: "waiting-turn", version: "1", capabilities, runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } };
+      },
+      openSession: async input => { identity = input.identity; return session; },
+      recoverSession: async snapshot => { identity = snapshot.identity; return { recovered: true, session }; },
+    };
+  };
+
+  beforeAll(async () => {
+    const { companyId, agentId, temporary } = fixture.current, seed = createDb(temporary.connectionString, { maxConnections: 1 });
+    await seed.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await seed.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    const [agent] = await seed.update(agents).set({ status: "idle", adapterConfig: { provider: "pi_rpc", model: "openai/gpt-6.3-astra", lifecycleMode: "warm", idleTimeoutMs: 60_000 } })
+      .where(eq(agents.id, agentId)).returning();
+    await seed.insert(agents).values({ ...agent!, id: peerId, name: "Another agent" });
+    await instanceSettingsService(seed).updateExperimental({ enableNativeRunner: true });
+    await seed.$client.end();
+  });
+  // The fixture closes every client after each case.
+  beforeEach(() => {
+    db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
+    heartbeat = heartbeatService(db, { nativeSessionBackendFactory: model });
+  });
+  afterEach(async () => {
+    await heartbeat.drainActiveRunExecutions();
+    await closeIdleWarmNativeSessionsForRestart();
+  });
+
+  it.each(cases)("%s", async (name, given, left) => {
+    cardId = randomUUID();
+    turn = given;
+    const { companyId, agentId } = fixture.current;
+    const [issue] = await db.insert(issues).values({ companyId, title: name, identifier: `NRR-${++number}`, status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId }).returning();
+    const issueId = issue!.id;
+    const card = (sourceRunId: string | null) => db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId, createdByAgentId: agentId, addresseeUserId: userId,
+      kind: "request_confirmation", status: "pending", effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee", title: "Shall it go in?",
+      payload: { version: 1, prompt: "Shall it go in?", supersedeOnUserComment: !given.review } });
+    const inInbox = async () => (await attentionService(db).list(companyId, { userId, view: "mine" } as never)).items.filter(item => JSON.stringify(item).includes(issueId)).length;
+    if (given.card === "earlier") { await card(null); expect(await inInbox()).toBe(1); }
+    await db.execute(sql.raw(`drop trigger if exists refuse_answer on issue_comments; drop sequence if exists refuse_answer_count;
+      create sequence refuse_answer_count; create or replace function refuse_answer() returns trigger language plpgsql as $f$ begin
+        if new.created_by_run_id is not null and new.body like '**Yes to your order%' and nextval('refuse_answer_count') <= ${given.refused ?? 0} then raise exception 'refused by the test'; end if;
+        return new; end $f$; create trigger refuse_answer before insert on issue_comments for each row execute function refuse_answer();`));
+    let pause: Promise<unknown> | undefined;
+    let first: string | undefined;
+    during = async ({ runId }) => {
+      // The turn that the yes starts: it finishes the task and says so in its summary alone.
+      if (first) { turn = { closing: null }; return; }
+      first = runId;
+      const tools = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+      try {
+        if (given.posted) expect(await tools.execute({ tool: "report_progress", callId: randomUUID(), arguments: { body: given.posted, idempotencyKey: randomUUID() } }))
+          .toMatchObject({ commentId: expect.any(String) });
+        if (given.another) expect(await tools.execute({ tool: "report_progress", callId: randomUUID(), arguments: { body: given.another, idempotencyKey: randomUUID() } }))
+          .toMatchObject({ commentId: expect.any(String) });
+        if (given.waits === "a check") await tools.execute({ tool: "set_task_monitor", callId: randomUUID(),
+          arguments: { monitor: { nextCheckAt: new Date(Date.now() + 3_600_000).toISOString(), notes: "Look again." }, idempotencyKey: randomUUID() } });
+      } finally { tools.close(); }
+      if (given.waits === "a task") {
+        const [other] = await db.insert(issues).values({ companyId, title: "The other task", status: "in_progress", assigneeAgentId: peerId }).returning();
+        await db.insert(issueRelations).values({ companyId, issueId: other!.id, relatedIssueId: issueId, type: "blocks" });
+      }
+      if (given.card === "own") await card(runId);
+      if (given.card === "answered") {
+        await db.insert(issueThreadInteractions).values({ id: cardId, companyId, issueId, sourceRunId: runId, createdByAgentId: agentId, addresseeUserId: userId,
+          kind: "request_confirmation", status: "accepted", resolvedAt: new Date(), resolvedByUserId: userId, effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee",
+          title: "Shall it go in?", payload: { version: 1, prompt: "Shall it go in?" }, result: { version: 1, outcome: "accepted" } });
+        const answer = { issueId, mutation: "interaction", interactionId: cardId, interactionKind: "request_confirmation", interactionStatus: "accepted", sourceRunId: runId };
+        await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+          requestedByActorType: "user", requestedByActorId: userId, payload: { ...answer, _paperclipWakeContext: { ...answer, taskId: issueId, wakeReason: "issue_commented", source: "issue.interaction.accept" } } });
+        turn = { ...given, waits: undefined, review: false };
+      }
+      if (given.pausedBeforeItEnds) {
+        // As the Pause button does it. The stop is answered by the turn's end, so it isn't waited for here.
+        await createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) }).pauseAgent(agentId);
+        pause = heartbeat.cancelActiveForAgent(agentId);
+        await waitForCondition("the stop to reach the turn", async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.resultJson?.pauseTurnStop !== undefined);
+      }
+    };
+    const assigned = given.by === "an assignment", person = given.by === "a person";
+    const [message] = assigned ? [] : await db.insert(issueComments).values({ companyId, issueId, body: "Is the order right?",
+      ...(person ? { authorType: "user" as const, authorUserId: userId } : { authorType: "agent" as const, authorAgentId: peerId }) }).returning();
+    const run = await heartbeat.wakeup(agentId, { source: assigned ? "assignment" : "automation", triggerDetail: "system", reason: assigned ? "issue_assigned" : "issue_commented",
+      requestedByActorType: person ? "user" : "agent", requestedByActorId: person ? userId : peerId, payload: { issueId, ...(message ? { commentId: message.id, ...(given.review ? { mutation: "comment" } : {}) } : { mutation: "create" }) },
+      contextSnapshot: { issueId, taskKey: issueId, wakeReason: assigned ? "issue_assigned" : "issue_commented", ...(message ? { wakeCommentId: message.id, ...(given.review ? { source: "issue.comment" } : {}) } : {}) } });
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)).orderBy(asc(heartbeatRuns.createdAt));
+    await waitForCondition(`the run of "${name}" to be settled`, async () => (await runs()).filter(row => row.finishedAt && row.issueCommentStatus).length === (given.card === "answered" ? 2 : 1)
+      && (await heartbeat.getTaskDrainStatus()).quiescent, 60_000);
+
+    await pause;
+    const texts = (await db.select().from(issueComments).where(eq(issueComments.issueId, issueId)).orderBy(asc(issueComments.createdAt))).filter(row => row.id !== message?.id).map(row => row.body);
+    if (given.review) {
+      const settled = await runs();
+      if (given.card) expect(settled[0]!.resultJson?.finalizationReasonCode).toBe(given.card === "answered"
+        ? "actionable_attention_pending" : "governed_response_waiting");
+      // With a still-open card of its own the server substitutes its own wait result (zero requests).
+      const accepted = settled[0]!.resultJson?.nativeResult as { attentionRequests: unknown[] };
+      expect(accepted.attentionRequests).toHaveLength(given.card === "own" ? 0 : 1);
+    }
+    expect({ texts, runs: (await runs()).map(row => [row.status, row.issueCommentStatus]) }).toEqual({ texts: left.onTask,
+      runs: [["succeeded", left.comment], ...(given.card === "answered" ? [["succeeded", "satisfied"]] : [])] });
+    if (given.card && given.card !== "answered") {
+      expect(await inInbox()).toBe(1);
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId))).map(row => row.status)).toEqual(["pending"]);
+    }
+  }, 90_000);
+});
