@@ -112,7 +112,14 @@ export async function workspaceArchive(input: {
     fail(`unsupported_git_setting: ${repositoryField(repo)} key=${settingName(key)} reason=${reason}`);
   const failGitFile = (repo: string, file: string, reason: string): never =>
     fail(`unsupported_git_setting: ${repositoryField(repo)} file=objects/${gitFileName(file)} reason=${reason}`);
-  const check = () => input.signal?.throwIfAborted();
+  // Git's checks of the finished copies run beside the rest of a capture, one after the other in their usual order: a
+  // walk through a history keeps one processor busy, and reading the workspace another. The first failure ends the
+  // capture at its next step with that check's own error, and an archive counts only after the last check has passed.
+  let gitChecks: Promise<void> = Promise.resolve(), gitCheckFailure: { error: unknown } | undefined;
+  const checkBeside = (work: () => Promise<void>) => {
+    gitChecks = gitChecks.then(work).catch((error: unknown) => { gitCheckFailure ??= { error }; });
+  };
+  const check = () => { input.signal?.throwIfAborted(); if (gitCheckFailure) throw gitCheckFailure.error; };
   const deadline = typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0
     ? Date.now() + input.timeoutMs : undefined;
   const gitTimeoutMs = () => deadline === undefined ? 300_000 : Math.max(1_000, deadline - Date.now());
@@ -879,11 +886,11 @@ export async function workspaceArchive(input: {
         if (!singlePass) {
           // Missing objects (exit 2) promised by a left-out remote's filter cannot be
           // supplied by any retry. Name that setting instead of an unexplained failure.
-          await verifyGitObjects(restoredRepo).catch((error: { code?: unknown }) => {
+          checkBeside(() => verifyGitObjects(restoredRepo).catch((error: { code?: unknown }) => {
             const filter = omittedFilters.get(repo);
             if (filter && error?.code === 2) failGitSetting(repo, filter, "promisor_remote_url_not_portable");
             throw error;
-          });
+          }));
           if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
         }
       }
@@ -1010,8 +1017,9 @@ export async function workspaceArchive(input: {
       for (const relative of singlePass ? [] : repositories) {
         if (await signature(path.join(root, relative)) !== gitSignatures.get(relative)) failChanged("git_recheck", "signature", relative);
       }
-      if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
+      await gitChecks; check();
+      if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       // The receipt that carries this record holds 16 KiB. What doesn't fit is left out, smallest packs first, and is
       // checked again at the next save. Without the source checks of a full capture there is no record.
       const states = [...gitStates].slice(0, 150);
@@ -1020,6 +1028,8 @@ export async function workspaceArchive(input: {
       return { schema: compress ? compressedSchema : schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length,
         ...(gitCheckRuns.repositories ? { gitCheckRuns, ...(states.length || packs.length ? { gitCheck: { schema: gitCheckSchema, states, packs } } : {}) } : {}) };
     } finally {
+      // A capture that fails elsewhere starts no further check, and the running one ends before its copy is removed.
+      if (!completed) { gitCheckFailure ??= { error: new Error("remote_workspace_archive_capture_ended") }; await gitChecks; }
       if (archiveCreated && !completed) await fs.rm(input.archivePath, { force: true });
       await fs.rm(scratch, { recursive: true, force: true });
     }
