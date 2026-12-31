@@ -1660,6 +1660,8 @@ type WarmNativeSession = {
   ownerToken: symbol;
   configDigest: string;
   processConfigDigest?: string;
+  sessionParts: DigestParts;
+  processParts: DigestParts;
   ownerScope: string;
   normalizedSessionId: string;
   companyId: string;
@@ -2059,6 +2061,7 @@ async function retireWarmPredecessor(
   entry: WarmNativeSession,
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {
+    detail?: string;
     otherSandboxTarget?: AdapterExecutionTarget | null;
     /** Fork: the run that waits for this retirement: every road to it says who waits. */
     waiting?: RunWaitingForSave;
@@ -2067,7 +2070,7 @@ async function retireWarmPredecessor(
   // A retirement the controller times is named by its caller. The others, such as the one taken while the next run
   // prepares its agent files, run inside the run's preparation and are named here, with the reason.
   if (options?.time) return retireWarmPredecessorSteps(entry, reason, options);
-  return measureRunPhase("execution.warm_predecessor_retire", () => retireWarmPredecessorSteps(entry, reason, options), { reason });
+  return measureRunPhase("execution.warm_predecessor_retire", () => retireWarmPredecessorSteps(entry, reason, options), { reason, detail: options?.detail });
 }
 
 async function retireWarmPredecessorSteps(
@@ -2873,10 +2876,10 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   if (entry.idleTimer) clearTimeout(entry.idleTimer);
   entry.idleTimer = null;
   entry.preparingRunId = input.runId;
-  const retire = async (reason: string) => {
+  const retire = async (reason: string, detail?: string) => {
     entry.closeOnReleaseReason = reason;
     try {
-      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target, waiting: input });
+      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target, waiting: input, detail });
       forgetWarmNativeSession(id, entry);
     } finally {
       // Failed containment remains registered and cannot be adopted. The next
@@ -2886,10 +2889,20 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   };
   let reusable = false;
   const targetProven = input.target?.kind !== "remote" || input.target.transport !== "sandbox" || Boolean(input.target.sandboxLeaseAcquisition?.providerLeaseId);
-  try { reusable = targetProven && entry.observabilityCompatibilityKey === input.observabilityCompatibilityKey && !entry.closeOnReleaseReason && entry.instructionCopy.targetIdentity === instructionTargetIdentity(input.target) && await input.canReuse(); }
-  finally {
+  const causes: string[] = [];
+  try {
+    if (!targetProven) causes.push("target_unproven");
+    if (entry.observabilityCompatibilityKey !== input.observabilityCompatibilityKey) causes.push("observability_changed");
+    if (entry.closeOnReleaseReason) causes.push("close_pending");
+    if (entry.instructionCopy.targetIdentity !== instructionTargetIdentity(input.target)) causes.push("target_changed");
+    // Do not access the files if the owner or target already ruled out reuse.
+    if (!causes.length) {
+      reusable = await input.canReuse();
+      if (!reusable) causes.push("files_not_reusable");
+    }
+  } finally {
     if (!reusable) {
-      await retire("managed agent files changed or environment replaced");
+      await retire("managed agent files changed or environment replaced", causes.join(",") || "reuse_check_failed");
     }
   }
   if (!reusable) return null;
@@ -11192,9 +11205,23 @@ type NativeSessionConfigDigestOptions = {
   | { recordedToolContractFingerprint?: string; codeModeEnabled: boolean }
 );
 
+// Only fingerprint fixed top-level fields of our own projections. Neither the inputs
+// nor these fingerprints go into checkpoints or run events.
+type DigestParts = Record<string, string>;
+function recordParts(parts: DigestParts, fields: Record<string, unknown>, serialize = canonicalNativeJson) {
+  for (const [name, value] of Object.entries(fields)) {
+    if (value !== undefined) parts[name] = createHash("sha256").update(serialize(value)).digest("hex");
+  }
+}
+
+function changedParts(previous: DigestParts, current: DigestParts) {
+  return [...new Set([...Object.keys(previous), ...Object.keys(current)])].filter(key => previous[key] !== current[key]);
+}
+
 function nativeSessionConfigDigest(
   execution: NativeExecutionInput,
   options: NativeSessionConfigDigestOptions,
+  parts?: DigestParts,
 ): string {
   const { executionTargetKind, legacyProjectlessRunId, recordedToolContractFingerprint } = options;
   const codeModeEnabled = options.codeModeEnabled === true;
@@ -11211,37 +11238,49 @@ function nativeSessionConfigDigest(
         : execution.binding.executionWorkspaceId,
     cwd: execution.workspace.cwd,
   };
-  return `sha256:${createHash("sha256")
-    .update(
-      JSON.stringify({
-        companyId: execution.binding.companyId,
-        ...(execution.binding.agentKeyId ? { agentKeyId: execution.binding.agentKeyId } : {}),
-        normalizedSessionId: nativeSessionKey(execution),
-        executionLocation,
-        provider: execution.provider,
-        driverKind: execution.session.driverKind,
-        lifecyclePolicy: execution.session.lifecyclePolicy,
-        ...("homeMode" in execution ? { homeMode: execution.homeMode } : {}),
-        executionMode:
-          "executionMode" in execution ? execution.executionMode : "default",
-        runtimeContextDigest:
-          "runtimeContext" in execution
-            ? execution.runtimeContext.aggregateDigest
-            : null,
-        // Provider threads retain their tool declarations across resume. Bump
-        // this revision whenever the server-authorized native tool surface
-        // changes so an older thread is rotated instead of falsely resuming
-        // without newly required tools.
-        nativeToolContractFingerprint:
-          recordedToolContractFingerprint ?? nativeToolContractFingerprintForTarget(
-            executionTargetKind,
-            execution.provider.kind,
-            { codeModeEnabled, interactiveDecisionViewsEnabled, liveApps: usesLiveApps(execution) },
-          ),
-        runtimeContract: nativeRuntimeContractForProvider(execution.provider),
-      }),
-    )
-    .digest("hex")}`;
+  const config = {
+    companyId: execution.binding.companyId,
+    ...(execution.binding.agentKeyId ? { agentKeyId: execution.binding.agentKeyId } : {}),
+    normalizedSessionId: nativeSessionKey(execution),
+    executionLocation,
+    provider: execution.provider,
+    driverKind: execution.session.driverKind,
+    lifecyclePolicy: execution.session.lifecyclePolicy,
+    ...("homeMode" in execution ? { homeMode: execution.homeMode } : {}),
+    executionMode:
+      "executionMode" in execution ? execution.executionMode : "default",
+    runtimeContextDigest:
+      "runtimeContext" in execution
+        ? execution.runtimeContext.aggregateDigest
+        : null,
+    // Provider threads retain their tool declarations across resume. Bump
+    // this revision whenever the server-authorized native tool surface
+    // changes so an older thread is rotated instead of falsely resuming
+    // without newly required tools.
+    nativeToolContractFingerprint:
+      recordedToolContractFingerprint ?? nativeToolContractFingerprintForTarget(
+        executionTargetKind,
+        execution.provider.kind,
+        { codeModeEnabled, interactiveDecisionViewsEnabled, liveApps: usesLiveApps(execution) },
+      ),
+    runtimeContract: nativeRuntimeContractForProvider(execution.provider),
+  };
+  if (parts) {
+    const { runtimeContextDigest: _aggregate, ...fields } = config;
+    recordParts(parts, fields, JSON.stringify);
+    // Mirror the aggregate's pinned inputs, not run-specific paths or MCP bindings.
+    if ("runtimeContext" in execution) {
+      const { prompt, instructions, skills, mcp, connectionInstructions } = execution.runtimeContext;
+      recordParts(parts, {
+        prompt: [prompt.revision, prompt.digest],
+        instructions: [instructions.entryPath, instructions.bundle.digest],
+        skills: [...skills].sort((a, b) => a.key.localeCompare(b.key)).map(s => [s.key, s.runtimeName, s.versionId, s.bundle.digest]),
+        connectedApps: [mcp.assignmentSetId, mcp.digest],
+        connectionInstructions: connectionInstructions?.digest,
+      });
+    }
+  }
+  return `sha256:${createHash("sha256").update(JSON.stringify(config)).digest("hex")}`;
 }
 
 /** How a saved native execution is matched: upstream's Code Mode and recorded tool contracts, and the fork's Pi rules. */
@@ -13284,12 +13323,12 @@ function pluginTaskConfiguredEnvironment(environment: NodeJS.ProcessEnv | undefi
     key !== CONFIGURED_ENVIRONMENT_KEYS && typeof value === "string" ? [[key, value]] : []));
 }
 
-function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSession>[0]): string | undefined {
+function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSession>[0], parts?: DigestParts): string | undefined {
   const environment = input.runnerEnvironment;
   if (!input.managedGitHub && environment?.PAPERCLIP_GITHUB_BROKER_TOKEN) return undefined;
   const schema = "paperclip.native-process-reuse.v2";
   const providerCredentials = PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS.flatMap(key => environment?.[key] ? [[key, environment[key]]] : []);
-  return nativeSha256({
+  const config = {
     schema,
     environment: configuredEnvironment(environment),
     providerCredentials: createHmac("sha256", `${schema}:${nativeSessionScopeKey(input.execution)}`)
@@ -13302,7 +13341,9 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
     instructionRoot: input.instructionWorkingCopy?.root ?? null,
     // Fork: present only for a configured name the two comparisons above leave out (NODE_OPTIONS, for example).
     ...(input.otherConfiguredEnvironmentDigest ? { otherConfiguredEnvironment: input.otherConfiguredEnvironmentDigest } : {}),
-  });
+  };
+  if (parts) recordParts(parts, config);
+  return nativeSha256(config);
 }
 
 function canReuseNativeProcess(input: Parameters<typeof executePaperclipNativeSession>[0], processConfigDigest: unknown): boolean {
@@ -16934,7 +16975,8 @@ async function executePaperclipNativeSessionAttempt(
   // Configuration retirement runs after task.prepare ends. Both roads belong to the successor session.
   const retirementSpan = "native.controller.warm_predecessor_retire";
   const timeRetirement = createScopedControllerTiming("task.provider_session");
-  const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed") => ({
+  const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed",
+    diagnostics?: { causes: string[]; changedParts: string[] }) => ({
     waiting: { db: input.db, ...input.execution.binding },
     time: createScopedControllerTiming(retirementSpan),
     onClosed: (timings: Readonly<Record<string, number>>) => {
@@ -16942,7 +16984,7 @@ async function executePaperclipNativeSessionAttempt(
         companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
         eventType: "native.warm_predecessor_closed", stream: "system", level: "info",
         message: "The conversation's previous warm Runner was closed before this run started.",
-        payload: { road, closeTimingsMs: timings },
+        payload: { road, closeTimingsMs: timings, ...diagnostics },
       }).catch(() => undefined);
     },
   });
@@ -17871,13 +17913,15 @@ async function executePaperclipNativeSessionAttempt(
         && nativeSessionStartups.get(input.execution.binding.runId) === startupForAdmission) return;
     assertControllerActive();
   };
+  const sessionParts: DigestParts = {}, processParts: DigestParts = {};
+  const warm = input.execution.session?.lifecyclePolicy?.mode === "warm";
   const controllerCompatibility = {
     configDigest: nativeSessionConfigDigest(input.execution, {
       executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
       codeModeEnabled: input.codeModeEnabled === true,
       interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
-    }),
-    processConfigDigest: nativeProcessReuseKey(input) ?? null,
+    }, warm ? sessionParts : undefined),
+    processConfigDigest: nativeProcessReuseKey(input, warm ? processParts : undefined) ?? null,
   };
   const lifecyclePolicy = input.execution.session?.lifecyclePolicy ?? {
     mode: "per_turn" as const,
@@ -17978,7 +18022,7 @@ async function executePaperclipNativeSessionAttempt(
       pluginTaskDescription = undefined;
     }
   };
-  const retireWarmEntry = async (scope: string, entry: WarmNativeSession) => {
+  const retireWarmEntry = async (scope: string, entry: WarmNativeSession, causes: string[], appParts: string[] = []) => {
     if (entry.preparingRunId && entry.preparingRunId !== input.execution.binding.runId) {
       throw new Error("native_session_supervisor_busy");
     }
@@ -17996,7 +18040,14 @@ async function executePaperclipNativeSessionAttempt(
         preserveInstructionsForRunId: input.execution.binding.runId,
         otherSandboxTarget: input.runnerExecutionTarget,
         timeController,
-        ...retirementOptions("configuration_changed"),
+        ...retirementOptions("configuration_changed", {
+          causes,
+          changedParts: [
+            ...(causes.includes("session_config") ? changedParts(entry.sessionParts, sessionParts) : []),
+            ...(causes.includes("process_config") ? changedParts(entry.processParts, processParts) : []),
+            ...appParts,
+          ],
+        }),
       }));
       if (
         retirementOutcome === "retired" &&
@@ -18087,7 +18138,7 @@ async function executePaperclipNativeSessionAttempt(
       ) {
         await timeController("retire_ended_sandbox_warm", () => detachEndedOtherSandboxWarmEntry(warmSessionId, registered));
       } else {
-        await timeController("retire_warm_entry", () => retireWarmEntry(warmSessionId, registered));
+        await timeController("retire_warm_entry", () => retireWarmEntry(warmSessionId, registered, ["sandbox_changed"]));
       }
     }
   }
@@ -18758,17 +18809,28 @@ async function executePaperclipNativeSessionAttempt(
     let usedCachedEntryDescription = false;
     let warmAppsChecked = false;
     let warmAppsMatched = true;
-    const syncPreDescribeIncompatible = entry ? (
-      (entry.providerLeaseId !== undefined && entry.providerLeaseId !== sandboxProviderLeaseId(input.runnerExecutionTarget)) ||
-      (entry.pluginTaskId !== undefined && (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox" ||
-        entry.pluginTaskId !== input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId)) ||
-      entry.closeOnReleaseReason !== undefined ||
-      entry.configDigest !== warmConfigDigest ||
-      !canReuseNativeProcess(input, entry.processConfigDigest) ||
-      Boolean(entry.githubAccess) !== needsCoreGitHubAccess(input) ||
-      entry.githubAccess?.ready === false ||
-      (entry.githubAccess !== undefined && entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget))
-    ) : true;
+    const causes = new Set<string>();
+    const checkOwner = (owner: WarmNativeSession) => {
+      if (owner.providerLeaseId !== undefined && owner.providerLeaseId !== sandboxProviderLeaseId(input.runnerExecutionTarget)) causes.add("lease_changed");
+      if (owner.pluginTaskId !== undefined && (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox" ||
+          owner.pluginTaskId !== input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId)) causes.add("plugin_task_changed");
+      if (owner.closeOnReleaseReason !== undefined) causes.add("close_pending");
+    };
+    if (entry) {
+      checkOwner(entry);
+      if (entry.configDigest !== warmConfigDigest) causes.add("session_config");
+      if (input.refreshTools === true) causes.add("refresh_tools");
+      if (typeof entry.processConfigDigest !== "string") causes.add("prior_process_key_missing");
+      const currentProcessKey = nativeProcessReuseKey(input);
+      if (currentProcessKey === undefined) causes.add("unmanaged_github_broker");
+      else if (typeof entry.processConfigDigest === "string" && entry.processConfigDigest !== currentProcessKey) causes.add("process_config");
+      if (Boolean(entry.githubAccess) !== needsCoreGitHubAccess(input)) causes.add("github_access");
+      if (entry.githubAccess?.ready === false) causes.add("github_not_ready");
+      if (entry.githubAccess !== undefined &&
+          entry.githubAccess.duplexRequested !== adapterExecutionTargetEnablesSandboxDuplexBridge(input.runnerExecutionTarget)) causes.add("github_duplex");
+    }
+    const syncPreDescribeIncompatible = !entry || causes.size > 0;
+    let appParts: string[] = [];
     const previousWarmApps = entry?.warmAttachState?.assignedMcpHandle.forInitialAuthority;
     const needsWarmAppCheck = Boolean(
       entry &&
@@ -18786,7 +18848,11 @@ async function executePaperclipNativeSessionAttempt(
           const nextApps =
             (prefetched ? await prefetched : undefined) ??
             await liveAppsForExecution(input.db, input.execution);
-          return warmApps.matches(previousWarmApps, nextApps);
+          const matched = await warmApps.matches(previousWarmApps, nextApps);
+          if (!matched && previousWarmApps?.catalogParts && nextApps?.catalogParts) {
+            appParts = changedParts(previousWarmApps.catalogParts(), nextApps.catalogParts());
+          }
+          return matched;
         };
         return executionContext ? executionContext.wait(run) : run();
       });
@@ -18845,30 +18911,24 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
     if (entry) {
-      const syncPostDescribeIncompatible =
-        (entry.providerLeaseId !== undefined && entry.providerLeaseId !== sandboxProviderLeaseId(input.runnerExecutionTarget)) ||
-        (entry.pluginTaskId !== undefined && (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox" ||
-          entry.pluginTaskId !== input.runnerExecutionTarget.sandboxLeaseAcquisition?.providerLeaseId)) ||
-        entry.closeOnReleaseReason !== undefined ||
-        (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
+      checkOwner(entry); // Description may have raced a close or a lease change.
+      if (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
           && pluginTaskSessionOwners.get(entry.session)?.configuredEnvironmentDelivered() === false
-          && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0);
-      let liveAppsIncompatible = false;
-      if (!syncPreDescribeIncompatible && !syncPostDescribeIncompatible && usesLiveApps(input.execution)) {
-        if (toolCatalogStartup.mode === "deferred" || !previousWarmApps?.reservedDefinitions) {
-          liveAppsIncompatible = true;
-        } else if (warmAppsChecked) {
-          liveAppsIncompatible = !warmAppsMatched;
-        } else {
+          && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0) causes.add("environment_not_delivered");
+      if (warmAppsChecked && !warmAppsMatched) causes.add("app_catalog");
+      if (!causes.size && usesLiveApps(input.execution)) {
+        if (toolCatalogStartup.mode === "deferred") causes.add("catalog_deferred");
+        if (!previousWarmApps?.reservedDefinitions) causes.add("app_definitions_missing");
+        if (!causes.size && !warmAppsChecked) {
           if (!entry.busy || entry.instructionPreparationRunId === input.execution.binding.runId) {
             prestartWakeBinding();
           }
-          liveAppsIncompatible = !await checkWarmAppCatalog();
+          if (!await checkWarmAppCatalog()) causes.add("app_catalog");
         }
       }
-      if (syncPreDescribeIncompatible || syncPostDescribeIncompatible || liveAppsIncompatible) {
+      if (causes.size) {
         if (usedCachedEntryDescription) pluginTaskDescription = undefined;
-        await timeController("retire_warm_entry", () => retireWarmEntry(warmSessionId, entry));
+        await timeController("retire_warm_entry", () => retireWarmEntry(warmSessionId, entry, [...causes], appParts));
       } else {
         if (entry.busy && entry.instructionPreparationRunId !== input.execution.binding.runId) throw new Error("native_session_supervisor_busy");
         if (entry.instructionWorkingCopy?.runId && entry.instructionPreparationRunId !== input.execution.binding.runId) {
@@ -20577,6 +20637,7 @@ async function executePaperclipNativeSessionAttempt(
                     ownerToken: warmSessionOwnerToken,
                     configDigest: warmConfigDigest,
                     processConfigDigest: controllerCompatibility.processConfigDigest ?? undefined,
+                    sessionParts, processParts,
                     observabilityCompatibilityKey: input.observability?.compatibilityKey,
                     ownerScope: nativeSessionOwnerScope(
                       input.execution, input.runnerExecutionTarget?.environmentId ?? null,
