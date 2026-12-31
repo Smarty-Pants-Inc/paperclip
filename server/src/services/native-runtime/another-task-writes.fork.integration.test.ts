@@ -12,7 +12,6 @@ import { agents, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { issueService } from "../issues.js";
-import { registerRunStartHandover } from "../run-start-handover.js";
 import { durableNativeHarnessStorage, nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { assertNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 
@@ -46,14 +45,14 @@ describeEmbeddedPostgres("putting a warm conversation away while a run of anothe
     await expect.poll(async () => (await t.drain()).at(-1)!.status, { timeout: 90_000 }).toBe("succeeded");
     first = (await t.runs())[0]!;
   });
-  afterEach(async () => { await t?.close(); registerRunStartHandover(null); });
+  afterEach(async () => { await t?.close(); });
 
   /** A run of the same agent, on a task Y of its own or on X, in a conversation of its own if nothing else is said. */
-  async function anotherRun({ on = "Y", conversation = randomUUID() as string, held = true } = {}) {
+  async function anotherRun({ on = "Y", conversation = randomUUID() as string, held = true, agentId = t.agentId } = {}) {
     const [x] = await t.db.select().from(issues).where(eq(issues.id, t.issueId)), id = randomUUID(), boot = randomUUID(), issueId = on === "X" ? x!.id : randomUUID();
     if (on === "Y") await t.db.insert(issues).values({ ...x!, id: issueId, identifier: `Y-${issueId}`, issueNumber: 900_000 + others.length, title: "Task Y", status: "in_progress", executionRunId: null, checkoutRunId: null });
     others.push(id);
-    await t.db.insert(heartbeatRuns).values({ ...first, id, issueId, nativeIssueId: issueId, contextSnapshot: { issueId, taskId: issueId, taskKey: issueId }, status: "running", finishedAt: null,
+    await t.db.insert(heartbeatRuns).values({ ...first, id, agentId, issueId, nativeIssueId: issueId, contextSnapshot: { issueId, taskId: issueId, taskKey: issueId }, status: "running", finishedAt: null,
       startedAt: new Date(), createdAt: new Date(), nativeSessionId: conversation, runnerInstanceId: null, wakeupRequestId: null, resultJson: null });
     await t.db.insert(nativeRunFinalizations).values({ runId: id, companyId: t.companyId, issueId, phase: "observed", controllerBootId: boot, controllerGeneration: 1,
       ...(held ? { leaseOwner: `another-server:${boot}`, leaseExpiresAt: new Date(Date.now() + 900_000) } : {}) });
@@ -70,7 +69,7 @@ describeEmbeddedPostgres("putting a warm conversation away while a run of anothe
   }
   const closeIsOver = () => expect.poll(async () => box().runners() === 0 || (await failedCloses()).length > 0, { timeout: IDLE_MS + 45_000 }).toBe(true);
 
-  boxIt.each(["is at work", "ended a second before", "is at work, and this server hands over to a new one"])(
+  boxIt.each(["is at work", "ended a second before"])(
     "it goes through at the first try, and the next message goes on in it: the other run %s", async when => {
     const y = await anotherRun();
     await writesIntoX(y.id);
@@ -78,11 +77,9 @@ describeEmbeddedPostgres("putting a warm conversation away while a run of anothe
       await expect.poll(() => Date.now() - first.finishedAt!.getTime(), { timeout: 30_000, interval: 50 }).toBeGreaterThan(IDLE_MS - 1_000);
       await y.end();
     }
-    if (when.includes("hands over")) registerRunStartHandover({ isLeavingRunStarts: () => true, subscribe: (changed: () => void) => { setTimeout(changed); return () => undefined; } } as never);
     await closeIsOver();
     expect(await failedCloses()).toEqual([]);
     expect(await lifecycle()).toEqual(["suspended"]);
-    if (when.includes("hands over")) return;
     await y.end();
     await setX({ executionRunId: null, checkoutRunId: null }); // the server does it by itself 10 to 40 s after the run's end
     await t.say(NEXT);
@@ -102,9 +99,12 @@ describeEmbeddedPostgres("putting a warm conversation away while a run of anothe
   }, 300_000);
 
   boxIt.each([["a run of X in the same conversation", { on: "X", same: true }], ["a run of another task in the same conversation", { on: "Y", same: true }],
-    ["a run of another task that no server holds", { on: "Y", held: false }]])("it is refused beside %s", async (_who, { same, ...run }: { on: string; same?: boolean; held?: boolean }) => {
-    const { id } = await anotherRun({ ...run, ...(same ? { conversation: first.nativeSessionId! } : {}) });
-    await setX({ status: "in_review", executionRunId: id, checkoutRunId: id });
+    ["a run of another task that no server holds", { on: "Y", held: false }], ["a run of another task that isn't entered as its checkout", { on: "Y", entered: false }],
+    ["a run of another agent's task", { on: "Y", other: true }]])("it is refused beside %s", async (_who, { same, entered = true, other, ...run }: { on: string; same?: boolean; held?: boolean; entered?: boolean; other?: boolean }) => {
+    const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId)), agentId = other ? randomUUID() : t.agentId;
+    if (other) await t.db.insert(agents).values({ ...agent!, id: agentId, name: "Another agent" });
+    const { id } = await anotherRun({ ...run, agentId, ...(same ? { conversation: first.nativeSessionId! } : {}) });
+    await setX({ status: "in_review", executionRunId: id, checkoutRunId: entered ? id : null });
     await closeIsOver();
     expect(await failedCloses()).toContain(REFUSED);
   }, 300_000);

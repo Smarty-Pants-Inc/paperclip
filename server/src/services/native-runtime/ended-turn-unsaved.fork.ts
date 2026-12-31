@@ -180,9 +180,20 @@ export async function saveUploadsThatFell(db: Pick<Db, "select">, start: Start, 
   return (await saveUploads(db, start)).filter(upload => upload.save === save).length;
 }
 
-/** A home can hold folders that nobody may write into. */
+/**
+ * Removes them, each `<session>.save-for-<run>-<try>`. The last step of that run's start may have been cut between its two moves: what the Runner had
+ * left is already aside, in `<session>.crashed-before-<run>`, and the save isn't in its place yet. Then that folder goes back first, and the next start
+ * finds what the cut one found. The cut command can still go on. So the upload gets another name before anything else: from then on its second move
+ * finds nothing to move. A home can hold folders that nobody may write into.
+ */
 export async function removeSaveUploads(runner: CommandManagedRuntimeRunner, folders: string[]): Promise<boolean> {
-  const removed = await runner.execute({ command: "sh", args: ["-c", 'chmod -R u+rwX -- "$@" 2>/dev/null; rm -rf -- "$@"', "paperclip-runner-clear-save", ...folders], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
+  const removed = await runner.execute({ command: "sh", args: ["-c",
+    'ok=0; for upload in "$@"; do session=${upload%.save-for-*}; run=${upload##*.save-for-}; aside=$session.crashed-before-${run%-*}; cut=; '
+    + 'if test ! -e "$session" && test ! -L "$session" && test -d "$aside" && test ! -L "$aside"; then if test -d "$upload" || test -d "$upload.cleared"; then cut=1; fi; fi; '
+    + 'if test -e "$upload"; then mv -- "$upload" "$upload.cleared" 2>/dev/null; fi; '
+    + 'if test -n "$cut"; then mv -- "$aside" "$session" 2>/dev/null; test -d "$session" || { ok=1; continue; }; fi; '
+    + 'chmod -R u+rwX -- "$upload" "$upload.cleared" 2>/dev/null; rm -rf -- "$upload" "$upload.cleared" || ok=1; done; exit $ok',
+    "paperclip-runner-clear-save", ...folders], bypassSession: true, timeoutMs: 60_000 }).catch(() => null);
   return removed?.exitCode === 0 && !removed.timedOut;
 }
 

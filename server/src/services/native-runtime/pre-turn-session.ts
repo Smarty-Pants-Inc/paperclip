@@ -12,7 +12,7 @@ import { MOST_TRIES } from "./unread-saved-conversation.fork.js";
 import { fellSilentAfterAttach } from "./fallen-start.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
-import { lastStartedAt, openedAfterMade, startedAfter } from "./native-run-order.fork.js";
+import { lastClaimAt, lastStartedAt, openedAfterMade, startedAfter } from "./native-run-order.fork.js";
 import { loadNativeRunnerCheckpointHeader, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import { attachmentNeverLeft } from "./undelivered-attachment.fork.js";
 import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
@@ -354,7 +354,9 @@ async function cancelledBeforeLaunch(db: AttemptReader, binding: Task, runId: st
 async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
   if (typeof pin.failedStartId !== "string" || !isUuidLike(pin.failedStartId)) return null;
   const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, conversation: heartbeatRuns.nativeSessionId,
-    startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt, openedLater: openedAfterMade(pin.failedStartId),
+    finishedAt: heartbeatRuns.finishedAt, openedLater: openedAfterMade(pin.failedStartId),
+    // Its last claim. One that was put back into the queue keeps its first start time. A claim record from after its end was written anew.
+    claimedAt: sql<Date | null>`case when ${lastClaimAt()} <= ${heartbeatRuns.finishedAt} then ${lastClaimAt()} else ${heartbeatRuns.startedAt} end`.mapWith(heartbeatRuns.startedAt),
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
     eq(boundRunIssueIdSql(), binding.issueId), receiverId ? ne(heartbeatRuns.id, receiverId) : undefined,
@@ -373,15 +375,15 @@ async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<st
   }
   const attempts: typeof rows = [];
   // Fork: another conversation of the task can have answered since this one's last turn, for example when the task got two starts at once.
-  // If that answer was over before the failed start began, that start chose this conversation all the same. So the answer is neither a
+  // If that answer was over before the failed start was last claimed, that start chose this conversation all the same. So the answer is neither a
   // failed start nor the writer. Whether the task still names this conversation is checked separately, against the pointer.
-  const failedStartedAt = rows.find(row => row.id === pin.failedStartId)?.startedAt;
+  const failedStartClaimedAt = rows.find(row => row.id === pin.failedStartId)?.claimedAt;
   let sinceOtherAnswer = Infinity;
   for (const row of rows) {
     if (row.status === "cancelled" && await cancelledBeforeLaunch(db, binding, row.id)) continue;
     if (row.openedLater) return null;
     if (row.status === "succeeded" && row.id !== writer && row.conversation && row.conversation !== pin.sessionId
-      && row.finishedAt && failedStartedAt && row.finishedAt < failedStartedAt) {
+      && row.finishedAt && failedStartClaimedAt && row.finishedAt < failedStartClaimedAt) {
       sinceOtherAnswer = Math.min(sinceOtherAnswer, attempts.length);
       continue;
     }

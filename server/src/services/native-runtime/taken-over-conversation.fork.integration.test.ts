@@ -5,18 +5,19 @@
 //
 // The save takes the place of what the Runner left only when nothing in the sandbox is newer than it. Each question about that has a case of
 // its own below, which goes on in the old conversation when the question isn't asked.
-import { appendFile, mkdir, readdir, readFile, truncate, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, readdir, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { joinServers } from "../../__tests__/helpers/one-of-several-servers.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
+import { MAX_NATIVE_HARNESS_BYTES } from "./native-harness-backup-archive.js";
 
 const WORDS = "Yes, it may delete them.";
 
@@ -159,16 +160,16 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
 
   /** The last turn was answered and saved on another server. That server is gone, and so is the Runner. Since then the Runner was started
    * once more, and nobody heard it. By its own command line: then its marker and the record of its processes are still those of the turn. */
-  async function leftBehind(beforeItsEnd?: (first: Run) => Promise<unknown>, byItsOwnCommandLine = false) {
+  async function leftBehind(beforeItsEnd?: (first: Run) => Promise<unknown>, byItsOwnCommandLine = false, homeTooLarge = false) {
     let launch: Order | undefined;
     t.provider.beforeOrder = async order => {
       if (order.args?.[2] === "paperclip-runner-launch") launch ??= structuredClone(order);
-      // The home is measured just before it is saved.
-      if (order.args?.[2] === "paperclip-home-limit" && process.env.NODE_OPTIONS) {
+      // The home is measured just before it is saved. The file takes no room on the disk.
+      if (order.args?.[2] === "paperclip-home-limit" && homeTooLarge) {
         const file = join(dirname((await inSandbox("/session.jsonl"))[0]!), "../..", order.args[1]!.match(/pi-sessions\/[0-9a-f]{64}\/pi-home/)![0], "big/only.txt");
         await mkdir(dirname(file), { recursive: true });
         await writeFile(file, "");
-        await truncate(file, 6_000_000);
+        await truncate(file, MAX_NATIVE_HARNESS_BYTES);
       }
     };
     const server = await t.otherServer();
@@ -225,6 +226,13 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     "a number is missing in what was never delivered": { after: () => change(state => { state.outbox = [event(state, "runner.reconciled")]; state.nextSourceSeq++; }) },
     "an order is still open in the Runner's file": { after: () => change(state => { Object.values(state.processedCommands).at(-1)!.status = "pending"; }) },
     "the Runner's file about the model's turn can't be read": { after: async () => writeFile((await inSandbox("/codex-provider-state.json"))[0]!, "{") },
+    // Settled as well, but not what was saved.
+    "the Runner has carried out an order that the save lacks": { after: () => change(state => { state.processedCommands.later = structuredClone(Object.values(state.processedCommands).at(-1)!); }),
+      says: "save_is_of_another_state" },
+    "the Runner's file about the model names another last turn than the save": { after: async () => {
+      const [file] = await inSandbox("/codex-provider-state.json");
+      await writeFile(file!, JSON.stringify({ ...JSON.parse(await readFile(file!, "utf8")), completedProviderTurnId: "a-later-turn" }));
+    }, says: "save_is_of_another_state" },
     "its conversation has a line that the save lacks": { after: async () => appendFile((await inSandbox("/session.jsonl"))[0]!, '{"type":"message","id":"later"}\n') },
     "the save left a folder of the home out": {},
     "a later start of the Runner was heard": { before: async () => {
@@ -243,6 +251,9 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     // A tool of the Runner could be among them.
     "the sandbox never slept and something in it began after the Runner's last look": { before: async () => { t.provider.bootsAnew = false; },
       after: ownServiceBegins, byItsOwnCommandLine: true, says: "lineage_unattributed_orphan count=1" },
+    // Then nobody knows what it had started, and only a new boot would have ended all of it.
+    "the sandbox never slept and the record of the Runner's processes is lost": { before: async () => { t.provider.bootsAnew = false; },
+      after: async () => { for (const folder of await inSandbox("/process-lineage")) await rm(folder, { recursive: true }); }, says: "lineage_journal_unavailable" },
     "work of the turn was never delivered, and the sandbox's own services began after a new boot": { after: async () => {
       await change(state => { state.outbox.push(event(state, "item.completed")); state.nextSourceSeq++; });
       await ownServiceBegins();
@@ -250,12 +261,7 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
   };
   boxIt.each(Object.keys(NEWER))("doesn't go on as if nothing were missing when %s", async what => {
     const home = what.includes("home");
-    if (home) {
-      // The other server's limit for a home, in its own process.
-      const limit = `import { nativeHomeLimit } from ${JSON.stringify(new URL("./native-home-limit.fork.ts", import.meta.url).href)}; nativeHomeLimit.maxBytes = 5_000_000;`;
-      vi.stubEnv("NODE_OPTIONS", `--import=${createRequire(import.meta.url).resolve("tsx")} --import=data:text/javascript,${encodeURIComponent(limit)}`);
-    }
-    const first = await leftBehind(NEWER[what]!.before, NEWER[what]!.byItsOwnCommandLine).finally(() => { if (home) vi.stubEnv("NODE_OPTIONS", undefined); });
+    const first = await leftBehind(NEWER[what]!.before, NEWER[what]!.byItsOwnCommandLine, home);
     await NEWER[what]!.after?.(first);
     const [file] = await inSandbox("/runner/runner-state.json"), before = await readFile(file!, "utf8");
     await t.say(WORDS);
@@ -304,15 +310,91 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     expect(await Promise.all(leases.map(lease => homeLeftOutHeld(t.db, lease)))).toEqual([true]);
   }, 300_000);
 
-  // The order seen in use has two conversations: the second start's one has answered since, and the task still names the first. That answer was over
-  // before the start that fell, so it's no reason to give the first one up. Nobody writes a second time here.
-  boxIt("goes on at the next start by itself when one upload of the save is refused, although another conversation of the task has answered since", async () => {
-    const { first, second } = await damagedFirstConversation();
-    let refused = false;
-    t.provider.refuse = async ({ direction, to }) => !refused && direction === "in" && (refused = to.includes(".save-for-"));
+  // The upload of a large save takes minutes, and what spoke for the save can have changed by its end. Then the Runner's folder stays where it is.
+  const MEANWHILE: Record<string, { happens: (start: Run) => Promise<unknown>; status: Run["status"]; goesOnLater?: boolean; writesAgain?: string }> = {
+    "a line of its conversation is written": { happens: async () => appendFile((await inSandbox("/session.jsonl"))[0]!, '{"type":"message","id":"later"}\n'), status: "failed" },
+    "something of it lives again": { happens: async () => inBox({ command: "sh", args: ["-c", 'setsid sh -c "sleep 200; : $1" </dev/null >/dev/null 2>&1 &', "test",
+      (await inSandbox("/runner/runner-state.json"))[0]!] }), status: "failed", goesOnLater: true /* the sandbox sleeps in between, and that ends it */ },
+    "another server takes the start over": { happens: start => t.db.update(nativeRunFinalizations).set({ leaseOwner: "another-server" }).where(eq(nativeRunFinalizations.runId, start.id)), status: "running" },
+    "the person stops the start": { happens: start => t.heartbeat.cancelRun(start.id, "Cancelled by a user", { cancellationRequestId: randomUUID(), cancellationRequestedByUserId: t.owner,
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } }).catch(error => { if (!String(error?.message).startsWith("Stop is recorded")) throw error; }), status: "cancelled", goesOnLater: true, writesAgain: "Now, please." },
+  };
+  boxIt.each(Object.keys(MEANWHILE))("the save doesn't take its place when, during the upload, %s", async what => {
+    const first = await leftBehind(), [file] = await inSandbox("/runner/runner-state.json"), before = await readFile(file!, "utf8");
+    let start: Run | undefined, afterIt: string | undefined;
+    t.provider.refuse = async ({ direction, to }) => {
+      if (direction !== "in" || !to.includes(".save-for-") || !to.endsWith("runner") || start) return false;
+      start = (await t.runs()).find(run => run.status === "running")!;
+      await MEANWHILE[what]!.happens(start);
+      return false;
+    };
+    // Read when the start is over, before any other one begins.
+    t.provider.before = async () => { if (start && afterIt === undefined && (await t.runs()).find(run => run.id === start!.id)!.status !== "running") afterIt = await readFile(file!, "utf8").catch(() => "gone"); };
+    await t.say(WORDS);
+    await t.drain();
+    expect(start, "the save was uploaded").toBeDefined();
+    expect(afterIt ?? await readFile(file!, "utf8")).toBe(before);
+    expect((await lying()).filter(path => path.includes(`crashed-before-${start!.id}`)), await said(start!)).toEqual([]);
+    if (what.startsWith("another server")) return;
+    expect((await t.runs()).find(run => run.id === start!.id)!.status).toBe(MEANWHILE[what]!.status);
+    const { goesOnLater = false, writesAgain } = MEANWHILE[what]!;
+    if (writesAgain) await t.say(writesAgain);
+    const later = await untilHeard(writesAgain);
+    expect(later.at(-1)!.nativeSessionId === first.nativeSessionId, story(later)).toBe(goesOnLater);
+    expect((await t.turns()).at(-1)!.before, story(later)).toBe(goesOnLater ? 1 : 0);
+  }, 300_000);
+
+  // The last step is two moves: the Runner's folder aside, the save into its place. The sandbox can end the command in between, and one that was
+  // paused there goes on when it is woken.
+  boxIt.each(["never goes on", "goes on while the next start is at work"])("goes on at the next start when the last step is cut between its two moves and %s", async then => {
+    const first = await leftBehind();
+    let cut: string[] | undefined, late: { stdout: string } | undefined;
+    const rest = () => inBox({ command: "sh", args: ["-c", 'mv -- "$2" "$1" 2>&1 || mv -- "$3" "$1" 2>&1 || true', "test", ...cut!.slice(3)] });
+    t.provider.around = async (args, run) => {
+      if (args[2] === "paperclip-runner-save-in-place" && !cut) {
+        cut = args;
+        await inBox({ command: "sh", args: ["-c", 'mv -- "$1" "$3"', "test", ...args.slice(3)] });
+        return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
+      }
+      const answer = await run();
+      if (then.startsWith("goes on") && cut && !late && args[2] === "paperclip-runner-clear-save") late = await rest();
+      return answer;
+    };
     await t.say(WORDS);
     const later = await untilHeard();
-    expect(refused, "one upload of the save was refused").toBe(true);
+    expect(cut, "the last step was cut").toBeDefined();
+    if (then.startsWith("goes on")) expect(late?.stdout, "its second move came too late").toContain("No such file");
+    expect(later.map(run => [run.status, run.nativeSessionId]), story(later)).toEqual([["failed", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
+    expect((await t.turns()).map(turn => turn.before), story(later)).toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect((await lying()).filter(path => path.includes("save-for")), "what came of the first upload").toEqual([]);
+  }, 300_000);
+
+  // The order seen in use has two conversations: the second start's one has answered since, and the task still names the first. That answer was over
+  // before the start that fell, so it's no reason to give the first one up. Nobody writes a second time here. A start that somebody's change of the
+  // settings puts back into the queue keeps its first start time, so only its last claim says when it began.
+  boxIt.each(["before that start", "between the two claims of that start"])("goes on at the next start by itself when one upload of the save is refused, although another conversation of the task has answered %s", async when => {
+    const { first, second } = await damagedFirstConversation();
+    const [agent] = await t.db.select().from(agents).where(eq(agents.id, t.agentId));
+    const settings = (adapterConfig: Record<string, unknown>) => t.db.update(agents).set({ adapterConfig }).where(eq(agents.id, t.agentId));
+    let changed = false, refused = false, again: Run | undefined;
+    t.provider.refuse = async ({ direction, to }) => !refused && direction === "in" && (refused = to.includes(".save-for-"));
+    if (when.startsWith("between")) t.provider.before = async () => {
+      const start = (await t.runs())[2];
+      if (start?.status === "running" && !changed) {
+        changed = true;
+        await settings({ ...agent!.adapterConfig, env: { MONTHS: { type: "plain", value: "3" } } });
+        // And back again, before the start is claimed once more.
+        void expect.poll(async () => (await t.runs())[2]!.status, { interval: 10, timeout: 30_000 }).toBe("scheduled_retry").then(() => settings(agent!.adapterConfig));
+      } else if (start?.status === "running" && !again && start.resultJson?.configurationSupersession) {
+        again = start;
+        await t.db.update(heartbeatRuns).set({ finishedAt: new Date(start.startedAt!.getTime() + 16) }).where(eq(heartbeatRuns.id, second.id));
+      }
+    };
+    await t.say(WORDS);
+    const later = await untilHeard();
+    expect(refused, `one upload of the save was refused ${story(later)}`).toBe(true);
+    if (when.startsWith("between")) expect(again?.startedAt, "it was put back once").toEqual(later[1]!.startedAt);
     expect(later.map(run => [run.status, run.nativeSessionId]), story(later)).toEqual([["succeeded", second.nativeSessionId],
       ["failed", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
     expect((await t.turns()).map(turn => turn.before), story(later)).toEqual([0, 0, 1]);
