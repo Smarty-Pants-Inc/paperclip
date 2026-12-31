@@ -5,13 +5,14 @@
 import { readlinkSync } from "node:fs";
 import os from "node:os";
 import { PerformanceObserver } from "node:perf_hooks";
-import { parentPort, workerData } from "node:worker_threads";
+import { parentPort, receiveMessageOnPort, workerData } from "node:worker_threads";
 import v8 from "node:v8";
 
 import * as Y from "yjs";
 
 import type { Answer, Call, OpenDoc } from "./doc-host.ts";
 import { kindOf } from "./kind-of.ts";
+import { merged } from "./merge.ts";
 
 const port = parentPort!;
 // Nobody waits for a thread that keeps documents, but it can work for a second at a
@@ -33,29 +34,6 @@ const documents = new Map<string, Map<string, Y.Doc>>();
 // Deleted content is kept (gc: false): dropping it is unproven with Undo and
 // with a reconnect after a fold.
 const newDoc = () => new Y.Doc({ gc: false });
-
-/** Applies an update and reports whether it changed the document (new structs, deletions or pending structs). */
-function applyAndDetect(ydoc: Y.Doc, update: Uint8Array): boolean {
-  let changed = false;
-  const onUpdate = () => {
-    changed = true;
-  };
-  // `store.pendingStructs` / `pendingDs` are Yjs internals: updates that arrived
-  // before the updates they depend on. They must be stored too, or a restart
-  // would lose an acknowledged edit. Yjs keeps one waiting list and adds to it in
-  // place, so the list's content is compared, not the list: comparing the list
-  // missed every such edit after the first.
-  const store = ydoc.store as unknown as { pendingStructs: { update: Uint8Array } | null; pendingDs: unknown };
-  const pendingBefore = store.pendingStructs?.update;
-  const dsBefore = store.pendingDs;
-  ydoc.on("update", onUpdate);
-  try {
-    Y.applyUpdate(ydoc, update, "remote");
-  } finally {
-    ydoc.off("update", onUpdate);
-  }
-  return changed || store.pendingStructs?.update !== pendingBefore || store.pendingDs !== dsBefore;
-}
 
 /** What the open documents of one document hold, by count: cheap, unlike measuring the heap. */
 function structsOf(docs: Map<string, Y.Doc>): number {
@@ -90,10 +68,10 @@ function answer(call: Call): { value: unknown; transfer?: ArrayBuffer[] } {
       for (const d of call.docs as OpenDoc[]) {
         const y = newDoc();
         y.transact(() => {
-          for (const u of d.updates) {
-            bytes += u.byteLength;
-            Y.applyUpdate(y, u, "store");
-          }
+          const [first, ...rest] = d.updates;
+          if (first) Y.applyUpdate(y, first, "store");
+          if (rest.length) Y.applyUpdate(y, merged(rest), "store");
+          for (const u of d.updates) bytes += u.byteLength;
         });
         docs.set(d.doc, y);
       }
@@ -103,12 +81,15 @@ function answer(call: Call): { value: unknown; transfer?: ArrayBuffer[] } {
     case "apply": {
       const docs = documents.get(call.document);
       if (!docs) throw new Error("not open here");
-      const changed = call.edits.map((e) => {
-        let y = docs.get(e.doc);
-        if (!y) docs.set(e.doc, (y = newDoc()));
-        return applyAndDetect(y, e.update);
-      });
-      return { value: { changed, structs: structsOf(docs) } };
+      // Each on its own costs the more, the more authors a document has. So those that have piled up go in as one.
+      const byDoc = new Map<string, Uint8Array[]>();
+      for (const e of call.edits) (byDoc.get(e.doc) ?? byDoc.set(e.doc, []).get(e.doc)!).push(e.update);
+      for (const [doc, updates] of byDoc) {
+        let y = docs.get(doc);
+        if (!y) docs.set(doc, (y = newDoc()));
+        Y.applyUpdate(y, merged(updates), "remote");
+      }
+      return { value: { structs: structsOf(docs) } };
     }
     case "pull": {
       const y = documents.get(call.document)?.get(call.doc);
@@ -130,10 +111,10 @@ function answer(call: Call): { value: unknown; transfer?: ArrayBuffer[] } {
     }
     case "copy": {
       // The stored copy, answered without opening the document.
-      const merged = call.updates.length === 0 ? EMPTY : call.updates.length === 1 ? call.updates[0] : Y.mergeUpdates(call.updates);
-      const state = call.sv.byteLength === NOTHING_KNOWN ? merged : Y.diffUpdate(merged, call.sv);
+      const whole = call.updates.length === 0 ? EMPTY : merged(call.updates);
+      const state = call.sv.byteLength === NOTHING_KNOWN ? whole : Y.diffUpdate(whole, call.sv);
       const data = base64Bytes(state);
-      return { value: { data, sv: Buffer.from(Y.encodeStateVectorFromUpdate(merged)).toString("base64") }, transfer: [data.buffer] };
+      return { value: { data, sv: Buffer.from(Y.encodeStateVectorFromUpdate(whole)).toString("base64") }, transfer: [data.buffer] };
     }
     case "heap": {
       const h = v8.getHeapStatistics();
@@ -142,7 +123,23 @@ function answer(call: Call): { value: unknown; transfer?: ArrayBuffer[] } {
   }
 }
 
-port.on("message", (calls: { id: number; call: Call }[]) => {
+type Asked = { id: number; call: Call };
+
+/** All that waits by now, with edits of one document that follow each other joined: a thread that was busy catches up in one go. */
+function waiting(calls: Asked[]): (Asked & { also: number[] })[] {
+  for (let more = receiveMessageOnPort(port); more; more = receiveMessageOnPort(port)) calls = calls.concat(more.message as Asked[]);
+  const out: (Asked & { also: number[] })[] = [];
+  for (const { id, call } of calls) {
+    const last = out.at(-1);
+    if (call.op === "apply" && last?.call.op === "apply" && last.call.document === call.document) {
+      last.call.edits.push(...call.edits);
+      last.also.push(id);
+    } else out.push({ id, call, also: [] });
+  }
+  return out;
+}
+
+port.on("message", (calls: Asked[]) => {
   let replies: Answer[] = [];
   let transfer: ArrayBuffer[] = [];
   const send = () => {
@@ -150,14 +147,14 @@ port.on("message", (calls: { id: number; call: Call }[]) => {
     replies = [];
     transfer = [];
   };
-  for (const { id, call } of calls) {
+  for (const { id, call, also } of waiting(calls)) {
     if (call.op !== "apply") send(); // typing doesn't wait for a whole document
     try {
       const a = answer(call);
-      replies.push({ id, value: a.value });
+      for (const one of [id, ...also]) replies.push({ id: one, value: a.value });
       transfer.push(...(a.transfer ?? []));
     } catch (err) {
-      replies.push({ id, error: kindOf(err) });
+      for (const one of [id, ...also]) replies.push({ id: one, error: kindOf(err) });
     }
   }
   send();

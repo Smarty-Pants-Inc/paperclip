@@ -15,7 +15,8 @@
 //     nothing: the answer to a ping, or a cursor that is where it was. It leaves
 //     without asking, unless the connection is held.
 //     This file also decides alone when a socket is read (`listen`), so that a
-//     hold and the limit on unanswered requests don't undo each other.
+//     hold, the limit on unanswered requests and the person's share (share.ts)
+//     don't undo each other.
 //   - One timer serves every connection. It exists only within PACKET_MS of a
 //     packet, so with nothing to send no timer runs.
 import type { WebSocket } from "ws";
@@ -90,9 +91,11 @@ export class Outbox {
   private bytes = 0;
   private replyBytes = 0;
   private requestBytes = 0;
-  /** The two reasons not to read from this person's socket. */
+  /** The reasons not to read from this person's socket. */
   private over = false;
   private held = false;
+  private resting = false;
+  private waits = false;
   private own: OwnAnswer | null = null;
   /** Tells whoever keeps a document that this connection is done with it. */
   private sending: (() => void) | null = null;
@@ -135,7 +138,7 @@ export class Outbox {
   }
 
   private listen() {
-    const stop = this.over || this.held;
+    const stop = this.over || this.held || this.resting || this.waits;
     if (this.closed || this.ws.readyState !== this.ws.OPEN || stop === this.ws.isPaused) return;
     if (stop) this.ws.pause();
     else this.ws.resume();
@@ -152,6 +155,18 @@ export class Outbox {
     this.held = false;
     this.listen();
     if (this.hasSome()) this.want();
+  }
+
+  /** This person has sent more than their share (share.ts): nothing more is read from them for a while. */
+  rest(on: boolean) {
+    this.resting = on;
+    this.listen();
+  }
+
+  /** The rest of a large message waits its turn (share.ts). */
+  wait(on: boolean) {
+    this.waits = on;
+    this.listen();
   }
 
   /** Sets, replaces or (null) withdraws this person's own answer. */
