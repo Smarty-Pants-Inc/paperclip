@@ -8820,7 +8820,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               companyId: issue.companyId, issueId: issue.id, agentId, userId, byAgent,
             }) : null;
             // Fork: without files to save there is no explicit continuation that would ask for a new conversation after a second fallen opening.
-            if (userId && await fellOpeningTwice(tx, { companyId: issue.companyId, issueId: issue.id, agentId }))
+            // A message that came back after the server's own start has its one more try (crash-start-returned.fork.ts).
+            if (userId && enrichedContextSnapshot.crashStartKept === undefined && await fellOpeningTwice(tx, { companyId: issue.companyId, issueId: issue.id, agentId }))
               Object.assign(enrichedContextSnapshot, freshAfterUnfinishedRun(enrichedContextSnapshot));
             if (interrupted) {
               liveRestartIds = interrupted.ids;
