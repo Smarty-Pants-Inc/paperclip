@@ -271,7 +271,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }, () => tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`));
       const [pending] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups", operation: "backup_publication",
-      }, () => tx.select({ status: nativeHarnessBackups.status, createdAt: nativeHarnessBackups.createdAt }).from(nativeHarnessBackups)
+      }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
         .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
       if (pending?.status !== "pending") fail("publication_retired");
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
@@ -282,7 +282,8 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
             // An upload that began earlier in the same run must not end up in front of a later one that finished first.
             // The same copy uploaded twice is no later one.
             and(sql`${nativeHarnessBackups.runId} = ${input.owner.runId}::uuid`, ne(nativeHarnessBackups.manifestSha256, manifestSha256),
-              gt(nativeHarnessBackups.createdAt, pending.createdAt))))).limit(1);
+              // Keep both timestamps in Postgres: a JS Date truncates the pending upload's microseconds.
+              gt(nativeHarnessBackups.createdAt, sql`(select created_at from native_harness_backups where id = ${ref.id}::uuid)`))))).limit(1);
       if (successor) fail("owner_superseded");
       await fence(tx, input.owner, inactiveSource, input.signal);
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {

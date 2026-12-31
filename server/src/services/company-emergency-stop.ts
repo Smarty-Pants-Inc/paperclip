@@ -78,6 +78,11 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   // Fork: a wake that is on its way counts here, and not where a company is deleted.
   const unconfirmedLeaseWhere = or(unconfirmedCompanyLease(companyId), sandboxWakeUnsettledForCompany(db, companyId));
 
+  // The page also reads status independently of the press. A writer holding a company FK may still
+  // commit a start. Probe without waiting, BEFORE counting so a writer that just finished is visible.
+  const [clear] = await db.select({ stoppedAt: companies.stoppedAt }).from(companies)
+    .where(and(eq(companies.id, companyId), eq(companies.pauseReason, "emergency_stop")))
+    .for("update", { skipLocked: true });
   const [company, runCounts, browserSessionRow, controllerLeaseRow, pendingCreations, activeLeaseRows, receiptRow] = await Promise.all([
     db
       .select({
@@ -185,6 +190,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   const emergencyStopped = company.status === "paused" && company.pauseReason === "emergency_stop";
   const verifiedStopped =
     admissionBlocked &&
+    (!emergencyStopped || (clear !== undefined && clear.stoppedAt?.getTime() === company.stoppedAt?.getTime())) &&
     queuedRuns === 0 &&
     scheduledRetryRuns === 0 &&
     activeRuns === 0 &&
@@ -539,9 +545,10 @@ export async function emergencyStopCompany(
     const late = await lateStarts(db, companyId, captured.stoppedAt, captured.runsToCancel);
     if (late.length) await endRunsAndLeases(db, companyId, stopMessage, { runsToCancel: late, activeLeases: [] }, deps);
   })()));
-  await Promise.race([ended, delay(PRESS_ANSWER_MS, undefined, { ref: false })]);
+  const finished = await Promise.race([ended.then(() => true), delay(PRESS_ANSWER_MS, false, { ref: false })]);
   void ended.catch(error => logger.error({ err: error, companyId }, "Emergency STOP could not end its runs and leases"));
-  return getCompanyStopStatus(db, companyId);
+  const status = await getCompanyStopStatus(db, companyId);
+  return finished ? status : { ...status, verifiedStopped: false };
 }
 
 export async function emergencyResumeCompany(
@@ -570,6 +577,12 @@ export async function emergencyResumeCompany(
 
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.emergencyStop, companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
+    // Browser admission takes a share of the company and requires an idle session with no stop request.
+    // Fence reuse before admitting new work, even if the STOP worker hasn't reached these sessions yet.
+    const fenced = await tx.update(browserUseSessions).set({ stopRequested: "end", nextPollAt: now, updatedAt: now })
+      .where(and(eq(browserUseSessions.companyId, companyId), notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
+        sql`${browserUseSessions.stopRequested} is distinct from 'end'`)).returning({ id: browserUseSessions.id });
+    if (fenced.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
     await notifyMuseContactVerification(tx, { companyId });
     await notifyRunDispatch(tx, { companyId, everyTask: true });
     await notifyGitHubCompanyChange(tx, companyId);

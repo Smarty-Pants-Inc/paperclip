@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, symlink, readlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
   nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -891,6 +891,27 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       ? "native_runner_checkpoint_owner_lost" : "native_harness_storage_owner_missing");
     expect((await f.db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest),
       eq(nativeHarnessBackups.status, "current")))).map(row => row.id)).toEqual([before.id]);
+  });
+  it("restores the last answer when two saves of one turn start in the same millisecond", async () => {
+    const f = await fixture();
+    await persistNativeHarnessBackup(f);
+    const history = join("codex", "sessions", "history.json");
+    const latest = { ...f.identity, answer: "The planter is 30 cm wide." };
+    await writeFile(join(f.root, history), JSON.stringify(latest));
+    const manifest = join(f.root, "manifest.json");
+    await writeFile(manifest, JSON.stringify({ ...JSON.parse(await readFile(manifest, "utf8")), completedAt: new Date().toISOString() }));
+    const put = f.storage.putFile.bind(f.storage);
+    f.storage.putFile = async input => {
+      // PostgreSQL stores microseconds. Put the real uploads 500 µs apart, without timing the filesystem.
+      await f.db.update(nativeHarnessBackups).set({ createdAt: sql`date_trunc('milliseconds', now()) - interval '1 second'
+        + case when ${nativeHarnessBackups.status} = 'current' then interval '100 microseconds' else interval '600 microseconds' end` })
+        .where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
+      return put(input);
+    };
+    await persistNativeHarnessBackup(f);
+    const backupRoot = join(f.home, "another-server");
+    expect(await restoreDurableNativeHarnessBackup({ ...f, backupRoot })).toBe(true);
+    expect(JSON.parse(await readFile(join(backupRoot, "current", history), "utf8"))).toEqual(latest);
   });
   it("cannot replace a newer conversation backup with a released predecessor's late upload", async () => {
     const f = await fixture(); await commitWarmRun(f);

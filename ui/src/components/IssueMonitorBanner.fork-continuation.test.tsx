@@ -49,9 +49,9 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function show({ reason = limit, parent = "succeeded", receipt, paused, stopped, compact, standalone }: {
+async function show({ reason = limit, parent = "succeeded", receipt, paused, stopped, compact, standalone, loading }: {
   reason?: string | null; parent?: string; receipt?: "answer" | "message";
-  paused?: boolean; stopped?: boolean; compact?: boolean; standalone?: boolean;
+  paused?: boolean; stopped?: boolean; compact?: boolean; standalone?: boolean; loading?: boolean;
 } = {}) {
   const scheduledRetry = { ...schedule, scheduledRetryReason: reason };
   const presentation = { ...interruption, observedRunPersonStopped: stopped };
@@ -73,7 +73,8 @@ async function show({ reason = limit, parent = "succeeded", receipt, paused, sto
         <IssueMonitorBanner issue={issue} onCheckNow={check} />
         <IssueMonitorComposerStrip issue={issue} onCheckNow={check} />
       </section>
-      {!standalone && <TaskChatThread comments={[]} onAdd={async () => {}} showComposer={false} preferImmediateReveal currentUserId="viewer"
+      {!standalone && <TaskChatThread comments={[]} onAdd={async () => {}} showComposer={loading !== undefined} preferImmediateReveal currentUserId="viewer"
+        initialHistoryPending={loading}
         issueStatus="in_progress" scheduledRetry={scheduledRetry} interruption={presentation} queuedCommentQueue={queue}
         composerPause={paused ? { scope: "leaf", onResume: () => {} } : null}
         linkedRuns={compact ? [] : [{ ...previous, status: parent }, next]} />}
@@ -92,6 +93,20 @@ function expectOnly(label: string) {
   }
   expect(container.textContent).not.toMatch(/Retry scheduled|Trying again at|Attempt 1|Checking momentarily|Fires on next tick|Check now/i);
 }
+
+it("shows the plan on the loading screen, not just inside the hidden composer", async () => {
+  await show({ loading: true, compact: true });
+  const screen = () => container.querySelector('[data-testid="task-chat-history-loading"]');
+  expect(container.querySelector('[data-testid="task-chat-composer-dock"]')?.getAttribute("aria-hidden")).toBe("true");
+  expect(screen()?.textContent).toContain(planned);
+  await show({ loading: true, compact: true, paused: true });
+  expect(screen()?.textContent).not.toContain(planned);
+  await show({ loading: true, compact: true, stopped: true });
+  expect(screen()?.textContent).not.toContain(planned);
+  await show({ loading: false, compact: true });
+  expect(screen()).toBeNull();
+  expectOnly(planned);
+});
 
 it("keeps just the chat line before, at and well past the scheduling time", async () => {
   await show();

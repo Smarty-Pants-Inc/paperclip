@@ -3,7 +3,7 @@ import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { emergencyResumeCompany, emergencyStopCompany } from "../services/company-emergency-stop.js";
+import { emergencyResumeCompany, emergencyStopCompany, getCompanyStopStatus } from "../services/company-emergency-stop.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -102,6 +102,38 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
     await start;
     expect(cancelled).toEqual([runId]);
   }, 30_000);
+
+  it("keeps the page polling while a start is invisible even after the press returns", async () => {
+    const { companyId } = await company("SCV");
+    const [agent] = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    const runId = randomUUID();
+    // The company FK lets the pause through but prevents the last check from proving the counts.
+    const replies = await db.transaction(async tx => {
+      await tx.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent!.id, status: "queued", contextSnapshot: {} });
+      const press = await emergencyStopCompany(db, companyId, { actor });
+      const refresh = await getCompanyStopStatus(db, companyId);
+      return [press, refresh];
+    });
+    await vi.waitFor(async () => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run?.status).toBe("cancelled");
+    }, { timeout: 5_000 });
+    for (const reply of replies) expect.soft(reply).toMatchObject({ emergencyStopped: true, verifiedStopped: false });
+    expect((await getCompanyStopStatus(db, companyId)).verifiedStopped).toBe(true);
+  }, 20_000);
+
+  it("does not claim verification when the press returns before the final check starts", async () => {
+    const { companyId, wakeId } = await company("SCW");
+    const reply = await db.transaction(async tx => {
+      await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)).for("update");
+      return emergencyStopCompany(db, companyId, { actor });
+    });
+    await vi.waitFor(async () => {
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(wake?.status).toBe("cancelled");
+    });
+    expect(reply).toMatchObject({ emergencyStopped: true, verifiedStopped: false });
+  }, 20_000);
 
   it("answers although others write without a gap, and still ends a start that was being written", async () => {
     const { companyId } = await company("SCD");

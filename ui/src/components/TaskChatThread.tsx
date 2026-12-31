@@ -6727,8 +6727,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A verified owner still reveals the saved chat immediately while other reads are held.
   const historyRevealed = !holdSavedPaint
     && (revealedHistoryKey === historyKey || revealCachedHeader || readyForImmediateReveal);
-  // Until the thread is there to say it, the banner keeps saying that the agent goes on.
-  useReportContinuation(showComposer && !historyRevealed ? null : continuation?.runId ?? null);
+  // The composer strip is hidden with the thread. Its loading screen owns the same plan until reveal.
+  useReportContinuation(continuation?.runId ?? null);
   // The still-loading notice reports a first load that outlived its reveal
   // budget. Once that load has finished, the short reads of a later turn (a
   // new run's first activity read, a finished run's refresh) are not a stall.
@@ -7061,7 +7061,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           >
             {!historyRevealed ? (
               <div className={cn("absolute inset-0 z-10 overflow-hidden bg-background", ANALYTICS_MASK_CLASS)} data-testid="task-chat-history-loading">
-                <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
+                <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled}
+                  status={showComposer && !holdSavedPaint && !sessionUnverified && continuationRun && !stoppingReply && !continuationOver
+                    ? CONTINUATION_WAIT_LABEL : undefined} />
               </div>
             ) : null}
             <div
