@@ -19915,14 +19915,10 @@ async function executePaperclipNativeSessionAttempt(
       if (needsAssignedMcpRebind && !pinnedMcpDigest?.trim()) {
         return missFastPath("assigned_mcp_digest_missing");
       }
-      const [[reviewRun], reboundAssignedMcp, remoteBackupOwner] = await Promise.all([
+      const [[reviewRun], [savedCaller], reboundAssignedMcp, remoteBackupOwner] = await Promise.all([
         input.db
-          .select({ contextSnapshot: heartbeatRuns.contextSnapshot, callerConfig: agents.adapterConfig })
+          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
           .from(heartbeatRuns)
-          .leftJoin(agents, and(
-            eq(agents.companyId, heartbeatRuns.companyId),
-            eq(agents.id, input.execution.binding.agentId),
-          ))
           .where(
             and(
               eq(heartbeatRuns.id, input.execution.binding.runId),
@@ -19930,6 +19926,9 @@ async function executePaperclipNativeSessionAttempt(
             ),
           )
           .limit(1),
+        input.db.select({ config: agents.adapterConfig }).from(agents).where(and(
+          eq(agents.id, input.execution.binding.agentId), eq(agents.companyId, input.execution.binding.companyId),
+        )).limit(1),
         usesLiveApps(input.execution) ? Promise.resolve(null) : needsAssignedMcpRebind
           ? timeController("assigned_mcp", () =>
               warmState.assignedMcpHandle.borrowForRun({
@@ -20073,7 +20072,7 @@ async function executePaperclipNativeSessionAttempt(
           : warmState.remoteWorkspaceBindings;
       const authority = new PaperclipRunnerToolAuthority(input.db, {
         // As on startup, the caller's saved provider wins over any pool override.
-        hireProvider: nativeRunnerHireProvider(reviewRun?.callerConfig),
+        hireProvider: nativeRunnerHireProvider(savedCaller?.config),
         apiUrl: resolveLocalRuntimeApiUrl(),
         runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
         responsibilitiesEnabled: input.responsibilitiesEnabled === true,
