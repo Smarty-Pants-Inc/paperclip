@@ -2,11 +2,12 @@
 // pack, unpacks the new one and then reads the saved conversation, all on one slow disk. Real queue, PostgreSQL, executor, Runner,
 // tar and rm; the provider is a stand-in at its plug-in RPC edge, and it cuts a command that needs longer than its limit.
 import { and, eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
-import { heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { stopToCome, untilStopped } from "./remote-provider-pack.js";
 
 const WORDS = "Check April too.";
 const isUnpacking = (command: string) => /tar --zstd .* -xf \S+\/provider-pack\.upload-/.test(command);
@@ -80,13 +81,61 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
     expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[300_000], [300_000], [120_000], 60_000]);
     expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[60_000], [60_000, 60_000], [60_000]]);
-    // The next message in the same sandbox finds its pack there. Only the check of it and the very first read keep the longer limit.
+    // The next message in the same sandbox finds its pack there. Its disk has to come back all the same, so what is read before the
+    // Runner is launched keeps the longer limit; the reads that watch the new Runner have the short one. So has the move of the last
+    // Runner's state: it changes files, a Stop waits for it, and the person would be told that the Stop has to wait.
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
     orders.length = 0;
     await t.say("And May.", {});
     expect((await t.drain()).at(-1)!.status).toBe("succeeded");
-    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], [...new Set(limits(isLook))]]).toEqual([[], [], [120_000], [10_000]]);
-    expect([limits(isProbe), [...new Set(limits(isStateRead))], limits(isStateMove)]).toEqual([[], [60_000, 10_000], [10_000]]);
+    expect([limits(isDelete), limits(isUnpacking), [...new Set(limits(isCheck))], limits(isLook)[0]]).toEqual([[], [], [120_000], 60_000]);
+    expect([limits(isProbe), limits(isStateRead).filter(limit => limit !== 10_000), limits(isStateMove)]).toEqual([[], [60_000, 60_000], [10_000]]);
+  }, 240_000);
+
+  boxIt("goes on in the same conversation without a new pack when the look at the saved conversation needs 30 seconds", async () => {
+    await t.say(WORDS, {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    orders.length = 0;
+    let met = 0;
+    slow = command => isLook(command) && ++met === 1 ? 30 : 0;
+    await t.say("And May.", {});
+    const runs = await t.drain(), last = runs.at(-1)!;
+    expect(last.status, last.error ?? "third turn").toBe("succeeded");
+    expect([met > 0, limits(isUnpacking), runs.length, await t.heard("And May.")]).toEqual([true, [], 3, 1]);
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "resume", "resume"]);
+    expect(t.boxes.size).toBe(1);
+  }, 240_000);
+
+  boxIt("gives a server that takes a running turn over the short limits, up to the save of the conversation", async () => {
+    const other = await t.otherServer();
+    await t.hold("answer");
+    void t.say(WORDS, {}, other.wakeup).catch(() => undefined);
+    await expect.poll(() => t.heard(WORDS), { timeout: 60_000 }).toBe(1);
+    const run = (await t.runs()).at(-1)!, gone = new Promise(resolve => other.child.once("exit", resolve));
+    other.child.kill("SIGKILL");
+    await gone;
+    orders.length = 0;
+    // This server launches no Runner: the one of the server that died goes on with its turn.
+    await t.db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, run.id));
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.release("answer");
+    await expect.poll(async () => { await t.drain(); return (await t.runs()).at(-1)!.status; }, { timeout: 90_000 }).toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    expect([(await t.runs()).length, await t.heard(WORDS)], "the same run, heard once").toEqual([2, 1]);
+    expect(limits(isStateRead).length).toBeGreaterThan(0);
+    expect(limits(isStateRead).filter(limit => limit > 10_000)).toEqual([]);
+  }, 240_000);
+
+  boxIt("gives a message that finds the Runner of the last one still warm the short limits", async () => {
+    await t.say(WORDS, {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    orders.length = 0;
+    await t.say("And May.", {});
+    expect((await t.drain()).at(-1)!.status).toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    expect([await t.heard("And May."), (await t.opens()).length], "no new start of the provider").toEqual([1, 2]);
+    expect(limits(command => isStateRead(command) || isLook(command) || isStateMove(command)).filter(limit => limit > 10_000)).toEqual([]);
   }, 240_000);
 
   boxIt("ends the run after a Stop during the unpacking, once the sandbox is done with it", async () => {
@@ -118,4 +167,16 @@ describeEmbeddedPostgres("a new provider pack in a kept sandbox with a slow disk
     expect([limits(isUnpacking), limits(isDelete), limits(isLook)]).toEqual([[300_000], [300_000], []]);
     expect(await t.heard(WORDS)).toBe(0);
   }, 240_000);
+});
+
+describe("a person's Stop during a read before the Runner's launch", () => {
+  it("is heard although the run before has already stopped", async () => {
+    const before = new AbortController(), own = new AbortController(), reason = new Error("a person's Stop");
+    before.abort(new Error("the run before is over"));
+    const waiting = untilStopped(new Promise<string>(() => {}), stopToCome([before.signal, own.signal]));
+    own.abort(reason);
+    await expect(waiting).rejects.toBe(reason);
+    // A read that begins after the Stop is waited for.
+    expect(await untilStopped(Promise.resolve("its answer"), stopToCome([before.signal, own.signal]))).toBe("its answer");
+  });
 });
