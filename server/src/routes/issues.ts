@@ -5037,6 +5037,7 @@ export function issueRoutes(
         {
           expectedStatus: "scheduled_retry",
           errorCode: "scheduled_retry_superseded",
+          resultJson: { supersededByUserId: input.actor.actorType === "user" ? input.actor.actorId : null }, // Fork: the comment is saved later.
           eventMessage: "run cancelled because a comment superseded the scheduled retry",
           eventPayload: { issueId: input.issue.id },
         },
