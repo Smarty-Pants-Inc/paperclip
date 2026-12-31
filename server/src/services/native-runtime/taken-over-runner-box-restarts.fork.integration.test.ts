@@ -129,9 +129,10 @@ describeEmbeddedPostgres("an idle session whose turn another server has taken ov
   }
   const restarts = () => { down = true; for (const box of t.boxes.values()) box.halt(); };
 
-  /** What the agent has posted in the task or chat, and by which run. */
+  /** What the agent has posted in the task or chat, and by which run, oldest first. */
   const posted = () => t.db.select({ run: issueComments.createdByRunId, body: issueComments.body }).from(issueComments)
-    .where(and(eq(issueComments.companyId, t.companyId), eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), isNull(issueComments.deletedAt)));
+    .where(and(eq(issueComments.companyId, t.companyId), eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), isNull(issueComments.deletedAt)))
+    .orderBy(issueComments.createdAt);
 
   /** The next message is answered in the same conversation, by one Runner, and nothing of it is lost. */
   async function expectSameConversation() {
