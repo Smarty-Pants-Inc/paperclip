@@ -1,5 +1,6 @@
 import type {
   Company,
+  CompanyStopStatus,
   CompanyPortabilityExportRequest,
   CompanyPortabilityExportPreviewResult,
   CompanyPortabilityExportResult,
@@ -108,16 +109,27 @@ export const companiesApi = {
         | "budgetMonthlyCents"
         | "defaultDecisionOwnerUserId"
         | "budgetOwnerUserId"
+        | "serviceAccountUserIds"
         | "requireBoardApprovalForNewAgents"
         | "instructionsPrefix"
         | "interactionResolverGovernance"
         | "feedbackDataSharingEnabled"
+        | "aiBillingPolicy"
         | "logoAssetId"
       >
     >,
   ) => api.patch<Company>(`/companies/${companyId}`, data),
+  /** Only a signed-in owner of the company or an instance admin may change it; the server refuses everyone else. */
+  setPrimaryAgentsCrossCompany: (companyId: string, enabled: boolean) =>
+    api.put<Company>(`/companies/${companyId}/primary-agents-cross-company`, { enabled }),
   updateBranding: (companyId: string, data: UpdateCompanyBranding) =>
     api.patch<Company>(`/companies/${companyId}/branding`, data),
+  stopStatus: (companyId: string) =>
+    api.get<CompanyStopStatus>(`/companies/${companyId}/stop-status`),
+  emergencyStop: (companyId: string, reason?: string | null) =>
+    api.post<CompanyStopStatus>(`/companies/${companyId}/emergency-stop`, { reason: reason ?? null }),
+  emergencyResume: (companyId: string, reason?: string | null) =>
+    api.post<CompanyStopStatus>(`/companies/${companyId}/emergency-resume`, { reason: reason ?? null }),
   archive: (companyId: string) => api.post<Company>(`/companies/${companyId}/archive`, {}),
   remove: (companyId: string) => api.delete<{ ok: true }>(`/companies/${companyId}`),
   exportBundle: (

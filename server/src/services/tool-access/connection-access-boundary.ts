@@ -12,6 +12,10 @@ type ReadDb = Pick<Db, "select">;
 
 export type ConnectionAccessBoundary = {
   installedForAgent: boolean;
+  /** A company-wide install target names this company, so every agent inherits it. */
+  companyWideInstalled: boolean;
+  /** A direct install target names this agent. */
+  agentTargetInstalled: boolean;
   hasAnyInstalls: boolean;
   agentAccessConfigured: boolean;
   hasManagedProfile: boolean;
@@ -157,12 +161,15 @@ export async function readConnectionAccessBoundaries(
     const meta = metaByConnectionId.get(connectionId);
     const installs = installsByConnectionId.get(connectionId) ?? [];
     const hasAnyInstalls = installs.length > 0;
-    const installedForAgent = Boolean(
+    const companyWideInstalled = installs.some((install) =>
+      install.targetType === "company" && install.targetId === input.companyId,
+    );
+    const agentTargetInstalled = Boolean(
       input.agentId && installs.some((install) =>
-        (install.targetType === "company" && install.targetId === input.companyId)
-        || (install.targetType === "agent" && install.targetId === input.agentId),
+        install.targetType === "agent" && install.targetId === input.agentId,
       ),
     );
+    const installedForAgent = Boolean(input.agentId && (companyWideInstalled || agentTargetInstalled));
     const agentAccessConfigured = Boolean(meta?.agentAccessConfigured);
     const managed = managedByConnectionId.get(connectionId) ?? [];
     const hasManagedProfile = managed.length > 0;
@@ -175,6 +182,8 @@ export async function readConnectionAccessBoundaries(
     });
     result.set(connectionId, {
       installedForAgent,
+      companyWideInstalled,
+      agentTargetInstalled,
       hasAnyInstalls,
       agentAccessConfigured,
       hasManagedProfile,

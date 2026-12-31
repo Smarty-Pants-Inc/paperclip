@@ -16,6 +16,9 @@ exhausted generation that already requires an alternative strategy and has no
 fresh attempt. The click binds to that generation and continues without
 repeating the failed step. A Retry never silently drops the agent's work:
 
+- If the run ended because the store doesn't have the task's saved files, a
+  Retry looks for them again. Only a Retry with `withoutSavedFiles`, from a
+  person's own session, goes on without them.
 - If the task's own local workspace (a git worktree or isolated directory) is
   safe to reuse, the Retry continues there with a fresh session. Uncommitted
   files, Git history and the task branch stay in place. Reuse requires the same
@@ -36,6 +39,9 @@ repeating the failed step. A Retry never silently drops the agent's work:
   kept when the sandbox that holds it resumes; otherwise preparation restores
   the last committed save into a root on the new sandbox. Otherwise the Retry
   starts a fresh attempt as below.
+  A run that ended before it had that workspace, because the store or the
+  sandbox provider refused, changed nothing in it. Its Retry chooses the
+  workspace as a person's message does.
   A workspace choice still waiting for the task's next start also keeps that
   fresh attempt.
 - Otherwise the Retry continues in a fresh isolated attempt seeded from
@@ -45,6 +51,14 @@ repeating the failed step. A Retry never silently drops the agent's work:
   This hint is given only for a task-owned local directory with a settled
   recovery generation, no pending workspace repair and no other writer. The
   file list is given only when Git resolves to that directory itself.
+
+A Retry asks for a fresh session, with one exception. After a Pi run broke off in
+its turn, a person's Retry goes on in the saved session if that session is still
+the run's own, no resume of it was refused and the task has no external chat.
+When the server's own second try, or an earlier Retry in that session, broke off
+too, it does so as long as one of the session's last two runs got something done:
+words, thinking or a tool call. After two runs that did nothing, after a refusal
+and after a request that the provider rejected, the Retry starts fresh.
 
 Either choice consumes the generation's one alternative attempt. Preparing the
 same attempt again after a restart reuses the directory that attempt already
@@ -102,6 +116,15 @@ Restoration requires the exact bootstrap failure, no execution or allocation,
 current chat authority, unchanged board input and no prior delivery. It records
 an audit event and retains the failed run and original skipped receipts.
 
+A person's answer to a question can wait behind a recovery hold without a
+separate comment. After that hold resolves, the queue checks the saved answer,
+its author and the current assignee before promoting the original
+`question-response` receipt. A Stop on the first queued run holds older
+input in either order: comment then answer, or answer then comment. A
+person's later Retry can resume that input. Open prerequisites allow a
+bounded answer only while the dependency block or the block awaiting that
+answer is current. A newer board block keeps the answer saved.
+
 Several retained recovery holds can describe the same failed execution. A
 historical hold without a system recovery record uses the current exact Retry's
 workspace strategy for that run. It does not borrow another run's strategy or
@@ -149,6 +172,21 @@ owner's Retry.
 The normal dispatch queue rechecks task eligibility and claims saved input.
 An accepted native result goes back to its existing finalizer. Recovery does
 not create a second agent to reproduce that result.
+
+If a dependency finishes while a run owns the task, the queue can save its
+wake before a recovery hold exists. The wake records the run and the task's
+decision. After recovery, the queue delivers it once only if the decision
+still applies or recovery still owns the dependency block. Older receipts
+need one unambiguous run and no newer block. A board instruction, a Stop,
+unfinished cleanup or an active execution hold still prevents release.
+Resolving any hold for the same run as blocked also prevents release, even
+when the task status stays the same. A worker can repeat checkout only on
+its own unchanged task. Saved dependency and person requests recheck the
+same decision at claim, checkout, dispatch, Runner launch and the first
+native turn. Refusal before handoff returns the original receipt to the
+queue. A Stop prevents the dependency sweep from regenerating the same
+request. After a native session opens, the existing coordinator owns a wait
+for a new prerequisite. Saving files alone does not resolve a reconciliation hold.
 
 ## Files, ownership and effects
 

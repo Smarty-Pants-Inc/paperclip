@@ -6,6 +6,7 @@ import {
   type CurrentUserProfile,
   type UpdateCurrentUserProfile,
 } from "@paperclipai/shared";
+import { consumeEarlySessionBootstrap } from "@/lib/early-shell-bootstrap";
 import { redactUrlSecrets } from "@/lib/redact-url-secrets";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiFetch } from "./client";
@@ -164,6 +165,14 @@ async function authPatch<T>(path: string, body: Record<string, unknown>, parse: 
 
 export const authApi = {
   getSession: async (): Promise<BoardBootstrapSession | null> => {
+    const earlySession = consumeEarlySessionBootstrap();
+    if (earlySession) {
+      const earlyPayload = await earlySession;
+      if (earlyPayload) {
+        const session = toSession(earlyPayload);
+        if (session) return session;
+      }
+    }
     const res = await apiFetch("/api/auth/get-session", {
       credentials: "include",
       headers: { Accept: "application/json" },
@@ -184,6 +193,16 @@ export const authApi = {
 
   signInEmail: async (input: { email: string; password: string }) => {
     await authPost("/sign-in/email", input);
+  },
+
+  /** The auth library's own route: the signed-in person changes their password. */
+  changePassword: async (input: { currentPassword: string; newPassword: string; revokeOtherSessions?: boolean }) => {
+    // The other-sessions flag is sent only when it is ticked.
+    await authPost("/change-password", {
+      currentPassword: input.currentPassword,
+      newPassword: input.newPassword,
+      ...(input.revokeOtherSessions ? { revokeOtherSessions: true } : {}),
+    });
   },
 
   signUpEmail: async (input: { name: string; email: string; password: string }) => {

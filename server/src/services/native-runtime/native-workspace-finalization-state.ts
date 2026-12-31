@@ -111,9 +111,12 @@ export async function nativeWorkspaceExportPendingForLease(db: Db, lease: Worksp
   return await held();
 }
 
-export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease, resumingRunId: string | null) {
-  if (!lease.provider || !lease.providerLeaseId || lease.provider === "local") return false;
-  const sources = await db.select({ lease: { id: environmentLeases.id, companyId: environmentLeases.companyId,
+/**
+ * Every lease row ever written for the lease's sandbox, with the run and workspace each one belongs to. A sandbox that a conversation
+ * keeps gets one new row per message, so this read must not cost more per row than the question needs.
+ */
+export function nativeWorkspaceExportSources(db: Db, lease: WorkspaceSourceLease) {
+  return db.select({ lease: { id: environmentLeases.id, companyId: environmentLeases.companyId,
     heartbeatRunId: environmentLeases.heartbeatRunId, provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId,
     issueId: environmentLeases.issueId, executionWorkspaceId: environmentLeases.executionWorkspaceId,
     environmentId: environmentLeases.environmentId, metadata: environmentLeases.metadata },
@@ -123,8 +126,37 @@ export async function nativeWorkspaceExportPendingForResource(db: Db, lease: Wor
   }).from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, environmentLeases.companyId),
     eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))).leftJoin(executionWorkspaces, and(
       eq(executionWorkspaces.companyId, heartbeatRuns.companyId),
-      sql`${executionWorkspaces.id}::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}'`,
-    )).where(and(eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
+      // The key, not its text: casting the column to text cannot use the key's index, and every lease row of a sandbox then scanned the
+      // company's workspaces (about 170 ms per row on a busy instance). The pattern makes the text a canonical uuid, which is exactly
+      // what `id::text` could equal, so the same rows join.
+      sql`${executionWorkspaces.id} = case when ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        then (${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}')::uuid end`,
+    )).where(and(eq(environmentLeases.provider, lease.provider!), eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
+      canStillHoldUnsavedFiles()));
+}
+
+/**
+ * The cheap necessary condition of both ways a source can still be pending (matchPreparedRemoteWorkspaceSource and
+ * nativeWorkspaceSourcePending), so the rest of each run's large profile is read only for rows that can still say yes:
+ * - a remote workspace reference still `prepared` (matchPreparedRemoteWorkspaceSource needs exactly that);
+ * - a native workspace sync descriptor still `prepared` (nativeWorkspaceSourcePending needs exactly that);
+ * - a failed run that has a remote workspace reference at all (observedRemoteWorkspace; its finalization row is checked in the projection):
+ *   the key is present and its value is not JSON null, whatever else the value is (an empty array and an array of null count).
+ * A row that fails all three cannot make either function return true, so leaving it out cannot change the answer.
+ */
+function canStillHoldUnsavedFiles() {
+  // One jsonpath call reads the profile once (every `->` of the same column decompresses the whole value again). Lax mode: a missing key,
+  // or a value that is not an object, makes the predicate unknown, which is not true. The presence test is `.type()`, not a comparison with
+  // null: lax mode unwraps an array before a comparison, so `[] != null` is unknown and `[null] != null` is false, and a failed run whose
+  // reference is one of those would lose the protection that `remoteWorkspace is not null and <> 'null'::jsonb` gives it. `.type()` does not unwrap.
+  return sql`jsonb_path_exists(${heartbeatRuns.runnerProfileJson},
+    '$ ? (@.remoteWorkspace.state == "prepared" || @.nativeWorkspaceSync.state == "prepared" || ($failed == 1 && @.remoteWorkspace.type() != "null"))',
+    jsonb_build_object('failed', (${heartbeatRuns.status} = 'failed')::int))`;
+}
+
+export async function nativeWorkspaceExportPendingForResource(db: Db, lease: WorkspaceSourceLease, resumingRunId: string | null) {
+  if (!lease.provider || !lease.providerLeaseId || lease.provider === "local") return false;
+  const sources = await nativeWorkspaceExportSources(db, lease);
   for (const source of sources) {
     if (source.lease.id === lease.id && source.lease.heartbeatRunId === resumingRunId) continue;
     const remote = matchPreparedRemoteWorkspaceSource({ lease: source.lease, run: { ...source.run,

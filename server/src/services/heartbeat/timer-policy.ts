@@ -1,5 +1,5 @@
 import { agents, heartbeatRuns, costEvents, issues, type Db } from "@paperclipai/db";
-import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS, compareCents } from "@paperclipai/shared";
+import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS, AGENT_MAX_RESERVED_RUNS, compareCents } from "@paperclipai/shared";
 import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "drizzle-orm";
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
@@ -31,6 +31,20 @@ export function maxConcurrentRunsSql(): SQL<number> {
     when jsonb_typeof(${configured}) = 'number' then greatest(${HEARTBEAT_MAX_CONCURRENT_RUNS_MIN},
       least(${HEARTBEAT_MAX_CONCURRENT_RUNS_MAX}, floor((${configured})::text::numeric)))
     else ${HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT} end)`;
+}
+
+/** Fork: this many runs of the agent start even when the server's run limit is full (reservedPlaceFreeSql). */
+export function readReservedRuns(agent: typeof agents.$inferSelect): number {
+  const configured = parseObject(parseObject(agent.runtimeConfig).heartbeat).reservedRuns;
+  return typeof configured !== "number" ? 0
+    : Math.max(0, Math.min(AGENT_MAX_RESERVED_RUNS, Math.floor(configured), parseHeartbeatPolicy(agent).maxConcurrentRuns));
+}
+
+/** Fork: the same number as `readReservedRuns(agent)`, read in SQL. */
+export function reservedRunsSql(): SQL<number> {
+  const configured = sql`${agents.runtimeConfig}->'heartbeat'->'reservedRuns'`;
+  return sql<number>`(case when jsonb_typeof(${configured}) = 'number' then greatest(0,
+    least(${AGENT_MAX_RESERVED_RUNS}, floor((${configured})::text::numeric), ${maxConcurrentRunsSql()})) else 0 end)`;
 }
 
 export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSelect): boolean {
@@ -197,16 +211,25 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
       const p = parseHeartbeatPolicy(agent);
       return p.enabled && p.intervalSec > 0 && p.maxDailyRuns !== 0 && p.maxDailyCostCents !== 0;
     });
-    const runIds = eligible.filter(a => parseHeartbeatPolicy(a).maxDailyRuns !== null).map(a => a.id);
-    const costIds = eligible.filter(a => parseHeartbeatPolicy(a).maxDailyCostCents !== null).map(a => a.id);
-    const actionableIds = eligible.filter(a => parseHeartbeatPolicy(a).skipTimerWhenNoActionableWork).map(a => a.id);
+    const runAgents = eligible.filter(a => parseHeartbeatPolicy(a).maxDailyRuns !== null);
+    const costAgents = eligible.filter(a => parseHeartbeatPolicy(a).maxDailyCostCents !== null);
+    const actionableAgents = eligible.filter(a => parseHeartbeatPolicy(a).skipTimerWhenNoActionableWork);
+    const runIds = runAgents.map(a => a.id);
+    const costIds = costAgents.map(a => a.id);
+    const actionableIds = actionableAgents.map(a => a.id);
+    const runCompanyIds = [...new Set(runAgents.map(a => a.companyId))];
+    const costCompanyIds = [...new Set(costAgents.map(a => a.companyId))];
+    const actionableCompanyIds = [...new Set(actionableAgents.map(a => a.companyId))];
     const runs = new Map<string, number>(), costs = new Map<string, string>(), actionable = new Set<string>();
     const state: unknown[] = [];
     if (runIds.length) {
       checkBudget();
       const rows = await db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
         total: sql<number>`count(*)::integer` }).from(heartbeatRuns)
-        .where(dailyRunConditions(inArray(heartbeatRuns.agentId, runIds), now))
+        .where(dailyRunConditions(and(
+          runCompanyIds.length === 1 ? eq(heartbeatRuns.companyId, runCompanyIds[0]!) : inArray(heartbeatRuns.companyId, runCompanyIds),
+          inArray(heartbeatRuns.agentId, runIds),
+        )!, now))
         .groupBy(heartbeatRuns.companyId, heartbeatRuns.agentId).orderBy(heartbeatRuns.companyId, heartbeatRuns.agentId).limit(10_001);
       if (rows.length > 10_000) return;
       for (const row of rows) {
@@ -221,7 +244,10 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
       checkBudget();
       const rows = await db.select({ companyId: costEvents.companyId, agentId: costEvents.agentId,
         total: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text` }).from(costEvents)
-        .where(dailyCostConditions(inArray(costEvents.agentId, costIds), now))
+        .where(dailyCostConditions(and(
+          costCompanyIds.length === 1 ? eq(costEvents.companyId, costCompanyIds[0]!) : inArray(costEvents.companyId, costCompanyIds),
+          inArray(costEvents.agentId, costIds),
+        )!, now))
         .groupBy(costEvents.companyId, costEvents.agentId).orderBy(costEvents.companyId, costEvents.agentId).limit(10_001);
       if (rows.length > 10_000) return;
       for (const row of rows) {
@@ -236,7 +262,10 @@ export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
     if (actionableIds.length) {
       checkBudget();
       const rows = await db.select({ companyId: issues.companyId, agentId: issues.assigneeAgentId }).from(issues)
-        .where(actionableConditions(inArray(issues.assigneeAgentId, actionableIds)))
+        .where(actionableConditions(and(
+          actionableCompanyIds.length === 1 ? eq(issues.companyId, actionableCompanyIds[0]!) : inArray(issues.companyId, actionableCompanyIds),
+          inArray(issues.assigneeAgentId, actionableIds),
+        )!))
         .groupBy(issues.companyId, issues.assigneeAgentId).orderBy(issues.companyId, issues.assigneeAgentId).limit(10_001);
       if (rows.length > 10_000) return;
       for (const row of rows) {

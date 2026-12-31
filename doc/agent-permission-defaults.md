@@ -125,12 +125,31 @@ may wake the target assignee, including an explicit `resume: true` comment on a
 the normal agent rewake throttle; comment presentation cannot give it human
 wake privileges. Agent issue comments and updates require a persisted heartbeat
 run bound to the authenticated agent and company; missing, invalid, or mismatched
-run context fails closed before mutation. A run may attempt at most 20 cross-issue comments, issue
-updates, or issue-thread interaction resolutions across one shared counter. The
-server records each attempt with its source issue, target issue, run, count, and
-rollout mode, and fails closed with the cap in the error once enforcement is
-active. Writes to the run's own source issue are not counted. Assignee self-comments do not
-wake the assignee, and a non-assignee comment cannot mint a mention grant.
+run context fails closed before mutation. The cap is a brake on one run gone
+wrong touching many other agents' tasks, so it counts only acts on others' work,
+once each. A run of an ordinary agent may make at most 60 counted writes
+(comments, issue updates, issue-thread interaction resolutions, recovery-action
+resolves and chat deliveries) across one shared counter; a `low_trust_review`
+agent may make 20. `PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT` replaces the ordinary
+number and can only lower the low-trust one; an unset, `0` or invalid value
+keeps the defaults. A PATCH that changes fields and also carries a comment
+counts once, as an update with `withComment: true`. Every write to the run's own
+source issue is free. On other work of the acting agent (a task assigned to it,
+or a task that nobody holds up to three parent links under the run's source
+issue), only plain writes are free: a comment, or a PATCH that sends only a
+title, a description, a priority or a comment. Everything else there counts,
+because it may move the task to someone else and wake them: a status, an
+assignee, an execution policy, a review request, a comment that approves a
+review stage or asks to reopen, resume or interrupt, a recovery-action resolve,
+and any PATCH while a review is under way. The free fields are allowlists in
+`server/src/routes/issues.ts`, so a new field counts until it is added there. A
+task that another agent or a person holds is theirs and counts. Interaction
+resolutions, chat deliveries and any write to a chat count wherever they land.
+The server records each counted attempt with its source issue, target issue,
+run, count, and rollout mode, and fails closed with the cap in the error once
+enforcement is active. Writes to the run's own source issue are not counted.
+Assignee self-comments do not wake the assignee, and a non-assignee comment
+cannot mint a mention grant.
 
 Agent @-mentions are context links only: they do not wake the mentioned agent,
 assign work, or forward comments to another task. Normal comment feedback still

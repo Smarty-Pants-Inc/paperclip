@@ -1,3 +1,4 @@
+import { readProviderSetting } from "@paperclipai/adapter-utils/provider-setting";
 import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adapter-utils/openrouter-attribution";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -114,10 +115,15 @@ export async function preparePiRuntimeConfig(input: {
    */
   controllerEnvFallback?: boolean;
 }): Promise<PreparedPiRuntimeConfig> {
-  const controllerEnv: NodeJS.ProcessEnv = input.controllerEnvFallback !== false ? process.env : {};
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? controllerEnv[name];
+  // A remote target reads the provider JSON and its {env:NAME} placeholders from the agent's env only.
+  const { text: providerText, resolveEnv } = input.controllerEnvFallback !== false
+    ? await readProviderSetting(input.env, "PAPERCLIP_PI_PROVIDERS")
+    : {
+      text: input.env.PAPERCLIP_PI_PROVIDERS,
+      resolveEnv: (name: string): string | undefined => input.env[name],
+    };
   const { providers, warning } = parseProviderConfig(
-    input.env.PAPERCLIP_PI_PROVIDERS ?? controllerEnv.PAPERCLIP_PI_PROVIDERS,
+    providerText,
     resolveEnv,
   );
   if (!providers) {

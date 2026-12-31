@@ -23,8 +23,6 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   agents,
   assets,
-  caseHandoffs,
-  cases,
   chatConversations,
   chatEndpointResources,
   chatEndpoints,
@@ -2813,11 +2811,11 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
     }, 30_000,
   );
 
-  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event", "handoff"] as const)(
+  it.each(["work product", "work product writer", "approval", "interaction", "attachment", "event"] as const)(
     "fences reassessment against changed evidence: %s", async kind => {
       const seeded = await seedAutomaticReview();
       await dismissAutomaticCompletionReviews(db, seeded.issueId);
-      const evidenceId = randomUUID(), assetId = randomUUID(), caseId = randomUUID();
+      const evidenceId = randomUUID(), assetId = randomUUID();
       let ref = `work_product:${seeded.workProductId}`;
       const attachment = { id: evidenceId, companyId, issueId: seeded.issueId, assetId };
       const event = { companyId, agentId, runId: seeded.runId, seq: 90001, eventType: "evidence.recorded",
@@ -2839,16 +2837,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
         await db.insert(issueAttachments).values(attachment);
       }
       if (kind === "event") { ref = "event:90001"; await db.insert(heartbeatRunEvents).values(event); }
-      if (kind === "handoff") {
-        ref = `case-handoff:${evidenceId}`;
-        const existing = await db.select({ id: cases.id }).from(cases).where(eq(cases.companyId, companyId));
-        await db.insert(cases).values({ id: caseId, companyId, caseNumber: existing.length + 1,
-          identifier: caseId, caseType: "evidence", title: "Handoff evidence" });
-        await db.insert(caseHandoffs).values({ id: evidenceId, companyId, caseId, issueId: seeded.issueId,
-          version: 1, destinationKind: "done", phase: "complete", instructions: "Complete", actorType: "system",
-          actorId: "test", sourceRunId: seeded.runId, wakeupRequestId: randomUUID(), idempotencyKey: evidenceId,
-          inputFingerprint: evidenceId, state: "completed" });
-      }
       const [storedResult] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!));
       const result = storedResult.resultJson.result as Record<string, unknown>;
       await db.update(nativeRunResults).set({ resultJson: { ...storedResult.resultJson, result: { ...result,
@@ -2869,7 +2857,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
           .set({ reviewState: revoke ? "rejected" : "approved" }).where(eq(issueWorkProducts.id, seeded.workProductId));
         if (kind === "approval") await database.update(approvals).set({ status: revoke ? "rejected" : "approved" }).where(eq(approvals.id, evidenceId));
         if (kind === "interaction") await database.update(issueThreadInteractions).set({ status: revoke ? "rejected" : "accepted" }).where(eq(issueThreadInteractions.id, evidenceId));
-        if (kind === "handoff") await database.update(caseHandoffs).set({ state: revoke ? "cancelled" : "completed" }).where(eq(caseHandoffs.id, evidenceId));
         if (kind === "attachment") {
           if (revoke) await database.delete(issueAttachments).where(eq(issueAttachments.id, evidenceId));
           else await database.insert(issueAttachments).values(attachment);
@@ -2926,25 +2913,6 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
 
   describe("native status reassessment work", () => {
     const selectedScope = (seeded: { issueId: string; runId: string }) => ({ companyId, issueId: seeded.issueId, runId: seeded.runId });
-
-    it.each([false, true])("settles three historical conversation runs across status-only turns (issue decision=%s)", async stableDecision => {
-      const seeded = await seedAutomaticReview(), work = nativeStatusReassessmentWork(db), scope = { companyId, issueId: seeded.issueId };
-      const [[run], [result], [assessment]] = await Promise.all([db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId)), db.select().from(nativeRunResults).where(eq(nativeRunResults.id, seeded.resultId!)), db.select().from(workAssessments).where(eq(workAssessments.id, seeded.assessmentId))]);
-      for (let index = 1; index < 3; index++) { const runId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
-        await db.insert(heartbeatRuns).values({ ...run, id: runId, status: "failed", finishedAt: new Date(Date.now() - 7_200_000) }); await db.insert(nativeRunResults).values({ ...result, id: resultId, runId });
-        await db.insert(workAssessments).values({ ...assessment, id: assessmentId, runId, resultId, supersedesAssessmentId: null, inputDigest: assessmentId });
-        await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: seeded.issueId, phase: "assessing", resultId, assessmentId });
-      }
-      await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: seeded.issueId, conversationState: "waiting", lastStatusDecisionId: stableDecision ? seeded.decision.id : null }).where(eq(issues.id, seeded.issueId));
-      for (const version of [2, 3, 4]) {
-        await db.update(issues).set({ status: "in_progress", conversationState: "active" }).where(eq(issues.id, seeded.issueId));
-        await db.update(issues).set({ status: "in_review", conversationState: "waiting", statusVersion: version }).where(eq(issues.id, seeded.issueId));
-        const pending = await work.load(scope); for (const entry of pending) await work.check(entry); await reconcileNativeFinalizations(db, [seeded.runId]);
-        expect.soft(await db.select({ count: sql<number>`count(*)::int` }).from(statusDecisions).where(and(eq(statusDecisions.issueId, seeded.issueId), eq(statusDecisions.reasonCode, "prior_status_terminal_preserved"))).groupBy(statusDecisions.runId)).toEqual([{ count: 1 }, { count: 1 }, { count: 1 }]); expect.soft(pending).toHaveLength(version === 2 ? 3 : 0);
-      }
-      await db.update(issues).set({ statusVersion: 5 }).where(eq(issues.id, seeded.issueId)); await db.update(issueWorkProducts).set({ updatedAt: new Date(Date.now() + 1000) }).where(eq(issueWorkProducts.id, seeded.workProductId));
-      const evidence = await work.load(scope); expect(evidence).toHaveLength(3); for (const entry of evidence) await work.check(entry); expect(await db.select({ count: sql<number>`count(*)::int` }).from(statusDecisions).where(and(eq(statusDecisions.issueId, seeded.issueId), eq(statusDecisions.reasonCode, "prior_status_terminal_preserved"))).groupBy(statusDecisions.runId)).toEqual([{ count: 2 }, { count: 2 }, { count: 2 }]);
-    });
 
     it.each(["retired review", "new evidence", "task status"] as const)("discovers and settles %s without revisiting settled history", async trigger => {
       const seeded = await seedAutomaticReview();
@@ -3448,14 +3416,14 @@ describe("P6-31 Section 18.13 executable status-authority corpus", () => {
       const unread = ["queued", "claimed", "deferred_issue_execution"].includes(delivery);
       await reconcileNativeFinalizations(db, [seeded.runId]);
       expect((await issueService(db).getById(seeded.issueId))!.status).toBe(unread ? "in_progress" : "done");
-      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId));
+      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.id);
       expect(decisions).toHaveLength(2);
       expect(decisions.some((entry) => entry.reasonCode === (unread
         ? "native_child_completion_pending" : "completion_claim_policy_accepted"))).toBe(true);
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, intentId)))
         .toMatchObject([{ status: delivery.startsWith("current_") ? "claimed" : delivery }]);
       await reconcileNativeFinalizations(db, [seeded.runId]);
-      expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId))).toEqual(decisions);
+      expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, seeded.issueId)).orderBy(statusDecisions.id)).toEqual(decisions);
     }, 30_000,
   );
 

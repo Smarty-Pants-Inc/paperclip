@@ -22,7 +22,7 @@ export function createWakeRecoveryDeferral<Publication>(
   store: WakeRecoveryDeferralStore<Publication>,
 ) {
   return async function defer({
-    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications,
+    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications, onReceiptSaved,
   }: {
     request: ReceiptSeed;
     existingRequestId?: string;
@@ -32,9 +32,12 @@ export function createWakeRecoveryDeferral<Publication>(
     nextAction: string;
     coalesce: boolean;
     publications: Publication[];
+    /** A promotable receipt was written, not just a finished wait diagnostic. */
+    onReceiptSaved?(): void;
   }): Promise<{ kind: "deferred"; admitted?: true }> {
     if (existingRequestId) {
       const saved = await store.updateWait({ requestId: existingRequestId, agentId: request.agentId, condition, publications });
+      if (saved) onReceiptSaved?.();
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
     if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
@@ -48,6 +51,7 @@ export function createWakeRecoveryDeferral<Publication>(
           executionWait: condition,
         }, commentIds),
       });
+      onReceiptSaved?.();
     } else {
       await store.recordWait({ request, condition, nextAction, coalesce });
     }

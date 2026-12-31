@@ -1,9 +1,40 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
-import { chatActions, chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, chatActions, chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
 import { continuesAutomaticallySql } from "../../continuation-cause.js";
 import { canonicalExecutionUuid } from "../../execution-identity.js";
+import type { DbOrTransaction } from "../runtime-types.js";
+import { pinned, rowsOfLists } from "../../prepared-pins.js";
+
+type WakeKey = string | ReturnType<typeof sql.placeholder>;
+
+/** Without a delivery ID this is only a prefilter: absence rules out a closed
+ * request, but a match still requires checking the exact inbound delivery. */
+export function closedInboundWakeQuery(db: DbOrTransaction, input: {
+  companyId: WakeKey; endpointId: WakeKey; issueId: WakeKey; agentId: WakeKey; deliveryId?: string;
+}) {
+  return db.select({ id: agentWakeupRequests.id }).from(chatActions)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
+      eq(agentWakeupRequests.id, chatActions.id)))
+    .where(and(eq(chatActions.companyId, input.companyId), eq(chatActions.endpointId, input.endpointId),
+      input.deliveryId === undefined ? undefined : eq(chatActions.deliveryId, input.deliveryId),
+      sql`${chatActions.kind} = 'inbound_wakeup'`, eq(chatActions.status, "processed"),
+      sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, eq(agentWakeupRequests.agentId, input.agentId),
+      sql`${agentWakeupRequests.payload}->>'silentSettlement' is distinct from 'true'`,
+      eq(agentWakeupRequests.status, "skipped"), eq(agentWakeupRequests.error, "task_closed"), isNull(agentWakeupRequests.runId)))
+    .limit(1);
+}
+
+/** A task can have many requests, even on the same head. Only the exact
+ * inbound delivery whose receipt was settled without a run is finished. */
+export async function closedBeforeRun(db: DbOrTransaction, input: {
+  companyId: string; endpointId: string; issueId: string; deliveryId: string; agentId: string;
+}) {
+  if (!input.deliveryId) return false;
+  const [wake] = await closedInboundWakeQuery(db, input);
+  return Boolean(wake);
+}
 
 /** Run statuses after which a run publishes nothing more for its request. */
 export const FINISHED_RUN_STATUSES = ["succeeded", "failed", "interrupted", "timed_out", "cancelled"] as const;
@@ -87,10 +118,14 @@ const latestRunId = (of: Of) => sql`(select latest.id from (
       where r.company_id = ${of.companyId}::uuid and r.native_issue_id = ${of.issueId}::uuid and r.agent_id = ${of.agentId}::uuid
       order by r.created_at desc, r.id desc limit 1)
     union all
-    (select r.id, r.created_at from ${heartbeatRuns} r
-      where r.company_id = ${of.companyId}::uuid and r.native_issue_id is null
-        and r.context_snapshot->>'issueId' = ${of.issueId}::text and r.agent_id = ${of.agentId}::uuid
-      order by r.created_at desc, r.id desc limit 1)
+    (with issue_runs as materialized (
+       -- As in the terminal sweep, look up the issue before testing the agent.
+       select r.id, r.created_at, r.agent_id from ${heartbeatRuns} r
+       where r.company_id = ${of.companyId}::uuid and r.native_issue_id is null
+         and r.context_snapshot->>'issueId' = ${of.issueId}::text
+     )
+     select id, created_at from issue_runs where agent_id = ${of.agentId}::uuid
+     order by created_at desc, id desc limit 1)
   ) latest order by latest.created_at desc, latest.id desc limit 1)`;
 /** Whether one of the request's inbound comments matches `match`. */
 const requestLink = (of: Of, match: (commentId: SQL) => SQL) => sql<boolean>`exists (select 1 from ${chatMessageLinks} l
@@ -173,10 +208,9 @@ const columns: Array<[keyof Of, string]> = [["companyId", "company_id"], ["endpo
  * the literals. */
 async function readRunRows(db: Db, inputs: Array<GitHubResponseRunInput & { issueId: string }>) {
   const of = Object.fromEntries(columns.map(([key, name]) => [key, column(name)])) as Of;
-  return db.select({ ordinal: sql<number>`${column("ordinal")}`.mapWith(Number), ...responseRunColumns,
+  return db.select({ ordinal: sql<number>`${pinned("github.response-run-state")} ${column("ordinal")}`.mapWith(Number), ...responseRunColumns,
     wokeForRequest: wokeForRequest(of), requestRunId: finishedRequestRunId(of) })
-    .from(sql`unnest(${sql.join(columns.map(([key]) => sql`${sql.param(inputs.map(input => input[key]))}::uuid[]`), sql`, `)})
-      with ordinality as ${request}(${sql.join([...columns.map(([, name]) => sql.identifier(name)), sql.identifier("ordinal")], sql`, `)})
+    .from(sql`${rowsOfLists("github_response_request", columns.map(([key, name]) => ({ name, type: "uuid" as const, values: inputs.map(input => input[key]) })))}
       cross join lateral (select ${latestRunId(of)} as id) latest_request_run`)
     .innerJoin(heartbeatRuns, and(sql`${heartbeatRuns.id} = latest_request_run.id`,
       sql`${heartbeatRuns.companyId} = ${column("company_id")}`));

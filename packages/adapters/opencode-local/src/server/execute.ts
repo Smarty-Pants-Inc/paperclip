@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
@@ -15,6 +16,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -361,19 +363,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (localRuntimeConfigHome) delete commandPrepEnv.XDG_CONFIG_HOME;
       if (!hasConfiguredAgentHome) delete commandPrepEnv.AGENT_HOME;
     }
+    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, commandPrepEnv, runtimeEnv);
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: commandPrepEnv,
+      env: setupEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandPrepEnv, {
-      localEnv: runtimeEnv,
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
       installCommand: SANDBOX_INSTALL_COMMAND,
       timeoutSec,
     });
@@ -552,7 +554,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       let instructionsPrefix = "";
       if (resolvedInstructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(resolvedInstructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, resolvedInstructionsFilePath);
           instructionsPrefix =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${resolvedInstructionsFilePath}. ` +

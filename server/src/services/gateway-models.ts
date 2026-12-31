@@ -13,6 +13,11 @@ function gatewayCatalogUrl(baseUrl: string) {
   return `${base.endsWith("/v1") ? base : `${base}/v1`}/models`;
 }
 
+/** The API root of a saved gateway address, which people enter with or without its version. */
+export function gatewayApiRoot(baseUrl: string) {
+  return gatewayCatalogUrl(baseUrl).slice(0, -"/models".length);
+}
+
 function refreshCatalog(url: string, key: string, headers: () => Promise<Record<string, string>>, cached?: Catalog) {
   if (cached?.pending) return cached.pending;
   for (const [entryKey, entry] of catalogs) {

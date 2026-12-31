@@ -1,5 +1,5 @@
 import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
-import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   heartbeatRuns,
@@ -7,15 +7,18 @@ import {
   issueComments,
   issueThreadInteractions,
   issues,
+  nativeRunFinalizations,
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
 import { conflict, forbidden, HttpError } from "../errors.js";
+import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+import { preparesTakenOverRun } from "./takeover-preparation.fork.js";
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
@@ -113,7 +116,7 @@ type Executor = Pick<Db, "select" | "insert" | "update">;
  * FOR UPDATE can deadlock with an append that holds KEY SHARE on the run and
  * then checks the task while identity capture holds the task and waits on the run.
  */
-async function lockIdentityTask(
+export async function lockIdentityTask(
   executor: Pick<Db, "select">,
   companyId: string,
   runId: string,
@@ -149,43 +152,83 @@ async function append(
     correlationId: string;
     status?: "accepted" | "pending";
   },
-) {
-  const [existing] = await executor
-    .select()
-    .from(runIdentityContexts)
-    .where(
-      and(
-        eq(runIdentityContexts.runId, input.runId),
-        eq(runIdentityContexts.correlationId, input.correlationId),
-      ),
-    );
-  if (existing) return existing;
-  const [last] = await executor
-    .select()
-    .from(runIdentityContexts)
-    .where(eq(runIdentityContexts.runId, input.runId))
-    .orderBy(desc(runIdentityContexts.revision))
-    .limit(1);
+  options?: {
+    deferActivate?: boolean;
+    existingByCorrelationId?: Map<string, RunIdentityContext>;
+    nextRevision?: number;
+    knownIssueId?: string | null;
+  },
+): Promise<{ context: RunIdentityContext; created: boolean }> {
+  const existing = options?.existingByCorrelationId
+    ? options.existingByCorrelationId.get(input.correlationId)
+    : (
+        await executor
+          .select()
+          .from(runIdentityContexts)
+          .where(
+            and(
+              eq(runIdentityContexts.runId, input.runId),
+              eq(runIdentityContexts.correlationId, input.correlationId),
+            ),
+          )
+      )[0];
+  if (existing) return { context: existing, created: false };
+  const revision =
+    typeof options?.nextRevision === "number"
+      ? options.nextRevision
+      : (
+          (
+            await executor
+              .select()
+              .from(runIdentityContexts)
+              .where(eq(runIdentityContexts.runId, input.runId))
+              .orderBy(desc(runIdentityContexts.revision))
+              .limit(1)
+          )[0]?.revision ?? 0
+        ) + 1;
   const [created] = await executor
     .insert(runIdentityContexts)
     .values({
       ...input,
-      revision: (last?.revision ?? 0) + 1,
+      revision,
       acceptedAt: input.status === "pending" ? null : new Date(),
     })
     .returning();
   if (!created) throw new Error("Failed to persist run identity");
-  if (created.status === "accepted") await activate(executor, created);
-  return created;
+  options?.existingByCorrelationId?.set(created.correlationId, created);
+  if (created.status === "accepted" && !options?.deferActivate) {
+    await activate(
+      executor,
+      created,
+      options && "knownIssueId" in options
+        ? { knownIssueId: options.knownIssueId }
+        : undefined,
+    );
+  }
+  return { context: created, created: true };
 }
 
-async function activate(executor: Executor, context: RunIdentityContext) {
-  const [binding] = await executor.select({ issueId: boundRunIssueIdSql() })
-    .from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, context.runId), eq(heartbeatRuns.companyId, context.companyId),
-    ));
-  if (binding?.issueId) {
-    await notifyChatRunMilestones(executor, { companyId: context.companyId, issueId: binding.issueId });
+async function activate(
+  executor: Executor,
+  context: RunIdentityContext,
+  options?: { knownIssueId?: string | null },
+) {
+  const knownIssueIdProvided = Boolean(options && "knownIssueId" in options);
+  const bindingIssueId = knownIssueIdProvided
+    ? options?.knownIssueId ?? null
+    : (
+        await executor
+          .select({ issueId: boundRunIssueIdSql() })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.id, context.runId),
+              eq(heartbeatRuns.companyId, context.companyId),
+            ),
+          )
+      )[0]?.issueId ?? null;
+  if (bindingIssueId) {
+    await notifyChatRunMilestones(executor, { companyId: context.companyId, issueId: bindingIssueId });
   }
   const [run] = await executor
     .update(heartbeatRuns)
@@ -205,7 +248,11 @@ async function activate(executor: Executor, context: RunIdentityContext) {
       issueId: heartbeatRuns.issueId,
       contextSnapshot: runTaskContextColumn,
     });
-  const issueId = run ? boundRunIssueId(run) : null;
+  const issueId = knownIssueIdProvided
+    ? options?.knownIssueId ?? null
+    : run
+      ? boundRunIssueId(run)
+      : null;
   if (typeof issueId === "string")
     await executor
       .update(issues)
@@ -352,13 +399,37 @@ export async function initializeRunIdentity(
           responsibleUserId: origin ? origin.responsibleUserId : uninitializedRetryUserId ?? input.responsibleUserId,
           cause: origin?.cause === "company_default" ? "company_default" : input.cause,
         };
-    let current = await append(tx, {
-      companyId: input.companyId,
-      runId: input.runId,
-      ...identity,
-      parentContextId: origin?.id ?? null,
-      correlationId: "dispatch",
-    });
+    const existingContexts = await tx
+      .select()
+      .from(runIdentityContexts)
+      .where(eq(runIdentityContexts.runId, input.runId));
+    const existingByCorrelationId = new Map(
+      existingContexts.map((row) => [row.correlationId, row]),
+    );
+    let nextRevision =
+      existingContexts.reduce((max, row) => Math.max(max, row.revision), 0) + 1;
+    let latestCreated: RunIdentityContext | null = null;
+
+    const dispatchResult = await append(
+      tx,
+      {
+        companyId: input.companyId,
+        runId: input.runId,
+        ...identity,
+        parentContextId: origin?.id ?? null,
+        correlationId: "dispatch",
+      },
+      {
+        deferActivate: true,
+        existingByCorrelationId,
+        nextRevision,
+      },
+    );
+    let current = dispatchResult.context;
+    if (dispatchResult.created) {
+      nextRevision = current.revision + 1;
+      latestCreated = current;
+    }
     const ids = [...new Set(input.messageIds ?? [])];
     const comments =
       ids.length && input.issueId
@@ -376,15 +447,31 @@ export async function initializeRunIdentity(
     for (const id of ids) {
       const comment = comments.find((c) => c.id === id);
       if (!comment?.authorUserId) continue;
-      current = await append(tx, {
-        companyId: input.companyId,
-        runId: input.runId,
-        responsibleUserId: operatorIdentity?.actorId ?? comment.authorUserId,
-        messageId: id,
-        parentContextId: current.id,
-        cause: operatorIdentity?.cause ?? "instruction",
-        correlationId: `message:${id}`,
-      });
+      const messageResult = await append(
+        tx,
+        {
+          companyId: input.companyId,
+          runId: input.runId,
+          responsibleUserId: operatorIdentity?.actorId ?? comment.authorUserId,
+          messageId: id,
+          parentContextId: current.id,
+          cause: operatorIdentity?.cause ?? "instruction",
+          correlationId: `message:${id}`,
+        },
+        {
+          deferActivate: true,
+          existingByCorrelationId,
+          nextRevision,
+        },
+      );
+      current = messageResult.context;
+      if (messageResult.created) {
+        nextRevision = current.revision + 1;
+        latestCreated = current;
+      }
+    }
+    if (latestCreated && latestCreated.status === "accepted") {
+      await activate(tx, latestCreated, { knownIssueId: boundRunIssueId(run) });
     }
     return current;
   });
@@ -438,7 +525,7 @@ export async function prepareSteeredIdentity(
   ) {
     throw conflict("Steering targets a different or inactive execution");
   }
-  return append(executor, {
+  return (await append(executor, {
     companyId: input.companyId,
     runId: input.runId,
     responsibleUserId: responsibleUserId ?? null,
@@ -447,13 +534,44 @@ export async function prepareSteeredIdentity(
     cause: "steering",
     correlationId: `${input.source === "interaction" ? "interaction" : "message"}:${input.messageId}`,
     status: "pending",
-  });
+  })).context;
 }
 
 export class PendingSteeredIdentityError extends HttpError {
   constructor(readonly pendingMessageId: string | null) {
     super(409, "A prior steering acknowledgement must be reconciled first");
   }
+}
+
+/**
+ * Fork: one reservation of a message's place, under one owner of the run. The same message can be reserved again, and keeps the id:
+ * `version` is the row's own, which every write to it changes.
+ */
+export type ReservedPlace = { version: string; owner: string };
+export const placeVersion = sql<string>`run_identity_contexts.xmin::text`;
+export const runOwner = sql<string>`concat_ws(':', ${nativeRunFinalizations.controllerBootId}, ${nativeRunFinalizations.controllerGeneration})`;
+
+/** The caller holds the locks of the task and the run: whether the place is still the one that was reserved, and the run still has its owner. */
+export async function isSamePlace(tx: Pick<Db, "select">, context: Pick<RunIdentityContext, "id" | "runId">, place: ReservedPlace, anyOwner = false): Promise<boolean> {
+  const [now] = await tx.select({ status: runIdentityContexts.status, version: placeVersion }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id)).for("update");
+  if (now?.status !== "pending" || now.version !== place.version) return false;
+  if (anyOwner) return true;
+  const [held] = await tx.select({ owner: runOwner }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, context.runId));
+  return (held?.owner ?? "") === place.owner;
+}
+
+/** Fork: the places that this process has just made. A place that was there before can belong to a message that is already on its way. */
+const placedHere = new WeakMap<RunIdentityContext, ReservedPlace>();
+export const placedByCaller = (context: RunIdentityContext) => placedHere.has(context);
+/** Its run can have gone to the next owner meanwhile, which gave the message its place anew. `anyOwner`: the caller knows that nobody has sent it. */
+export async function isStillCallersPlace(tx: Pick<Db, "select">, context: RunIdentityContext, anyOwner = false): Promise<boolean> {
+  const place = placedHere.get(context);
+  return place !== undefined && isSamePlace(tx, context, place, anyOwner);
+}
+async function rememberPlace(tx: Pick<Db, "select">, context: RunIdentityContext) {
+  const [place] = await tx.select({ version: placeVersion, owner: runOwner }).from(runIdentityContexts)
+    .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, runIdentityContexts.runId)).where(eq(runIdentityContexts.id, context.id));
+  if (place) placedHere.set(context, place);
 }
 
 type IdentityTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -518,15 +636,42 @@ export async function reserveSteeredIdentityWithTaskLock(
       ),
     );
   if (existing) return existing;
-  const context = await prepareSteeredIdentity(tx, input);
+  const context = await prepareSteeredIdentity(tx, input), first = pending?.messageId !== input.messageId;
   if (context.status === "rejected") {
+    // Fork: refused, and still on record as sent into this run: it waits for the next one. Nobody would ever settle a second reservation.
+    if (await onRecordAsSent(tx, run, input.messageId)) throw new PendingSteeredIdentityError(null);
     await tx
       .update(runIdentityContexts)
       .set({ status: "pending" })
       .where(eq(runIdentityContexts.id, context.id));
-    return { ...context, status: "pending" };
+    const again = { ...context, status: "pending" as const };
+    await rememberPlace(tx, again);
+    return again;
   }
+  if (first) await rememberPlace(tx, context);
   return context;
+}
+
+/** Fork: asked where the sending is put on record: another call can have given the place back since it was reserved. */
+export async function keepsSteeredPlace(tx: Pick<Db, "select">, context: RunIdentityContext | null): Promise<boolean> {
+  if (!context) return true;
+  return await keptPlace(tx, context) !== undefined;
+}
+/** The version of that place, for the record of the sending. */
+export async function keptPlace(tx: Pick<Db, "select">, context: RunIdentityContext): Promise<string | undefined> {
+  const [now] = await tx.select({ status: runIdentityContexts.status, version: placeVersion }).from(runIdentityContexts).where(eq(runIdentityContexts.id, context.id));
+  return now?.status === "pending" || now?.status === "accepted" ? now.version : undefined;
+}
+
+/** `place`: also counts a GitHub comment that is being sent with this very reservation of its place. */
+export async function onRecordAsSent(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect, messageId: string, place?: string) {
+  const sends = run.resultJson?.automaticSteeringSends;
+  if (Array.isArray(sends) && sends.some(send => send?.commentId === messageId && send.state === "pending")) return true;
+  const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    or(sql`${agentWakeupRequests.payload}->'queuedSteeringReservations'->${messageId}::text->>'targetRunId' = ${run.id}`,
+      place ? sql`${agentWakeupRequests.payload}->'githubSteering' @> (select jsonb_build_object('identityId', id, 'place', xmin::text) from run_identity_contexts where id = ${place})` : undefined))).limit(1);
+  return wake !== undefined;
 }
 
 export async function rejectSteeredIdentity(
@@ -614,6 +759,20 @@ export type RunIdentityCapture<Scope extends RunIdentityReadScope | undefined = 
   context: RunIdentityContext | null;
 };
 
+export const RUN_IDENTITY_RECONCILING_CODE = "run_identity_reconciling";
+// Fork: a sender waits ten seconds for the acceptance, most take less than one. The call waits 7.5 s: the shortest client gives up after 10 s.
+const DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000, 1000] as const;
+/** Fork: the GitHub launcher asks again by itself after a 409, 29 times. */
+const GITHUB_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+
+export function isRunIdentityReconcilingError(error: unknown): boolean {
+  return error instanceof HttpError
+    && error.status === 409
+    && typeof error.details === "object"
+    && error.details !== null
+    && (error.details as { code?: unknown }).code === RUN_IDENTITY_RECONCILING_CODE;
+}
+
 export async function captureRunIdentity<Scope extends RunIdentityReadScope | undefined = undefined>(
   db: Db,
   input: { companyId: string; runId: string; agentId: string },
@@ -622,11 +781,55 @@ export async function captureRunIdentity<Scope extends RunIdentityReadScope | un
   return captureRunIdentityForPurpose(db, input, options);
 }
 
+/**
+ * Retry boundedly when an in-flight steered message is still awaiting its
+ * runner acknowledgement (`run_identity_reconciling` 409). Callers during a
+ * live run use this so concurrent steering does not abort credential or tool
+ * acquisition.
+ */
+export async function captureRunIdentityWithRetry<Scope extends RunIdentityReadScope | undefined = undefined>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string },
+  options?: { readScope?: Scope; retryDelaysMs?: readonly number[] },
+): Promise<RunIdentityCapture<Scope>> {
+  const retryDelaysMs = options?.retryDelaysMs ?? (options?.readScope === "github_credentials"
+    ? GITHUB_RECONCILE_RETRY_DELAYS_MS : DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS);
+  const captureOptions = options?.readScope !== undefined ? { readScope: options.readScope } : undefined;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const captured = await captureRunIdentity(db, input, captureOptions);
+      // Fork: a Stop that came while the call waited holds for it as for any later call.
+      if (attempt > 0) await assertAgentRunWriteAllowed(db, input.companyId, input);
+      return captured;
+    } catch (error) {
+      if (!isRunIdentityReconcilingError(error)) throw error;
+      if (attempt >= retryDelaysMs.length) {
+        // Fork: the Runner's error stands in the journal. Where it proves that the message was not taken, the call is served.
+        const { settleFailedAcceptance } = await import("./open-steering-acceptance.fork.js");
+        if (attempt > retryDelaysMs.length || !await settleFailedAcceptance(db, input.runId).catch(() => false)) throw error;
+        continue;
+      }
+      const delayMs = retryDelaysMs[attempt]!;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 export async function captureRunCompletionIdentity(
   db: Db,
   input: { companyId: string; runId: string; agentId: string; issueId: string },
 ): Promise<RunIdentityCapture<"github_credentials">> {
   return captureRunIdentityForPurpose(db, input, { readScope: "github_credentials" }, input.issueId);
+}
+
+/** Fork: the message is from the person the run already works for, so its acceptance changes nothing about whose credentials count. */
+async function keepsPerson(tx: Pick<Db, "select">, run: Pick<FullIdentityRun, "id" | "activeIdentityContextId">, pending: RunIdentityContext) {
+  if (!run.activeIdentityContextId) return false;
+  const [active] = await tx.select({ person: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
+    .where(and(eq(runIdentityContexts.id, run.activeIdentityContextId), eq(runIdentityContexts.runId, run.id),
+      eq(runIdentityContexts.companyId, pending.companyId)));
+  // A company default names a person who has not asked for anything. Their own message does.
+  return active !== undefined && active.cause !== "company_default" && active.person === pending.responsibleUserId;
 }
 
 async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope | undefined = undefined>(
@@ -679,13 +882,16 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
       .limit(1);
     if (pending) {
       const acknowledgement = await storedSteeringAcknowledgement(tx, pending);
-      if (!acknowledgement)
+      if (acknowledgement) {
+        await acceptSteeredIdentity(tx, pending);
+        run.activeIdentityContextId = pending.id;
+        run.responsibleUserId = pending.responsibleUserId;
+      } else if (!preparesTakenOverRun(run.id) && !await keepsPerson(tx, run, pending)) {
         throw conflict(
           "Message acceptance is being reconciled; retry credential acquisition",
+          { code: RUN_IDENTITY_RECONCILING_CODE },
         );
-      await acceptSteeredIdentity(tx, pending);
-      run.activeIdentityContextId = pending.id;
-      run.responsibleUserId = pending.responsibleUserId;
+      }
     }
     const [context] = run.activeIdentityContextId
       ? await tx
@@ -732,7 +938,7 @@ export async function resolveRequestRunIdentity(
     return { activeIdentityContextId: run.activeIdentityContextId, responsibleUserId: run.responsibleUserId };
   }
   if (run.pendingIdentityContext) {
-    const captured = await captureRunIdentity(db, input, { readScope: "request_authentication" });
+    const captured = await captureRunIdentityWithRetry(db, input, { readScope: "request_authentication" });
     return { activeIdentityContextId: captured.context?.id ?? null, responsibleUserId: captured.context?.responsibleUserId ?? null };
   }
   assertRunTaskIdentity({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: run.taskContext });
@@ -786,7 +992,7 @@ export async function storedSteeringAcknowledgement(
 ) {
   if (!context.messageId) return null;
   const [receipt] = await executor
-    .select({ payload: heartbeatRunEvents.payload, seq: heartbeatRunEvents.seq })
+    .select({ payload: heartbeatRunEvents.payload, seq: heartbeatRunEvents.seq, at: heartbeatRunEvents.createdAt })
     .from(heartbeatRunEvents)
     .where(
       and(
@@ -801,5 +1007,5 @@ export async function storedSteeringAcknowledgement(
     )
     .limit(1);
   const event = receipt?.payload?.prpEvent as { turnId?: string } | undefined;
-  return typeof event?.turnId === "string" ? { turnId: event.turnId, afterEventSeq: receipt!.seq } : null;
+  return typeof event?.turnId === "string" ? { turnId: event.turnId, afterEventSeq: receipt!.seq, at: receipt!.at } : null;
 }

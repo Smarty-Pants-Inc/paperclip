@@ -145,6 +145,17 @@ The caller owns the disposable container. Remove it after the run, including
 after failure; failed cases can retain remote processes and files for inspection.
 The test cleans up its database and host session directories.
 
+## Files in a continued conversation
+
+`server/src/services/native-runtime/stopped-message-picture.fork.integration.test.ts`
+stops a start before its turn and stops a turn in progress. The next message
+from the same person can carry an earlier message whose picture is not in the
+new wake. A kept conversation can also refer to a staged file that was cleaned
+up at the end of the stopped turn. The next turn must get a usable path in
+both cases. The test opens the file in the sandbox while the turn is running.
+Current files have priority. If an earlier file does not fit, the message still
+arrives with a notice. Run with `PAPERCLIP_CROSS_PROCESS_WORK` on and off.
+
 ## Replacing the main server
 
 Remote native runners admitted with durable controller persistence tolerate up
@@ -176,6 +187,12 @@ The explicit probe uses read-only transactions, a two-second statement timeout,
 a one-second lock timeout, and at most 1,001 run rows. A census cancelled by either
 budget answers 503 with code `upgrade_readiness_census_unavailable`, the budget that
 ended it and its elapsed time; Cloud treats that like any other unavailable probe.
+The answer also counts `consecutiveMisses` since the last completed census on that
+database and `missStreakMs`, the time since the first of those misses. Cloud probes
+again about every five seconds, so a database stall of a few seconds misses two or
+three times and then clears. Such misses are logged but not sent to crash reporting.
+A miss is reported only once the streak has lasted 60 seconds with no completed
+census. A miss more than 60 seconds after the previous one starts a new streak.
 Only a run that passes every other restartable check reads its run events. Post-result inspections share a two-second scheduling
 budget; after it expires, unchecked candidates remain blocking. An in-flight
 inspection retains its SQL statement timeout. Header reads are capped at 256 KiB each and 8 MiB total;

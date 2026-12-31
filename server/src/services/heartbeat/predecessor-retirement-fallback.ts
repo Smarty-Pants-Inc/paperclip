@@ -1,9 +1,11 @@
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeHarnessBackups, nativeRunResults, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { persistActivity } from "../activity-log.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
+import { runnerGotNoOrder } from "../native-runtime/runner-orders.fork.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
+import { transferRetryAfterMs } from "../native-runtime/transfer-refusal.fork.js";
 import {
   findNativePredecessorRetirementUnproven, readPredecessorRetirementFallback, REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA,
   type PredecessorRetirementFallback, type ReplaceBeforeReuseMarker,
@@ -34,7 +36,10 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
   const retirement = findNativePredecessorRetirementUnproven(error);
   const failure = retirement ?? beforeProviderTurn;
   if (!failure) return null;
-  if (!beforeProviderTurn && await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })) return null;
+  // Fork: the start can have launched the predecessor's Runner again only to ask whether it still answers. A Runner that
+  // got no order of this run did no work for it.
+  if (!beforeProviderTurn && await hasNativeExecutionStartEvidence(db, { companyId: run.companyId, id: run.id })
+    && !await runnerGotNoOrder(db, { companyId: run.companyId, runId: run.id })) return null;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
     .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
   if (result) return null;
@@ -54,9 +59,26 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
       [FAILED_BEFORE_PROVIDER_TURN_KEY]: { schema: FAILED_BEFORE_PROVIDER_TURN_SCHEMA, cause: beforeProviderTurn.code, proof: beforeProviderTurn.proof,
         technicalCause: beforeProviderTurn.technicalCause } })}::jsonb` })
       .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-    const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id,
-      predecessorRunId: failure.predecessorRunId, recordedAt: new Date().toISOString() };
+    const now = new Date().toISOString();
     for (const lease of leases) {
+      // Fork: another failed owner on the same physical box does not buy
+      // more time. A successful publication there since the marked lease
+      // began ends the old wait; a stamp carried from an older turn does not.
+      const mark = sql`${environmentLeases.metadata}->${REPLACE_BEFORE_REUSE_KEY}`;
+      const [first] = failure.predecessorRunId && lease.issueId && lease.provider && lease.providerLeaseId
+        ? await tx.select({ at: sql<string>`${mark}->>'recordedAt'` }).from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.issueId, lease.issueId),
+          eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+          sql`${mark}->>'schema' = ${REPLACE_BEFORE_REUSE_SCHEMA} and ${mark}->>'runId' = ${environmentLeases.heartbeatRunId}::text
+            and ${mark}->>'predecessorRunId' is not null
+            and not exists (select 1 from ${nativeHarnessBackups} paid join ${environmentLeases} writer
+              on writer.company_id = paid.company_id and writer.heartbeat_run_id = paid.run_id
+              where paid.company_id = ${run.companyId} and paid.issue_id = ${lease.issueId}
+                and writer.provider = ${lease.provider} and writer.provider_lease_id = ${lease.providerLeaseId}
+                and paid.status in ('current', 'superseded') and paid.created_at > ${environmentLeases.createdAt})`))
+          .orderBy(sql`${mark}->>'recordedAt'`).limit(1) : [];
+      const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id,
+        predecessorRunId: failure.predecessorRunId, recordedAt: first && Date.parse(first.at) < Date.parse(now) ? first.at : now };
       await tx.update(environmentLeases).set({
         metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
         updatedAt: new Date(),
@@ -66,8 +88,10 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
     await persistActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "native-runtime",
       action: "environment.lease_replacement_requested", entityType: "heartbeat_run", entityId: run.id, runId: run.id,
       details: { reason: failure.code, predecessorRunId: failure.predecessorRunId, providerLeaseIds: replacedProviderLeaseIds } });
+    // Fork: retain only the worker's bounded delay on a verified bootstrap refusal.
+    const delay = transferRetryAfterMs(failure);
     return { version: 1 as const, providerWorkStarted: false as const, predecessorRunId: failure.predecessorRunId,
-      replacedProviderLeaseIds, ...(current.runtimeMode === "native" && !beforeProviderTurn &&
+      ...(delay !== undefined ? { transferRetryAfterMs: delay } : {}), replacedProviderLeaseIds, ...(current.runtimeMode === "native" && !beforeProviderTurn &&
         retirement?.predecessorRunId && retirement.providerLeaseId ? { cause: retirement.code } : {}) };
   });
 }

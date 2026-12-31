@@ -29,6 +29,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { releaseAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
 
 function activityActorFields(actor: HeadlessActorContext) {
   return {
@@ -400,6 +401,7 @@ export async function mutateTaskDependencies(
       });
     }
 
+    const inserted = new Set<string>();
     if (addIds.length > 0) {
       const hasCycle = await wouldIntroduceDependencyCycle(
         tx,
@@ -413,7 +415,7 @@ export async function mutateTaskDependencies(
         });
       }
 
-      await tx
+      const added = await tx
         .insert(issueRelations)
         .values(
           Array.from(new Set(addIds)).map((blockerId) => ({
@@ -425,14 +427,17 @@ export async function mutateTaskDependencies(
             createdByUserId: actor.agentId ? null : (actor.userId ?? null),
           })),
         )
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning({ id: issueRelations.issueId });
+      for (const row of added) inserted.add(row.id);
     }
 
+    let currentIssue = issue;
     if (removeIds.length > 0) {
       if (issue.channelId) {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.managedChannelPools, issue.channelId);
       }
-      await tx
+      const removed = await tx
         .delete(issueRelations)
         .where(
           and(
@@ -441,10 +446,19 @@ export async function mutateTaskDependencies(
             eq(issueRelations.type, "blocks"),
             inArray(issueRelations.issueId, removeIds),
           ),
-        );
+        )
+        .returning({ id: issueRelations.issueId });
+      // Under the task lock, an edge inserted by this edit cannot be a
+      // pre-existing wait. ON CONFLICT retains real overlapping removals.
+      const prior = removed.map(row => row.id).filter(id => !inserted.has(id));
+      const release = await releaseAfterLastBlockerRemoval(tx as unknown as Db, issue, prior);
+      if (release) {
+        const [updated] = await tx.update(issues).set({ ...release, statusVersion: issue.statusVersion + 1, updatedAt: new Date() })
+          .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).returning();
+        currentIssue = updated!;
+      }
     }
 
-    let currentIssue = issue;
     if (input.releaseLease && issue.claimTokenHash !== null) {
       const now = new Date();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
