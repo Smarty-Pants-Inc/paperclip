@@ -218,8 +218,9 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
         eq(heartbeatRunEvents.eventType, "turn.started"), isNotNull(heartbeatRunEvents.sourceEventId)))).length, { timeout: 90_000 }).toBe(1);
       expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1, 2]);
     } finally {
-      t.box.halt();
+      // The turn goes on with a new Runner at once. It must not begin an endless one there.
       await t.endlessTurns(false);
+      t.box.halt();
     }
     const runs = await t.drain();
     expect(runs[3]).toMatchObject({ id: opening.id, runnerProfileJson: { lastSavedTurn: { lostRunId: t.cut } },
