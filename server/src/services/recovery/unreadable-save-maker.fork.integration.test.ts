@@ -138,6 +138,18 @@ describe("saved files that can't be opened, because the save they build on is go
     expect(await f.cards()).toEqual(["recovery_action"]);
   });
 
+  it("is over once the task has gone on, also when nobody looks before the day has passed", async () => {
+    const f = await failedStart("agent");
+    await f.sweep();
+    await db.update(issueRecoveryActions).set({ createdAt: sql`${issueRecoveryActions.createdAt} - interval '25 hours'` }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.workerId, issueId: f.issueId, status: "succeeded", responsibleUserId: f.userId, contextSnapshot: { issueId: f.issueId },
+      startedAt: new Date(), finishedAt: new Date() });
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, f.issueId));
+    await f.sweep();
+    expect(await f.holds()).toEqual([expect.objectContaining({ status: "resolved", outcome: "restored", ownerType: "agent" })]);
+    expect(await f.cards()).not.toContain("recovery_action");
+  });
+
   it("tells a person when the task has gone to another agent since", async () => {
     const f = await failedStart("agent");
     await f.sweep();

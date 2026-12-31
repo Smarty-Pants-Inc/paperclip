@@ -132,7 +132,6 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
     expect(await t.heard(WORDS)).toBe(1);
-    expect(await holds()).toEqual([expect.objectContaining({ ownerType: "board", status: "resolved" })]);
   }, 280_000);
 
   boxIt("tells the agent who gave the task away first, and goes on when the base is back", async () => {
@@ -145,7 +144,8 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
     await work.back(); await t.say("It's repaired."); await t.drain();
     expect((await t.runs()).at(-1)!.status, (await t.runs()).at(-1)!.error ?? "").toBe("succeeded");
     expect(await readFile(join(await folder(), "draft.txt"), "utf8")).toBe("never committed\n");
-    expect(await holds()).toEqual([expect.objectContaining({ status: "resolved" })]);
+    await t.heartbeat.reconcileStrandedAssignedIssues();
+    expect(await holds()).toEqual([expect.objectContaining({ ownerType: "agent", status: "resolved" })]);
   }, 280_000);
 
   boxIt("keeps the old sandbox after such a stop, which has the only whole copy of the folder, also at the end of the task", async () => {

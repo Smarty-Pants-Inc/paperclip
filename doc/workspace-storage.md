@@ -756,7 +756,7 @@ in the same folder.
 The first to hear of it is the agent who gave the task away: the server starts him once on the
 task that he did it from. A person gets a card when there is no such agent, when he can't be
 reached, when the hold is still there after a day, or when the task has stopped for another
-reason since.
+reason since. The hold ends by itself once the task has gone on.
 
 **`beside` is for a trial.** Every save is whole, written as without the setting, and
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the
