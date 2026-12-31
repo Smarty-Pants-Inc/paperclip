@@ -20,7 +20,7 @@ import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnost
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
-import { runFailureMessage } from "@paperclipai/shared";
+import { questionSetToAskUserQuestionsPayload, runFailureMessage, type AskUserQuestionsPayload } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
 import { nativePostResultFailureCategory, nativePostResultFailureEventCodes, type NativePostResultFailureDiagnostic } from "./native-post-result-failure.js";
 import { logger } from "../../middleware/logger.js";
@@ -3547,26 +3547,10 @@ type RuntimeQuestionFallback = {
   title: string | null;
   summary: string | null;
   continuationPolicy: "wake_assignee";
-  payload: {
-    version: 1;
-    title?: string;
-    submitLabel?: string;
+  payload: AskUserQuestionsPayload & {
     supersedeOnUserComment: false;
     runtimeRequestId: string;
     questionSet: PaperclipQuestionSet;
-    questions: Array<{
-      id: string;
-      prompt: string;
-      helpText?: string;
-      selectionMode: "single" | "multi";
-      required: boolean;
-      options: Array<{
-        id: string;
-        label: string;
-        description?: string;
-        freeText?: boolean;
-      }>;
-    }>;
   };
 };
 
@@ -3602,35 +3586,17 @@ export function runtimeQuestionFallbackFromEvent(
   } catch {
     return null;
   }
-  const questions = questionSet.questions.map((question) => ({
-    id: question.id,
-    prompt: question.prompt,
-    ...(question.helpText ? { helpText: question.helpText } : {}),
-    selectionMode:
-      question.answerMode === "multi_select"
-        ? ("multi" as const)
-        : ("single" as const),
-    required: question.required,
-    options:
-      question.answerMode === "text"
-        ? [
-            {
-              id: "__paperclip_text__",
-              label:
-                question.textValidation?.inputType === "integer"
-                  ? "Enter an integer"
-                  : question.textValidation?.inputType === "number"
-                    ? "Enter a number"
-                    : "Enter your answer",
-              freeText: true,
-            },
-          ]
-        : (question.options ?? []).map((option) => ({
-            id: option.id,
-            label: option.label,
-            ...(option.description ? { description: option.description } : {}),
-          })),
-  }));
+  const projected = questionSetToAskUserQuestionsPayload(questionSet);
+  // Preserve the text sentinel and labels used by existing durable cards and drafts.
+  for (const [index, question] of questionSet.questions.entries()) {
+    if (question.answerMode !== "text") continue;
+    const inputType = question.textValidation?.inputType;
+    projected.questions[index]!.options = [{
+      id: "__paperclip_text__",
+      label: inputType === "integer" ? "Enter an integer" : inputType === "number" ? "Enter a number" : "Enter your answer",
+      freeText: true,
+    }];
+  }
   return {
     kind: "ask_user_questions",
     idempotencyKey: `runtime-input-durable:v1:${event.runId}:${request.requestId}`,
@@ -3639,15 +3605,10 @@ export function runtimeQuestionFallbackFromEvent(
     summary: questionSet.description?.slice(0, 1000) ?? null,
     continuationPolicy: "wake_assignee",
     payload: {
-      version: 1,
-      ...(questionSet.title ? { title: questionSet.title.slice(0, 240) } : {}),
-      ...(questionSet.submitLabel
-        ? { submitLabel: questionSet.submitLabel.slice(0, 120) }
-        : {}),
+      ...projected,
       supersedeOnUserComment: false,
       runtimeRequestId: request.requestId,
       questionSet,
-      questions,
     },
   };
 }
@@ -3689,8 +3650,13 @@ export async function materializeRuntimeQuestionFallback(input: {
     // agent's other pending questions on the task stay answerable.
     { supersedePendingSiblingIdempotencyKeys: [
       nativeQuestionInteractionKey(fallback.sourceRunId, fallback.payload.runtimeRequestId)] },
-  );
-  return { fallback, interaction };
+  ).catch((error: unknown) => {
+    // Stop revokes run writes. Leave the already persisted live card answerable
+    // instead of failing the executor when its replacement loses that race.
+    if (error instanceof HttpError && error.status === 403 && record(error.details).code === "agent_run_cancelled") return null;
+    throw error;
+  });
+  return interaction ? { fallback, interaction } : null;
 }
 
 export function runtimeInputLifecycleMetric(

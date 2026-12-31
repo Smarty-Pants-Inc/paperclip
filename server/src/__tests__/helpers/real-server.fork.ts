@@ -48,7 +48,8 @@ const log = (line) => appendFileSync(dir + "/provider.log", process.pid + " " + 
 const hold = existsSync(dir + "/HOLD");
 if (hold) { rmSync(dir + "/HOLD"); log("holds its turn"); }
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", dir + "/state.json", "--durable-turn-ids", ...(hold ? ["--hold-turn"] : []),
-  ...process.argv.slice(2)],
+  // This fixture ends the turn on the question's cancellation reply. Don't emit a second terminal on interrupt.
+  ...(existsSync(dir + "/ASK") ? ["--runtime-question", "--accept-interrupt-without-terminal"] : []), ...process.argv.slice(2)],
   { stdio: ["pipe", "pipe", "inherit"] });
 // While the file GATE exists, a turn's end (and what follows it) waits; the turn stays running until GATE is removed.
 const waiting = [];
