@@ -212,6 +212,7 @@ export function approvalService(db: Db) {
   }
 
   async function decide(id: string, status: "approved" | "rejected", userId: string, note?: string | null) {
+    const actedAt = new Date();
     const approval = await getExistingApproval(id);
     if (approval.type === "hire_agent") {
       const result = await decideHire({ approvalId: id }, status, userId, note);
@@ -223,6 +224,7 @@ export function approvalService(db: Db) {
             sourceKind: "approval",
             sourceId: id,
             action: "resolved",
+            actedAt,
           })
           .catch(() => {});
       }
@@ -253,6 +255,7 @@ export function approvalService(db: Db) {
           sourceKind: "approval",
           sourceId: id,
           action: "resolved",
+          actedAt,
         })
         .catch(() => {});
     }

@@ -668,6 +668,18 @@ export function decisionPrioritizationService(
     });
   }
 
+  /** Fork: a card is written down after the person's action is saved, so a reset can come in between. The two take turns, and
+   * what the person did before the reset is not written down after it. */
+  async function takeCardHistory(tx: Pick<Db, "execute">, companyId: string, userId: string) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`decision-card-history:${companyId}:${userId}`}, 0))`);
+  }
+  async function resetSince(tx: Pick<Db, "execute" | "select">, companyId: string, userId: string, actedAt: Date): Promise<boolean> {
+    await takeCardHistory(tx, companyId, userId);
+    const [profile] = await tx.select({ resetAt: userDecisionProfiles.resetAt }).from(userDecisionProfiles)
+      .where(and(eq(userDecisionProfiles.companyId, companyId), eq(userDecisionProfiles.userId, userId)));
+    return profile?.resetAt != null && profile.resetAt >= actedAt;
+  }
+
   async function recordBehaviorEvent(input: {
     companyId: string;
     userId: string;
@@ -680,11 +692,14 @@ export function decisionPrioritizationService(
     requesterLabel?: string | null;
     skippedAboveCount?: number;
     latencySeconds?: number | null;
+    /** Fork: when the person did it. The caller knows; here it can already be later. */
+    actedAt: Date;
   }): Promise<void> {
     const state = await status(input.companyId);
     if (!state.experimentalEnabled) return;
 
     await db.transaction(async (tx) => {
+      if (await resetSince(tx, input.companyId, input.userId, input.actedAt)) return;
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.decisionProfileDistillation, input.companyId);
       await tx.insert(userDecisionBehaviorEvents).values({
         companyId: input.companyId,
@@ -869,6 +884,8 @@ export function decisionPrioritizationService(
     fallbackTitle?: string | null;
     skippedAboveCount?: number;
     latencySeconds?: number | null;
+    /** Fork: when the person did it. The caller knows; here it can already be later. */
+    actedAt: Date;
   }): Promise<void> {
     const state = await status(input.companyId);
     if (!state.experimentalEnabled) return;
@@ -881,6 +898,7 @@ export function decisionPrioritizationService(
     );
 
     await db.transaction(async (tx) => {
+      if (await resetSince(tx, input.companyId, input.userId, input.actedAt)) return;
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.decisionProfileDistillation, input.companyId);
       await tx.insert(userDecisionBehaviorEvents).values({
         companyId: input.companyId,
@@ -899,8 +917,10 @@ export function decisionPrioritizationService(
   }
 
   async function resetUserProfile(companyId: string, userId: string): Promise<void> {
-    const now = nowFn();
     await db.transaction(async (tx) => {
+      await takeCardHistory(tx, companyId, userId);
+      // Fork: read once the history is this reset's, so every card it deletes is from before it.
+      const now = nowFn();
       const [existing] = await tx
         .select()
         .from(userDecisionProfiles)
@@ -940,6 +960,15 @@ export function decisionPrioritizationService(
           and(
             eq(userAttentionScores.companyId, companyId),
             eq(userAttentionScores.userId, userId),
+          ),
+        );
+      // Fork: the cards it learned from go too. No profile reads a card from before a reset.
+      await tx
+        .delete(userDecisionBehaviorEvents)
+        .where(
+          and(
+            eq(userDecisionBehaviorEvents.companyId, companyId),
+            eq(userDecisionBehaviorEvents.userId, userId),
           ),
         );
     });

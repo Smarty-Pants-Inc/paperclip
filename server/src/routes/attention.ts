@@ -246,6 +246,7 @@ export function attentionRoutes(
   // addressee, so the card leaves every other person's pool. Board users only;
   // it changes where the card shows, never who may answer it.
   router.post("/companies/:companyId/attention/:sourceKind/:sourceId/claim", async (req, res) => {
+    const actedAt = new Date();
     const { companyId, userId, sourceKind, sourceId } = cardRequest(req);
     if (!userId) {
       res.status(403).json({ error: "User context required" });
@@ -280,6 +281,7 @@ export function attentionRoutes(
         sourceKind: claim.sourceKind,
         sourceId: claim.sourceId,
         action: "claimed",
+        actedAt,
       });
     }
     res.json({
@@ -298,6 +300,7 @@ export function attentionRoutes(
     "/companies/:companyId/attention/:sourceKind/:sourceId/close",
     validate(attentionCloseSchema),
     async (req, res) => {
+      const actedAt = new Date();
       const { companyId, userId, sourceKind, sourceId } = cardRequest(req);
       if (!userId) {
         res.status(403).json({ error: "User context required" });
@@ -395,6 +398,7 @@ export function attentionRoutes(
           sourceId,
           action: body.mode === "archive" ? "archived" : "snoozed",
           fallbackTitle: reason,
+          actedAt,
         });
       }
       const result: AttentionCloseResult = { sourceKind, sourceId, mode: body.mode, closedByUserId: userId, issueId, until };
@@ -408,6 +412,7 @@ export function attentionRoutes(
     "/companies/:companyId/attention/:sourceKind/:sourceId/transfer",
     validate(attentionTransferSchema),
     async (req, res) => {
+      const actedAt = new Date();
       const { companyId, userId, sourceKind, sourceId } = cardRequest(req);
       if (!userId) {
         res.status(403).json({ error: "User context required" });
@@ -456,6 +461,7 @@ export function attentionRoutes(
           sourceId: transfer.sourceId,
           action: "transferred",
           fallbackTitle: reason,
+          actedAt,
         });
       }
       const result: AttentionTransferResult = {
