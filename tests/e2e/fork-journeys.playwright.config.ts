@@ -8,6 +8,8 @@ import base from "./playwright.config";
 // inside every e2e shard. The fork-parallel project runs with --shard=i/n; the fork-serial project
 // runs alone on one worker, because its specs change instance-wide state.
 const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts"];
+// Need signed-in people and a server setting: run only by the dedicated Float configs.
+const OWN_CONFIG = ["float-*.fork.journey.ts"];
 const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
   || Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
 const chromium = base.projects?.[0] ?? {};
@@ -25,7 +27,7 @@ export default defineConfig({
   outputDir: `./test-results-fork-${RUN}`,
   reporter,
   projects: [
-    { ...chromium, name: "fork-parallel", testIgnore: SERIAL },
+    { ...chromium, name: "fork-parallel", testIgnore: [...SERIAL, ...OWN_CONFIG] },
     { ...chromium, name: "fork-serial", testMatch: SERIAL, fullyParallel: false },
   ],
 });

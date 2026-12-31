@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
 @import "tailwindcss";
+@import "./float/float.css";
 @plugin "@tailwindcss/typography";
 
 /* offline-recovery:start */
