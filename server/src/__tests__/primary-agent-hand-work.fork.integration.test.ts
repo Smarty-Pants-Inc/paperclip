@@ -1309,6 +1309,55 @@ describe("handing one-time work to another person's main agent", () => {
       }
     });
 
+    /** The main agent of a member who is not active now. */
+    async function mainAgentOfInactive(status: string) {
+      const person = await member("Away"), agentId = await agentOf(person);
+      await server.db.insert(userCompanyPreferences).values({ companyId, userId: person, primaryAgentId: agentId, primaryAgentInitialized: true });
+      await server.db.update(companyMemberships).set({ status })
+        .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, person)));
+      return agentId;
+    }
+
+    /** A request in a run of its own. */
+    async function callInRun(agentId: string, person: string | null, path: string, body: object) {
+      const id = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running", responsibleUserId: person,
+        runtimeMode: "native", invocationSource: "timer", contextSnapshot: {} });
+      return agentCall(agentId, companyId, person, "PATCH", path, body, id);
+    }
+
+    it.each(["suspended", "pending"])("starts the main agent of a member who is not active without the settings of an earlier agent: %s", async status => {
+      const main = await mainAgentOfInactive(status), existing = await task(personP, ordinaryAgentH), path = `/issues/${existing.id}`;
+      await observed(await callH("PATCH", path, settings({ ...chosen, ...extra }, { useProjectWorkspace: true })), 200);
+      // Only a main agent may still give this agent a task.
+      await observed(await callInRun(mainAgentM, personQ, path, { assigneeAgentId: main }), 200);
+      await expectEarlierSettingsOff(existing.id, main);
+    });
+
+    it.each(["suspended", "pending"])("keeps other run settings with a member who is not active, in a run without a person: %s", async status => {
+      const existing = await task(null, await mainAgentOfInactive(status)), path = `/issues/${existing.id}`;
+      const before = await state();
+      const refused = await observed(await callInRun(unattended, null, path, settings({ ...chosen, ...extra })), 403);
+      for (const name of Object.keys(extra)) expect(refused.error).toContain(`adapterConfig.${name}`);
+      expect((await state()).tasks).toEqual(before.tasks);
+      await observed(await callInRun(unattended, null, path, settings(chosen)), 200);
+      expect(await savedSettings(existing.id)).toEqual({ adapterConfig: chosen });
+    });
+
+    it("wakes nobody when a main agent hands a blocked task to a suspended member's main agent", async () => {
+      const main = await mainAgentOfInactive("suspended");
+      const blocked = await task(personP, ordinaryAgentH), open = await task(personP, ordinaryAgentH);
+      await observed(await humanCall(personP, "PATCH", `/issues/${blocked.id}`,
+        { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for my word" } }), 200);
+      const before = await wakesFor(blocked.id);
+      expect(await observed(await callInRun(mainAgentM, personQ, `/issues/${blocked.id}`, { assigneeAgentId: main }), 200))
+        .toMatchObject({ status: "blocked", assigneeAgentId: main });
+      // Wakes are written after the answer; a later one shows that they have arrived.
+      await observed(await callInRun(mainAgentM, personQ, `/issues/${open.id}`, { assigneeAgentId: main }), 200);
+      await expect.poll(async () => (await wakesFor(open.id)).filter((row) => row.agentId === main).length, { timeout: 10_000 }).toBe(1);
+      expect(await wakesFor(blocked.id)).toEqual(before);
+    });
+
     /** An admin's request that makes the agent this new member's main agent. */
     async function choice() {
       const admin = await member("Admin", "owner"), person = await member("New owner"), agentId = await agentOf(admin);
@@ -1368,5 +1417,19 @@ describe("handing one-time work to another person's main agent", () => {
       await observed(await choosing!, 200);
       await expectEarlierSettingsOff(existing.id, agentId);
     });
+  });
+
+  it.each(["suspended", "pending"])("hands work over only to an active member's main agent: %s", async status => {
+    const owner = and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, personQ));
+    const existing = await task(personP);
+    await server.db.update(companyMemberships).set({ status }).where(owner);
+    const before = await state();
+    try {
+      await observed(await callH("POST", `/companies/${companyId}/issues`, { title: "New work", status: "todo", assigneeAgentId: mainAgentM }), 403);
+      await observed(await callH("PATCH", `/issues/${existing.id}`, { assigneeAgentId: mainAgentM }), 403);
+      expect(await state()).toEqual(before);
+    } finally {
+      await server.db.update(companyMemberships).set({ status: "active" }).where(owner);
+    }
   });
 });

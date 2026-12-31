@@ -16,6 +16,13 @@ export class PersistedExecutionWaitRefusal extends HttpError {
   constructor(message: string, details?: unknown) { super(409, message, details); }
 }
 
+/** What the page says when admission names no other reason for a message to wait. A recovery is named only when one is open: most of these messages
+ * wait only for the run before them to close, and need nobody to repair anything. */
+export function unnamedExecutionWait(recoveryActionId: unknown) {
+  return { reason: "execution_recovery", message: typeof recoveryActionId === "string" && recoveryActionId ? "Waiting for execution recovery. Your message is saved."
+    : "Your message is saved. Your agent takes it as soon as the reply before it is finished." };
+}
+
 /** The wait text of a Pause-saved receipt that a recovery hold refused as older than the stopped run. */
 export const PAUSE_SAVED_RECOVERY_WAIT_MESSAGE =
   "Saved while the agent was paused. It waits for the previous run's recovery and is sent once recovery allows it.";

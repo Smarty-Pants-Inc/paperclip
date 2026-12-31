@@ -137,6 +137,10 @@ const transportDiagnostics = new WeakMap<object, RemoteRunnerRecoveryDiagnostic>
 export function attachRemoteRunnerRecoveryDiagnostic(error: unknown, diagnostic: RemoteRunnerRecoveryDiagnostic): unknown {
   if (error && typeof error === "object") {
     transportDiagnostics.set(error, diagnostic);
+    const record = error as Record<string, unknown>;
+    if (record.code === REMOTE_RUNNER_RECOVERY_ERROR_CODE && "remoteRunnerRecovery" in record) {
+      record.remoteRunnerRecovery = diagnostic;
+    }
     return error;
   }
   return new RemoteRunnerRecoveryError(diagnostic);
@@ -186,7 +190,10 @@ function readRelaunchRefusals(value: unknown): Pick<RemoteRunnerRecoveryDiagnost
 
 export function readRemoteRunnerRecoveryError(error: unknown): RemoteRunnerRecoveryDiagnostic | null {
   let candidate = error;
-  for (let depth = 0; depth < 4 && candidate && typeof candidate === "object"; depth++) {
+  const seen = new Set<object>();
+  for (let depth = 0; depth < 8 && candidate && typeof candidate === "object"; depth++) {
+    if (seen.has(candidate)) return null;
+    seen.add(candidate);
     const transportDiagnostic = transportDiagnostics.get(candidate);
     if (transportDiagnostic) return transportDiagnostic;
     try {
@@ -203,13 +210,10 @@ export function readRemoteRunnerRecoveryError(error: unknown): RemoteRunnerRecov
 export const REMOTE_RECOVERY_MARKER_READ_SCRIPT =
   'test ! -L "$1" || exit 32; test -f "$1" || exit 31; cat -- "$1" || exit 33';
 
-export const REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT = [
+const processCheckScript = (pidProof: readonly string[]) => [
   "set -eu",
   "identity_path=$1; expected_nonce=$2; expected_runner_id=$3; expected_pid=$4",
-  'test ! -L "$identity_path" || exit 42',
-  'test -f "$identity_path" || exit 41',
-  '{ IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path" || exit 43',
-  'test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test "$pid" = "$expected_pid" && test -n "$started_at" || exit 44',
+  ...pidProof,
   String.raw`node -e '
 const fs = require("node:fs");
 const [pid, runnerId, expectedGeneration] = process.argv.slice(1);
@@ -353,6 +357,20 @@ if (!args.includes("--runner-id") || !args.includes(runnerId)) {
 }
 ' "$pid" "$expected_runner_id"` + ' "${5:-}"',
 ].join("; ");
+export const REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT = processCheckScript([
+  'test ! -L "$identity_path" || exit 42',
+  'test -f "$identity_path" || exit 41',
+  '{ IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path" || exit 43',
+  'test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test "$pid" = "$expected_pid" && test -n "$started_at" || exit 44',
+]);
+/** Fork: for a Runner whose process number, start and boot the server knows from its own launch. The living process proves who it is,
+ * never a file: the disk of a woken sandbox can be swapped under it (measured on Boat), and then the file is away for a moment. */
+export const REMOTE_RUNNER_LIVE_PROCESS_CHECK_SCRIPT = processCheckScript(["pid=$expected_pid"]);
+/** Fork: a look that says neither "alive" nor "gone". The command had no result, did not run, or could not read the process. */
+export function runnerLookProvesNothing(look: { exitCode: number | null; timedOut: boolean }): boolean {
+  return look.exitCode !== 0
+    && ["probe_failed", "probe_timeout", "fingerprint_unavailable"].includes(remoteRecoveryProbeReason("process_verification", look.exitCode, look.timedOut));
+}
 
 export function remoteRecoveryProbeReason(stage: RemoteRunnerRecoveryDiagnostic["stage"], exitCode: number | null, timedOut: boolean): RemoteRunnerRecoveryDiagnostic["reason"] {
   if (timedOut) return "probe_timeout";
@@ -438,4 +456,12 @@ export function runnerStateMatchesSettledExitPolicy(
         || runnerStateRequestsFreshBootstrap(state)
       );
   }
+}
+
+export function formatRemoteRunnerRecoveryLabel(diagnostic: RemoteRunnerRecoveryDiagnostic): string {
+  return (
+    `${diagnostic.stage}/${diagnostic.reason}` +
+    `${diagnostic.runnerLifecycle ? `/${diagnostic.runnerLifecycle}` : ""}` +
+    `${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`
+  );
 }

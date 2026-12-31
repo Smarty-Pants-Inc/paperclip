@@ -12,6 +12,7 @@ import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlac
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
 import { formatAnswerDuration, taskChatAnswerElapsed } from "./answer-clock";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
+import { TaskChatInterruptedRuns, TaskChatOpenAnswer } from "./open-answer-context.fork";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
 
@@ -62,6 +63,9 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
   /** A saved reply whose end is not proven yet: its time and Copy, without "Worked for". */
   endPending?: boolean;
 }) {
+  // Fork: Interrupt is the person's own Stop, made to send their next message.
+  const interrupted = useContext(TaskChatInterruptedRuns);
+  if (cancelled && runId && interrupted.has(runId) && state === answerEndState({ duration, failed, cancelled })) state = answerEndState({ duration, personStopped: true });
   // A pending question survives independently; it cannot repaint a failed run.
   if (failed && waiting && !cancelled) state = answerEndState({ failed, duration });
   waiting = waiting && !failed;
@@ -139,14 +143,17 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
   const end = answer.completedAtMs ?? (answer.createdAtIso && !answer.nativeEndPending ? Date.parse(answer.createdAtIso) : undefined);
   const duration = end == null ? null
     : formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs: runClock?.startedAtMs ?? startedAtMs, finishedAtMs: end }));
-  const sealed = end != null && Number.isFinite(end) && duration != null;
+  // Fork: while the agent goes on after this answer, its time and Copy stay and "Worked for" waits. A saved answer's time can lie a moment before its text's.
+  const open = useContext(TaskChatOpenAnswer);
+  const goesOn = open != null && open.runId === runId && end != null && end >= open.answeredAtMs - 1_500;
+  const sealed = end != null && Number.isFinite(end) && duration != null && !goesOn;
   return <div className="task-chat-answer-footer-slot" data-testid="task-chat-answer-footer-slot"
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
       placedWithAnswer state={answerEndState({ duration })} duration={duration}
       at={end} timestamp={answer.timestamp} copyText={answer.text} actions={actions} />
-      : answer.nativeEndPending && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
-        placedWithAnswer endPending state={answerEndState({})} at={answer.createdAtIso}
+      : (answer.nativeEndPending || goesOn) && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
+        placedWithAnswer endPending state={answerEndState({})} at={goesOn ? end : answer.createdAtIso}
         timestamp={answer.timestamp} copyText={answer.text} actions={actions} /> : !endingOwnedByRun ? actions : null}
   </div>;
 }

@@ -2,13 +2,13 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql, type SQL } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueComments, issueRecoveryActions, issues,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -200,6 +200,9 @@ describe("a task on hold after a failed setup", () => {
       await heartbeat.drainActiveRunExecutions();
       return check;
     };
+    /** A run's claim is as old as the run: the order of starts is read from both. */
+    const ageClaims = (back: SQL) => db.update(nativeRunFinalizations).set({ createdAt: sql`${nativeRunFinalizations.createdAt} ${back}` })
+      .where(eq(nativeRunFinalizations.companyId, companyId));
     /** The hold is `minutes` old: its times and those of every record so far move back. */
     const age = async (minutes: number) => {
       const back = sql`- make_interval(mins => ${minutes})`;
@@ -207,6 +210,7 @@ describe("a task on hold after a failed setup", () => {
       await db.update(activityLog).set({ createdAt: sql`${activityLog.createdAt} ${back}` }).where(eq(activityLog.companyId, companyId));
       await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} ${back}`, finishedAt: sql`${heartbeatRuns.finishedAt} ${back}` })
         .where(eq(heartbeatRuns.companyId, companyId));
+      await ageClaims(back);
     };
     /** The next try is `minutes` away, so the runs so far move back. Without this a day of failed runs would lie in the
      * same real minutes, and the company-wide brake for runs that fail before they start would pause the sweep. */
@@ -214,6 +218,7 @@ describe("a task on hold after a failed setup", () => {
       const back = sql`- make_interval(mins => ${minutes})`;
       await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} ${back}`, startedAt: sql`${heartbeatRuns.startedAt} ${back}`,
         finishedAt: sql`${heartbeatRuns.finishedAt} ${back}` }).where(eq(heartbeatRuns.companyId, companyId));
+      await ageClaims(back);
     };
     /** Who named Blocked since the hold, in order. */
     const blockedRecords = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),

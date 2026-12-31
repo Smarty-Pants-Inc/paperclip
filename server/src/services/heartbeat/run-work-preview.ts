@@ -8,7 +8,12 @@ import { reasoningItemFields } from "./conversation-events.js";
 export interface WorkMark {
   at: string;
   name: string | null;
-  kind: "tool" | "check" | "progress" | "reasoning" | "compaction";
+  /**
+   * `answer`: a completed final message that a later completed final of the same provider turn follows.
+   * Only the turn's last answer is saved as the reply; the thread reads such a run's full transcript
+   * on open, so the earlier answer is drawn there as it was live.
+   */
+  kind: "tool" | "check" | "progress" | "reasoning" | "compaction" | "answer";
   /** Run cursor at the first receipt, for ordering against protected reasoning. */
   eventSeq?: number;
   /** A compaction's context size before and after, when the provider reported them. */
@@ -116,6 +121,7 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
       select ${eventRunIdSelect}coalesce(e.emitted_at, to_jsonb(e.created_at)#>>'{}') observed_at, e.seq, e.event_type,
         e.item_type, e.namespace,
         case when e.reasoning then 'reasoning'
+             when e.earlier_answer then 'answer'
              when e.event_type = 'verification.recorded' or e.p_kind = 'verification' then 'check'
              when activity.type is not null and activity.type in ('terminal.input.sent', 'memory.citation.referenced') then 'tool'
              when activity.type is not null or e.p_channel in ('progress','commentary') then 'progress'
@@ -138,6 +144,7 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
           case when e.event_type in ('item.started','item.completed') then (${reasoning.isReasoning}) is true else false end as reasoning,
           case when e.event_type = 'item.completed' and ${reasoning.condition} and ${reasoning.hasDisplayText}
             then ${reasoning.itemId} end as reasoning_id,
+          case when e.event_type = 'item.completed' then ${earlierAnswer} is true else false end as earlier_answer,
           er."emittedAt" as emitted_at,
           er."itemId" as env_item_id,
           pr.schema as p_schema,
@@ -217,6 +224,7 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
           or activity.type is not null
           or e.event_type = 'verification.recorded'
           or (e.event_type = 'item.completed' and (e.p_kind = 'verification' or (e.p_channel in ('progress','commentary') and e.has_nonempty_text)))
+          or e.earlier_answer
         ) end
     ) facts group by ${runIdGroupBy}kind, identity
   ) calls`;
@@ -236,6 +244,19 @@ const compactionFacts = sql`coalesce(jsonb_agg(jsonb_build_object(
   order by c.seq), '[]'::jsonb)`;
 const compactionCondition = sql`c.event_type = 'context.compacted'
   and c.payload #>> '{prpEvent,payload,schema}' = ${PROVIDER_ACTIVITY_PRESENTATIONS["context.compacted"].schema}`;
+
+// A nonempty completed final assistant message, as run-answer-completions reads one.
+const finalAnswer = (envelope: ReturnType<typeof sql>) => sql`(${envelope}->'payload'->>'kind' in ('agentMessage', 'assistant_message')
+  and ${envelope}->'payload'->>'channel' = 'final'
+  and nullif(trim(${envelope}->'payload'->>'text'), '') is not null)`;
+
+// A turn can write several answers; its last one is saved as the reply. Mark an earlier one (body-free).
+const earlierAnswer = sql`(e.event_type = 'item.completed' and ${finalAnswer(sql`_env_raw.raw_env`)} and exists (
+  select 1 from heartbeat_run_events later
+  where later.company_id = e.company_id and later.run_id = e.run_id and later.seq > e.seq
+    and later.event_type = 'item.completed'
+    and ${finalAnswer(sql`(later.payload->'prpEvent')`)}
+    and (later.payload->'prpEvent'->>'turnId') is not distinct from (_env_raw.raw_env->>'turnId')))`;
 
 // Compact opens need work marks, never reasoning words, tool bodies or logs.
 // Project each item once across start, progress and completion receipts.

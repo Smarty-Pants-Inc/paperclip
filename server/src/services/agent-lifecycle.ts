@@ -25,7 +25,7 @@ import { lockTasksWithOtherSettings } from "./main-agent-task-settings.fork.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
 import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
-import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
+import { prepareAgentHire, initializeAgentHire, initializeAgentHireWithMembership, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
 import { resolveApprovedHireRunner } from "./hire-proposal.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -40,7 +40,12 @@ import { isProviderApiSetupDraft } from "./native-runtime/provider-api-placement
 export { scheduleAgentLifecycle, processAgentLifecycle } from "../modules/agent-lifecycle/index.js";
 export type { LifecycleDriver, LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 
-export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): lifecycle.LifecycleEffects {
+export type AgentLifecycleOptions = {
+  /** Hires write the new agent's active membership and tasks:assign grant in the hire transaction. */
+  hiresGrantMembership?: boolean;
+};
+
+export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}, options: AgentLifecycleOptions = {}): lifecycle.LifecycleEffects {
   return {
     async setupRequiresPreparation(db, companyId, environmentId, profile) {
       if (isProviderApiSetupDraft(profile)) return false;
@@ -112,7 +117,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     resolveApprovedHireRunner,
     lockDraftTasks: lockTasksWithOtherSettings,
     prepareHire: prepareAgentHire,
-    initializeHire: initializeAgentHire,
+    initializeHire: options.hiresGrantMembership ? initializeAgentHireWithMembership : initializeAgentHire,
     initializeHeadless: initializeDurableAgentFiles,
     prepareHireApproval: prepareAgentHireApproval,
     completeHireApproval: completeAgentHireApproval,
@@ -120,10 +125,12 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
   };
 }
 
-export function createAgentLifecycle(db: Db, hooks: BudgetServiceHooks = {}) {
-  const service = lifecycle.createAgentLifecycle(db, createAgentLifecycleEffects(hooks));
+export function createAgentLifecycle(db: Db, hooks: BudgetServiceHooks = {}, options: AgentLifecycleOptions = {}) {
+  const service = lifecycle.createAgentLifecycle(db, createAgentLifecycleEffects(hooks, options));
   return {
     ...service,
+    // True when this lifecycle's hires write the membership and tasks:assign grant in their transaction.
+    hiresGrantMembership: options.hiresGrantMembership === true,
     // A status-carrying PATCH is one configuration + lifecycle transaction.
     // Retry the complete operation, with a fresh post-commit list per attempt.
     updateAndTransition: (...args: Parameters<typeof service.updateAndTransition>) =>

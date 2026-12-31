@@ -139,6 +139,8 @@ export type QueuedRunFacts = {
   requiresRemovalCheckout?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
   continuationDecisionChanged?: boolean;
+  /** Fork: a person blocked the task after this waiting run was asked for, and the run carries no comment and no later decision of a person. */
+  personBlockedSince?: boolean;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
@@ -160,6 +162,8 @@ export type QueuedRunFacts = {
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
+  /** Fork: the status from which a person's words start this run, as their plain message would (person-answer-start.fork.ts). */
+  startsLikeMessageFrom?: string | null;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
@@ -174,6 +178,8 @@ export type QueuedRunFacts = {
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
+  /** The task is cancelled, and the run's message was written before that. A message after the cancel still starts a run. */
+  wakeCommentBeforeCancel?: boolean;
   /** Verified from current company-scoped parent/child state immediately before dispatch. */
   isCompletedOnboardingHandoffWake?: boolean;
 
@@ -544,7 +550,8 @@ export function decideQueuedRunStaleness(
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
     const earlyStatus = decideIssueStatus({
       status: facts.issueStatus,
-      requiresInProgress: facts.issueStatus !== "in_review" && !canStartFromTodo && !answersBlockedTask,
+      requiresInProgress: facts.issueStatus !== "in_review" && !canStartFromTodo && !answersBlockedTask &&
+        !(facts.startsLikeMessageFrom && facts.startsLikeMessageFrom === facts.issueStatus),
       terminalBypass: true,
     });
     if (earlyStatus === "not_in_progress") {
@@ -658,6 +665,13 @@ export function decideQueuedRunStaleness(
     };
   }
 
+  // Fork: the checks above have decided already on a run that brings a person's answer to a card.
+  if (facts.personBlockedSince && !facts.isResolvedInteractionContinuation && !facts.isConnectionContinuation) {
+    return { stale: true, errorCode: "issue_blocked",
+      reason: "Cancelled because a person set the task to Blocked after this run was queued. The task stays blocked",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
+  }
+
   if (facts.retryReasonKind === "native_safe_replacement" && facts.dependenciesBlocked && !facts.continuesNoWorkRunOnBlockedTask) {
     return { stale: true, errorCode: "issue_dependencies_blocked",
       reason: "Cancelled because issue dependencies became blocked before replacement dispatch",
@@ -683,7 +697,8 @@ export function decideQueuedRunStaleness(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
+    terminalBypass: (!(facts.wakeCommentBeforeCancel && facts.issueStatus === "cancelled") &&
+      (facts.resumeIntent || facts.wakeCommentIdPresent)) || (
       facts.isCompletedOnboardingHandoffWake === true &&
       facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
     ),
