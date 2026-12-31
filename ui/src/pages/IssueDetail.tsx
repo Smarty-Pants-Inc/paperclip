@@ -9838,6 +9838,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         agent={(hasLiveRuns && agentMap.get(liveRunSummary.workingAgentId ?? activeRunSummary.workingAgentId ?? "")) || null}
         queued={headerWaiting}
         queue={headerAgentQueue}
+        modelWait={headerModelWait}
         mentions={mentionOptions}
         externalReferences={externalObjectsState.isEnabled ? externalObjectsState.markdownReferences : undefined}
         {...textUploads}
