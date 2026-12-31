@@ -86,13 +86,15 @@ function OwnedTaskTitleCard({
           </button>
         </h2>
         {/* Not until leaving the page has started its send: see the effect above. */}
-        {!open && !wasOpen.current && (text.unsent || text.failed || text.uploading) ? (
-          <button type="button" onClick={openPage} className="min-w-0 max-w-2/5 truncate text-xs" title={text.reason ?? text.status ?? undefined}>
+        {!open && !wasOpen.current && (text.unsent || text.failed || text.uploading || text.uploadError) ? (
+          <button type="button" onClick={openPage} className="min-w-0 max-w-2/5 truncate text-xs" title={text.reason ?? text.uploadError ?? text.status ?? undefined}>
             {text.failed || text.conflicts.length ? (
               <span className="text-destructive">
                 {text.unsent ? <><span>Draft</span> · </> : null}
                 {text.reason?.includes("over the limit") ? "Too long" : text.reason ?? (text.conflicts.length ? "Out of date" : "Not saved")}
               </span>
+            ) : text.uploadError ? (
+              <span className="text-destructive">{text.uploadError}</span>
             ) : <Badge variant="outline" className="text-(length:--text-nano)">{text.uploading ? "Uploading…" : "Draft"}</Badge>}
           </button>
         ) : null}
