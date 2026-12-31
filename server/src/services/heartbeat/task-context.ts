@@ -10,6 +10,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
+import type { RecoverySnapshot } from "../native-runtime/native-wake-receipt.fork.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
@@ -167,6 +168,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
+  let nativeRecoveries: RecoverySnapshot | undefined;
   const providerExcerpts: ProviderExcerpts = input.providerExcerpts ?? new WeakMap();
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
@@ -224,7 +226,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             nativeProviderSessionId: agent.adapterType === "paperclip_runner" ? taskSession?.sessionDisplayId : null,
             summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
-            ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
+            ...(agent.adapterType === "paperclip_runner" ? {
+              onNativeReadState: state => { context.nativeContinuationReadState = state; },
+              onNativeRecoveries: snapshot => { nativeRecoveries = snapshot; },
+            } : {}),
           // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so
           // the task keeps running (withheld-answers.ts). The wake payload awaits this same promise.
           }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))
@@ -833,6 +838,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     wake.fallbackFetchNeeded = wake.truncated;
   };
   const refreshProviderExcerpts = { sources: providerExcerpts, refreshMarkdown, refreshCompleteness };
-  return { continuationSummary, executionContinuation, excludedHistoryIds, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
+  return { continuationSummary, executionContinuation, excludedHistoryIds, nativeRecoveries, paperclipWakePayload, safeWakeComments, refreshProviderExcerpts,
     safeWakeCommentContext: parkedWithheld.includes(String(safeWakeCommentContext?.id)) ? null : safeWakeCommentContext, pinnedSkillTest };
 }

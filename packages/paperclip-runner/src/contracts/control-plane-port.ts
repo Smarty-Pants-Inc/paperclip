@@ -50,6 +50,12 @@ export interface CheckpointControlPlaneSessionOptions {
    * must settle without committing a new snapshot.
    */
   signal: AbortSignal;
+  /**
+   * This run's task opening goes out next: to the conversation that the
+   * execution resumed ("kept"), or to one that it just opened ("new"). No
+   * opening is submitted before such a checkpoint committed.
+   */
+  opening?: "kept" | "new";
 }
 
 export interface ReplayControlPlaneEventsInput {

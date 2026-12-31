@@ -27,6 +27,7 @@ import {
   toolInvocations,
 } from "@paperclipai/db";
 import type {
+  CheckpointControlPlaneSessionOptions,
   CompleteControlPlaneRunInput,
   ControlPlanePort,
   NativeRunEvent,
@@ -55,6 +56,7 @@ import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
+import { countOpening } from "./native-wake-receipt.fork.js";
 import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
 import { trackRunIntake } from "../run-intake-stall-watch.js";
@@ -446,7 +448,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     return redactRunnerApiPayloads(this.#identityRedactor.redact(payload));
   }
 
-  async checkpointSession(snapshot: PersistedNativeSession, options?: { signal: AbortSignal }): Promise<void> {
+  async checkpointSession(snapshot: PersistedNativeSession, options?: CheckpointControlPlaneSessionOptions): Promise<void> {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
@@ -553,6 +555,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           ...(recovery ? { nativeControllerRecovery: createNativeControllerRecovery(snapshot, recovery.compatibility,
             header ? { runId: this.#binding.runId, runnerInstanceId: header.runnerInstanceId,
               normalizedSessionId: header.normalizedSessionId } : null) } : {}),
+          // Fork: no opening goes out before this commits, so an earlier one's delivery note can never stand for it.
+          ...(options?.opening ? countOpening(record(run.runnerProfileJson), options.opening) : {}),
         };
       // Driver/live snapshots may already describe a terminal result before
       // completeRun accepts it. Persist that observation without a handled
