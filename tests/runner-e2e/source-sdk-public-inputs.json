@@ -742,7 +742,7 @@
     "packages/shared/src/types/routine.ts": "91e0ef88cfe344a77dc955caaebd062e84c88054",
     "packages/shared/src/types/runtime-exposure.ts": "785f053a7ad5448cde94f36738cdb90585bbc92e",
     "packages/shared/src/types/search.ts": "87fd2fb83ed39953724354d85c6130e880a08aeb",
-    "packages/shared/src/types/secrets.ts": "f7b7233873983058e49164a04d571695e7be07f9",
+    "packages/shared/src/types/secrets.ts": "a92e186826867a1b4565dd18ab811a7e318e7e95",
     "packages/shared/src/types/server-info.ts": "5c9ae793bb912f68f5dc22a43735605a142b85dd",
     "packages/shared/src/types/sidebar-badges.ts": "d1ba9a64271eaee1c66ec9cc43c44f26ed769d8b",
     "packages/shared/src/types/sidebar-preferences.ts": "4e58183e4bf23dc16d332781fb25d4d7cb709c75",

@@ -1,7 +1,6 @@
 import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
-import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
-import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/domain/policy.js";
+import { QUEUED_MESSAGES_DELIVERED_REASON, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { logActivityAfterCommit } from "../activity-log.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";

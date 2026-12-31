@@ -11,6 +11,7 @@ import { findTransientEnvironmentRpcUnavailableError } from "./environment-provi
 import { isSandboxProviderDiskFullError } from "./native-runtime/native-sandbox-disk-full.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { captureRemoteWorkspaceDirectory, packedNodeProgram, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
+import { readWorkspaceGitCheck, readWorkspaceGitCheckRuns, type WorkspaceGitCheck, type WorkspaceGitCheckRuns } from "./remote-workspace-git-check.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -942,6 +943,8 @@ export type RemoteWorkspaceSavePhaseTiming = {
   transferMs?: number;
   /** The tree's metadata matched the last full capture, so its receipt was reused without reading the files. */
   unchangedTree?: boolean;
+  /** Git repositories in the capture, and how many of their histories and packs had to be checked, not known from the parent save. */
+  gitCheckRuns?: WorkspaceGitCheckRuns;
   /** A refused capture waited this long for a resumed sandbox's restored disk; restoreRetried says whether it then ran once more. */
   restoreWaitMs?: number; restoreRetried?: boolean;
   byteSize?: number;
@@ -968,6 +971,8 @@ export function remoteWorkspaceSaveMetFullDisk(error: unknown): boolean {
 
 export async function captureRemoteWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  /** What the parent save's capture checked in its Git repositories (savedWorkspaceGitCheck). Without it everything is checked. */
+  checkedGit?: WorkspaceGitCheck | null;
   /**
    * Called with the sandbox's immutable capture receipt before the archive is downloaded. When it
    * returns true the caller has proven these exact bytes are already saved, so only the archive's
@@ -1105,6 +1110,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  checkedGit?: WorkspaceGitCheck | null;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
   compressFiles?: boolean;
 }) {
@@ -1149,7 +1155,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive${input.compressFiles ? ",...process.argv.slice(5)" : ""}],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(5)],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1178,9 +1184,11 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  // Keep both the capture program and its argument list unchanged when compression is off.
+  // The helper reads the size bounds for compression and then the parent save's Git record by their place. "0" bounds compress nothing.
   const args = ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)];
   if (input.compressFiles) args.push(String(COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES), String(COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES));
+  else if (input.checkedGit) args.push("0", "0");
+  if (input.checkedGit) args.push(JSON.stringify({ states: input.checkedGit.states, packs: input.checkedGit.packs }));
   const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
@@ -1195,22 +1203,25 @@ async function captureSandboxWorkspaceArchive(input: {
       throw retry instanceof Error && retry.message === REMOTE_WORKSPACE_RESTORE_PENDING ? new Error(REMOTE_WORKSPACE_SANDBOX_RESTORING) : retry;
     });
   }
-  const { layout, availableBytes, ...receipt } = JSON.parse(output) as {
+  const { layout, availableBytes, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, ...receipt } = JSON.parse(output) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
+    gitCheck?: unknown; gitCheckRuns?: unknown;
   };
+  const gitCheck = readWorkspaceGitCheck(reportedGitCheck), gitCheckRuns = readWorkspaceGitCheckRuns(reportedGitCheckRuns);
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
     ? availableBytes : undefined;
   if (!["legacy", "captured"].includes(layout) || !/^[a-f0-9]{64}$/.test(receipt.manifestDigest) || !/^[a-f0-9]{64}$/.test(receipt.sha256)
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
+  if (gitCheckRuns) timing.gitCheckRuns = gitCheckRuns;
   const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
   // These exact bytes are already saved: publication needs only the manifest, which the
   // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.
   if (input.reusesSavedArchive && await input.reusesSavedArchive(receipt)) {
     const manifest = await transferCapturedManifest(input.target, input.operationId, staged.directory, sandboxArchive,
       receipt.manifestDigest).catch(() => null);
-    if (manifest) return { ...receipt, ...manifest, archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
+    if (manifest) return { ...receipt, ...manifest, ...(gitCheck ? { gitCheck } : {}), archiveBodySkipped: true as const, usedReadOnlyFallback: false as const,
       ...(sandboxAvailableBytes !== undefined ? { sandboxAvailableBytes } : {}) };
   }
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-upload-"));
@@ -1225,6 +1236,7 @@ async function captureSandboxWorkspaceArchive(input: {
     if (!transferred.isFile() || transferred.size !== receipt.byteSize) throw new Error(REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH);
     return {
       ...receipt,
+      ...(gitCheck ? { gitCheck } : {}),
       archivePath,
       cleanup: () => rm(root, { recursive: true, force: true }),
       usedReadOnlyFallback: false as const,

@@ -251,6 +251,35 @@ includes a new sandbox restored from a snapshot, and a tree whose Git storage
 the fingerprint cannot cover: a linked worktree, a common directory or alternate
 objects outside the workspace, or a link inside Git storage.
 
+A full capture checks every Git repository in its private copy before it reports
+success: `git fsck --connectivity-only` for the history, `git index-pack
+--verify` for each pack, and a hash of each loose object. The checks run one
+after the other beside the writing of the archive, which is removed if one of them
+fails. What passed is named by a digest of its content, and the server keeps those digests as
+`metadata.gitCheck` of the snapshot, in the transaction that commits it. The next
+capture gets the record of its parent snapshot as an argument:
+
+- A repository with the same content in every file of `.git` skips the history
+  and pack checks. Only the file times, file numbers, owners and sizes in the
+  index don't count, because `git status` rewrites them after a restore.
+- In any other repository the history check runs in full, and so does the check
+  of each pack that the record doesn't name.
+- The loose objects of a repository that changed are all hashed.
+- A record holds only for the bytes that are in the archive. Git and the archive read the copy at different times, so the
+  copy is hashed before and after the checks, and the archive's own list must name the same content. Otherwise the capture
+  is refused as changed (`check=git_copy`), like a workspace that changed while it was read.
+- If anything wrote to the copy during the checks, even the same bytes, the save goes on without a record of that
+  repository, and the next one checks it again. Git itself does that to a repository with a sparse index, because it
+  makes the lists of the folders that the index leaves out. So such a copy is checked before it is listed and archived.
+
+The check's version, Git's version and the object format are part of each digest.
+A record that is missing, cut to its limit of 150 digests, or made for anything
+else therefore costs the whole check and never skips one. Nothing is read from
+the sandbox to decide this. An import that reads its source only once leaves no
+record. An unchanged folder that was checked in full gives its record to the
+parent snapshot. `saveTiming.gitCheckRuns` on the save's operation counts the
+repositories, and the histories and packs that had to be checked.
+
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
 bytes renew that idle deadline, so a large download can take longer while it

@@ -30,7 +30,7 @@ import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
 import {
   earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
-  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, saysSessionEnded, type RemoteCallPhase,
+  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnLimit, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
@@ -16290,8 +16290,8 @@ export function createToolGatewayService(
           && recorded.invocation.toolName === tool.name
           && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
           && earlierCallNeverRan(recorded.invocation)
-          && (await db.update(toolInvocations).set({ status: "authorized", errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
-            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, "failed")))
+          && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
+            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status)))
             .returning({ id: toolInvocations.id })).length > 0;
         resumesSentCall = recorded.replayed && !retryingUnsentCall;
         if (retryingGitHubPublication) {
@@ -16322,7 +16322,10 @@ export function createToolGatewayService(
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           // Fork: a failed call has no result to replay. Say so, never hand back an empty one.
-          const notRepeated = failedCallNotRepeatedMessage(recorded.invocation);
+          const slackAnswer = tool.providerType === "paperclip_slack_chat"
+            ? await slackWriteNotRepeated(db, session.companyId, recorded.invocation) : null;
+          const notRepeated = slackAnswer ? null
+            : failedCallNotRepeatedMessage(recorded.invocation, accessDecision.decision === "require_approval" ? accessDecision.explanation : null);
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -16333,14 +16336,18 @@ export function createToolGatewayService(
             details: {
               invocationId,
               decision: "allow",
-              reasonCode: notRepeated ? FAILED_CALL_NOT_REPEATED : "idempotent_replay",
+              reasonCode: slackAnswer || notRepeated ? FAILED_CALL_NOT_REPEATED : "idempotent_replay",
               tool: tool.name,
               ...toolAuditMetadata(tool),
               replayed: true,
             },
           });
+          // The limit that refused it is gone, but the call is forbidden by now: that is what the agent has to know.
+          if (refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "deny") {
+            throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          }
           if (notRepeated) {
-            throw new ToolGatewayHttpError(409, notRepeated, FAILED_CALL_NOT_REPEATED, {
+            throw new ToolGatewayHttpError(refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
               invocationId, tool: tool.name, earlierStatus: recorded.invocation.status, earlierReasonCode: recorded.invocation.errorCode,
             });
           }
@@ -16348,7 +16355,7 @@ export function createToolGatewayService(
             invocationId,
             status: "replayed" as const,
             tool: tool.name,
-            result: recorded.invocation.resultSummary ?? null,
+            result: slackAnswer ?? recorded.invocation.resultSummary ?? null,
           };
         }
         if (accessDecision.decision === "require_approval") {

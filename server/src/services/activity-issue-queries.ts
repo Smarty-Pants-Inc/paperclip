@@ -9,6 +9,7 @@ import {
   issues,
   type Db,
 } from "@paperclipai/db";
+import { withoutProposedSecretHash } from "@paperclipai/db/activity-details";
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { WORKSPACE_SAVE_EVENT_TYPE } from "./native-runtime/workspace-save-event.fork.js";
 import { preparedStatement } from "./prepared-statements.js";
@@ -21,17 +22,18 @@ export const MAX_ISSUE_ACTIVITY_ROWS = 5000;
 /**
  * Fork: an activity entry as the server reads it. Older entries still hold the list of every task ever named on theirs,
  * which nobody reads, so the database leaves it out. Only details that are an object can have it.
+ * `mapWith` leaves out what must not be shown, as the column itself does.
  */
 export const activityColumns = {
   ...getTableColumns(activityLog),
-  details: sql<Record<string, unknown> | null>`case when jsonb_typeof(${activityLog.details}) = 'object'
-    then ${activityLog.details} - 'currentReferencedIssues' else ${activityLog.details} end`,
+  details: sql`case when jsonb_typeof(${activityLog.details}) = 'object'
+    then ${activityLog.details} - 'currentReferencedIssues' else ${activityLog.details} end`.mapWith(withoutProposedSecretHash) as SQL<Record<string, unknown> | null>,
 };
 
 /** Fork: the same for entries found by a comment id in their details. Those are objects, and the check would unpack them twice. */
 export const commentFactColumns = {
   ...getTableColumns(activityLog),
-  details: sql<Record<string, unknown> | null>`${activityLog.details} - 'currentReferencedIssues'`,
+  details: sql`${activityLog.details} - 'currentReferencedIssues'`.mapWith(withoutProposedSecretHash) as SQL<Record<string, unknown> | null>,
 };
 
 export async function queryActivityInputFactsForIssues(

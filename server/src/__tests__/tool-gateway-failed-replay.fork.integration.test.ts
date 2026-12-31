@@ -1,12 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { beforeAll, expect, it, vi } from "vitest";
-import { connectionGrants, createDb, toolCatalogEntries, toolConnections, toolInvocations, toolPolicies } from "@paperclipai/db";
+import { chatActions, chatEndpoints, connectionGrants, createDb, toolCatalogEntries, toolConnections, toolInvocations, toolPolicies } from "@paperclipai/db";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
 import {
   createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness,
   describeToolGatewayEmbeddedPostgres, runSessionInput,
 } from "./helpers/tool-gateway-service-harness.js";
-import { remoteCallNeverSent, saysSessionEnded } from "../services/tool-failed-replay.fork.js";
+import { remoteCallNeverSent, saysSessionEnded, slackWriteNotRepeated } from "../services/tool-failed-replay.fork.js";
 
 // An agent saves a note, the save fails, Paperclip says "Retry the action explicitly", and the agent sends the same call again.
 type Call = { method?: string; id?: string; params?: { arguments?: { content?: string } } };
@@ -86,7 +87,7 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
       gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: { content }, ...(idempotencyKey ? { idempotencyKey } : {}) });
     const rows = () => db.select({ status: toolInvocations.status, errorCode: toolInvocations.errorCode }).from(toolInvocations)
       .where(eq(toolInvocations.companyId, company.id));
-    return { server, save, rows };
+    return { server, save, rows, companyId: company.id };
   }
   const notRepeated = { status: 409, reasonCode: "failed_call_not_repeated", message: expect.stringMatching(/NOT sent again.*may have gone through.*changed arguments/s) };
 
@@ -140,6 +141,69 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     expect(f.server.state.calls).toBe(calls);
     await expect(f.save("a payment, sent on purpose")).resolves.toMatchObject({ status: "completed" });
     expect(f.server.state.calls).toBe(calls + 1);
+  }, 40_000);
+
+  it("runs once more when Paperclip's own limit had refused it, and says 'not sent' while the limit still holds", async () => {
+    const f = await fixture();
+    const [limit] = await db.insert(toolPolicies).values({ companyId: f.companyId, name: "One save a minute", policyType: "rate_limit", priority: 0,
+      selectors: { riskLevel: "write" }, config: { rateLimit: { limit: 1, windowSeconds: 3600 } } }).returning();
+    await f.save("first note");
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 429 });
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 429, message: expect.stringMatching(/was NOT sent.*same call again later/s) });
+    expect(f.server.state.saved).toEqual(["first note"]);
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, limit!.id));
+    await expect(f.save("second note")).resolves.toMatchObject({ status: "completed" });
+    await expect(f.save("second note")).resolves.toMatchObject({ status: "replayed" });
+    expect(f.server.state.saved).toEqual(["first note", "second note"]);
+  }, 40_000);
+
+  it("says today's rule when the limit that had refused it is gone but the call is forbidden or needs an approval by now", async () => {
+    const f = await fixture();
+    const [limit] = await db.insert(toolPolicies).values({ companyId: f.companyId, name: "One save a minute", policyType: "rate_limit", priority: 0,
+      selectors: { riskLevel: "write" }, config: { rateLimit: { limit: 1, windowSeconds: 3600 } } }).returning();
+    await f.save("first note");
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 429 });
+    await db.update(toolPolicies).set({ name: "Ask first", policyType: "require_approval", config: {} }).where(eq(toolPolicies.id, limit!.id));
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/was NOT sent\. Now it needs an approval.*changed arguments/s) });
+    await expect(f.save("second note, changed")).rejects.toMatchObject({ reasonCode: expect.stringMatching(/approval/) });
+    await db.update(toolPolicies).set({ name: "No saving", policyType: "block" }).where(eq(toolPolicies.id, limit!.id));
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 403, message: expect.not.stringContaining("own limit") });
+    expect(f.server.state.saved).toEqual(["first note"]);
+  }, 40_000);
+
+  it("never takes the other side's 'too many requests' for Paperclip's own limit, not even after that limit had refused it", async () => {
+    const f = await fixture();
+    await f.save("a note");
+    const row = () => db.select().from(toolInvocations).where(eq(toolInvocations.companyId, f.companyId));
+    await db.update(toolInvocations).set({ status: "rate_limited", policyDecision: "rate_limited", errorCode: "rate_limited", resultSummary: null });
+    f.server.state.trouble = "bad gateway";
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 502 });
+    expect((await row())[0]).toMatchObject({ status: "failed", policyDecision: "allow" });
+    await db.update(toolInvocations).set({ status: "rate_limited" });
+    f.server.state.trouble = "none";
+    const calls = f.server.state.calls;
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/too many requests.*NOT sent again/s) });
+    expect(f.server.state.calls).toBe(calls);
+  }, 40_000);
+
+  it("tells a repeated Slack write what Slack's own record says", async () => {
+    const { company, agent } = await createRunFixture(db);
+    const { connection } = await createRemoteMcpToolFixture(db, company.id);
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId: company.id, connectionId: connection.id, provider: "slack", publicId: randomUUID(),
+      assignedAgentId: agent.id, providerAccountId: "T1", botExternalId: "B1" }).returning();
+    const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
+    const answer = async (status: string, result: Record<string, unknown> | null) => {
+      const id = randomUUID();
+      await db.insert(chatActions).values({ companyId: company.id, endpointId: endpoint!.id, kind: "slack_tool_write", providerActionId: `slack-tool:${id}`,
+        status, payload: { invocationId: id }, result });
+      return slackWriteNotRepeated(db, company.id, { id, status: result?.code === "slack_rate_limited" ? "rate_limited" : "failed", policyDecision: "allow", approvalState: "not_required", errorCode: null, errorMessage: "Slack said no.", resultSummary: null });
+    };
+    const later = at(600);
+    expect(await answer("failed", { code: "slack_rate_limited", retryAt: later })).toMatchObject({ state: "not_sent", retryAt: later, instruction: expect.stringMatching(/NOT sent\. Send exactly the same call again after/) });
+    expect(await answer("failed", { code: "slack_rate_limited", retryAt: at(-5) })).toMatchObject({ state: "not_sent", instruction: expect.stringContaining("new idempotencyKey") });
+    expect(await answer("failed", { code: "channel_not_found" })).toMatchObject({ state: "not_sent", instruction: expect.stringMatching(/Slack said no\..*new idempotencyKey/s) });
+    expect(await answer("uncertain", { code: "slack_transport_uncertain" })).toMatchObject({ state: "uncertain", instruction: expect.stringMatching(/may have arrived.*slack_delivery/s) });
+    expect(await answer("processed", null)).toMatchObject({ state: "delivered" });
   }, 40_000);
 
   it("says so when the first call never ended, for example because the server was restarted under it", async () => {

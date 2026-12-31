@@ -12,7 +12,7 @@ import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperc
 import { takenBackByStop } from "../person-stop-result.js";
 import { messagesKeptForTheirOwnRun } from "../heartbeat/waiting-try-person.fork.js";
 import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
-import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
+import { lastTurnWasNotSaved, unsavedLastTurnHandoff } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
@@ -272,7 +272,7 @@ export async function buildNativeSessionHandoff(input: {
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
-  const why = await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF : undefined; // Fork
+  const lost = await lastTurnWasNotSaved(db, input), why = lost ? unsavedLastTurnHandoff(lost) : undefined; // Fork
   const done = conversation ?? undefined; // Fork
   return renderNativeSessionHandoff({ why, done, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),

@@ -6104,6 +6104,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return skippedWake("issue_execution_issue_not_found");
           }
 
+          // The route's decision can predate a cancellation. A note alone doesn't start a cancelled task; Resume does.
+          if (issue.status === "cancelled" && !receiptRequest && isNewUserMessage()) return skippedWake("issue_cancelled");
+
           // Fork: a person wrote to this task's holder, and the task was handed on before this start was saved. Whoever holds it now hears them.
           if (issue.assigneeAgentId !== agentId && isForTheHolder(opts.requestedByActorType, payload) && !isConversation(issue) &&
               !durableRequest && !executionWaitRequestId && !taskRetryActorId && !opts.issueStateGuard) {
