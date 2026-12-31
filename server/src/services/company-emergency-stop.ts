@@ -2,6 +2,7 @@ import { and, count, desc, eq, gt, inArray, isNotNull, isNull, notInArray, or, s
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
+  agents,
   browserUseRuns,
   browserUseSessions,
   companies,
@@ -19,11 +20,13 @@ import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notific
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { environmentService } from "./environments.js";
+import { mapWithConcurrency } from "./issue-comment-stats.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -195,6 +198,64 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
   };
 }
 
+/** When PostgreSQL gives a transaction up for another one, it is rolled back whole and goes again by itself. */
+function retryStopTransaction<T>(transaction: () => Promise<T>): Promise<T> {
+  return retryTransientLockContention(transaction, 6);
+}
+
+/**
+ * The requests that waited as the STOP was pressed, so that nothing of before it starts on Resume. First those that nobody holds, without
+ * waiting; then each of the others by itself. A step never holds one row while it waits for another, so nobody can wait for it in a circle.
+ */
+async function cancelWaitingRequests(db: Db, companyId: string, ids: string[], stopMessage: string, now: Date) {
+  const waiting = and(eq(agentWakeupRequests.companyId, companyId), isNull(agentWakeupRequests.runId),
+    inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]));
+  const cancelled = { status: "cancelled", error: stopMessage, finishedAt: now, updatedAt: now } as const;
+  for (let offset = 0; offset < ids.length; offset += 200) {
+    const batch = ids.slice(offset, offset + 200);
+    await retryStopTransaction(() => db.transaction(async (tx) => {
+      const free = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .where(and(inArray(agentWakeupRequests.id, batch), waiting)).for("update", { skipLocked: true });
+      if (free.length) await tx.update(agentWakeupRequests).set(cancelled).where(inArray(agentWakeupRequests.id, free.map(({ id }) => id)));
+    }));
+    const held = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.id, batch), waiting));
+    await mapWithConcurrency(held, 4, ({ id }) => retryStopTransaction(async () => db.update(agentWakeupRequests).set(cancelled)
+      .where(and(eq(agentWakeupRequests.id, id), waiting))));
+  }
+}
+
+/** This STOP still stands: nobody has resumed since, and nobody has pressed again. */
+async function stopStands(db: Pick<Db, "select">, companyId: string, stoppedAt: Date, waitForWriters = false) {
+  const row = db.select({ pauseReason: companies.pauseReason, stoppedAt: companies.stoppedAt }).from(companies).where(eq(companies.id, companyId));
+  const [company] = await (waitForWriters ? row.for("update") : row);
+  return company?.pauseReason === "emergency_stop" && company.stoppedAt?.getTime() === stoppedAt.getTime();
+}
+
+/**
+ * A start admitted in the instant of the press may still have been writing its run or sandbox. The harder lock waits until each of those is
+ * written and nothing new can follow. It only reads while it holds the lock, so nobody can wait for it in a circle.
+ */
+async function lateStarts(db: Db, companyId: string, stoppedAt: Date, known: ReadonlySet<string>) {
+  const read = async (tx: Pick<Db, "select">) => {
+    const runs = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"])));
+    const leases = await tx.select({ id: environmentLeases.id, providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.status, "active")));
+    return { runs: runs.filter(({ id }) => !known.has(id)), leases: leases.filter(({ id }) => !known.has(id)) };
+  };
+  return db.transaction(async (tx) => {
+    // Not lock_timeout: that begins anew with each writer it waits for, and writers without a gap between them never let it end.
+    await tx.execute(sql`set local statement_timeout = '5s'`);
+    // If somebody has resumed already, what runs now is meant to.
+    return await stopStands(tx, companyId, stoppedAt, true) ? read(tx) : null;
+  }).catch(async (err: unknown) => {
+    logger.warn({ err, companyId }, "Emergency STOP could not wait for every write; it looks at what is written");
+    // Nothing holds the company here. Whoever resumes after the first question may have started something new, so whether the STOP still stands is asked last.
+    const late = await read(db);
+    return await stopStands(db, companyId, stoppedAt) ? late : null;
+  });
+}
+
 export async function emergencyStopCompany(
   db: Db,
   companyId: string,
@@ -212,12 +273,15 @@ export async function emergencyStopCompany(
     ? `Cancelled by company Emergency STOP: ${normalizedReason}`
     : "Cancelled by company Emergency STOP";
 
-  const captured = await db.transaction(async (tx) => {
+  // The company alone comes first and is committed at once: from then on no start gets in. Everything else follows in steps of its own. The STOP
+  // used to hold the company while it waited for an agent or a request, and whoever held that one waited for the company.
+  const captured = await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status })
       .from(companies)
       .where(eq(companies.id, companyId))
-      .for("update");
+      // Not the harder lock: every comment and event refers to the company, so it would wait for each one being written and make each wait.
+      .for("no key update");
     if (!existing) throw notFound("Company not found");
     if (input.refuseIfArchived && existing.status === "archived") {
       throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
@@ -248,17 +312,10 @@ export async function emergencyStopCompany(
       })
       .where(eq(companies.id, companyId));
 
-    await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused");
-
-    // Cancel pending unstarted wakeup requests so nothing promotes after commit.
-    await tx
-      .update(agentWakeupRequests)
-      .set({
-        status: "cancelled",
-        error: stopMessage,
-        finishedAt: now,
-        updatedAt: now,
-      })
+    // Only read here, without a lock: what stands now is what this STOP ends.
+    const waitingRequests = await tx
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
@@ -267,9 +324,9 @@ export async function emergencyStopCompany(
         ),
       );
 
-    // Collect runs to cancel via heartbeat control post-commit (and immediately cancel queued/scheduled_retry if no hook).
+    // Collect runs to cancel via heartbeat control post-commit (or directly if there is no hook).
     const runsToCancel = await tx
-      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+      .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
       .from(heartbeatRuns)
       .where(
         and(
@@ -277,81 +334,10 @@ export async function emergencyStopCompany(
           inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
         ),
       );
-
-    if (!deps.cancelRun && runsToCancel.length > 0) {
-      await tx
-        .update(heartbeatRuns)
-        .set({
-          status: "cancelled",
-          error: stopMessage,
-          errorCode: "company_emergency_stop",
-          finishedAt: now,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            inArray(heartbeatRuns.id, runsToCancel.map((row) => row.id)),
-            inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
-          ),
-        );
-    }
-
-    // Request provider shutdown for active browser_use_sessions via the browser
-    // worker (never overwrite provider-backed sessions to terminal without
-    // provider confirmation, and never clear leaseToken while a worker owns it).
-    const providerBrowserSessions = await tx
-      .update(browserUseSessions)
-      .set({
-        status: "stopping",
-        stopRequested: "end",
-        error: stopMessage,
-        nextPollAt: now,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(browserUseSessions.companyId, companyId),
-          isNotNull(browserUseSessions.providerSessionId),
-          notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
-        ),
-      )
-      .returning({ id: browserUseSessions.id });
-
-    if (providerBrowserSessions.length > 0) {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
-    }
-
-    const localOnlyBrowserSessions = await tx
-      .update(browserUseSessions)
-      .set({
-        status: "closed",
-        stopRequested: "end",
-        error: stopMessage,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(browserUseSessions.companyId, companyId),
-          isNull(browserUseSessions.providerSessionId),
-          notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
-        ),
-      )
-      .returning({ id: browserUseSessions.id });
-
-    const cancelledBrowserSessions = [...providerBrowserSessions, ...localOnlyBrowserSessions];
-
-    await tx
-      .update(browserUseRuns)
-      .set({
-        status: "cancelled",
-      })
-      .where(
-        and(
-          eq(browserUseRuns.companyId, companyId),
-          notInArray(browserUseRuns.status, [...TERMINAL_BROWSER_RUN_STATUSES]),
-        ),
-      );
+    const browserSessions = await tx.select({ id: browserUseSessions.id }).from(browserUseSessions).where(and(
+      eq(browserUseSessions.companyId, companyId), notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES])));
+    const browserRuns = await tx.select({ id: browserUseRuns.id }).from(browserUseRuns).where(and(
+      eq(browserUseRuns.companyId, companyId), notInArray(browserUseRuns.status, [...TERMINAL_BROWSER_RUN_STATUSES])));
 
     // Collect active and retained environment leases (Daytona sandboxes) to terminate post-commit.
     const activeLeases = await tx
@@ -385,22 +371,88 @@ export async function emergencyStopCompany(
       details: {
         stopReason: normalizedReason,
         runsTargeted: runsToCancel.length,
-        browserSessionsStopped: cancelledBrowserSessions.length,
+        browserSessionsStopped: browserSessions.length,
         environmentLeasesTargeted: activeLeases.length,
       },
     });
 
-    return { runsToCancel, activeLeases };
-  });
+    return { runsToCancel, activeLeases, waitingRequests, browserSessions: browserSessions.map(({ id }) => id), browserRuns: browserRuns.map(({ id }) => id) };
+  }));
+
+  // The company stands still now. A step that fails leaves the others their turn, and none can undo the STOP.
+  const step = (what: string, work: () => Promise<unknown>) => work()
+    .catch((err: unknown) => logger.warn({ err, companyId }, `Emergency STOP could not ${what}`));
+  // One agent a transaction: his row, and nothing of another agent's.
+  await mapWithConcurrency([...new Set(captured.runsToCancel.map(({ agentId }) => agentId))], 4, agentId => step("mark a working agent as stopping",
+    () => retryStopTransaction(() => db.transaction(async (tx) => {
+      // His row first: a Resume that came while somebody else held it has the last word, or its new turn would be ended.
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+      if (await stopStands(tx, companyId, now)) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused", agentId);
+    }))));
+  await step("cancel every waiting request",
+    () => cancelWaitingRequests(db, companyId, captured.waitingRequests.map(({ id }) => id), stopMessage, now));
+
+  // Request provider shutdown for active browser_use_sessions via the browser
+  // worker (never overwrite provider-backed sessions to terminal without
+  // provider confirmation, and never clear leaseToken while a worker owns it).
+  await step("stop the browser sessions", () => retryStopTransaction(() => db.transaction(async (tx) => {
+    const stopping = await tx
+      .update(browserUseSessions)
+      .set({
+        status: "stopping",
+        stopRequested: "end",
+        error: stopMessage,
+        nextPollAt: now,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          inArray(browserUseSessions.id, captured.browserSessions),
+          isNotNull(browserUseSessions.providerSessionId),
+          notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
+        ),
+      )
+      .returning({ id: browserUseSessions.id });
+    if (stopping.length > 0) await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
+  })));
+  await step("close the browser sessions without a provider", () => retryStopTransaction(async () => db
+    .update(browserUseSessions)
+    .set({
+      status: "closed",
+      stopRequested: "end",
+      error: stopMessage,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        inArray(browserUseSessions.id, captured.browserSessions),
+        isNull(browserUseSessions.providerSessionId),
+        notInArray(browserUseSessions.status, [...TERMINAL_BROWSER_SESSION_STATUSES]),
+      ),
+    )));
+  await step("cancel the browser runs", () => retryStopTransaction(async () => db
+    .update(browserUseRuns)
+    .set({
+      status: "cancelled",
+    })
+    .where(
+      and(
+        inArray(browserUseRuns.id, captured.browserRuns),
+        notInArray(browserUseRuns.status, [...TERMINAL_BROWSER_RUN_STATUSES]),
+      ),
+    )));
 
   // Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
-  if (deps.cancelRun) {
-    for (const run of captured.runsToCancel) {
-      try {
-        await deps.cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" });
-      } catch (error) {
-        logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
-        await db
+  const { cancelRun } = deps;
+  const cancelRuns = async (runs: { id: string }[]) => {
+    for (const run of runs) {
+      const asked = cancelRun ? await retryTransientLockContention(async () => cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" }), 3)
+        .then(() => true, (error: unknown) => {
+          logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
+          return false;
+        }) : false;
+      if (!asked) {
+        await retryStopTransaction(async () => db
           .update(heartbeatRuns)
           .set({
             status: "cancelled",
@@ -415,28 +467,40 @@ export async function emergencyStopCompany(
               eq(heartbeatRuns.companyId, companyId),
               inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
             ),
-          );
+          ))
+          .catch((err: unknown) => logger.warn({ err, companyId, runId: run.id }, "Emergency STOP direct run cancellation failed"));
       }
     }
-  }
+  };
 
   const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
-  for (const lease of captured.activeLeases) {
-    try {
-      if (lease.providerLeaseId) {
-        await releaseLease(lease.id, "pending_cleanup", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "pending",
-        });
-      } else {
-        await releaseLease(lease.id, "released", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "success",
-        });
+  const releaseLeases = async (leases: { id: string; providerLeaseId: string | null }[]) => {
+    for (const lease of leases) {
+      try {
+        if (lease.providerLeaseId) {
+          await releaseLease(lease.id, "pending_cleanup", {
+            failureReason: "company_emergency_stop",
+            cleanupStatus: "pending",
+          });
+        } else {
+          await releaseLease(lease.id, "released", {
+            failureReason: "company_emergency_stop",
+            cleanupStatus: "success",
+          });
+        }
+      } catch (error) {
+        logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
       }
-    } catch (error) {
-      logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
     }
+  };
+  await cancelRuns(captured.runsToCancel);
+  await releaseLeases(captured.activeLeases);
+
+  const late = await lateStarts(db, companyId, now, new Set([...captured.runsToCancel, ...captured.activeLeases].map(({ id }) => id)))
+    .catch((err: unknown) => logger.warn({ err, companyId }, "Emergency STOP could not look for starts written while it was pressed"));
+  if (late) {
+    await cancelRuns(late.runs);
+    await releaseLeases(late.leases);
   }
 
   return getCompanyStopStatus(db, companyId);
@@ -450,7 +514,7 @@ export async function emergencyResumeCompany(
   const now = new Date();
   const normalizedReason = input.reason?.trim() || null;
 
-  await db.transaction(async (tx) => {
+  await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
@@ -508,7 +572,7 @@ export async function emergencyResumeCompany(
         previousPauseReason: existing.pauseReason,
       },
     });
-  });
+  }));
 
   return getCompanyStopStatus(db, companyId);
 }

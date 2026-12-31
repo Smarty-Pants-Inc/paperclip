@@ -1,10 +1,63 @@
 import type { ExecutionProjection, IssueThreadInteraction, TaskInterruptionPresentation } from "@paperclipai/shared";
+import type { IssueChatLinkedRun } from "./issue-chat-messages";
+import { CONTINUATION_WAIT_LABEL, isContinuationReason } from "./runRetryState";
+
+const RETRY_SCHEDULED = "Retry scheduled";
 
 /** A server-owned retry/provider hold is not a final failed attempt. */
 export function pendingRunWaitLabel(status: string, execution?: ExecutionProjection | null, interruption?: TaskInterruptionPresentation | null): string | null {
-  if (execution && ["retry_scheduled", "waiting_for_provider"].includes(execution.phase)) return execution.label;
-  if (interruption?.state === "retry_scheduled" && interruption.responsibility !== "user") return interruption.retryWait?.message ?? "Retry scheduled";
-  return status === "scheduled_retry" || status === "retry_scheduled" ? "Retry scheduled" : null;
+  if (status === "succeeded" || status === "stopping") return null;
+  if (execution?.phase === "waiting_for_provider") return execution.label;
+  // A turn that broke off is tried again under its own number, so the run stays "running" until then. The server names the next try.
+  if (status === "running" && execution?.phase === "retry_scheduled" && execution.retryAt && new Date(execution.retryAt).getTime() > Date.now())
+    return execution.label === RETRY_SCHEDULED ? CONTINUATION_WAIT_LABEL : execution.label;
+  // History, live status and the interruption can arrive in different orders.
+  if (status === "running" || interruption?.observedRunStatus === "running") return null;
+  const projected = execution?.phase === "retry_scheduled" ? execution.label : null;
+  if (projected && projected !== RETRY_SCHEDULED) return projected;
+  if (interruption?.state === "retry_scheduled" && interruption.responsibility !== "user") {
+    return interruption.retryWait?.message ?? RETRY_SCHEDULED;
+  }
+  return projected ?? (status === "scheduled_retry" || status === "retry_scheduled" ? RETRY_SCHEDULED : null);
+}
+
+/** The wait of a run that is still "running" while its next try is planned, with the hour if that is more than a minute away. */
+export function nextTryLabel(status: string, execution?: ExecutionProjection | null): string | null {
+  if (status !== "running" || execution?.phase !== "retry_scheduled") return null;
+  const label = pendingRunWaitLabel(status, execution), at = new Date(execution.retryAt ?? Number.NaN);
+  return label === CONTINUATION_WAIT_LABEL && at.getTime() - Date.now() > 60_000
+    ? `${label} Next try at ${at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.` : label;
+}
+
+/** A retry link also joins successful turns. Never infer success from an unrelated recent run. */
+export function isContinuationWait(
+  run: Pick<IssueChatLinkedRun, "status" | "execution" | "errorCode"> & {
+    startedAt?: Date | string | null;
+    scheduledRetryReason?: string | null;
+  },
+  predecessorStatus: string | undefined,
+  interruption?: TaskInterruptionPresentation | null,
+  scheduledReason?: string | null,
+) {
+  if (run.startedAt || !["queued", "scheduled_retry", "retry_scheduled"].includes(run.status)) return false;
+  if (predecessorStatus && predecessorStatus !== "succeeded") return false;
+  const { execution } = run;
+  if (execution && !["queued", "retry_scheduled", "reconnecting"].includes(execution.phase)) return false;
+  if (interruption?.observedRunStatus === "running" || interruption?.state === "failed" || interruption?.responsibility === "user" ||
+    interruption?.failure || interruption?.providerFailure || interruption?.setupFailure || interruption?.workspaceFailure ||
+    interruption?.runtimeSecretFailure || interruption?.configurationLimitFailure || interruption?.retryScheduledReason ||
+    interruption?.recoveryStep || interruption?.retryRefusal ||
+    (interruption?.retryWait && interruption.retryWait.message !== RETRY_SCHEDULED)) return false;
+  const label = pendingRunWaitLabel(run.status, execution, interruption);
+  if (label && label !== RETRY_SCHEDULED) return false;
+  const reason = run.scheduledRetryReason ?? scheduledReason ?? run.errorCode ?? execution?.cause;
+  // Preserve concrete admission holds even if the run was originally created by a limit.
+  if (execution?.phase === "queued" && execution.cause && !isContinuationReason(execution.cause) &&
+    !["agent_at_capacity", "server_at_capacity"].includes(execution.cause)) return false;
+  // The explicit limit also survives a compact read that omitted the previous turn.
+  if (isContinuationReason(reason)) return true;
+  return predecessorStatus === "succeeded" && (!reason ||
+    ["issue_status_changed", "issue_continuation_needed", "agent_at_capacity", "server_at_capacity"].includes(reason));
 }
 
 /** Yield is continuation authority, not evidence that a person owes an answer. */
