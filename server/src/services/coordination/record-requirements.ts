@@ -42,6 +42,8 @@ import { validateCelPropertyKeysForDatabaseInTx } from "./canonical-record.js";
 import {
   reconcileDependentsForEntityInTx,
   refreshRecordRequirementCacheInTx,
+  refreshRecordRequirementCaches,
+  createEvaluationBatchContext,
   syncRecordRequirementDependencyEdgesInTx,
   wakeTasksUnblockedByRequirements,
 } from "./evaluation.js";
@@ -300,16 +302,18 @@ export async function listRecordRequirements(
     return [];
   }
 
+  // Fork: the refresh evaluates outside its writing transaction, and the rest only reads.
+  const refreshed = await refreshRecordRequirementCaches(db, { companyId, pairs: rows, createBatchCtx: createEvaluationBatchContext });
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     return hydrateRecordRequirementDtosInTx({
       tx,
       companyId,
-      pairs: rows,
-      liveRefresh: true,
+      pairs: rows.map(({ req }, index) => ({ rr: refreshed[index]!, req })),
+      liveRefresh: false,
       actor,
     });
-  });
+  }, { accessMode: "read only" });
 }
 
 export async function setRecordRequirements(

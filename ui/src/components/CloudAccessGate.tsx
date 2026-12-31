@@ -7,6 +7,7 @@ import { ApiError } from "@/api/client";
 import { authApi } from "@/api/auth";
 import { boardAccessQueryOptions } from "@/api/board-access-query";
 import { useBootstrapQuery } from "@/api/bootstrap-query";
+import { describeError } from "@/api/errors";
 import { healthApi } from "@/api/health";
 import { isTemporaryApiError } from "@/api/response";
 import { useConnectivityStore } from "@/lib/connectivity";
@@ -18,6 +19,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { CloudSignIn } from "@/components/CloudSignIn";
 import { useSuppressConnectionBanner } from "@/components/ConnectionStatusBanner";
+import { useSignOut } from "@/hooks/useSignOut";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
 import {
   getAdoptedEarlyAgentChatBootstrap,
@@ -79,6 +81,7 @@ export function CloudAccessError({
 }
 
 function NoBoardAccessPage() {
+  const signOut = useSignOut();
   return (
     <div className="mx-auto max-w-xl py-10">
       <Card className="block p-6">
@@ -90,6 +93,12 @@ function NoBoardAccessPage() {
         <p className="mt-2 text-sm text-muted-foreground">
           Use an organization invite or sign in with an account that already belongs to this org.
         </p>
+        <Button className="mt-5" variant="outline" onClick={() => signOut.mutate()} disabled={signOut.isPending}>
+          {signOut.isPending ? "Signing out..." : "Sign out"}
+        </Button>
+        {signOut.error ? (
+          <p role="alert" className="mt-2 text-sm text-destructive">{describeError(signOut.error).body}</p>
+        ) : null}
       </Card>
     </div>
   );

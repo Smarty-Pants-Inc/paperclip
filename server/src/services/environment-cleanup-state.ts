@@ -4,6 +4,7 @@ import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notificatio
 import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextReplacedSandboxCleanupAt } from "./replaced-sandbox-cleanup.js";
+import { nextStopAfterDoubtAt } from "./sandbox-open-in-doubt.fork.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
 
 export const ENVIRONMENT_CLEANUP_RETRY_MS = 5 * 60_000;
@@ -136,7 +137,7 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const now = Date.now();
   const maxDeadlineMs = now + 30 * 60_000 + 1_000;
   const usePrepared = supportsPreparedStatements(db);
-  const [[row], [creation], expiry, warmStop, replaced] = await Promise.all([
+  const [[row], [creation], expiry, warmStop, replaced, doubted] = await Promise.all([
     usePrepared
       ? nextPendingCleanupLeaseStatement(db).execute({ backoffMs, maxDeadlineMs })
       : db.select({ next: sql<string | null>`min(case when ${recoveredCleanupFirstAttemptSql()}
@@ -150,8 +151,9 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
     nextAbandonedWorkspaceFileHoldExpiryAt(db),
     nextWarmSandboxStopAt(db),
     nextReplacedSandboxCleanupAt(db, backoffMs),
+    nextStopAfterDoubtAt(db),
   ]);
-  const deadlines = [row?.next, creation?.next, expiry, warmStop, replaced].filter((value): value is string | number => value != null).map(Number);
+  const deadlines = [row?.next, creation?.next, expiry, warmStop, replaced, doubted].filter((value): value is string | number => value != null).map(Number);
   const saved = deadlines.length ? Math.min(...deadlines) : null;
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
   return saved === null ? buffered : buffered === null ? saved : Math.min(saved, buffered);

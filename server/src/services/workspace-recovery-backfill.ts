@@ -47,7 +47,12 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
       sql`(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
         or ${inArray(issueRecoveryActions.cause, [...workspaceExportCauses,
-          "legacy_execution_requires_reconciliation", "native_continuation_requires_reconciliation"])})`)).limit(1);
+          "legacy_execution_requires_reconciliation", "native_continuation_requires_reconciliation"])})`))
+      // Fork: a run can have two holds, one for its files and one for its continuation. The hold that has the save, or that
+      // names the files, comes first: a second save of the same sandbox would leave the first one waiting for its stop.
+      .orderBy(sql`${issueRecoveryActions.evidence} ? 'systemRecovery' desc`,
+        sql`coalesce(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema', '') = 'paperclip.workspace-restore-recovery.v1' desc`,
+        asc(issueRecoveryActions.id)).limit(1);
     const [active] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);

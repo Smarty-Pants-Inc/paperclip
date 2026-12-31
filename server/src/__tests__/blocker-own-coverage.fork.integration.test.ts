@@ -611,6 +611,54 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(1);
   });
 
+  it.each([
+    { shape: "open children", waiter: false, relation: "none" },
+    { shape: "open children and a task that waits for it", waiter: true, relation: "none" },
+    { shape: "a child that is also its blocker", waiter: true, relation: "child" },
+    { shape: "open children and another blocker", waiter: true, relation: "other" },
+  ])("a pending continuation check covers the held task's children, not its blockers: $shape", async ({ waiter, relation }) => {
+    const f = await fileRecovery("exhausted");
+    const { companyId, reviewerId, issueId, app, api } = f;
+    const children = [
+      await h.insertIssue({ companyId, identifier: "KID-1", title: "Todo child", status: "todo", parentId: issueId, assigneeAgentId: reviewerId }),
+      await h.insertIssue({ companyId, identifier: "KID-2", title: "Later child", status: "backlog", parentId: issueId, assigneeAgentId: reviewerId }),
+    ];
+    const blockerId = relation === "child" ? children[1]! : relation === "other"
+      ? await h.insertIssue({ companyId, identifier: "DEP-1", title: "Blocker", status: "backlog", assigneeAgentId: reviewerId }) : null;
+    if (blockerId) await h.db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    const waiterId = waiter ? await h.insertIssue({ companyId, identifier: "WAI-1", title: "Waits", status: "blocked", assigneeAgentId: reviewerId }) : null;
+    if (waiterId) await h.db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: waiterId, type: "blocks" });
+    const read = async () => {
+      const service = issueService(h.db);
+      const roots = await service.listBlockerAttentionRoots(companyId, { status: "blocked" });
+      const levelByLevel = await service.listBlockerAttention(companyId, roots, h.db, { disableRecursiveFastPath: true });
+      for (const id of waiterId ? [issueId, waiterId] : [issueId]) {
+        const detail = (await request(app).get(`/api/issues/${id}`).expect(200)).body.blockerAttention;
+        expect(levelByLevel.get(id)).toMatchObject({ state: detail.state, blockingTreeLive: detail.blockingTreeLive });
+      }
+      const state = async (id: string) => (await request(app).get(`/api/issues/${id}`).expect(200)).body.blockerAttention.state;
+      const items = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body.items as { sourceKind: string; subject: { id: string } }[];
+      return { held: await state(issueId), waiter: waiterId ? await state(waiterId) : null,
+        cards: items.map(item => ({ kind: item.sourceKind, id: item.subject.id })),
+        count: (await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount };
+    };
+
+    const now = Date.now();
+    await pendingFreshContinuation(f, { kind: "exact_recovery_pending", reason: "workspace_recovery_owns_restore",
+      checks: 14, checkedAt: now, firstPendingAt: now - 60_000, nextCheckAt: now + 60_000 });
+    expect(await read()).toEqual(blockerId
+      ? { held: "needs_attention", waiter: "needs_attention", cards: [{ kind: "blocker_attention", id: blockerId }], count: 1 }
+      : { held: "covered", waiter: waiter ? "covered" : null, cards: [], count: 0 });
+
+    // Once the fallback gives up, the children no longer explain the wait and a person is asked.
+    await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+      '{freshContinuationCheck}', ${JSON.stringify({ kind: "person_owned", reason: "blocked_by_another_decision",
+        checks: 15, checkedAt: now, nextCheckAt: now + 3_600_000 })}::jsonb)` }).where(holdScope(f));
+    const after = await read();
+    expect(after).toMatchObject({ held: "needs_attention", waiter: waiter ? "needs_attention" : null, count: 1 });
+    expect([...children, blockerId]).toContain(after.cards[0]!.id);
+  });
+
   it.each(["fallback gave up", "past check", "for another run"])(
     "keeps the card for an exhausted save whose fresh-continuation check is %s", async (control) => {
       const f = await fileRecovery("exhausted");

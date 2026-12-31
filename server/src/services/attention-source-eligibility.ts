@@ -9,6 +9,11 @@ export function recoveryActionAttentionCondition() {
   return and(inArray(issueRecoveryActions.status, [...OPEN_RECOVERY_ATTENTION_STATUSES]),
     inArray(issueRecoveryActions.ownerType, [...HUMAN_RECOVERY_OWNER_TYPES]))!;
 }
+/** Fork: `recoveryActionAttentionCondition` for a row already read. */
+export function isPersonsCard(action: { status: string; ownerType: string }) {
+  return (OPEN_RECOVERY_ATTENTION_STATUSES as readonly string[]).includes(action.status)
+    && (HUMAN_RECOVERY_OWNER_TYPES as readonly string[]).includes(action.ownerType);
+}
 export const ATTENTION_BUDGET_WARNING_PERCENT = 85;
 export const ATTENTION_AGENT_ERROR_STATUS = "error";
 
@@ -199,13 +204,16 @@ async function listKeyedFailedRunsWithNewerRun(
     const issueIds = batch.map((entry) => entry.issueId);
     const newerFromDates = batch.map((entry) => new Date(entry.oldestCreatedAt.getTime() + 1).toISOString());
     const newestFromDates = batch.map((entry) => new Date(entry.newestCreatedAt.getTime() + 1).toISOString());
+    // The two times are converted here, once. PostgreSQL tests a row's conditions cheapest first, and a conversion in
+    // the time condition made it look dearer than reading the run's context, so every run of the agent was unpacked.
+    // No `offset 0` around the runs: it would stop the index on the context's task from being used.
     const rows = await db.execute(sql`
       select probe.agent_id as "agentId", probe.issue_id as "issueId", latest.created_at as "createdAt"
       from unnest(
         ${sql.param(agentIds)}::uuid[],
         ${sql.param(issueIds)}::text[],
-        ${sql.param(newerFromDates)}::text[],
-        ${sql.param(newestFromDates)}::text[]
+        ${sql.param(newerFromDates)}::text[]::timestamptz[],
+        ${sql.param(newestFromDates)}::text[]::timestamptz[]
       ) as probe(agent_id, issue_id, newer_from, newest_from)
       cross join lateral (
         select coalesce(legacy_latest.created_at, native_latest.created_at) as created_at

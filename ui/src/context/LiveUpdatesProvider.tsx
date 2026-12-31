@@ -343,7 +343,8 @@ export function useTranscriptLiveStream(runIds: readonly string[], options: { co
     healthy: state.healthy && (key === "" || key.split(",").every(id => state.subscribedRunIds.has(id))),
     // A frozen page may retain its socket but miss delivery. Re-read on wake.
     epoch: state.epoch + resumeEpoch,
-  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch };
+    wakes: resumeEpoch,
+  } : { ...DISCONNECTED_TRANSCRIPT_STREAM, epoch: resumeEpoch, wakes: resumeEpoch };
 }
 
 function shortId(value: string) {
@@ -2828,9 +2829,6 @@ function invalidateActivityQueries(
           const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
           void invalidateCommentInputFacts(queryClient, ref, commentId);
-        }
-        if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
-          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);

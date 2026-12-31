@@ -527,7 +527,7 @@ describe("PaperclipRunnerToolAuthority", () => {
         callId: "reader-without-bound-wake",
         arguments: {},
       }),
-    ).rejects.toThrow("paperclip_runner_tool_not_advertised");
+    ).rejects.toThrow("paperclip_runner_current_wake_comments_unavailable");
     await expect(
       authority.execute({
         tool: READ_CHAT_ATTACHMENT_TOOL_NAME,
@@ -659,7 +659,8 @@ describe("PaperclipRunnerToolAuthority", () => {
     const statements: string[] = [];
     (observed.$client as unknown as { options: { debug: unknown } }).options.debug =
       (_connection: number, text: string) => statements.push(text);
-    const call = () => ({ tool: "search_api", callId: randomUUID(), arguments: { query: "list issues" } });
+    // Fork: a plain search gives short hits; the exact operation comes whole, with its links.
+    const call = () => ({ tool: "search_api", callId: randomUUID(), arguments: { query: "GET /api/agents/me/inbox/mine" } });
     try {
       const authority = new PaperclipRunnerToolAuthority(observed, { companyId, agentId, issueId, runId, apiToolsEnabled: true });
       const first = JSON.stringify(await authority.execute(call()));

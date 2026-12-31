@@ -11,7 +11,7 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { lockNativeRunnerCheckpointOwner, validateNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
-import { askWarmHolderAtStart, warmHolderStartWait } from "./warm-holder-request.fork.js";
+import { waitForWarmHolder, warmHolderStartWait } from "./warm-holder-request.fork.js";
 
 type Run = Awaited<ReturnType<Awaited<ReturnType<typeof refusingSandboxTask>>["runs"]>>[number];
 const WORDS = "Check April too.";
@@ -48,6 +48,16 @@ describeEmbeddedPostgres("a run that starts while another server holds its conve
   const starts = async (runId: string) => (await t.db.select({ message: heartbeatRunEvents.message }).from(heartbeatRunEvents)
     .where(eq(heartbeatRunEvents.runId, runId)).orderBy(asc(heartbeatRunEvents.seq)))
     .map(event => event.message ?? "").filter(message => /^run started|waiting|^Preparation failed/.test(message));
+  /** What a start does before it touches the box, without the rest of the start. */
+  const waitAsAStart = (first: Run, signal = new AbortController().signal) => waitForWarmHolder(t.db,
+    { id: crypto.randomUUID(), companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, createdAt: new Date() },
+    { lastRunId: first.id, sessionId: first.nativeSessionId! }, signal);
+  /** Counts what the server that holds a session is asked, by anybody. */
+  function requests() {
+    let count = 0;
+    const stop = subscribeDatabaseWork(t.db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => { if (event === "settled" && hints) count += hints.size; });
+    return { count: () => count, stop };
+  }
   const closedRecord = async (runId: string) => (await t.db.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
     .where(eq(nativeRunFinalizations.runId, runId)))[0]?.detail?.warmSessionClosed;
 
@@ -94,8 +104,7 @@ describeEmbeddedPostgres("a run that starts while another server holds its conve
     await expect.poll(turn.paused, { timeout: 60_000 }).toBe(true);
     // The same request a start makes. It goes unanswered to its bound, well past the holder's one second before it closes.
     warmHolderStartWait.ms = 4_000;
-    await askWarmHolderAtStart(t.db, { id: crypto.randomUUID(), companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, createdAt: new Date() },
-      { lastRunId: first.id, sessionParamsJson: { sessionId: first.nativeSessionId } }, new AbortController().signal).settled;
+    await waitAsAStart(first);
     expect(await closedRecord(first.id)).toBeUndefined();
     expect((await second())!.status).toBe("running");
     await turn.goOn();
@@ -113,6 +122,39 @@ describeEmbeddedPostgres("a run that starts while another server holds its conve
       await tx.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, t.issueId));
       await validateNativeRunnerCheckpointOwner(tx, late, await lockNativeRunnerCheckpointOwner(tx, late), false);
     })).rejects.toThrow("native_runner_checkpoint_owner_lost");
+  }, 240_000);
+
+  boxIt("goes on at its bound and at a Stop while the database does not answer, and then asks nobody any more", async () => {
+    const { first } = await heldElsewhere(), asked = requests(), lock = await t.db.$client.reserve();
+    const seconds = async (wait: Promise<void>) => { const from = Date.now(); await wait; return (Date.now() - from) / 1_000; };
+    warmHolderStartWait.ms = 3_000;
+    try {
+      await lock`begin`;
+      await lock`lock table native_run_finalizations in access exclusive mode`;
+      expect(await seconds(waitAsAStart(first)), "seconds to the bound").toBeLessThan(5);
+      const stop = new AbortController();
+      setTimeout(() => stop.abort(), 500);
+      expect(await seconds(waitAsAStart(first, stop.signal)), "seconds to the Stop").toBeLessThan(2);
+      expect((await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length,
+        "both still wait for the table").toBeGreaterThanOrEqual(2);
+    } finally { await lock`rollback`; lock.release(); }
+    // What was still on its way has its answer now.
+    await expect.poll(async () => (await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length).toBe(0);
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    asked.stop();
+    expect(asked.count()).toBe(0);
+    expect(await closedRecord(first.id), "the other server still has its session").toBeUndefined();
+  }, 240_000);
+
+  boxIt("does not ask for a conversation that it does not go on in", async () => {
+    const { first } = await heldElsewhere(), asked = requests();
+    // The task has another workspace now: the next run begins a new conversation.
+    await t.say(WORDS, { workspaceSelectionChanged: true });
+    await expect.poll(async () => (await second())?.status, { timeout: 90_000, interval: 200 }).toBe("succeeded");
+    asked.stop();
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
+    expect((await second())!.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(asked.count(), "requests for the session").toBe(0);
   }, 240_000);
 
   boxIt("ends at once when it is stopped while it waits, and has not touched the box", async () => {

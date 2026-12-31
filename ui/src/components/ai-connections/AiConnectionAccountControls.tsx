@@ -37,7 +37,8 @@ export function AiConnectionAccountControls({
   const activeDefault = account.isDefault && available;
   const providerName = AI_PROVIDERS[account.provider].name;
   const isAntigravitySubscription = account.provider === "google" && account.method === "subscription" && !account.routing;
-  const usePaidCredits = account.usePaidCredits !== false;
+  // Off unless explicitly on, as the runtime runs it.
+  const usePaidCredits = account.usePaidCredits === true;
   return (
     <section className="space-y-4" aria-label="AI account settings">
       {eligibleForDefault && (
