@@ -34,6 +34,7 @@ export const wordByWord = (shared: string) => `
 (() => {
   const fs = require("node:fs"), shared = ${JSON.stringify(shared)}, say = process.stdout.write.bind(process.stdout);
   let turn = null, held = [], words = [], speak = null;
+  const unanswered = new Set();
   const give = (method, params) => say(JSON.stringify({ method, params: { threadId: turn.threadId, turnId: turn.id, ...params } }) + "\\n");
   const end = () => {
     clearInterval(speak); speak = null;
@@ -43,6 +44,7 @@ export const wordByWord = (shared: string) => `
   };
   process.stdout.write = line => {
     const frame = JSON.parse(line);
+    if (unanswered.delete(frame.id)) return true;
     if (turn && frame.method) { held.push(line); return true; }
     const sent = say(line);
     if (frame.method === "turn/started" && fs.existsSync(shared + "/say-words")) {
@@ -60,7 +62,11 @@ export const wordByWord = (shared: string) => `
   };
   // A person's Stop ends the turn where it is.
   require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
-    if (turn && JSON.parse(line).method === "turn/interrupt") end();
+    if (!turn) return;
+    const { method, id } = JSON.parse(line);
+    if (method !== "turn/interrupt") return;
+    if (fs.readFileSync(shared + "/says-words", "utf8") === "keep-writing") unanswered.add(id);
+    else end();
   });
 })();
 `;
@@ -172,7 +178,7 @@ export function lostSight(boxes: Map<string, Box>, shared: string, home: string)
     /** The Runners that live now. */
     runners: () => [...boxes.values()].flatMap(({ pid }) => processes(pid, true)),
     /** The next turn says one word after the other until `endWords`. */
-    sayWords: () => writeFile(join(shared, "say-words"), ""),
+    sayWords: (onStop: "end" | "keep-writing" = "end") => writeFile(join(shared, "say-words"), onStop),
     said: () => existsSync(join(shared, "said")) ? Number(readFileSync(join(shared, "said"), "utf8")) : 0,
     endWords: () => writeFile(join(shared, "end-now"), ""),
   };

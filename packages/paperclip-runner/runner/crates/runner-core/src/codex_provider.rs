@@ -2794,6 +2794,16 @@ impl CodexProvider {
         if let (Some(reason), "pi_rpc") = (reason, self.config.provider.as_str()) {
             params["reason"] = json!(reason);
         }
+        // Fork: the synchronous request buffers output until it returns. A Pi that keeps
+        // writing but never answers must not reset that wait with every line: the
+        // controller needs the buffered events to tell a slow turn from a silent one.
+        if self.config.provider == "pi_rpc" {
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            let deadline = self.start_deadline.map_or(until, |start| start.min(until));
+            return self
+                .request_classified_until("turn/interrupt", params, Some(deadline))
+                .map_err(ProviderRequestError::into_inner);
+        }
         self.request("turn/interrupt", params)
     }
 

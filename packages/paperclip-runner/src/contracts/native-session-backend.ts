@@ -323,6 +323,8 @@ export interface NativeSession {
     reason: string;
     signal: AbortSignal;
     failureCleanup?: boolean;
+    /** A person's interrupt of this turn was not confirmed. Bound its drain, not any later turn's. */
+    unconfirmedStopTurnId?: string;
   }): NativeSessionCancellation;
   settleCancelledTurn?(input: { turnId: string; reason: string }): Promise<CancelledTurnSettlement | null>;
   resolveRuntimeRequest?(input: {
