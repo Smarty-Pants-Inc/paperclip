@@ -31,6 +31,7 @@ const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: strin
   ["services/native-runtime/native-session-executor.ts", "result.terminal.runTerminalState === \"succeeded\" ? \"ok\" : \"failed\",", "runner's own terminal in memory before acceptance"],
   ["services/native-runtime/native-session-executor.ts", "if (native.terminal.runTerminalState === \"succeeded\" || acceptedOutcome) {", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-session-executor.ts", "exitCode: terminal.runTerminalState === \"succeeded\" ? 0 : 1,", "reads the effective outcome (accepted outcome applied)"],
+  ["services/native-runtime/native-session-executor.ts", "&& terminal.runTerminalState === \"failed\" && !terminalFailureOutcome.errorCode && !explainNativeTurnFailure(unclassifiedTurnFailure)", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-session-executor.ts", "terminal: Pick<PrpTerminalState, \"runTerminalState\" | \"turnTerminalState\" | \"reportedWorkDisposition\">;", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-session-executor.ts", "if (input.terminal.runTerminalState === \"succeeded\") {", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-session-executor.ts", "&& input.terminal.runTerminalState === \"failed\"", "reads the effective outcome (accepted outcome applied)"],
