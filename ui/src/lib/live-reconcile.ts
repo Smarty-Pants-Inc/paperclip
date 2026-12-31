@@ -43,7 +43,9 @@ function isFreshOnlyVisibilityQueryKey(key: QueryKey): boolean {
 }
 
 /** Whether a socket reconcile should refresh this query. */
-export function isLiveReconciledQuery(query: Pick<Query, "queryKey">) {
+export function isLiveReconciledQuery(query: Pick<Query, "queryKey"> & { state?: Pick<Query["state"], "data"> }) {
+  // Fork: a finished run's reasoning never changes once read. Only a read that failed is worth another.
+  if (query.queryKey[0] === "native-run-reasoning" && query.state?.data !== undefined) return false;
   return !LIVE_EVENT_FREE_QUERY_KEYS.some((prefix) => startsWithQueryKey(query.queryKey, prefix));
 }
 

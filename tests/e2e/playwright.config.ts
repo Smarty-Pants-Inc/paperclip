@@ -59,6 +59,7 @@ export const SERIAL_SPECS = [
   "classic-workspace.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
+  "decisions-tab-strip-overflow.fork.spec.ts",
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",

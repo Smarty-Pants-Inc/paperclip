@@ -1130,6 +1130,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0601_human_assignment_wake_index.sql",
   "0606_onepassword_pointer_index.sql",
   "0612_company_retry_of_index.sql",
+  "0615_github_response_indexes.sql",
   "0632_narrow_jasper_sitwell.sql",
   "0633_busy_stephen_strange.sql",
   "0634_tan_loners.sql",
