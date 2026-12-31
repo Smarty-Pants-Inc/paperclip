@@ -713,7 +713,7 @@
     "packages/shared/src/types/email.ts": "556ff6a0dcefa01eb704d6d00d3b191de81ff4dc",
     "packages/shared/src/types/environment.ts": "62e62afcb3d5b7f246db1e8910a34fb0091f54db",
     "packages/shared/src/types/execution-continuation.ts": "cd9b40a43c65774e426c207abf181e24835b209f",
-    "packages/shared/src/types/execution-projection.ts": "a19179b3201fe57295fd371a928245dde4d7745a",
+    "packages/shared/src/types/execution-projection.ts": "bd03e5d49139c017f4be4bbbd98d7098b6f7f2d5",
     "packages/shared/src/types/external-object.ts": "7a225e0f5a6777d449019a30530c858b753eb4c1",
     "packages/shared/src/types/feedback.ts": "c5eb31545c7f67c04ad9afd9db45a6b4774bcb35",
     "packages/shared/src/types/finance.ts": "5c2208c7950020f1005aa0dd86a1680c54dd4354",
@@ -874,7 +874,7 @@
     "packages/shared/src/worktree-seed-source.test.ts": "852856b1b5b8f4d0d3dada6501886fe50a2c2dde",
     "packages/shared/src/worktree-seed-source.ts": "3d1a09bed2d969feabef3400ff84fd499c1408f4",
     "packages/shared/tsconfig.json": "5a24989cd30dcf3749ca7e60d4e83d6ddbb14714",
-    "pnpm-lock.yaml": "8f65354407de58694a006d41f89f57a00d501665",
+    "pnpm-lock.yaml": "b246eb67d074f3063042803145b4c7d7703d9b15",
     "scripts/ensure-plugin-build-deps.mjs": "356e0e0f80e50890067027da3003485cf5d2ccbe",
     "tsconfig.base.json": "2d0e41f723add0c678936eb9ae1c60eab710f8e0",
     "tsconfig.json": "994ee490fb97be7cc0954f4dfd88cf0723290e6c"
