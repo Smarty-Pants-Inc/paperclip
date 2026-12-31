@@ -18,6 +18,8 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { nativeStatusReassessmentWork } from "../services/native-runtime/native-status-reassessment-work.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE } from "../services/provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
@@ -359,6 +361,26 @@ describe("a task on hold after a failed setup", () => {
     expect(await f.sweep((hours + 4) * 60)).toMatchObject({ outcome: "ok", verdict: { reason: "board_confirmation" } });
     expect(await f.continuations()).toHaveLength(count);
     expect((await f.task()).status).toBe("blocked");
+  }, 180_000);
+
+  it("asks a person after eight tries, not after a day, when the server refuses to send the task's input", async () => {
+    const f = await fixture();
+    f.machines.available = true;
+    // A protected value of the task holds the task's own id, which is never rewritten: the real input builder refuses every try.
+    const [earlier] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status: "cancelled",
+      finishedAt: new Date(), contextSnapshot: { issueId: f.issueId } }).returning();
+    await createRunOutputSecretStore(db).registerAll(f.companyId, earlier!.id, [f.issueId]);
+    expect((await f.failSetup()).error).toBe(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    const limit = async () => (await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.cause, "fresh_continuation_limit_reached")))).length;
+    let tries = 0;
+    while (!await limit() && tries < 14) {
+      tries += 1;
+      await f.sweep(tries * 90);
+      await f.later(90);
+    }
+    expect(await limit(), `a person was asked after ${tries} tries`).toBe(1);
+    expect(tries).toBeLessThanOrEqual(10);
   }, 180_000);
 
   it("leaves a block that a person makes just before the task is handed over", async () => {
