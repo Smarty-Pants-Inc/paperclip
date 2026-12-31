@@ -1,5 +1,5 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
-import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
+import { recheckRefusedAssignment, refusedAssignmentRoute, unreadableSaveRoute } from "./assignment-refusal.js";
 import type { StopGate } from "./stop-gate.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
@@ -29,7 +29,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
-import { savedFilesMissing, savedFilesNotWhole } from "../remote-workspace-missing-save-reason.fork.js";
+import { savedFilesMissing, savedFilesNotWhole, UNREADABLE_SAVE_AGENT_MS, UNREADABLE_SAVE_POLICY } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
@@ -3324,6 +3324,10 @@ export function recoveryService(
       ? await refusedAssignmentRoute(database as Db, input.issue) : null;
     // The persisted failure is historical. A repaired assignment needs no corrective instruction.
     if (isAssignmentRefusal(recoveryCause) && !refusal) return null;
+    // Fork: the agent who gave the task away hears first that its saved files can't be opened.
+    const unreadableSave = recoveryCause === "stranded_assigned_issue" && savedFilesNotWhole(input.latestRun?.error)
+      ? await unreadableSaveRoute(database as Db, input.issue, input.latestRun!.id) : null;
+    const maker = refusal?.maker ?? unreadableSave?.maker;
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
@@ -3340,8 +3344,8 @@ export function recoveryService(
       supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
-      ownerType: refusal?.maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
-      ownerAgentId: refusal?.maker?.agentId ?? null,
+      ownerType: maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
+      ownerAgentId: maker?.agentId ?? null,
       ownerUserId: null,
       previousOwnerAgentId: input.issue.assigneeAgentId,
       returnOwnerAgentId: routing.returnOwnerAgentId,
@@ -3365,8 +3369,8 @@ export function recoveryService(
         stopGate: input.stopGate ?? null,
         ...(setupWait ? setupWaitEvidence(setupWait) : {}),
       },
-      evidenceOnCreate: refusal
-        ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
+      evidenceOnCreate: refusal || maker
+        ? { routingPolicy: refusal ? REFUSED_ASSIGNMENT_POLICY : UNREADABLE_SAVE_POLICY, makerIssueId: maker?.issueId ?? null, makerRunId: maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
         : setupWait ? setupWaitText(setupWaitCard(setupWait))
@@ -3397,9 +3401,9 @@ export function recoveryService(
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? input.notice?.nextAction ?? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : savedFilesNotWhole(input.latestRun?.error)?.nextAction ?? RETRY_FROM_SAVED_WORK_NEXT_ACTION,
-      wakePolicy: refusal
-        ? { type: refusal.maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
+                      : unreadableSave?.nextAction ?? RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+      wakePolicy: refusal || maker
+        ? { type: maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
         : isProviderQuotaWait
         ? {
             type: "monitor_only",
@@ -4252,6 +4256,10 @@ export function recoveryService(
     return { kind: "reconcile", wakePolicy, wakePolicyType };
   }
 
+  /** Fork: this action waits for the same as a person's. Only the one who hears of it first is an agent, for a time. */
+  const unreadableSaveOfAgent = (action: typeof issueRecoveryActions.$inferSelect) =>
+    action.ownerType === "agent" && action.evidence.routingPolicy === UNREADABLE_SAVE_POLICY;
+
   async function reconcileActiveRecoveryActions(opts?: Partial<RecoveryActionScope>) {
     if (opts?.companyId && opts.stallTarget) {
       // Only inspect this pair. The ordinary pass owns all other actions
@@ -4323,11 +4331,12 @@ export function recoveryService(
           companyId: action.companyId,
           issueId: issue.id,
           // Fork: saved input cannot lift a board hold on a blocked task.
-          blockedBoardHold: action.ownerType === "board" && issue.status === "blocked",
+          blockedBoardHold: (action.ownerType === "board" || unreadableSaveOfAgent(action)) && issue.status === "blocked",
         })),
     );
 
     let sourceBlockRetryAt: number | null = null;
+    const agentTimes: number[] = []; // Fork
     const result = {
       requeued: 0,
       escalated: 0,
@@ -4385,6 +4394,11 @@ export function recoveryService(
         continue;
       }
 
+      if (unreadableSaveOfAgent(action)) {
+        await recheckRefusedAssignment(db, action);
+        const until = action.createdAt.getTime() + UNREADABLE_SAVE_AGENT_MS;
+        if (until > Date.now()) agentTimes.push(until);
+      }
       const { wakePolicy, wakePolicyType } = disposition;
       const readiness = readinessByActionId.get(action.id);
       if (!readiness) {
@@ -4396,7 +4410,7 @@ export function recoveryService(
         : [];
       const hasNewSourcePath = readiness.hasNewSourcePath;
       const durablePathRestored =
-        action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
+        action.ownerType !== "board" && !unreadableSaveOfAgent(action) && sourceState.hasDurableWaitingPath;
       if (
         durablePathRestored ||
         healthyChildren.length > 0 ||
@@ -4493,7 +4507,7 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt, ...agentTimes].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }

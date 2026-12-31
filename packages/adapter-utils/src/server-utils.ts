@@ -3409,6 +3409,12 @@ function renderPaperclipWakePromptBody(
     const action = stall.recoveryAction;
     if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
       lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${action.nextAction}`);
+    } else if (action.ownerType === "agent" && action.status === "active") {
+      // Fork: the files of a task that this agent gave away can't be opened. He hears of it before any person does.
+      lines.push("", "## Saved files of a task can't be opened", "", `You assigned ${label} from this task, and it can't start. ${action.nextAction}`,
+        "", `- "This task" in that text is ${label}. Your message there needs \`resume: true\`.`,
+        `- You hear of it first, and no user has a card for it yet. Tell the agent who looks after this server's storage, and name ${label}. Ask a user only if no agent can have it repaired.`,
+        `- Don't make a new task for the same work meanwhile: ${label} keeps its folder, and the newest files are only there.`);
     } else if (stall.over) {
       // Fork: it ended while this wake waited. Neither the old instruction nor a card stands any more.
       lines.push("", "## Stalled dependency", "",
