@@ -1,8 +1,9 @@
 import "../services/heartbeat.js";
 import { randomUUID } from "node:crypto";
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues, preparedStatementStats, type Db } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, preparedStatementStats, type Db } from "@paperclipai/db";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
 import { classifyCandidateAction, verifyCandidateRecoveryActions } from "../services/execution-blocker-candidates.js";
 import { unresolvedExecutionDispositions } from "../services/execution-recovery-resolution.js";
@@ -58,6 +59,26 @@ describe.skipIf(!support.supported)("plans PostgreSQL keeps", () => {
     const counts = await keeps(() => unresolvedExecutionDispositions(db, n++ % 2 ? 1 : 25, new Date()),
       "paperclip:prepare-pin:recovery.dispositions");
     expect(counts).toEqual({ kept: 5, own: 5 });
+  }, 60_000);
+
+  it("keeps the ordinary tool binding plan but sees a revoked membership on the very next call", async () => {
+    const userId = randomUUID(), task = randomUUID(), runId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "User", email: `${userId}@example.invalid`,
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user",
+      membershipRole: "owner", status: "active" });
+    await db.insert(issues).values({ id: task, companyId, title: "Read", status: "in_progress",
+      assigneeAgentId: agentId, responsibleUserId: userId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: task, runtimeMode: "native",
+      status: "running", responsibleUserId: userId });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, task));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: task, runId });
+    const read = () => authority.execute({ tool: "list_documents", callId: randomUUID(), arguments: {} });
+    await read();
+    expect(await keeps(read, "paperclip:prepare-pin:native.tool-binding")).toEqual({ kept: 5, own: 5 });
+    await db.update(companyMemberships).set({ status: "suspended" }).where(and(
+      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId)));
+    await expect(read()).rejects.toThrow(/paperclip_runner_task_unavailable|no longer available/i);
   }, 60_000);
 
   it("the latest run of one GitHub request", async () => {
