@@ -19,6 +19,7 @@ import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vites
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
 import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
+import unitTestsOff from "./ci/unit-tests-off.json" with { type: "json" };
 
 const repoRoot = process.cwd();
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -278,6 +279,10 @@ const serializedServerVitestArgs = [
 ];
 const sourceOnlyVitestArgs = ["--exclude", "**/dist/**"];
 
+// The server shard planner walks the tree independently of Vitest. Keep its
+// ownership inventory identical to discovery, including for selected PR runs.
+const excludedServerFiles = new Set(unitTestsOff.server.map((file) => path.join(serverRoot, file)));
+
 function walk(dir) {
   const entries = readdirSync(dir);
   const files = [];
@@ -286,7 +291,7 @@ function walk(dir) {
     const stats = statSync(absolute);
     if (stats.isDirectory()) {
       files.push(...walk(absolute));
-    } else if (stats.isFile()) {
+    } else if (stats.isFile() && !excludedServerFiles.has(absolute)) {
       files.push(absolute);
     }
   }
