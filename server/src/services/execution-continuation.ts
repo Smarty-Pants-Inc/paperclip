@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { heldAndNotSettled } from "./question-response-delivery.js";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentWakeupRequests,
@@ -12,6 +13,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { STORAGE_UNAVAILABLE_RETRY } from "../storage/storage-unavailable.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
@@ -25,6 +27,7 @@ import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
 import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { historyExclusions, type HistoryExclusions } from "./native-runtime/crash-start-waiting.fork.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -349,6 +352,7 @@ export async function buildExecutionContinuation(input: {
   prospectiveTaskStatus?: "todo";
   /** Native-only preparation metadata, never serialized into the model prompt. */
   onNativeReadState?: (state: NativeContinuationReadState) => void;
+  onHistoryExclusions?: (ids: ReadonlySet<string>) => void;
 }): Promise<ExecutionContinuationEnvelope> {
   const { db, companyId, issueId } = input;
   const [issue] = await db
@@ -365,7 +369,11 @@ export async function buildExecutionContinuation(input: {
     }))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
-  const rows = await db
+  // A check before admission has no run yet. At dispatch use one history boundary for the turn and its hand-over.
+  const left: HistoryExclusions = input.runId ? await historyExclusions(db, { companyId, issueId, agentId: input.agentId, runId: input.runId,
+    leavesWaitingMessages: input.context.leavesWaitingMessages === true, taken: input.context.parkedInputTaken }) : new Set<string>();
+  input.onHistoryExclusions?.(left);
+  const allRows = await db
     .select()
     .from(issueComments)
     .where(
@@ -375,8 +383,11 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  const rows = left.size ? allRows.filter(row => !left.has(row.id)) : allRows;
   const interactions = await db
-    .select()
+    .select({ ...getTableColumns(issueThreadInteractions), withheld: heldAndNotSettled,
+      result: sql<typeof issueThreadInteractions.$inferSelect.result>`case when ${heldAndNotSettled}
+        then null else ${issueThreadInteractions.result} end` })
     .from(issueThreadInteractions)
     .where(
       and(
@@ -389,7 +400,7 @@ export async function buildExecutionContinuation(input: {
       asc(issueThreadInteractions.id),
     );
   const triggerInteraction = interactions.find(
-    (row) => row.id === input.context.interactionId,
+    (row) => !row.withheld && row.id === input.context.interactionId,
   );
   const explicitContinuation = object(input.context.explicitUserContinuation);
   const explicitUserSource = string(explicitContinuation.previousRunId);
@@ -449,10 +460,16 @@ export async function buildExecutionContinuation(input: {
       ))
     : [];
   const inheritedForeignIds = new Set(inheritedForeignComments.map(row => row.id));
+  // Fork: a source run can name what waits for its own turn as well: a fallen run that carried the words of several people gave them all back.
+  const waits = (id: string) => left.has(id) && allRows.some(row => row.id === id);
+  const sourceOrigins = continuationOriginCommentIds(sourceRun?.context);
+  // The storage retry copies its source's origins. A message returned to the queue in between still waits for its own turn.
+  // A person's new message can join that retry and give it another reason. What it copied and still waits is left out then too.
+  const storageRetry = input.context.wakeReason === STORAGE_UNAVAILABLE_RETRY.wakeReason && sourceRunId === input.context.retryOfRunId;
   const originCommentIds = [
     ...new Set([
-      ...continuationOriginCommentIds(input.context),
-      ...continuationOriginCommentIds(sourceRun?.context),
+      ...continuationOriginCommentIds(input.context).filter(id => !((storageRetry || left.waiting?.has(id)) && waits(id) && sourceOrigins.includes(id))),
+      ...sourceOrigins.filter(id => !waits(id)),
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]
@@ -1032,7 +1049,14 @@ export async function buildExecutionContinuation(input: {
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
         input.runId ? eq(agentWakeupRequests.runId, input.runId) : undefined,
       )) : [];
-    const authorization = continuationAuthorizations.find(value => taskRetryId
+    const authorization = continuationAuthorizations.find(value => object(value.automaticRetry).unreadStart === true
+          // Fork: the next try of a start that could not read the saved conversation. That start's own request was proven here for it, and admission
+          // took its record over (admitExplicitContinuationRetry). Its message must be the same still.
+          ? object(value.automaticRetry).sourceRunId === explicitUserSource && issue.executionRunId === input.runId &&
+            priorRuns.some(run => run.id === value.runId && run.retryOfRunId === explicitUserSource) &&
+            (!value.commentId || rows.some(comment => comment.id === value.commentId && !comment.deletedAt &&
+              value.commentUpdatedAt === comment.updatedAt.toISOString() && value.commentBodyHash === createHash("sha256").update(comment.body).digest("hex")))
+          : taskRetryId
           ? value.taskRetryRequestId === taskRetryId && taskRetryWake?.requestedByActorId === value.actorId && (
               // The Retry receipt stays bound to the run it admitted. A bounded
               // automatic retry of that run carries its own admission receipt.
@@ -1093,6 +1117,17 @@ export async function buildExecutionContinuation(input: {
   const priorityRecoveryRunIds = new Set(
     [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
   );
+  // A card can be answered already but still have its own turn waiting behind this start. Leave it out
+  // of both accounts of the history, not out of the checks on the trigger and its authority above.
+  let visibleInteractions = interactions;
+  if (input.context.leavesWaitingMessages === true && interactions.length) {
+    const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`));
+    const waitingCards = new Set(waiting.map(wake => queuedInteractionId(wake.payload)));
+    visibleInteractions = interactions.filter(row => row === triggerInteraction || !waitingCards.has(row.id));
+  }
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
@@ -1111,17 +1146,17 @@ export async function buildExecutionContinuation(input: {
     objective: latestRequest?.body ?? issue.description ?? issue.title,
     objectiveSource,
     messages,
-    humanResponses: interactions.flatMap(row => {
+    humanResponses: visibleInteractions.flatMap(row => {
       const response = projectHumanInteractionResponse(row);
       return response ? [response] : [];
     }),
-    interactionOutcomes: [...interactions
+    interactionOutcomes: [...visibleInteractions
       .filter((row) => row.status !== "pending")
       .map((row) => ({
         id: row.id,
         kind: row.kind,
         status: row.status,
-        result: row.result,
+        result: row.withheld ? { summaryMarkdown: "Answered; arrives with the person’s next message." } : row.result,
       })), ...await childReviewOutcomes(db, companyId, issueId, { type: "agent", agentId: input.agentId, companyId, onBehalfOfUserId: issue.responsibleUserId })],
     // Low-trust evidence only: renderPaperclipWakePrompt removes completedWork
     // from requestContext and encodes it in the fenced, non-authoritative

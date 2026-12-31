@@ -79,7 +79,10 @@ describe("server consumers of events the control plane hands out", () => {
   const normalize = (value: unknown, run: { identity: { runId: string; sessionId: string }; runnerId: string }) =>
     JSON.parse(JSON.stringify(value)
       .replaceAll(run.identity.runId, "<run>").replaceAll(run.identity.sessionId, "<session>").replaceAll(run.runnerId, "<runner>")
-      .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, "<time>"));
+      .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, "<time>")
+      // Held output is encrypted anew at each write, and the source digest is keyed to the run.
+      .replace(/"paperclipHeldOutput":\{[^{}]*\}/g, '"paperclipHeldOutput":"<held>"')
+      .replace(/"paperclipSourceDigest":"[0-9a-f]{64}"/g, '"paperclipSourceDigest":"<digest>"'));
 
   async function storedRows(run: { identity: { runId: string; sessionId: string }; runnerId: string }) {
     const rows = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.identity.runId)).orderBy(asc(heartbeatRunEvents.seq));

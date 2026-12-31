@@ -5,22 +5,23 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
-import { applyAgentBudgetHoldInTransaction, configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { budgetService, deliverBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.js";
+import { costService } from "../services/costs.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { createDurableChatWakeupRequest, registerDeferredChatWakeOwner } from "../services/durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 
 // A person's message saved for an agent BEFORE its Pause, still waiting (queued, or saved behind the
-// task's run) when the Pause's lifecycle stop runs. The message is the person's accepted work: the
-// lifecycle stop keeps it, and it is sent once when the pause lifts. A wake that is not a person's (a
-// timer, an automation, another agent's hand-over) is cancelled as before. The pauses here: a manual
-// Pause alone; a manual Pause on an agent with a budget hold; a budget hold alone. The budget hold is
-// recorded directly on the agent, so these cases cover the lifecycle stop only. The budget hard stop
-// also runs its own sweep of the agent's waiting wakes, which still cancels such a message, as before
-// this change; that sweep is not run here. Real PostgreSQL, the real lifecycle worker and driver, the
-// production heartbeat queue. Run admission is closed, so an admitted run stays queued.
+// task's run) when the Pause's stop runs. Whatever caused the pause (a budget hold, a manual Pause
+// with another hold, a manual Pause alone), the message is the person's accepted work: the stop keeps
+// it, and it is sent once when the pause lifts. A wake that is not a person's (a timer, an automation,
+// another agent's hand-over) is cancelled as before. A budget hold comes through the product's hard
+// stop: a cost over the agent's limit, the budget evaluation, then the budget Stop's delivery (its
+// sweep of the agent's waiting wakes and runs). Real PostgreSQL, the real lifecycle worker and
+// driver, the production heartbeat queue. Run admission is closed, so an admitted run stays queued.
 const support = await getEmbeddedPostgresTestSupport();
-describe.skipIf(!support.supported)("a person's message saved before a Pause, through the lifecycle stop", () => {
+describe.skipIf(!support.supported)("a person's message saved before a Pause, through the lifecycle stop and the budget hard stop", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let heartbeat: ReturnType<typeof heartbeatService>;
@@ -148,14 +149,47 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause, th
     }).catch(error => error);
   }
 
-  async function expectKeptWhileHeld(f: Fixture) {
+  /** The agent's budget: a hard stop at one dollar, over its whole life. */
+  async function budgetLimit(f: Fixture, amount = 100) {
+    await budgetService(db).upsertPolicy(f.companyId, { scopeType: "agent", scopeId: f.agentId, amount, windowKind: "lifetime" }, null);
+    await flushBudgetEvaluationWork(db, { companyId: f.companyId });
+  }
+  /** The product's budget hard stop: a cost over the limit, its evaluation, then the budget Stop's delivery. */
+  async function budgetHardStop(f: Fixture) {
+    await budgetLimit(f);
+    await costService(db).createEvent(f.companyId, { agentId: f.agentId, provider: "fixture", model: "fixture", costCents: 120,
+      occurredAt: new Date(), idempotencyKey: randomUUID() });
+    await flushBudgetEvaluationWork(db, { companyId: f.companyId });
+    expect((await current(f)).lifecycleHolds, "the hard stop holds the agent for its budget").toEqual(expect.arrayContaining(["budget"]));
+    await deliverBudgetEnforcement(db, { cancelWorkForScope: heartbeat.cancelBudgetScopeWork }, f.companyId);
+  }
+  /** The budget is raised above the spend: the product's release of the budget hold. */
+  async function budgetRaised(f: Fixture) {
+    await budgetLimit(f, 100_000);
+    expect((await current(f)).lifecycleHolds ?? [], "the budget hold is released").not.toContain("budget");
+  }
+  /** A person presses Resume while the budget hold stands, twice: nothing starts, the message still waits. */
+  async function resumeTwiceWhileBudgetHeld(f: Fixture) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await f.lifecycle.resumeAgent(f.agentId).catch(error => error);
+      await f.work.process(f.agentId);
+      expect((await current(f)).lifecycleHolds, "the budget hold still stands").toContain("budget");
+      expect((await current(f)).lifecycleState).not.toBe("ready");
+      await passes(f);
+      expect(await runsAfterPause(f), "no run starts while the budget hold stands, however often Resume is pressed").toEqual([]);
+      expect(await wake(f.taskWakeId), "the person's task message still waits").toMatchObject({
+        status: "deferred_issue_execution", runId: null, error: null });
+    }
+  }
+
+  async function expectKeptWhileHeld(f: Fixture, othersCancelledBy = "Agent lifecycle stop requested") {
     expect(await wake(f.taskWakeId), "the person's task message is kept, saved for the lifted pause").toMatchObject({
       status: "deferred_issue_execution", runId: null, error: null, payload: { executionWait: { trigger: "pause_lifted" } } });
     expect(await wake(f.chatId), "the person's chat message is kept").toMatchObject({
       status: "deferred_issue_execution", runId: null, error: null });
     for (const id of f.otherWakeIds) {
       expect(await wake(id), "a wake that is not a person's is cancelled as before").toMatchObject({
-        status: "cancelled", error: "Agent lifecycle stop requested" });
+        status: "cancelled", error: othersCancelledBy });
     }
     // The person sends the chat message again (the chat path replays the same delivery): no second receipt.
     await chatIngress(f);
@@ -182,6 +216,17 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause, th
     expect(await runsCarrying(f, f.chatMessage.id), "the kept chat message is sent exactly once").toHaveLength(1);
     expect(await runsCarrying(f, f.taskMessage.id), "the task message is not sent again").toHaveLength(1);
   }
+  /** A further Resume once the message was answered sends nothing again. */
+  async function expectNothingOnFurtherResume(f: Fixture) {
+    const before = (await runsAfterPause(f)).length;
+    await withChatOwner(f, async () => {
+      await f.lifecycle.resumeAgent(f.agentId).catch(error => error);
+      await f.work.process(f.agentId);
+      await passes(f);
+    });
+    expect(await runsAfterPause(f), "a further Resume starts nothing").toHaveLength(before);
+    expect(await runsCarrying(f, f.taskMessage.id), "the task message is answered once").toHaveLength(1);
+  }
   function withChatOwner<T>(f: Fixture, work: () => Promise<T>) {
     const unregister = registerDeferredChatWakeOwner(db, async () => { await chatIngress(f, true); });
     return work().finally(unregister);
@@ -189,18 +234,18 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause, th
 
   it.each([
     ["a manual Pause", [] as string[]],
-    ["a manual Pause on an agent that also has a budget hold recorded directly", ["budget"]],
+    ["a manual Pause with a budget hard stop right after it", ["budget"]],
   ])("keeps a person's earlier messages through %s, and sends each once after it lifts", async (_label, extraHolds) => {
     const f = await seed();
-    if (extraHolds.includes("budget")) {
-      await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, f.companyId, f.agentId, true));
-      await f.lifecycle.pauseAgent(f.agentId);
-      expect((await current(f)).lifecycleHolds).toEqual(expect.arrayContaining(["budget", "manual"]));
-    } else {
-      await f.lifecycle.pauseAgent(f.agentId);
-    }
+    await f.lifecycle.pauseAgent(f.agentId);
     await pauseHeld(f);
     await expectKeptWhileHeld(f);
+    if (extraHolds.includes("budget")) {
+      // The budget's hard stop lands after the Pause's stop saved the message.
+      await budgetHardStop(f);
+      expect((await current(f)).lifecycleHolds).toEqual(expect.arrayContaining(["budget", "manual"]));
+      await expectKeptWhileHeld(f);
+    }
     await withChatOwner(f, async () => {
       await settlePause(f);
       await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
@@ -211,7 +256,9 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause, th
         expect(await current(f)).toMatchObject({ lifecycleState: "paused" });
         await passes(f);
         expect(await runsAfterPause(f), "no run starts while the budget hold remains").toEqual([]);
-        await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, f.companyId, f.agentId, false));
+        await resumeTwiceWhileBudgetHeld(f);
+        await budgetRaised(f);
+        await f.lifecycle.resumeAgent(f.agentId).catch(error => error);
       }
       await f.work.process(f.agentId);
       expect(await current(f)).toMatchObject({ lifecycleState: "ready" });
@@ -220,19 +267,26 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause, th
       await passes(f);
     });
     await expectDeliveredOnce(f);
+    await expectNothingOnFurtherResume(f);
   }, 120_000);
 
-  it("keeps a person's earlier messages through a budget hold recorded directly, and sends each once after it lifts", async () => {
+  it("keeps a person's earlier messages through a budget hard stop, and sends each once after the budget hold lifts", async () => {
     const f = await seed();
-    await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, f.companyId, f.agentId, true));
+    await budgetHardStop(f);
     expect((await current(f)).lifecycleOperation).toMatchObject({ pauseCause: { holds: ["budget"] } });
+    // The budget Stop's own sweep cancels every wake that is not a person's, as before.
+    for (const id of f.otherWakeIds) {
+      expect(await wake(id), "the budget Stop cancels a wake that is not a person's").toMatchObject({
+        status: "cancelled", error: "Cancelled due to budget pause" });
+    }
     await pauseHeld(f);
-    await expectKeptWhileHeld(f);
+    await expectKeptWhileHeld(f, "Cancelled due to budget pause");
     await withChatOwner(f, async () => {
       await settlePause(f);
       await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
       expect(await runsAfterPause(f), "no run starts while the agent is paused").toEqual([]);
-      await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as never, f.companyId, f.agentId, false));
+      await resumeTwiceWhileBudgetHeld(f);
+      await budgetRaised(f);
       await f.work.process(f.agentId);
       expect(await current(f)).toMatchObject({ lifecycleState: "ready" });
       await passes(f);
@@ -240,6 +294,7 @@ describe.skipIf(!support.supported)("a person's message saved before a Pause, th
       await passes(f);
     });
     await expectDeliveredOnce(f);
+    await expectNothingOnFurtherResume(f);
   }, 120_000);
 
   // Its own resume after the lift (resumeQueuedCommentInterrupt) is not exercised here: only that the stop keeps it.

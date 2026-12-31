@@ -1,4 +1,6 @@
+import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
+import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
@@ -40,6 +42,7 @@ import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { isVerifiedPreDispatchTaskWaitRun } from "./heartbeat/run-failure-cause.js";
 import {
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
@@ -137,6 +140,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   failedStage?: string | null;
   previousSessionUnconfirmed?: boolean;
   environmentProviderWaitName?: string | null;
+  savedConversationWait?: string | null;
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -202,6 +206,9 @@ type ProjectionState = {
    * remote environment, or a scheduled close in this process. Without one,
    * nothing settles the gate by itself, so Retry is the way forward. */
   cleanupSettling?: boolean;
+  /** A queued run is held because the previous run's in-process session
+   * cleanup requires operator attention (`nativeSessionCleanupBlock === "operator_required"`). */
+  predecessorCleanupRequired?: boolean;
   /** The fresh-continuation fallback is continuing this run's task (recorded,
    * not yet started) or will check it again at `nextCheckAt`. */
   freshContinuation?: { state: "continuing"; pendingSince?: number } | { state: "scheduled"; nextCheckAt: number; backoff?: boolean };
@@ -401,6 +408,10 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
+  // Fork: its saved files are missing. The task says so, and what each way on costs.
+  const missing = presentation?.state === "failed" && input.run?.status === "failed" ? savedFilesMissing(input.run.error) : null;
+  if (missing) presentation = { ...presentation!, savedFilesMissing: { ...missing,
+    ...(lookedForSaveAgain(input.run!.error) && input.run!.finishedAt ? { lookedAgainAt: input.run!.finishedAt.toISOString() } : {}) } };
   // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
   const hold: TaskRetryHold | null = input.treeHold ?? null;
   if (hold && presentation && presentation.state !== "resolved")
@@ -505,6 +516,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The task's existing dependency UI owns this wait. Keep actual recovery and
   // Retry preparation failures authoritative; this does not change admission.
   if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
   // Intentional Stop is not an unsuccessful attempt unless it stranded a
   // person-accepted confirmation card (which has no draft to re-send). This is
   // presentation only; physical containment and pending cleanup keep their
@@ -571,6 +583,19 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && Number.isFinite(interruptAt) && now - interruptAt < QUEUED_INTERRUPT_HANDOFF_GRACE_MS
       && !(retryWait?.sourceRunId === run.id && retryWait.preparationStatus) && system?.state !== "exhausted")
     return { ...base, intentId: interruptWait.id, state: "working" };
+  if (run.status === "queued" && input.predecessorCleanupRequired) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: false,
+      retryWait: {
+        reason: "previous_run_cleanup_required",
+        message: "The previous run's cleanup did not finish automatically. Inspect or reconcile the previous run before this turn can start.",
+      },
+    };
+  }
+  // Fork: a message or Retry waits for the start the server owes after a crash.
+  if (crashStartWaitShown(issue, run, [wait, retryWait], now)) return { ...base, state: "working", canRetry: false, observedRunStartOwed: true };
   const waiting = input.waitingContinuation;
   if (run.status === "queued" && waiting && !waiting.personRequested && run.agentId === issue.assigneeAgentId
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
@@ -628,6 +653,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "retry_scheduled", nextRetryAt: new Date(deadline).toISOString() };
     if (!pending) return { ...base, state: "failed", canRetry: retryWait.preparationStatus !== "cancelled" };
   }
+  // Fork: this wait can take hours, so the page says why, and when the next try is. A Retry or a message is a try at once.
+  if (run.status === "scheduled_retry" && run.savedConversationWait && run.scheduledRetryAt && !system)
+    return { ...base, state: "retry_scheduled", nextRetryAt: run.scheduledRetryAt.toISOString(), canRetry: true,
+      retryWait: { reason: STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, message: run.savedConversationWait } };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
@@ -1377,6 +1406,8 @@ export async function taskInterruptionPresentations(
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
+      predecessorCleanupRequired: facts.run?.status === "queued"
+        && nativeSessionCleanupBlock({ companyId, issueId: facts.run.nativeIssueId ?? issue.id }) === "operator_required",
       aiAuthenticationRepaired: facts.run ? repairedAiAuth.repairedRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
       restoreHoldCandidate: restoreHoldCandidateIssueIds.has(issue.id),
       hasUnreconciledExecutionHold: facts.run ? unreconciledHoldRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
@@ -1428,6 +1459,7 @@ export async function taskInterruptionPresentations(
             delete presentation.retryAction;
             delete presentation.unansweredCommentId;
             delete presentation.failure;
+            delete presentation.savedFilesMissing;
             if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
               presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
           }

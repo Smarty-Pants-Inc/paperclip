@@ -520,6 +520,17 @@ export function environmentRoutes(
         environment = { ...environment, pluginDriver: { pluginKey, driverKey } };
       }
     }
+    if (
+      environment.config &&
+      Object.prototype.hasOwnProperty.call(
+        environment.config,
+        "foundryConnectionBoundByUserId",
+      )
+    ) {
+      const { foundryConnectionBoundByUserId: _boundBy, ...cleanConfig } =
+        environment.config;
+      environment = { ...environment, config: cleanConfig };
+    }
     if (environment.metadata) {
       const { [SANDBOX_PLATFORM_PROBE_METADATA_KEY]: _probe, ...metadata } = environment.metadata;
       environment = { ...environment, metadata };
@@ -566,6 +577,15 @@ export function environmentRoutes(
 
   async function assertCanReadSecretsForDraftProbe(req: Request, companyId: string) {
     assertCanAccessInstanceEnvironments(req);
+    assertEnvironmentCompanyAccess(req, companyId);
+    if (
+      req.actor.type === "board" &&
+      req.actor.source !== "local_implicit" &&
+      Array.isArray(req.actor.companyIds) &&
+      !req.actor.companyIds.includes(companyId)
+    ) {
+      throw forbidden("User does not have access to this company");
+    }
     return companyId;
   }
 
@@ -1196,7 +1216,12 @@ export function environmentRoutes(
         config: req.body.config,
         actor: {
           agentId: actor.agentId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
+          userId:
+            actor.actorType === "user"
+              ? actor.actorId
+              : req.actor.type === "agent"
+                ? (req.actor.onBehalfOfUserId ?? null)
+                : null,
         },
         pluginWorkerManager: options.pluginWorkerManager,
       }),
@@ -1265,8 +1290,16 @@ export function environmentRoutes(
       res.status(404).json({ error: "Environment not found" });
       return;
     }
+    const requestedCompanyId =
+      typeof req.query.companyId === "string" && req.query.companyId.trim().length > 0
+        ? req.query.companyId.trim()
+        : undefined;
+    if (requestedCompanyId) {
+      assertEnvironmentCompanyAccess(req, requestedCompanyId);
+    }
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
+      ...(requestedCompanyId ? { companyId: requestedCompanyId } : {}),
     });
     // Environments are instance-scoped, leases are company-scoped: a member sees only the leases of their own companies, and never a credential.
     res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId))
@@ -1327,13 +1360,16 @@ export function environmentRoutes(
       req.body.config !== undefined || req.body.driver !== undefined || req.body.envVars !== undefined
         ? await resolveEnvironmentSecretContextCompanyId(req, existing.id, { required: true })
         : null;
+    const existingConfigObj = parseObject(existing.config);
+    const patchBodyConfig = parseObject(req.body.config);
+    delete patchBodyConfig.foundryConnectionBoundByUserId;
     const configSource =
       req.body.config !== undefined
         ? req.body.driver !== undefined && req.body.driver !== existing.driver
-          ? req.body.config
+          ? patchBodyConfig
           : {
-              ...parseObject(existing.config),
-              ...parseObject(req.body.config),
+              ...existingConfigObj,
+              ...patchBodyConfig,
             }
         : req.body.driver !== undefined && req.body.driver !== existing.driver
           ? {}
@@ -1358,9 +1394,15 @@ export function environmentRoutes(
               driver: nextDriver,
               secretProvider: getConfiguredSecretProvider(),
               config: configSource,
+              previousPersistedConfig: existingConfigObj,
               actor: {
                 agentId: actor.agentId,
-                userId: actor.actorType === "user" ? actor.actorId : null,
+                userId:
+                  actor.actorType === "user"
+                    ? actor.actorId
+                    : req.actor.type === "agent"
+                      ? (req.actor.onBehalfOfUserId ?? null)
+                      : null,
               },
               pluginWorkerManager: options.pluginWorkerManager,
             }),
@@ -1598,6 +1640,9 @@ export function environmentRoutes(
     }
     const actor = getActorInfo(req);
     const companyIdForSecrets = await resolveEnvironmentSecretContextCompanyId(req, environment.id, { required: false });
+    if (companyIdForSecrets) {
+      await assertCanReadSecretsForDraftProbe(req, companyIdForSecrets);
+    }
     const companyIdForProbe = companyIdForSecrets
       ?? (environment.driver === "sandbox" ? await resolveCustomImageCompanyId(req) : null);
     if (!companyIdForSecrets) {

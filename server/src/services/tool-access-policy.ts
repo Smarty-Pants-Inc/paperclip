@@ -75,6 +75,7 @@ import {
   readCachedToolApplicationsByIds,
   readCachedToolConnectionPoliciesByIds,
   readCachedToolConnectionPolicyById,
+  readCachedToolProfileEntriesByProfileIds,
 } from "./tool-access-read-cache.js";
 
 class RejectedInvocationAdmission extends Error {
@@ -2506,13 +2507,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         const allByProfile = cachedAllByProfile !== undefined
           ? cachedAllByProfile
           : await cachedRead(cache, cacheState, allEntriesKey, async () => {
-              const rows = await db
-                .select()
-                .from(toolProfileEntries)
-                .where(and(
-                  eq(toolProfileEntries.companyId, ctx.companyId),
-                  inArray(toolProfileEntries.profileId, batchActiveProfileIds),
-                ));
+              const rows = await readCachedToolProfileEntriesByProfileIds(
+                db,
+                ctx.companyId,
+                batchActiveProfileIds,
+              );
               return indexProfileEntriesByProfile(rows);
             });
         entryState = await cachedRead(cache, cacheState, entriesKey, async () => {
@@ -2553,13 +2552,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           };
         });
       } else {
-        const entries = await db
-          .select()
-          .from(toolProfileEntries)
-          .where(and(
-            eq(toolProfileEntries.companyId, ctx.companyId),
-            inArray(toolProfileEntries.profileId, activeProfileIds),
-          ));
+        const entries = await readCachedToolProfileEntriesByProfileIds(
+          db,
+          ctx.companyId,
+          activeProfileIds,
+        );
         let entryConnectionIds: Set<string> | null = null;
         let hasTimeWindowConditions = false;
         for (let i = 0; i < entries.length; i += 1) {
@@ -2927,7 +2924,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">; serverRead?: boolean;
       /** Receives the context of each uncached decision this call makes. */
       captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
@@ -2940,7 +2937,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">; serverRead?: boolean;
       captureContext?: (context: DecidedToolAccessContext) => void },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
@@ -3110,6 +3107,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               [policy.id],
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
+          }
+          // A read Paperclip makes on a run's behalf (a GitHub review's opening) never spends the run's rate-limited
+          // allowance: that belongs to the reviewer's own calls. It is refused here, before any slot is counted.
+          if (options.serverRead) {
+            return decision("deny", "deny_policy_block", "A read Paperclip makes on the run's behalf never uses the run's rate-limited tool allowance.",
+              effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
           }
           const versionHash = ratePolicyVersionHash(policy);
           if (admittedRates?.some(admission => admission.policyId === policy.id && admission.versionHash === versionHash)) continue;
@@ -4307,13 +4310,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const allEntriesKey = `all-profile-entries:${input.companyId}:${sortedIdKey(batchActiveProfileIds)}`;
       if (cacheState?.resolved.has(allEntriesKey) || cache.has(allEntriesKey)) return;
       await cachedRead(cache, cacheState, allEntriesKey, async () => {
-        const rows = await db
-          .select()
-          .from(toolProfileEntries)
-          .where(and(
-            eq(toolProfileEntries.companyId, input.companyId),
-            inArray(toolProfileEntries.profileId, batchActiveProfileIds),
-          ));
+        const rows = await readCachedToolProfileEntriesByProfileIds(
+          db,
+          input.companyId,
+          batchActiveProfileIds,
+        );
         return indexProfileEntriesByProfile(rows);
       });
     };

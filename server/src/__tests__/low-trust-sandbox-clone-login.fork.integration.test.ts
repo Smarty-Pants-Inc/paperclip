@@ -19,6 +19,7 @@ import { symbols } from "pino";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeConnectionCredential } from "../services/connection-credentials.js";
+import * as remoteHttpFetch from "../services/remote-http-fetch.js";
 import { isPersonOwnedFailureCode } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
@@ -96,6 +97,8 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
   }, 60_000);
 
   beforeEach(async () => {
+    // The server looks this address up itself, which goes past the local GitHub. The request still goes there.
+    vi.spyOn(remoteHttpFetch, "guardedRemoteHttpFetch").mockImplementation((url, init) => fetch(url, init));
     github.reset();
     await instanceSettingsService(db).updateExperimental({ lowTrustCloneRepositories: ["Acme/Private-Repo", OUTSIDE, SECOND], enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
   });

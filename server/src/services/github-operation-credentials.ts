@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { isLowTrustPullRequestProposalToolAllowed, isUuidLike } from "@paperclipai/shared";
+import { isLowTrustPullRequestProposalToolAllowed, isUuidLike, LOW_TRUST_TOOL_CLASSES } from "@paperclipai/shared";
 import {
   agents,
   companyMemberships,
@@ -19,12 +19,13 @@ import {
 import { forbidden, HttpError, unprocessable } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
 import { isLastingGitHubAppRefusal, resolveGitHubAppCredential, revokeGitHubAppToken } from "./github-app-credentials.js";
+import { resolveAuthorizedGitHubAppCredentials } from "./connectors/github/app-operation-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
   buildGitAuthInvocation,
-  GIT_CREDENTIAL_TOKEN_ENV_KEY,
   gitHubRepositoryHint,
+  GIT_CREDENTIAL_TOKEN_ENV_KEY,
   isSupportedGitHubRemoteUrl,
   resolveGitHubApiCredential,
   resolveManagedGitHubCredential,
@@ -228,6 +229,7 @@ export async function resolveGitHubWorkspacePrepareCredentials(
   if (trustContext?.trust.kind === "standard") {
     return resolveCapturedGitHubCredentials(db, run, context, {
       authorized: true,
+      repository: gitHubRepositoryHint(input.remoteUrl),
       saveSummary: true,
       allowAbsentFallback: true,
     });
@@ -243,6 +245,35 @@ export async function resolveGitHubWorkspacePrepareCredentials(
       reason:
         "GitHub credentials are not available to low-trust or unverified executions; use authorized read-only tools.",
       env: {} as Record<string, string>,
+    };
+  }
+  const appCred = await resolveAuthorizedGitHubAppCredentials(
+    db,
+    run,
+    context,
+    normalizeGitHubRepositoryIdentity,
+    input.remoteUrl,
+  );
+  if (appCred) {
+    if (appCred.status === "unavailable") {
+      return {
+        identityContextId: context.id,
+        revision: context.revision,
+        status: "unavailable" as const,
+        source: appCred.source,
+        reason: appCred.reason,
+        env: {} as Record<string, string>,
+      };
+    }
+    return {
+      identityContextId: context.id,
+      revision: context.revision,
+      status: "available" as const,
+      source: appCred.source,
+      connectionId: appCred.connectionId,
+      grantId: appCred.grantId,
+      authenticationMode: "managed" as const,
+      env: buildGitAuthInvocation({ token: appCred.token, source: "managed_connection", secretName: null }).env,
     };
   }
   const pat = await resolveAuthorizedGitHubPat(db, run, context);
@@ -272,6 +303,7 @@ export async function resolveGitHubWorkspacePrepareCredentials(
   // summary or fall through to company secrets / process-wide GITHUB_TOKEN.
   return resolveCapturedGitHubCredentials(db, run, context, {
     authorized: true,
+    repository: gitHubRepositoryHint(input.remoteUrl),
     saveSummary: false,
     allowAbsentFallback: false,
   });
@@ -287,7 +319,8 @@ async function allowsLowTrustWorkspacePrepareCheckout(
   if (!normalizedRemote) return false;
   const { trust, projectId } = trustContext;
   if (trust.kind !== "low_trust_review") return false;
-  if (!(trust.boundary.allowedToolClasses ?? []).includes("git.read")) return false;
+  const effectiveToolClasses = trust.boundary.allowedToolClasses ?? LOW_TRUST_TOOL_CLASSES;
+  if (!effectiveToolClasses.includes("git.read")) return false;
   const boundaryProjectIds = (trust.boundary.projectIds ?? []).filter(
     (id): id is string => typeof id === "string" && isUuidLike(id),
   );
@@ -514,6 +547,26 @@ export async function resolveGitHubPullRequestProposalCredentials(
   }
 
   const trustKind = trustContext.trust.kind;
+  const appCred = await resolveAuthorizedGitHubAppCredentials(
+    db,
+    run,
+    context,
+    normalizeGitHubRepositoryIdentity,
+    input.remoteUrl,
+  );
+  if (appCred) {
+    if (appCred.status === "unavailable") {
+      return { status: "unavailable", reason: appCred.reason };
+    }
+    return {
+      status: "available",
+      token: appCred.token,
+      trustKind,
+      source: appCred.source,
+      connectionId: appCred.connectionId,
+      grantId: appCred.grantId,
+    };
+  }
   const pat = await resolveAuthorizedGitHubPat(db, run, context);
   if (pat) {
     if (pat.status === "unavailable") {

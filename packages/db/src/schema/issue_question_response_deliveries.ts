@@ -30,6 +30,10 @@ export const issueQuestionResponseDeliveries = pgTable(
     sourceRunId: uuid("source_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     targetRunId: uuid("target_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     targetTurnId: text("target_turn_id"),
+    answeringUserId: text("answering_user_id"),
+    /** Identity, not a foreign key: the agent's wake may be purged. */
+    authorizingReceiptId: uuid("authorizing_receipt_id"),
+    heldAt: timestamp("held_at", { withTimezone: true }),
     correlationId: text("correlation_id").notNull(),
     payloadSha256: text("payload_sha256").notNull(),
     status: text("status").notNull().default("pending"),
@@ -55,7 +59,7 @@ export const issueQuestionResponseDeliveries = pgTable(
     ),
     statusCheck: check(
       "issue_question_response_deliveries_status_check",
-      sql`${table.status} IN ('pending', 'delivering', 'delivered', 'fallback_queued', 'failed')`,
+      sql`${table.status} IN ('pending', 'delivering', 'delivered', 'fallback_queued', 'failed', 'held', 'reserved')`,
     ),
     modeCheck: check(
       "issue_question_response_deliveries_mode_check",

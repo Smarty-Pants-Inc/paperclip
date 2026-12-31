@@ -279,7 +279,7 @@ describe("a moved task's run that was never prepared: the edges, on the real ser
       writeFileSync(path.join(server.providerDir, "RELEASE"), "");
       const next = await until("the run's retry", async () => (await c.runs(issueId)).find(run => run.retryOf === first.id));
       await ended(server, c.companyId, issueId, next.id, 300_000);
-      expect(next.firstTurnRun, "the retry holds the first-turn receipt of the run before it").toBe(first.id);
+      expect(next.firstTurnRun, "the first-turn receipt stays with the run before the retry").not.toBe(first.id);
       await expectNothingOld(c, issueId, next.id, old, c.after.id);
     }, 900_000);
   });

@@ -88,8 +88,9 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
     .where(eq(issues.conversationAgentId, id));
   await tx
     .update(issues)
-    .set({ assigneeAgentId: null, createdByAgentId: null })
-    .where(or(eq(issues.assigneeAgentId, id), eq(issues.createdByAgentId, id)));
+    .set({ assigneeAgentId: null })
+    .where(and(eq(issues.companyId, companyId), eq(issues.assigneeAgentId, id)));
+  await tx.update(issues).set({ createdByAgentId: null }).where(and(eq(issues.companyId, companyId), eq(issues.createdByAgentId, id)));
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
   await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
   await tx.delete(activityLog).where(
