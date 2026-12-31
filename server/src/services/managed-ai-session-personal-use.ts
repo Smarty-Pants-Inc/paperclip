@@ -177,7 +177,7 @@ export async function stampReadTrackedRun(db: Db, input: { companyId: string; ru
  */
 export const TASK_OWN_WAKE_FIELDS = new Set([
   "reason", "addressedInteraction", "nativeStatusRetry", "runnerLost", "attachmentOmissions", "externalChatProvider",
-  "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "dispositionRepair",
+  "githubReviewConfigurations", "recovery", "issue", "childIssueSummaryTruncated", "childIssueSummaryOmittedCount", "dispositionRepair",
   "livenessContinuation", "interactionKind", "interactionStatus", "interactionId", "sourceRunId",
   "externalChatQuestionResponse", "externalInteractionContinuation", "checkboxSelection", "checkedOutByHarness",
   "externalChatExecutionBound", "simplifiedEnglishInteractions", "dependencyBlockedInteraction", "treeHoldInteraction",
