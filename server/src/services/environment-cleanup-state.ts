@@ -100,9 +100,11 @@ export function pendingCleanupDeadlineSql(now = Date.now()) {
     else 0 end`;
 }
 
-// Aim for +5, +10, +20 and +40 seconds. Index zero is the original stop
+// Aim for +5, +10, +20, +40, +80 and +160 seconds. Index zero is the original stop
 // if the sweep makes it; the other indices are the gaps after each check.
-export const STOP_CHECK_DELAYS_MS = [5_000, 5_000, 10_000, 20_000] as const;
+export const STOP_CHECK_DELAYS_MS = [5_000, 5_000, 10_000, 20_000, 40_000, 80_000] as const;
+/** The first ordinary try comes when it would have come without the quick checks. */
+export const FIRST_ORDINARY_TRY_AFTER_CHECKS_MS = ENVIRONMENT_CLEANUP_RETRY_MS - STOP_CHECK_DELAYS_MS.reduce<number>((sum, ms) => sum + ms, 0);
 
 /** A run's own release leaves retryAfter=0 and stamps releasedAt when the
  * provider doesn't confirm. A prepared but unasked stop still has its request
@@ -122,7 +124,7 @@ export function pendingStopCheckSql() {
         and message.status = 'deferred_issue_execution' and message.requested_by_actor_type = 'user'
         and message.payload->>'issueId' = environment_leases.issue_id::text))
     then case when ${m}#>>'{pendingCleanupController,attemptId}' = ${m}->>'pendingCleanupAttemptId'
-        and ${next} in ('1','2','3','4') then (${next})::int
+        and ${next} in ('1','2','3','4','5','6') then (${next})::int
       when ${m}->>'pendingCleanupRetryAfterMs' = '0' then
         case when ${m}->>'pendingCleanupAttemptId' = ${m}#>>'{sandboxStopAndRetain,requestId}' then 0 else 1 end
     end end`;
@@ -133,7 +135,7 @@ export function pendingStopCheckSql() {
 export function pendingCleanupBackoffSql(backoffMs: number, earliest = 0) {
   return sql`case when ${pendingStopCheckSql()} > 0 then
     extract(epoch from ${environmentLeases.releasedAt}) * 1000 + ${STOP_CHECK_DELAYS_MS[0]}
-    when ${backoffMs <= 0} or (${recoveredCleanupFirstAttemptSql()}) then ${earliest}::numeric
+    when ${environmentLeases.metadata}#>>'{pendingCleanupController,nextStopCheck}' = '7' or ${backoffMs <= 0} or (${recoveredCleanupFirstAttemptSql()}) then ${earliest}::numeric
     else greatest(${earliest}::numeric, extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${backoffMs}) end`;
 }
 
