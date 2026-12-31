@@ -7,6 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, agents, closeRegisteredClients, createDb, environmentLeases, environments, heartbeatRuns, issues, sandboxPrograms } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { replacementPlay } from "./helpers/sandbox-program-replacement.fork.js";
 import { fixtureAccess, receiver, restoreSaved, startTurn } from "./helpers/sandbox-program.fork.js";
 import { checkSandboxPrograms } from "../services/sandbox-program-checks.fork.js";
 import { nextProgramAt, cancelPrograms } from "../services/sandbox-program-stop.fork.js";
@@ -122,6 +123,11 @@ describe.skipIf(process.platform !== "linux")("detached task monitor", () => {
     await issueService(db).update(t.box.issueId, { status: "in_progress" });
     await sweep(5); await deliver();
     expect(await calls(t.box.agentId)).toMatchObject([{ payload: { monitorNotes: expect.stringContaining("exit code 0") } }]);
+  }, 15000);
+  it.each([false, true])("keeps the exact sealed save proof on a replacement computer (extra save: %s)", async extra => {
+    expect(await replacementPlay(db, root, extra)).toEqual({
+      evidence: { workspacePreserved: true, providerStopped: true }, preserved: true,
+    });
   }, 15000);
   it("does not replace a log written by a subsequent turn", async () => {
     const t = await startTurn(db, root);

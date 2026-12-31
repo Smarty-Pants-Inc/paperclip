@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { eq } from "drizzle-orm";
 import { agentWakeupRequests, closeRegisteredClients, createDb, sandboxPrograms, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { fixtureAccess, receiver, restoreSaved, startTurn } from "../src/__tests__/helpers/sandbox-program.fork.js";
+import { replacementPlay } from "../src/__tests__/helpers/sandbox-program-replacement.fork.js";
 import { issueService } from "../src/services/issues.js";
 import { checkSandboxPrograms } from "../src/services/sandbox-program-checks.fork.js";
 
@@ -83,6 +84,8 @@ try {
   await observe(7);
   assert.equal((await calls(t.box.agentId)).length, 1);
   log("PASS scratch copy + linked dependency; saved result while blocked; one call after resumption");
+  assert.deepEqual(await replacementPlay(db, root, true), { evidence: { workspacePreserved: true, providerStopped: true }, preserved: true });
+  log("PASS failed opening, both replacement proofs, same checkpoint selected, log restored on another computer");
 } finally {
   await closeRegisteredClients(database.connectionString);
   await database.cleanup();
