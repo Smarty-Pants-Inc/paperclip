@@ -57,6 +57,17 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     return () => { refusing = false; };
   }
 
+  /** No other computer is to be had, until the returned function is called. So a start that can't use the old one fails in setup. */
+  function noOtherBox() {
+    const call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
+    let refusing = true;
+    t.pluginWorkerManager.call = (async (plugin: string, method: string, ...rest: never[]) => {
+      if (refusing && method === "environmentAcquireLease") throw new JsonRpcCallError({ code: -32000, message: "Boat refused: no computer is free" });
+      return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, ...rest);
+    }) as never;
+    return () => { refusing = false; };
+  }
+
   const transfers = (method: string) => method === "environmentSyncOut" || method === "environmentSyncIn";
   /** The first command of setup that writes into the box. */
   const writesInSetup = (method: string, params: Record<string, unknown>) =>
@@ -304,7 +315,8 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   async function unsavedFolder(retry: "automatic" | "button") {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    const working = refuse(transfers);
+    const transfersAgain = refuse(transfers), otherBoxes = noOtherBox();
+    const working = () => { transfersAgain(); otherBoxes(); };
     await t.writeMonthOnNextTurn();
     await t.say("The second turn, never saved.");
     await t.drain();
@@ -317,6 +329,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const second = runs[1]!;
     expect(second).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
     const failed = retry === "automatic" ? firstMiss() : runs.slice(2).at(-1);
+    process.stdout.write(`SETUP ${JSON.stringify({ retry, heard: await t.heard(WORDS), runs: runs.map(run => [run.status, run.errorCode, run.runtimeMode, run.nativeSessionId?.slice(0, 6) ?? null, run.contextSnapshot?.forceFreshSession ?? null, (run.resultJson as any)?.executionRecovery?.kind ?? null, run.error?.slice(0, 120) ?? null]) })}\n`);
     expect(failed, "setup failed before the message reached the conversation").toMatchObject({ status: "failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     expect(await t.heard(WORDS)).toBe(0);
@@ -349,6 +362,26 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(await month(old)).toBe("March");
     await expect(month(fresh)).rejects.toMatchObject({ code: "ENOENT" });
   }
+
+  boxIt("answers at once in a new conversation, and both are told what is missing, when the unsaved folder stays behind", async () => {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    refuse(transfers);
+    await t.writeMonthOnNextTurn();
+    await t.say("The second turn, never saved.");
+    await t.drain();
+    await t.finalAnswer(answer);
+    await t.say(WORDS);
+    let runs = await t.drain();
+    for (let n = 0; n < 12 && (runs.length < 3 || await waiting()); n++) runs = await oneMinuteLater();
+    const [, second, answered] = runs;
+    process.stdout.write(`ATONCE ${JSON.stringify({ notes: await newSessionNotes(answered!), runs: runs.map(run => [run.status, run.errorCode, run.runtimeMode, run.nativeSessionId?.slice(0, 6) ?? null]), continuity: answered!.runnerProfileJson?.sessionContinuity ?? null })}\n`);
+    expect(second).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
+    expect(answered!.status, answered!.error ?? "the next turn").toBe("succeeded");
+    expect(await newSessionNotes(answered!)).toEqual([LOST]);
+    expect(await t.heard("look at what is there before you go on")).toBe(1);
+    await answeredOnce(second!, answered!);
+  }, 240_000);
 
   boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {
     const { second, failed, working } = await unsavedFolder("automatic");
