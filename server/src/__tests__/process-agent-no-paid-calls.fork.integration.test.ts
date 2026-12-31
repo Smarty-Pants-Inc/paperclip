@@ -120,8 +120,9 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
         await pg.db.insert(agents).values({ id, companyId, name: `Timer ${id}`, role: "engineer", status: "idle", adapterType, adapterConfig, runtimeConfig: {} });
         return id;
       },
-      /** The settings screen saves the switch with this request. */
-      mark: (agentId: string, callsNoModel: unknown) => call("patch", `/agents/${agentId}`, { adapterConfig: { callsNoModel } }),
+      /** Whoever turns the mark on names the settings that it is said of, as the settings screen does. */
+      mark: async (agentId: string, callsNoModel: unknown) => call("patch", `/agents/${agentId}`, { adapterConfig: { callsNoModel },
+        ...(callsNoModel === true ? { expectedConfigurationRevision: (await call("get", `/agents/${agentId}/configuration`)).configurationRevision } : {}) }),
       start: (agentId: string) => call("post", `/agents/${agentId}/heartbeat/invoke`, {}),
       run: async function (agentId: string) { const { id } = await this.start(agentId); await settle(); return id as string; },
       budget: (agentId: string) => call("post", `/companies/${companyId}/budgets/policies`,
@@ -457,6 +458,25 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       } else await b.call("patch", path, save);
       expect(await read()).toMatchObject(how === "sent twice" ? { args: save.adapterConfig.args } : { graceSec: 2 });
       expect(await read()).not.toHaveProperty("callsNoModel");
+      expect(await charges(await b.run(agentId))).toMatchObject([UNPRICED]);
+    }, 60_000);
+
+    it("takes the mark only for the script it was said of, when the request comes twice or late", async () => {
+      const b = await board();
+      const agentId = await b.hire("process", node("console.log('checked')")), path = `/agents/${agentId}`;
+      const configuration = () => b.call("get", `${path}/configuration`);
+      const say = { adapterConfig: { callsNoModel: true } };
+      const unnamed = await b.send("patch", path, say);
+      expect([unnamed.status, unnamed.body.error]).toEqual([422, expect.stringContaining("expectedConfigurationRevision")]);
+      const named = { ...say, expectedConfigurationRevision: (await configuration()).configurationRevision };
+      await b.call("patch", path, { adapterConfig: { args: ["-e", "console.log('another script')"] } });
+      expect((await b.send("patch", path, named)).status, "late").toBe(409);
+      const again = { ...say, expectedConfigurationRevision: (await configuration()).configurationRevision };
+      await b.call("patch", path, again);
+      expect((await configuration()).adapterConfig).toMatchObject({ callsNoModel: expect.any(String) });
+      await b.call("patch", path, { adapterConfig: { args: ["-e", "console.log('a third script')"] } });
+      expect((await b.send("patch", path, again)).status, "twice").toBe(409);
+      expect((await configuration()).adapterConfig).not.toHaveProperty("callsNoModel");
       expect(await charges(await b.run(agentId))).toMatchObject([UNPRICED]);
     }, 60_000);
 

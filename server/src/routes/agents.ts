@@ -6892,6 +6892,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ) {
         await assertCanManageInstructionsPath(req, existing);
       }
+      // Fork: "makes no paid calls" is said of one script. A request that arrives twice or late could meet another one, so it
+      // names the settings it was said of. The lock checks them again.
+      if (requestedAdapterType === "process" && requestedAdapterConfig?.callsNoModel === true && !expectedConfigurationRevision) {
+        throw unprocessable("To mark a script as making no paid calls, also send expectedConfigurationRevision: the configurationRevision from GET /api/agents/:id/configuration.");
+      }
       let rawEffectiveAdapterConfig = requestedAdapterConfig
         ? restoreRedactedAgentEnv(requestedAdapterConfig, existingAdapterConfig)
         : changingAdapterOrHarness ? {} : existingAdapterConfig;
