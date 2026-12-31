@@ -13,7 +13,7 @@ import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 // Match authorityArchiveDirectory in the Runner transport, including identity member order.
-const keyOf = (identity: DurableRecoveryIdentity) => sha(JSON.stringify(identity)).slice(0, 24);
+export const authorityArchiveKey = (identity: DurableRecoveryIdentity) => sha(JSON.stringify(identity)).slice(0, 24);
 const fields = ["runnerInstanceId", "environmentLeaseId", "runId", "normalizedSessionId", "turnId", "itemId"] as const;
 const matches = (state: Record<string, unknown>, expected: DurableRecoveryIdentity) =>
   fields.every(key => typeof expected[key] === "string" && expected[key] && state[key] === expected[key]);
@@ -204,7 +204,7 @@ type Collision = {
 
 async function inspectCollision(input: Collision, delivery?: KeptPiCrash) {
   const { runner, priorIdentity: prior, sourcePath, archivedStatePath } = input;
-  if (keyOf(prior) !== input.archiveKey) return null;
+  if (authorityArchiveKey(prior) !== input.archiveKey) return null;
   const execute = async (script: string, ...args: string[]) => {
     const result = await runner.execute({ command: "node", args: ["-e", script, sourcePath, archivedStatePath, ...args],
       bypassSession: true, timeoutMs: input.limitMs ?? AUTHORITY_MOVE_LIMIT_MS });
@@ -240,7 +240,7 @@ async function inspectCollision(input: Collision, delivery?: KeptPiCrash) {
 export async function readFallenOpeningArchive(current: Run, runner: Collision["runner"], stateDirectory: string,
   priorIdentity: DurableRecoveryIdentity, state: Record<string, unknown>, delivery: KeptPiCrash) {
   if (state.runId !== delivery.sourceRunId) return null;
-  const archiveKey = keyOf(priorIdentity);
+  const archiveKey = authorityArchiveKey(priorIdentity);
   const pair = await inspectCollision({ current, runner, priorIdentity, archiveKey,
     sourcePath: posix.join(stateDirectory, "runner-state.json"),
     archivedStatePath: posix.join(posix.dirname(stateDirectory), "authority-epochs", `epoch-${archiveKey}`, "runner-state.json"),
@@ -252,7 +252,17 @@ export async function resolveRunnerAuthorityCollision(input: Collision): Promise
   const pair = await inspectCollision(input);
   if (!pair) return null;
   const { execute, live, archived, failed } = pair;
-  const destination = posix.join(posix.dirname(posix.dirname(input.archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
+  const destination = posix.join(posix.dirname(posix.dirname(input.archivedStatePath)), `epoch-${authorityArchiveKey(failed)}`, "runner-state.json");
   const answer = await execute(movePair, live.hash, archived.hash, destination);
   return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
+}
+
+/** Fork: the archived state goes back to its empty live place; the archive stays. The copy has a name of its own and only gets
+ * the live name when it is whole and nothing has that name yet. An interrupted copy leaves nothing that is read or written again. */
+export async function putBackArchivedState(runner: Pick<CommandManagedRuntimeRunner, "execute">, live: string, archived: string): Promise<void> {
+  const put = await runner.execute({ command: "sh", args: ["-c",
+    'set -eu; umask 077; if test -L "$2" || test ! -f "$2" || test -e "$1" || test -L "$1"; then exit 1; fi; ' +
+    'copy=$(mktemp "$1.back.XXXXXXXX"); trap \'rm -f -- "$copy"\' EXIT; cat -- "$2" > "$copy"; ln -- "$copy" "$1"',
+    "paperclip-runner-archived-state-back", live, archived], bypassSession: true, timeoutMs: AUTHORITY_MOVE_LIMIT_MS });
+  if (put.exitCode !== 0 || put.timedOut) throw new Error("runner_remote_authority_archive_failed");
 }
