@@ -125,15 +125,16 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
-          // Only the app can attach the operator's token, so leave health and session to it.
-          const operatorSignedIn = () => {
+          // Only the app can attach the operator's token or simulate an outage, so then leave health and session to it.
+          const onlyTheAppMayAsk = () => {
             try {
-              return Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)}))
+              return Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.outageSimulator)}))
+                || Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)}))
                 || new URLSearchParams((location.hash || "").replace(/^#/, "")).has(${JSON.stringify(LOCAL_OPERATOR_FRAGMENT_KEY)});
             } catch { return false; }
           };
           const startEarlyShellBootstrap = () => {
-            if (operatorSignedIn()) return;
+            if (onlyTheAppMayAsk()) return;
             const startedAt = Date.now();
             const opts = { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" };
             window[${JSON.stringify(EARLY_HEALTH_BOOTSTRAP_GLOBAL)}] = {

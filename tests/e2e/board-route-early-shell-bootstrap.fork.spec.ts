@@ -1,6 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
 
-const BASE_URL = "http://127.0.0.1:3199";
 const SHELL_READS = ["/api/health", "/api/auth/get-session"];
 
 /** Counts the page's shell reads: one each means that the page used the early answers, or read them itself, but not both. */
@@ -13,17 +12,17 @@ function countShellReads(page: Page) {
   return counts;
 }
 
-test("the Agents page starts the session read before the entry module finishes loading, and reads session and health once", async ({ browser, request }) => {
+test("the Agents page starts the session read before the entry module finishes loading, and reads session and health once", async ({ browser, request, baseURL }) => {
   test.setTimeout(120_000);
   let companyId: string | null = null;
   try {
-    const companyResponse = await request.post(`${BASE_URL}/api/companies`, {
+    const companyResponse = await request.post("/api/companies", {
       data: { name: `Board route bootstrap ${Date.now()}` },
     });
     expect(companyResponse.ok(), `${companyResponse.status()} ${await companyResponse.text()}`).toBe(true);
     const company = await companyResponse.json();
     companyId = company.id;
-    const agentResponse = await request.post(`${BASE_URL}/api/companies/${company.id}/agents`, {
+    const agentResponse = await request.post(`/api/companies/${company.id}/agents`, {
       data: {
         name: "Bootstrap verification agent",
         role: "engineer",
@@ -34,10 +33,11 @@ test("the Agents page starts the session read before the entry module finishes l
     expect(agentResponse.ok(), `${agentResponse.status()} ${await agentResponse.text()}`).toBe(true);
 
     const context = await browser.newContext({
+      baseURL,
       viewport: { width: 1280, height: 720 },
       storageState: {
         cookies: [],
-        origins: [{ origin: BASE_URL, localStorage: [{ name: "paperclip:browser-data-owner", value: "local-board" }] }],
+        origins: [{ origin: new URL(baseURL!).origin, localStorage: [{ name: "paperclip:browser-data-owner", value: "local-board" }] }],
       },
     });
     try {
@@ -52,7 +52,7 @@ test("the Agents page starts the session read before the entry module finishes l
         downloadThroughput: -1,
         uploadThroughput: -1,
       });
-      await page.goto(`${BASE_URL}/${company.issuePrefix}/agents`, { waitUntil: "domcontentloaded" });
+      await page.goto(`/${company.issuePrefix}/agents`, { waitUntil: "domcontentloaded" });
       await expect(page.locator('[data-canonical-toolbar="agents"]')).toBeVisible();
       await page.waitForFunction(() => {
         const resources = performance.getEntriesByType("resource") as PerformanceResourceTiming[];
@@ -94,11 +94,12 @@ test("the Agents page starts the session read before the entry module finishes l
       await test.step(`operator: ${visit} visit`, async () => {
         const firstVisit = visit === "first";
         const operator = await browser.newContext({
+          baseURL,
           viewport: { width: 1280, height: 720 },
           storageState: {
             cookies: [],
             origins: firstVisit ? [] : [{
-              origin: BASE_URL,
+              origin: new URL(baseURL!).origin,
               localStorage: [
                 { name: "paperclip:browser-data-owner", value: "local-board" },
                 { name: "paperclip.localOperatorToken", value: "synthetic-operator-token" },
@@ -110,7 +111,7 @@ test("the Agents page starts the session read before the entry module finishes l
           const page = await operator.newPage();
           const shellReads = countShellReads(page);
           const fragment = firstVisit ? "#paperclip-local-operator=synthetic-operator-token" : "";
-          await page.goto(`${BASE_URL}/${company.issuePrefix}/agents${fragment}`, { waitUntil: "domcontentloaded" });
+          await page.goto(`/${company.issuePrefix}/agents${fragment}`, { waitUntil: "domcontentloaded" });
           await expect(page.locator('[data-canonical-toolbar="agents"]')).toBeVisible();
           expect(shellReads).toEqual({ "/api/health": 1, "/api/auth/get-session": 1 });
         } finally {
@@ -120,17 +121,20 @@ test("the Agents page starts the session read before the entry module finishes l
     }
   } finally {
     if (companyId) {
-      await request.patch(`${BASE_URL}/api/companies/${companyId}`, { data: { status: "archived" } }).catch(() => {});
+      await request.patch(`/api/companies/${companyId}`, { data: { status: "archived" } }).catch(() => {});
     }
   }
 });
 
 // The app's router ignores letter case, so a public address in any case is still public: the head must read nothing there.
-test("a public page starts no shell read before the entry module has loaded, in any letter case", async ({ browser }) => {
+test("a public page, in any letter case, and a simulated outage start no shell read before the entry module has loaded", async ({ browser, baseURL }) => {
   test.setTimeout(120_000);
-  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  const context = await browser.newContext({ baseURL, viewport: { width: 1280, height: 720 } });
   try {
+    // The outage that QA switches on in the browser is simulated by the app: the head must send nothing past it.
+    const outage = "/E2E/agents";
     for (const pathname of [
+      outage,
       "/auth",
       "/AUTH",
       "/Sign-In",
@@ -146,6 +150,7 @@ test("a public page starts no shell read before the entry module has loaded, in 
       "/OAuth-Handoff",
     ]) {
       const page = await context.newPage();
+      if (pathname === outage) await page.addInitScript(() => localStorage.setItem("paperclipSimulateOutage", "503"));
       const early: string[] = [];
       let entryServed = false;
       // Hold the entry module, so that every read seen before it is released comes from the head script.
@@ -163,12 +168,13 @@ test("a public page starts no shell read before the entry module has loaded, in 
       try {
         await Promise.all([
           page.waitForRequest(entryModule),
-          page.goto(`${BASE_URL}${pathname}`, { waitUntil: "commit" }),
+          page.goto(pathname, { waitUntil: "commit" }),
         ]);
         // The preload scanner can request the module before the parser runs the inline script.
         await page.waitForFunction(() => document.readyState !== "loading");
         expect(early, `shell reads from the head on ${pathname}`).toEqual([]);
       } finally {
+        if (pathname === outage) await page.evaluate(() => localStorage.clear());
         entryServed = true;
         release();
         await page.close();
