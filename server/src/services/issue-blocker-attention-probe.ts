@@ -1,5 +1,6 @@
 import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
+import { UNREADABLE_SAVE_POLICY } from "./remote-workspace-missing-save-reason.fork.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
@@ -134,8 +135,9 @@ export function blockerHoldFields() {
     // The correction runs on the maker's originating task, not this blocked one.
     makerHeld: sql<boolean>`coalesce(${and(
       eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.status, "active"),
-      eq(issueRecoveryActions.ownerType, "agent"), inArray(issueRecoveryActions.cause, [...ASSIGNMENT_REFUSALS]),
-      sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`,
+      eq(issueRecoveryActions.ownerType, "agent"), or(and(inArray(issueRecoveryActions.cause, [...ASSIGNMENT_REFUSALS]),
+        sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`),
+      sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${UNREADABLE_SAVE_POLICY}`), // Fork
     )}, false)`,
     providerRunId: sql<string | null>`case when ${issueRecoveryActions.cause} = 'native_provider_usage_limit'
       then ${issueRecoveryActions.evidence}->>'runId' end`,
