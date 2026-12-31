@@ -103,9 +103,11 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
     expect(await saved()).toEqual(work.small);
     expect(await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.companyId, t.companyId))).toHaveLength(work.saves);
     expect(await t.turns()).toHaveLength(3);
-    // The server says it as of every start that couldn't open its save, once, and keeps the same one case open.
-    expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.body.includes("The saved version was kept."))).toHaveLength(1);
-    expect(await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId))).toEqual([expect.objectContaining({ cause: "stranded_assigned_issue", status: "active" })]);
+    // The server says it once, and keeps the same one case open. Neither offers a try that can't help.
+    const said = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.authorType === "system");
+    expect(said.filter(comment => comment.body.includes("Trying again doesn't help until that part is back."))).toHaveLength(1); expect(said.map(comment => comment.body).join("\n")).not.toMatch(/Press Retry/);
+    const cases = await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    expect(cases).toEqual([expect.objectContaining({ cause: "stranded_assigned_issue", status: "active", nextAction: expect.stringContaining("write a message here") })]);
   }
 
   boxIt("stops by name and stays in its folder: after a message, Retry and the server's own work, and goes on when the base is back", async () => {
