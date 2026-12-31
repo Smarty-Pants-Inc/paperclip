@@ -88,6 +88,8 @@ export type DeferredWakeCandidate = {
   authorizedFailedChatRetry?: boolean;
   /** A deferred run-detail click: undefined if absent, null if no longer authorized. */
   authorizedRunRetryId?: string | null;
+  /** Fork: it waited for a recovery, not for the run that now releases the queue. It goes in the name of the task's own person. */
+  waitedForRecovery?: boolean;
 };
 
 export type PromoteDeferredWakeInput = {

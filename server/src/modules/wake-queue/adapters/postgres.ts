@@ -17,8 +17,11 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, saveHoldSql, savedWorkUnderWayPredicate } from "../../../services/native-runtime/saved-work-under-way.fork.js";
+import { awaitingWorkspaceAdoption } from "../../../services/workspace-recovery-source.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { actDuringSave, isDecision, savedActSql, savedApprovalCurrent } from "../../../services/acts-during-save.fork.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, waitedForCommittedResult, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -451,6 +454,8 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
   onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
   const decisions = new Map<string, SavedDecision>();
+  /** Acts done during a save (acts-during-save.fork.ts): decisions that may go now, and acts that something keeps back. */
+  const decidedInSave = new Set<string>(), keptFromSave: string[] = [];
   const freshAfterHandback = new Set<string>();
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
@@ -484,6 +489,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              keptFromSave.length ? notInArray(agentWakeupRequests.id, keptFromSave) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
@@ -530,8 +536,23 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               continue;
             }
             return null;
+          }
+          const act = await actDuringSave(tx, task, row);
+          if (act?.keptBy) {
+            keptFromSave.push(row.id);
+            continue;
+          } else if (act) {
+            if (!await savedApprovalCurrent(tx, task, row)) {
+              await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
+                reason: "The approval no longer belongs to this task and requester", now: new Date() });
+              continue;
+            }
+            if (isDecision(row)) decidedInSave.add(row.id);
+            candidate.waitedForRecovery = true;
           } else if (row.requestedByActorType === "user" && wait.reason === "execution_recovery" && wait.recoveryActionId &&
-              !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented") {
+              !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented" &&
+              // Fork: such a request goes on below like any other that a finished run left waiting.
+              !await waitedForCommittedResult(tx, task, row)) {
             decision = await heldPersonDecision(tx, task, row);
             if (!decision) return null;
           }
@@ -856,12 +877,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             eq(wake.requestedByActorId, actorId))).for("update", { of: wake });
         return pending ? "question" : null;
       }
-      const response = await readQueuedInteractionResponse(tx as unknown as Db, companyId, issueId, payload);
-      if (!response || response.toolActionOutcome || !response.comment.authorUserId) return null;
-      const [task] = await tx.select({ completedAt: issues.completedAt }).from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      const answeredAt = new Date(response.comment.createdAt);
-      if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
+      const inSave = decidedInSave.has(wakeId);
+      if (!inSave || parseObject(payload.executionWait).personAct !== true) {
+        const response = await readQueuedInteractionResponse(tx as unknown as Db, companyId, issueId, payload);
+        if (!response?.comment.authorUserId || (response.toolActionOutcome && (!inSave || response.comment.authorUserId !== actorId))) return null;
+        const [task] = await tx.select({ completedAt: issues.completedAt }).from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+        const answeredAt = new Date(response.comment.createdAt);
+        if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
+      }
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
       return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";
@@ -1504,7 +1528,9 @@ export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string
  * the others back: it stays saved and untouched, and the wakes behind it proceed. */
 async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; issueId: string; runId: string; holdId: string }) {
   const rows = await tx.select({ id: agentWakeupRequests.id,
-    owned: sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType}, '') <> 'user'
+    owned: sql<boolean>`(coalesce(${agentWakeupRequests.requestedByActorType}, '') <> 'user' or (${savedActSql}
+        and exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${input.companyId}
+          and ${issueRecoveryActions.id} = ${input.holdId} and ${saveHoldSql})))
       and coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
       and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null
       and ${waitedOnSettledHoldSql(input.holdId, input.runId)}`,
@@ -1762,6 +1788,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // wake instead of starting another one behind the receipt.
             sql`${agentWakeupRequests.payload} ->> 'interactionId' is null`,
             sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'interactionId' is null`,
+            // Fork: nor does any other act done during a save.
+            sql`not ${savedActSql}`,
             // A chat receipt a run gave back (a person's Stop, or a run's end: steered-wake-release.ts) never absorbs
             // another request: the chat's own owner admits it again with only its own message, so a request merged into
             // it would be left behind.
@@ -2144,8 +2172,16 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
           async recordWait({ request, condition, nextAction, coalesce }) {
+            // Record why this report had to wait under the admission lock, not when its delivery lease expires. A new save hold
+            // has no recovery record until the file worker takes it up. That wait ends by itself too.
+            const [saving] = request.reason === CHAT_COMPLETION_WAKE_REASON && condition.recoveryActionId
+              ? await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+                  eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+                  eq(issueRecoveryActions.id, condition.recoveryActionId), or(savedWorkUnderWayPredicate(), and(
+                    inArray(issueRecoveryActions.cause, [...NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES]), awaitingWorkspaceAdoption("restore_or_export"))))).limit(1)
+              : [];
             await recordExecutionWait(tx as unknown as Db, {
-              issueId, condition, coalesce,
+              issueId, condition: saving ? { ...condition, savedWorkUnderWay: true } : condition, coalesce,
               request: { ...request, companyId, reason: "execution_reconciliation_required", error: nextAction },
             });
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });

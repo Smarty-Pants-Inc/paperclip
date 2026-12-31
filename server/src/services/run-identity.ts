@@ -18,6 +18,7 @@ import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+import { runsForTaskPerson } from "./acts-during-save.fork.js";
 import { preparesTakenOverRun } from "./takeover-preparation.fork.js";
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
@@ -374,7 +375,8 @@ export async function initializeRunIdentity(
     // still wins after initialization or later accepted steering.
     const parentId = operatorIdentity ? null : (
       retryContextId ?? interaction?.sourceIdentityContextId
-      ?? (isRetry ? null : input.parentContextId ?? parent?.activeIdentityContextId)
+      // Fork: an act that waited for a save doesn't take on the person who spoke last.
+      ?? (isRetry || await runsForTaskPerson(tx, run) ? null : input.parentContextId ?? parent?.activeIdentityContextId)
     );
     const [origin] = parentId
       ? await tx

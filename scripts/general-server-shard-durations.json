@@ -2285,6 +2285,7 @@
     "server/src/services/native-runtime/tool-input-variant-admission.test.ts": 8677,
     "server/src/services/native-runtime/unread-steered-messages.test.ts": 10448,
     "server/src/services/native-runtime/volume-free-controller-state.test.ts": 1027,
+    "server/src/services/native-runtime/wake-during-file-recovery.fork.integration.test.ts": 5107968,
     "server/src/services/native-runtime/warm-controller-journal.test.ts": 958,
     "server/src/services/object-byte-journal.test.ts": 83276,
     "server/src/services/object-run-log-store-tail-read.test.ts": 4143,
