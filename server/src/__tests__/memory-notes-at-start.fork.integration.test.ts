@@ -61,6 +61,10 @@ const fact = (id: string, text: string, score: number | { semantic: number | nul
   ({ id: idFor(id), text, scores: typeof score === "number" ? { semantic: score } : score, document_id });
 type Call = { name: string; arguments: { query: string; tags?: string[] }; at: number; bank: string };
 const calls: Call[] = [];
+let answer: ((args: Call["arguments"]) => unknown) | undefined;
+afterEach(() => { answer = undefined; });
+const ranked = (name: string, reranker: number | null, document = name) =>
+  fact(name, name, { semantic: 1, reranker }, document);
 let requests = 0;
 const memory = createServer(async (req, res) => {
   requests++;
@@ -101,7 +105,8 @@ const memory = createServer(async (req, res) => {
     if (query.includes("list change")) results = [fact("list", "The notebook is open.", 0.9)];
     if (query.includes("bad identifier")) results = [blue, { ...fact("bad", "Do not quote this", 0.9), id: "A sentence instead of an id" }];
     if (query.includes("broken Unicode")) results = [fact("unicode", "Keep 🚲, repair \uD800 and \uDC00.", 0.91)];
-    result = { content: [{ type: "text", text: JSON.stringify({ results }) }] };
+    const payload = { results: answer ? await answer(params.arguments) : results };
+    result = { content: [{ type: "text", text: JSON.stringify(payload) }] };
     if (query.includes("large notebook")) {
       const misses = Array.from({ length: 29 }, (_, index) => ({
         ...fact(`weak-${index}`, "A different route. ".repeat(75), 0.42), scores: { semantic: index ? 0.42 : null },
@@ -302,6 +307,94 @@ describeToolGatewayEmbeddedPostgres("memory opening eligibility and failure boun
     vi.stubEnv("PAPERCLIP_MEMORY_AT_START_RULES", `@${file}`);
     return file;
   }
+
+  it.each([
+    ["PRIVATE: [Parcel routing](https://example.test) (GPT), by Fri noon",
+      "SMA-123, freight#24, SMA-987\nPlease read the whole parcel routing brief by Friday.\nA different topic for another team.\nWhich parcel routing table covers the islands?",
+      "SMA-123 freight#24 Parcel routing Which parcel routing table covers the islands?"],
+    ["Poststelle", "From someone\nSubject: **Versand** per [Bahn](https://example.test)\nOther words", "Versand per Bahn Poststelle"],
+    ["Airport, PASS by Sun", "https://example.test/terminal#1234", "Airport"],
+    ["Rail timetable, one reader", null, "Rail timetable"],
+    ["Ferry schedule, PASS by Fri", "The ferry schedule needs a PASS for each vehicle.",
+      "Ferry schedule The ferry schedule needs a PASS for each vehicle."],
+    ["Harbor map", "The commit updates the harbor map for winter crossings.",
+      "Harbor map The commit updates the harbor map for winter crossings."],
+    ["包裹运输", "请查询包裹运输线路并核对明天上午从码头出发的第一班渡船能够运送多少件包裹。", "包裹运输 请查询包裹运输线路并核对明天上午从码头出发的第一班渡船能够运送多少件包裹。"],
+    ["Cargo", "🚲".repeat(100_000), `Cargo ${"🚲".repeat(294)}`],
+    ["Invoices", `Subject: ${"发".repeat(1000)}`, "发".repeat(300)],
+  ])("strict: asks a short description question and twice the raw title for %s", async (title, description, short) => {
+    const { prepare, agent } = await setup(title, false, description);
+    writeFileSync(rulesFile(), '{"way":"strict"}');
+    await prepare();
+    const parameters = { query: title, budget: "mid", max_tokens: 5000, types: ["world", "experience"] };
+    expect(calls).toHaveLength(3);
+    expect(calls.map(c => c.arguments)).toEqual(expect.arrayContaining([
+      { ...parameters, query: short }, parameters, { ...parameters, tags: [`agent:${agent.name}`], tags_match: "any_strict" },
+    ]));
+  });
+
+  it("strict: uses the wake comment instead of the description and runs all three calls together", async () => {
+    const title = "Hafen, best by Monday";
+    const { prepare, issue, binding, events } = await setup(title, false, "Subject: Not the waking words");
+    const sentence = "Welche Fähre verlässt den Hafen bei starkem Wind?";
+    const [comment] = await db.insert(issueComments).values({ companyId: issue.companyId, issueId: issue.id,
+      authorUserId: "requester", body: `SMA-83\n${sentence}` }).returning();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, wakeCommentId: comment!.id } })
+      .where(eq(heartbeatRuns.id, binding.runId));
+    writeFileSync(rulesFile(), '{"way":"strict","minReranker":1,"minSemantic":1}');
+    let release!: () => void;
+    const allArrived = new Promise<void>(resolve => { release = resolve; });
+    onTestFinished(() => release());
+    answer = async ({ query, tags }) => {
+      if (calls.length === 3) release();
+      await allArrived; // No search can finish before the other two arrive.
+      if (query !== title) return [
+        ranked("unscored", null), ranked("fourth own", 0.9799), ranked("sibling", 1, "fourth own"),
+        ranked("fifth title", 0.01), ranked("sixth title", 0.9799), ranked("first own", 0),
+        ranked("exact cutoff", 0.98), ranked("sixth short", 1),
+      ];
+      return tags ? [ranked("first own", 0), ranked("duplicate", 1, "first own"), ranked("second", 1),
+        ranked("unscored", 1), ranked("fourth own", 1)] : [ranked("first own", 1), ranked("fourth", 1, "sixth title"),
+        ranked("fifth title", 0), ranked("sixth title", 1, "another source")];
+    };
+    const text = await prepare();
+    console.log(JSON.stringify({ runId: binding.runId, arrivalsMs: calls.map(c => c.at - calls[0]!.at), events }));
+    expect(calls.map(c => c.arguments.query).sort()).toEqual([title, title, `SMA-83 Hafen ${sentence}`].sort());
+    expect(text?.split("\n").filter(line => line.startsWith("> "))).toEqual(["> fifth title", "> first own", "> exact cutoff"]);
+    expect(events).toEqual([{ way: "strict", by: "reranker", floor: 0.98, count: 3,
+      ids: ["fifth title", "first own", "exact cutoff"].map(idFor), characters: text!.length, ms: expect.any(Number) }]);
+  });
+
+  it("strict: never substitutes semantic scores or unscored title agreement", async () => {
+    const { prepare, events } = await setup("Harbor", false, "Where is the harbor for outbound parcels?");
+    writeFileSync(rulesFile(), '{"way":"strict","strictScore":0}');
+    answer = ({ query }) => query === "Harbor" ? [ranked("same", 1)] : [ranked("same", null), fact("missing", "No sorter", 1)];
+    expect(await prepare()).toBeNull();
+    expect(events[0]).toMatchObject({ way: "strict", reason: "no_sorter", ids: [], count: 0, characters: 0 });
+    answer = () => [];
+    expect(await prepare()).toBeNull();
+    expect(events[1]).toMatchObject({ way: "strict", reason: "none_fit" });
+  });
+
+  it("strict: discards even a perfect short hit if just the own-title reply fails", async () => {
+    const { prepare, events } = await setup("Air freight", false, "Which air freight service handles parcels?");
+    writeFileSync(rulesFile(), '{"way":"strict"}');
+    answer = ({ tags }) => tags ? null : [ranked("perfect", 1)];
+    expect(await prepare()).toBeNull();
+    expect(events[0]).toMatchObject({ way: "strict", reason: "error", ids: [], count: 0, characters: 0 });
+  });
+
+  it("strict: does not let missing title scores confirm weak hits or bad cutoffs lower the default", async () => {
+    const { prepare, events } = await setup("Sailing", false, "Which sailing has room for the vans?");
+    const file = rulesFile();
+    writeFileSync(file, '{"way":"strict","strictScore":-1}');
+    answer = ({ query }) => [ranked("route", query === "Sailing" ? null : 0.97)];
+    expect(await prepare()).toBeNull();
+    expect(events[0]).toMatchObject({ way: "strict", reason: "none_fit", floor: 0.98 });
+    writeFileSync(file, '{"way":"other","minSemantic":0.9,"minReranker":0.96}');
+    expect(await prepare()).toContain("> route");
+    expect(events[1]).toMatchObject({ way: "usual", floor: 0.96 });
+  });
 
   it("selects each answer independently and reports mixed rules", async () => {
     const { prepare, events } = await setup("mixed scored notes");
@@ -512,7 +605,7 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
     const first = await send(id, "How does the parcel travel?");
     expect(first.text.includes("The parcel travels by blue bicycle.")).toBe(true);
     expect(first.events).toHaveLength(1);
-    expect(first.receipt).toEqual({ ids: [idFor("blue")], count: 1, by: "semantic", floor: 0.70,
+    expect(first.receipt).toEqual({ way: "usual", ids: [idFor("blue")], count: 1, by: "semantic", floor: 0.70,
       characters: expect.any(Number), ms: expect.any(Number) });
     expect(calls.map(call => call.name)).toEqual(["recall", "recall"]);
     const args = { query: expect.stringContaining("How does the parcel travel?"), budget: "mid", max_tokens: 5000, types: ["world", "experience"] };
@@ -600,7 +693,7 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
     const id = await chat();
     const { text, receipt } = await send(id, "Get scored notes.");
     expect(text.split("\n").filter(line => line.startsWith("> "))).toEqual(["> Ferry first", "> Train second"]);
-    expect(receipt).toEqual({ ids: ["first", "second"].map(idFor), count: 2, by: "reranker", floor: 0.30,
+    expect(receipt).toEqual({ way: "usual", ids: ["first", "second"].map(idFor), count: 2, by: "reranker", floor: 0.30,
       characters: expect.any(Number), ms: expect.any(Number) });
     const file = path.join(directory, "rules.json");
     try {
@@ -608,6 +701,34 @@ describe("shared memory in a run's opening message (real server, fork)", () => {
       const next = await send(id, "Get scored notes again.");
       expect(next.text).toContain("> Low rank");
       expect(next.receipt).toMatchObject({ by: "reranker", floor: 0.25, ids: [idFor("low")] });
+    } finally { rmSync(file, { force: true }); }
+  }, 240_000);
+
+  realProcessIt("strict: reloads the cutoff, suppresses repeats and keeps the opening deadline", async () => {
+    const id = await chat();
+    const file = path.join(directory, "rules.json");
+    answer = ({ query }) => query.includes("manifest")
+      ? [ranked("By air", 0.98), ranked("By train", 0.9), ranked("By boat", 0.1)] : [ranked("By boat", 0.2)];
+    try {
+      writeFileSync(file, '{"way":"strict"}');
+      const first = await send(id, "Which manifest lists the island parcels?");
+      expect(calls.map(c => c.name)).toEqual(["recall", "recall", "recall"]);
+      expect(first.text.split("\n").filter(line => line.startsWith("> "))).toEqual(["> By air", "> By boat"]);
+      expect(first.receipt).toMatchObject({ way: "strict", floor: 0.98, count: 2 });
+      writeFileSync(file, '{"way":"strict","strictScore":0.9}');
+      const next = await send(id, "Which manifest lists the mainland parcels?");
+      expect(next.session).toBe(first.session);
+      expect(next.text.split("\n").filter(line => line.startsWith("> "))).toEqual(["> By train"]);
+      expect(next.receipt).toMatchObject({ way: "strict", floor: 0.9, count: 1 });
+      const empty = await send(id, "Does the manifest list the same parcels?");
+      expect(empty.text).not.toContain("From the shared memory");
+      expect(empty.receipt).toMatchObject({ way: "strict", reason: "none_fit", count: 0, characters: 0 });
+      answer = () => [ranked("New ferry", 1)];
+      const slow = await send(id, "Is the slow ferry on this manifest too?");
+      expect(calls).toHaveLength(3);
+      expect(slow.elapsed).toBeLessThan(3800);
+      expect(slow.receipt).toMatchObject({ way: "strict", reason: "timeout" });
+      expect(slow.text).not.toContain("From the shared memory");
     } finally { rmSync(file, { force: true }); }
   }, 240_000);
 
