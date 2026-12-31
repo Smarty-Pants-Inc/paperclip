@@ -1,4 +1,5 @@
-import type { Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { chatConversations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
@@ -21,6 +22,14 @@ export function chatRunMilestoneWork(db: Db, publicBaseUrl?: string | null) {
     }));
   }
   async function check(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
+    // Fork: most run hints are for tasks without a chat. Probe the active conversation index
+    // before planning the milestone search. A hit still needs every publication check.
+    signal?.throwIfAborted();
+    const [open] = await db.select({ issueId: chatConversations.issueId }).from(chatConversations).where(and(
+      eq(chatConversations.companyId, entry.companyId), eq(chatConversations.issueId, entry.issueId),
+      sql`${chatConversations.state} in ('active', 'waiting')`,
+    )).limit(1);
+    if (!open) return null;
     const inserted = await enqueueChatRunLifecycleMilestones(db, {
       scope: { companyId: entry.companyId, issueId: entry.issueId },
       publicBaseUrl, limit: batchSize, signal,
