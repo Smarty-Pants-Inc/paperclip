@@ -273,3 +273,17 @@ export function terminalBlockerRequiresAttention<T extends { state?: string; blo
 ): attention is T & { state: "stalled" | "needs_attention" } {
   return Boolean(attention && !attention.blockingTreeLive && ["stalled", "needs_attention"].includes(attention.state ?? ""));
 }
+
+export const DEFAULT_DECISION_ARCHIVE_DAYS = 90;
+
+/** Whether an archive still hides this notice. Being put away for age says only that the source had been quiet for 90
+ * days by then. A blocked task can show several notices under one retention row, each with a date of its own, and get
+ * a new one later, so such an archive covers only what was that old when it was made. A person's archive covers all. */
+export function archiveCovers(
+  row: { archivedAt: Date | null; archivedReason: string | null } | null | undefined,
+  notice: { sourceKind: string; activityAt: string | Date },
+) {
+  if (!row?.archivedAt) return false;
+  if (row.archivedReason !== "idle_ttl" || notice.sourceKind !== "blocker_attention") return true;
+  return new Date(notice.activityAt).getTime() <= row.archivedAt.getTime() - DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
+}

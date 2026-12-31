@@ -1,3 +1,4 @@
+import { archiveCovers } from "./attention-source-eligibility.js";
 import { and, eq, gte, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
@@ -226,6 +227,8 @@ export async function enrichAttentionItemsForSummary(
   companyId: string,
   items: AttentionItem[],
   now: number,
+  /** Receives the ids of the items that were put away for age, not by a person. */
+  idleArchived = new Set<string>(),
 ): Promise<AttentionItem[]> {
   if (items.length === 0) return items;
 
@@ -247,6 +250,7 @@ export async function enrichAttentionItemsForSummary(
         sourceKind: decisionRetention.sourceKind,
         sourceId: decisionRetention.sourceId,
         archivedAt: decisionRetention.archivedAt,
+        archivedReason: decisionRetention.archivedReason,
       })
       .from(decisionRetention)
       .where(and(
@@ -270,12 +274,7 @@ export async function enrichAttentionItemsForSummary(
 
   if (archivedRows.length === 0 && snoozedRows.length === 0) return items;
 
-  const archivedAtByKey = new Map<string, string>();
-  for (const row of archivedRows) {
-    if (row.archivedAt) {
-      archivedAtByKey.set(sourceKey(row.sourceKind, row.sourceId), row.archivedAt.toISOString());
-    }
-  }
+  const archivedByKey = new Map(archivedRows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
   const snoozedUntilByKey = new Map<string, string>();
   for (const row of snoozedRows) {
     if (row.snoozedUntil) {
@@ -285,7 +284,9 @@ export async function enrichAttentionItemsForSummary(
 
   return items.map((item) => {
     const key = sourceKey(item.sourceKind, item.subject.id);
-    const archivedAt = archivedAtByKey.get(key) ?? null;
+    const archive = archivedByKey.get(key);
+    const archivedAt = archiveCovers(archive, item) ? archive!.archivedAt!.toISOString() : null;
+    if (archivedAt !== null && archive!.archivedReason === "idle_ttl") idleArchived.add(item.id);
     const snoozedUntil = snoozedUntilByKey.get(key) ?? null;
     if (archivedAt === null && snoozedUntil === null) return item;
     return {
@@ -294,6 +295,15 @@ export async function enrichAttentionItemsForSummary(
       snoozedUntil,
     };
   });
+}
+
+/** The cards of one obligation show and hide as one, with their lead. A lead that was put away for age must not take a
+ * newer card with it: while one of them is still current, the whole obligation stays. */
+export function keepCurrentObligations(items: AttentionItem[], idleArchived: ReadonlySet<string>): AttentionItem[] {
+  if (idleArchived.size === 0) return items;
+  const current = new Set(items.filter(item => item.obligationKey && !item.archivedAt).map(item => item.obligationKey));
+  return items.map(item => item.archivedAt && idleArchived.has(item.id) && current.has(item.obligationKey)
+    ? { ...item, archivedAt: null } : item);
 }
 
 export type ReviewCoverageCandidate = {

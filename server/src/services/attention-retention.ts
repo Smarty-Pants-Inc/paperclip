@@ -3,7 +3,7 @@ import { agents, decisionRetention, decisions, heartbeatRuns,
   issueApprovals, issueRecoveryActions, issueThreadInteractions, issues, approvals, type Db } from "@paperclipai/db";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
-import { HUMAN_RECOVERY_OWNER_TYPES, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, listFailedRunsWithNewerRun, loadNewestSettledConfirmationAt, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { HUMAN_RECOVERY_OWNER_TYPES, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, archiveCovers, collapsePendingConfirmationsToNewest, listFailedRunsWithNewerRun, loadNewestSettledConfirmationAt, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { decisionRetentionService, DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -47,7 +47,7 @@ type PageEvidence = {
   newerRuns: Set<string>;
   deferredRoots: Set<string>;
   blockers: Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>>;
-  blockerRetention: Map<string, { keep: boolean; archivedAt: Date | null }>;
+  blockerRetention: Map<string, { keep: boolean; archivedAt: Date | null; archivedReason: string | null }>;
 };
 
 const sourceTables: Record<Kind, SQL> = {
@@ -272,10 +272,11 @@ export function attentionRetentionService(db: Db) {
       const retentionIds = [...new Set([...blockerIds, ...[...blockers.values()].filter(terminalBlockerRequiresAttention)
         .map(attention => attention.terminalBlockerIssueId).filter((id): id is string => id != null)])];
       const blockerRetention = new Map(retentionIds.length ? (await database.select({ sourceId: decisionRetention.sourceId,
-        keep: decisionRetention.keep, archivedAt: decisionRetention.archivedAt }).from(decisionRetention).where(and(
+        keep: decisionRetention.keep, archivedAt: decisionRetention.archivedAt, archivedReason: decisionRetention.archivedReason,
+      }).from(decisionRetention).where(and(
         eq(decisionRetention.companyId, companyId), eq(decisionRetention.sourceKind, "blocker_attention"),
         sql`${decisionRetention.sourceId} in (select jsonb_array_elements_text(${JSON.stringify(retentionIds)}::jsonb))`)))
-        .map(row => [row.sourceId, { keep: row.keep, archivedAt: row.archivedAt }]) : []);
+        .map(row => [row.sourceId, { keep: row.keep, archivedAt: row.archivedAt, archivedReason: row.archivedReason }]) : []);
       result.set(companyId, {
         decisions: new Map(decisionRows.map(row => [row.id, row])), recoveries: new Map(recoveryRows.map(row => [row.id, row])),
         runs: new Map(runRows.map(row => [row.id, row])), agents: new Set(runAgents.map(row => row.id)), visibleIssues: visible,
@@ -313,12 +314,33 @@ export function attentionRetentionService(db: Db) {
     } else if (candidate.sourceKind === "blocker_attention") {
       const row = evidence ? evidence.visibleIssues.get(sourceId) : await visibleIssue(database, candidate.companyId, sourceId);
       if (!row) return null;
+      const settled = async () => {
+        const retention = evidence ? evidence.blockerRetention.get(sourceId) : (await database.select({ keep: decisionRetention.keep,
+          archivedAt: decisionRetention.archivedAt, archivedReason: decisionRetention.archivedReason }).from(decisionRetention).where(and(
+          eq(decisionRetention.companyId, candidate.companyId), eq(decisionRetention.sourceKind, candidate.sourceKind),
+          eq(decisionRetention.sourceId, sourceId))))[0];
+        return Boolean(retention?.keep || archiveCovers(retention, { sourceKind: candidate.sourceKind, activityAt }));
+      };
       if (variant === "owner") {
         if (row.unblockDescriptor?.owner !== "board" || !isProspectiveBlockedTransition(row)) return null;
-        const activity = evidence ? { at: evidence.visibleIssues.get(sourceId)!.blockedActivityAt!, due: evidence.visibleIssues.get(sourceId)!.blockedDeadlineAt! } : (await database.execute(sql`select blocked_transition_at::text as at,
-          ceil(extract(epoch from blocked_transition_at) * 1000 + ${archiveDelay}) as due from issues
-          where company_id = ${candidate.companyId}::uuid and id = ${row.id}::uuid`) as unknown as Array<{ at: string; due: string }>)[0];
-        activityAt = activity.at; dueAt = Number(activity.due);
+        const read = evidence?.visibleIssues.get(sourceId);
+        const [dates] = read ? [{ at: read.blockedActivityAt!, due: read.blockedDeadlineAt!, taskAt: read.activityAt, taskDue: read.deadlineAt }]
+          : await database.execute(sql`select blocked_transition_at::text as at, updated_at::text as "taskAt",
+            ceil(extract(epoch from blocked_transition_at) * 1000 + ${archiveDelay}) as due,
+            ceil(extract(epoch from updated_at) * 1000 + ${archiveDelay}) as "taskDue" from issues
+            where company_id = ${candidate.companyId}::uuid and id = ${row.id}::uuid`) as unknown as Array<{ at: string; due: string; taskAt: string; taskDue: string }>;
+        activityAt = dates!.at; dueAt = Number(dates!.due);
+        if (await settled()) return null;
+        // The task's own blocker notice shows on the same card. While both can show, the request waits for the newer
+        // date. A task that waits only on an open blocker below it has no notice of its own, and its request does not wait.
+        if (dueAt <= Date.now() && Number(dates!.taskDue) > Date.now()) {
+          const graph = evidence ? { attention: evidence.blockers, deferredRootIds: evidence.deferredRoots }
+            : await issueService(database).listBlockerAttentionBatch(candidate.companyId, [row]);
+          const own = graph.attention.get(row.id);
+          if (graph.deferredRootIds.has(row.id) || !own?.unresolvedBlockerCount || own.terminalBlockerIssueId === row.id) {
+            activityAt = dates!.taskAt; dueAt = Number(dates!.taskDue);
+          }
+        }
       } else {
         const fresh = evidence ? undefined : await issueService(database).listBlockerAttentionBatch(candidate.companyId, [row]);
         // A bounded graph cannot establish absence of live work beyond its frontier.
@@ -335,11 +357,8 @@ export function attentionRetentionService(db: Db) {
           ceil(extract(epoch from updated_at) * 1000 + ${archiveDelay}) as due from issues
           where company_id = ${candidate.companyId}::uuid and id = ${sourceId}::uuid`) as unknown as Array<{ at: string; due: string }>)[0];
         activityAt = activity.at; dueAt = Number(activity.due);
+        if (await settled()) return null;
       }
-      const retention = evidence ? evidence.blockerRetention.get(sourceId) : (await database.select({ keep: decisionRetention.keep,
-        archivedAt: decisionRetention.archivedAt }).from(decisionRetention).where(and(eq(decisionRetention.companyId, candidate.companyId),
-        eq(decisionRetention.sourceKind, candidate.sourceKind), eq(decisionRetention.sourceId, sourceId))))[0];
-      if (retention?.keep || retention?.archivedAt) return null;
     } else if (candidate.sourceKind === "failed_run") {
       const run: RunProbe | undefined = evidence ? evidence.runs.get(sourceId) : (await database.select(runProbeColumns).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, sourceId))))[0];
       if (!run) return null;
@@ -388,7 +407,7 @@ export function attentionRetentionService(db: Db) {
       const item = { sourceKind: current.sourceKind, subject: { id: current.sourceId }, activityAt: current.activityAt };
       const state = (await retention.syncItems(current.companyId, [item])).get(`${current.sourceKind}:${current.sourceId}`)!;
       await retention.autoArchive({ companyId: current.companyId, items: [{ ...item,
-        keep: state.keep, archivedAt: state.archivedAt?.toISOString() ?? null, retentionVersion: state.version }] });
+        keep: state.keep, archivedAt: archiveCovers(state, item) ? state.archivedAt!.toISOString() : null, retentionVersion: state.version }] });
       return null;
     });
   }

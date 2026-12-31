@@ -2,7 +2,7 @@ import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, witho
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention, archiveCovers } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
@@ -183,6 +183,7 @@ import {
   createStatementLimitedDb,
   enrichAttentionItemsForSummary,
   needsAudienceContextInSummary,
+  keepCurrentObligations,
 } from "./attention-summary-enrichment.js";
 import {
   invalidateAttentionSummaryCache,
@@ -1062,7 +1063,7 @@ async function enrichAttentionItems(
       shelf: timestamp(item.activityAt) <= now - retentionDays * 86_400_000,
       retentionDays,
       keep: retention?.keep ?? false,
-      archivedAt: retention?.archivedAt ? toIso(retention.archivedAt) : null,
+      archivedAt: archiveCovers(retention, item) ? toIso(retention!.archivedAt!) : null,
       retentionVersion: retention?.version ?? 0,
     };
   });
@@ -2526,8 +2527,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       // Rule 2). The instigator step walks the parent chain, so batch the
       // per-issue context lookup across every item rather than per source.
       const dedupedItems = [...deduped.values()];
+      const idleArchived = new Set<string>();
       const summaryEnrichmentPromise = dedupedItems.length > 0
-        ? enrichAttentionItemsForSummary(readDb, companyId, dedupedItems, now)
+        ? enrichAttentionItemsForSummary(readDb, companyId, dedupedItems, now, idleArchived)
         : Promise.resolve(dedupedItems);
       void summaryEnrichmentPromise.catch(() => undefined);
 
@@ -2618,7 +2620,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       let eagerBlockedWorkCountsPromise: Promise<Map<string, number>> | null = null;
 
       const visibleItems = await timing.time("enrichment", async (setEnrichAttrs) => {
-        const summaryItems = applySummaryEnrichmentFlags(collectedItems, await summaryEnrichmentPromise);
+        const flaggedItems = applySummaryEnrichmentFlags(collectedItems, await summaryEnrichmentPromise);
+        const summaryItems = keepCurrentObligations(flaggedItems, idleArchived);
+        const keptCurrent = new Set(summaryItems.filter((item, index) => item !== flaggedItems[index]).map(item => item.id));
         // Rule 11: evidence shows and hides with its lead, so archiving, snoozing
         // or filtering the one card never leaves part of the obligation behind.
         const summaryById = new Map(summaryItems.map((item) => [item.id, item]));
@@ -2696,13 +2700,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         ]);
         setEnrichAttrs({ "attention.read.queue_materialized": materialized });
         // Defer agent-name presentation hydration to the final visible page.
-        const enrichedCandidates = await enrichAttentionItems(
+        const enrichedCandidates = (await enrichAttentionItems(
           readDb,
           companyId,
           viewMatchedItems,
           now,
           { queueRows, triageRows, retentionBySource },
-        );
+        )).map(item => keptCurrent.has(item.id) ? { ...item, archivedAt: null } : item);
         const enrichedById = new Map(enrichedCandidates.map((item) => [item.id, item]));
         const enrichedLeadOf = (item: AttentionItem) =>
           isObligationEvidence(item) ? enrichedById.get(item.obligationLeadId!) ?? item : item;

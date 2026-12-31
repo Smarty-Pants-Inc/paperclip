@@ -44,19 +44,20 @@ export function applySummaryEnrichmentFlags(
   summaryEnriched: readonly AttentionItem[],
 ): AttentionItem[] {
   if (items.length === 0 || summaryEnriched.length === 0) return items;
-  let flagsByKey: Map<string, { archivedAt: string | null; snoozedUntil: string | null }> | null = null;
+  // By item: two notices of one source can share its retention row and still differ in being archived.
+  let flagsById: Map<string, { archivedAt: string | null; snoozedUntil: string | null }> | null = null;
   for (const row of summaryEnriched) {
     if (row.archivedAt == null && row.snoozedUntil == null) continue;
-    flagsByKey ??= new Map();
-    flagsByKey.set(`${row.sourceKind}:${row.subject.id}`, {
+    flagsById ??= new Map();
+    flagsById.set(row.id, {
       archivedAt: row.archivedAt ?? null,
       snoozedUntil: row.snoozedUntil ?? null,
     });
   }
-  if (!flagsByKey) return items;
-  const resolvedFlags = flagsByKey;
+  if (!flagsById) return items;
+  const resolvedFlags = flagsById;
   return items.map((item) => {
-    const flags = resolvedFlags.get(`${item.sourceKind}:${item.subject.id}`);
+    const flags = resolvedFlags.get(item.id);
     if (!flags) return item;
     return {
       ...item,

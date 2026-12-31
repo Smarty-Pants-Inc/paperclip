@@ -1,5 +1,5 @@
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
-import { recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS } from "./attention-source-eligibility.js";
+import { DEFAULT_DECISION_ARCHIVE_DAYS, recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS } from "./attention-source-eligibility.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 import { issueService } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
@@ -8,7 +8,7 @@ import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { decisionArchiveDeliveryService, type ArchiveNotificationBatch } from "./decision-archive-delivery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -36,7 +36,7 @@ import {
 } from "./decision-queues.js";
 
 export const DEFAULT_DECISION_SHELF_DAYS = 30;
-export const DEFAULT_DECISION_ARCHIVE_DAYS = 90;
+export { DEFAULT_DECISION_ARCHIVE_DAYS };
 const DAY_MS = 86_400_000;
 
 type RetentionSource = Pick<AttentionItem, "sourceKind" | "activityAt"> & { subject: Pick<AttentionItem["subject"], "id"> };
@@ -475,7 +475,8 @@ export function decisionRetentionService(
         eq(decisionRetention.companyId, input.companyId),
         eq(decisionRetention.sourceKind, input.sourceKind),
         eq(decisionRetention.sourceId, input.sourceId),
-        input.archived ? isNull(decisionRetention.archivedAt) : isNotNull(decisionRetention.archivedAt),
+        input.archived ? or(isNull(decisionRetention.archivedAt), eq(decisionRetention.archivedReason, "idle_ttl"))
+          : isNotNull(decisionRetention.archivedAt),
       )).returning().then((rows) => rows[0] ?? null);
     });
     if (!updated) {
@@ -591,7 +592,9 @@ export function decisionRetentionService(
           eq(decisionRetention.sourceId, item.subject.id),
           eq(decisionRetention.version, item.retentionVersion),
           eq(decisionRetention.keep, false),
-          isNull(decisionRetention.archivedAt),
+          or(isNull(decisionRetention.archivedAt), and(eq(decisionRetention.sourceKind, "blocker_attention"),
+            eq(decisionRetention.archivedReason, "idle_ttl"),
+            sql`${decisionRetention.sourceActivityAt} > ${decisionRetention.archivedAt} - make_interval(days => ${DEFAULT_DECISION_ARCHIVE_DAYS})`)),
           lte(decisionRetention.sourceActivityAt, cutoff),
         )).returning().then((rows) => rows[0] ?? null);
         if (!updated) continue;
