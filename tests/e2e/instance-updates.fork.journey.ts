@@ -109,9 +109,20 @@ for (const { name, ...screen } of devices) {
       const read = async () => (await sql`select general, automatic_updates, update_channel
         from instance_settings where singleton_key = 'default'`)[0];
       try {
+        // Interrupt only the permission read. Retry must use the real server without a page reload.
+        const accessUrl = "**/api/cli-auth/me";
+        await admin.route(accessUrl, (route) => route.abort("connectionfailed"));
         await admin.goto(settings);
         const updates = admin.getByRole("region", { name: "Updates" });
         await expect(updates).toContainText(`Current version: ${health.version}`);
+        const retry = updates.getByRole("button", { name: "Retry" });
+        await expect(retry).toBeVisible({ timeout: 30_000 });
+        await expect(toggle(admin)).toBeDisabled();
+        await expect(channel(admin, "Beta")).toBeDisabled();
+        await admin.unroute(accessUrl);
+        await retry.click();
+        await expect(toggle(admin)).toBeEnabled();
+        await expect(updates.getByRole("alert")).toHaveCount(0);
         await expect(toggle(admin)).toBeChecked();
         await expect(channel(admin, "Nightly")).toBeChecked();
         await expect(updates.getByRole("radio")).toHaveCount(3);
@@ -144,6 +155,7 @@ for (const { name, ...screen } of devices) {
         expect(saved.general).not.toHaveProperty("updateChannel");
 
         await member.goto(settings);
+        await expect(member.getByRole("region", { name: "Updates" })).toContainText("Only an instance admin can change these settings.");
         await expect(toggle(member)).toBeDisabled();
         await expect(channel(member, "Stable")).toBeChecked();
         for (const title of ["Nightly", "Beta", "Stable"]) await expect(channel(member, title)).toBeDisabled();
