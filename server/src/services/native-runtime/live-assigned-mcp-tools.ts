@@ -97,6 +97,8 @@ export function createLiveAssignedMcpTools(input: {
   // Per-turn overrides replace (rather than append to) the launch text, including on a revert.
   let refreshedInstructions = new Map<string, string>();
   const directRefs = new Map<string, string>();
+  // References are randomized and run-bound. Compare stable operation identities instead.
+  const catalogActions = () => [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest]);
   const isReadOnlyTool = (call: { tool: string }) =>
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
@@ -120,9 +122,12 @@ export function createLiveAssignedMcpTools(input: {
     get reservedDefinitions() { return reservedDefinitions; },
     get directToolNames() { return [...directRefs.keys()]; },
     get catalogDigest() {
-      // References are randomized and run-bound. Compare stable operation identities instead.
-      return hashToolValue(["live.v1", budget, deferred,
-        [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest])]);
+      return hashToolValue(["live.v1", budget, deferred, catalogActions()]);
+    },
+    catalogParts() {
+      const { reservedRunAttachBytes, ...limits } = budget;
+      return { appLimits: hashToolValue(limits), attachBytes: hashToolValue([reservedRunAttachBytes]),
+        appDeferred: hashToolValue(deferred), appActions: hashToolValue(catalogActions()) };
     },
     deferDirectTools() {
       deferred = true;
