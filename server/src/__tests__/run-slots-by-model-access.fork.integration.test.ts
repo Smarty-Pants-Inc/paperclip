@@ -169,7 +169,7 @@ describe("admin delegation of instance model slots", () => {
     await board().patch(permission(agentId)).send(grant).expect(403);
   });
 
-  it.each([{ claude: 0 }, { gpt: 0 }, { claude: 1, claudeHelpers: 0 }])(
+  it.each([{ claude: 0 }, { gpt: 0 }, { claude: 1, claudeHelpers: 0 }, { gpt: 1, gptHelpers: 0 }])(
     "rejects the entire agent patch if any limit is zero: %j", async patch => {
       await delegate();
       const response = await agent().patch(path).send(patch).expect(400);
@@ -183,9 +183,10 @@ describe("admin delegation of instance model slots", () => {
     for (const body of [{ gpt: -1 }, { claude: 1.5 }, { claudeHelpers: "0" }, { executionMode: "any" }]) {
       await agent().patch(path).send(body).expect(400);
     }
-    await agent().patch(path).send({ gpt: 1 }).expect(200, { gpt: 1 });
-    await agent().patch(path).send({}).expect(200, { gpt: 1 });
-    await agent().patch(path).send({ gpt: null }).expect(200, {});
+    await agent().patch(path).send({ gpt: 1, gptHelpers: 1 }).expect(200, { gpt: 1, gptHelpers: 1 });
+    await agent().patch(path).send({}).expect(200, { gpt: 1, gptHelpers: 1 });
+    await agent().patch(path).send({ gpt: null }).expect(200, { gptHelpers: 1 });
+    await agent().patch(path).send({ gptHelpers: null }).expect(200, {});
   });
 
   it("rolls back the setting when the activity write fails", async () => {
