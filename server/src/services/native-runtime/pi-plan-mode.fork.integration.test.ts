@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issues,
-  issueThreadInteractions, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
+  issueRecoveryActions, issueThreadInteractions, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { prepareIssueMonitorUpdate } from "../issue-monitors.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
@@ -25,11 +26,15 @@ describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
 
   type Report = { artifacts?: { kind: string; ref: string }[]; reportedWorkDisposition: string;
     continuation?: { kind: string; summary: string; idempotencyKey: string } };
-  type Task = { title: string; report: Report; provider?: "pi_rpc" | "codex"; workMode?: "standard" | "planning";
+  type Task = { title: string; report: Report; provider?: "pi_rpc" | "codex"; workMode?: "standard" | "ask" | "planning";
     /** The turn in which the agent saves the plan with its document tool, before it reports. */
     savedInTurn?: number;
     /** The agent ends its turn without a call of the report tool. */
     unreported?: boolean;
+    /** The report says itself that work is left which the task needs. */
+    workLeft?: boolean;
+    /** The agent sets the task a timer in every turn. It's due by the time the turn has ended. */
+    ownTimer?: boolean;
     /** A person sets the task to Plan while the agent works. */
     planChosenMeanwhile?: boolean;
     /** Whose the review card is by the time the report reads it. */
@@ -115,10 +120,16 @@ child.on('exit', code => process.exit(code ?? 0));
       const backend = (async () => {
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         const result = { schema: "paperclip.run_result.v1" as const,
-          summary: "The plan is ready.", completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
-            criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+          summary: "The plan is ready.", completionClaim: { contractRevision: contract.revision, objectiveSatisfied: !input.workLeft,
+            criteria: contract.criteria.map(c => ({ criterionId: c.id, status: input.workLeft ? "not_satisfied" : "satisfied", evidenceRefs: [] })),
+            remainingWork: input.workLeft ? [{ description: "The second step", blocksCompletion: true }] : [] },
           evidence: [], verification: [], attentionRequests: [], artifacts: [], ...input.report };
         turn += 1;
+        if (input.ownTimer) {
+          const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+          await db.update(issues).set(prepareIssueMonitorUpdate(task!, { nextCheckAt: new Date(Date.now() + 50).toISOString(), notes: "Look again" }, { type: "agent", agentId, companyId }))
+            .where(eq(issues.id, issueId));
+        }
         if (input.planChosenMeanwhile) await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, issueId));
         if (input.savedInTurn === turn) {
           await documentService(db).upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body: PLAN,
@@ -182,7 +193,9 @@ child.on('exit', code => process.exit(code ?? 0));
       .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, "plan")));
     const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { answers, first, status: task!.status, plans, runs, decisions,
+    const steps = await db.select({ owner: issueRecoveryActions.ownerType, cause: issueRecoveryActions.cause, next: issueRecoveryActions.nextAction })
+      .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active")));
+    return { answers, first, status: task!.status, plans, runs, decisions, steps,
       ends: runs.map(run => ({ status: run.status, error: run.error })),
       modes: runs.map(run => (run.runnerProfileJson as { nativeExecutionInput?: { executionMode?: string } }).nativeExecutionInput?.executionMode),
       // The pass for saved wakes is the company's: it can also start what an earlier case left behind.
@@ -275,6 +288,7 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(task.decisions).toEqual([{ reason: "plan_mode_plan_not_produced", effect: "enqueue_continuation" },
         { reason: "plan_mode_plan_not_produced", effect: "record_finalization_error" }]);
       expect([task.plans, task.cards]).toEqual([[], []]);
+      expect(task.steps).toEqual([{ owner: "board", cause: "plan_mode_plan_not_produced", next: expect.stringContaining("Ask it to write the plan") }]);
     }, 120_000);
   }
 
@@ -314,6 +328,27 @@ child.on('exit', code => process.exit(code ?? 0));
     } });
     expect(REASONS(task.runs)).toEqual(["manual", "issue_status_changed", "issue_commented", "issue_status_changed"]);
     expect(task.turns[2]).toContain("Is it done?");
+  }, 240_000);
+
+  realProcessIt("the task's timer starts the agent once and it's reminded once: a timer that it sets itself each time starts it no more until a person writes", async () => {
+    const counts: number[] = [];
+    const task = await runTask({ title: "Think about April", ownTimer: true, report: DONE, then: async t => {
+      const timers = async () => {
+        for (let due = 0; due < 5; due += 1) { await t.heartbeat.tickIssueMonitors(); await t.drain(); await t.sweeps(1); }
+        counts.push((await t.runs()).length);
+      };
+      await timers();
+      const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: "Is it done?" }).returning();
+      await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: t.owner,
+        payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      await t.drain();
+      await timers();
+    } });
+    expect(REASONS(task.runs)).toEqual(["manual", "issue_status_changed", "issue_monitor_due", "issue_status_changed",
+      "issue_commented", "issue_status_changed", "issue_monitor_due", "issue_status_changed"]);
+    expect(counts).toEqual([4, 8]);
+    expect(task.status).toBe("in_progress");
   }, 240_000);
 
   realProcessIt("goes on by itself when the person switches the task out of Plan mode", async () => {
@@ -359,6 +394,19 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(task.status).toBe("done");
       expect(task.modes).toEqual(["default"]);
       expect(task.cards).toEqual([]);
+      expect(task.turns).toHaveLength(1);
     }, 120_000);
   }
+
+  realProcessIt("control: a run in Ask mode that is done is one turn", async () => {
+    const task = await runTask({ title: "How would you begin?", workMode: "ask", report: DONE });
+    expect(task.ends).toEqual([SUCCEEDED]);
+    expect(task.turns).toHaveLength(1);
+    expect([task.plans, task.cards]).toEqual([[], []]);
+  }, 120_000);
+
+  realProcessIt("control: stalled work outside Plan mode is still started again", async () => {
+    const task = await runTask({ title: "Think about April", workMode: "standard", workLeft: true, report: DONE, then: t => t.sweeps(4) });
+    expect(task.turns.length).toBeGreaterThan(2);
+  }, 120_000);
 });

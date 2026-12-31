@@ -162,6 +162,7 @@ import {
 } from "./native-runner-ownership.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { redactNativeResultText } from "../../redaction.js";
+import { errorThatKeepsRunOpen } from "./plan-mode-status.js";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -2568,9 +2569,7 @@ export async function finalizeNativeRun(input: {
       decision = committed.appliedDecision;
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();
-      const finalizationFailed = decision.effects.some(
-        (effect) => effect.kind === "record_finalization_error",
-      );
+      const finalizationFailed = Boolean(errorThatKeepsRunOpen(decision.effects));
       const finalizationPhase = finalizationFailed
         ? "retryable_failure"
         : "committed";

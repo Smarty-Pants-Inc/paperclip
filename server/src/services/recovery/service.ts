@@ -54,6 +54,7 @@ import {
   isClaudeCodeVersionFailure,
 } from "../claude-code-version-failure.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
+import { PLAN_NOT_PRODUCED_REASON, planNoLongerMissing } from "../native-runtime/plan-mode-status.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
 import { waitsForPersonsPlanChoice } from "../native-runtime/plan-mode-status.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -4353,6 +4354,13 @@ export function recoveryService(
           result.resolved += 1;
           result.issueIds.push(issue.id);
         }
+        continue;
+      }
+      if (action.cause === PLAN_NOT_PRODUCED_REASON
+        && await planNoLongerMissing(db, { companyId: action.companyId, issueId: action.sourceIssueId, since: action.createdAt })) {
+        const resolved = await recoveryActionsSvc.resolveActiveForIssue({ companyId: action.companyId, sourceIssueId: action.sourceIssueId,
+          actionId: action.id, status: "resolved", outcome: "restored", resolutionNote: "A plan was saved, or the task left Plan mode." });
+        if (resolved) { result.resolved += 1; result.issueIds.push(issue.id); }
         continue;
       }
       if (disposition.kind === "assignment_refusal") {

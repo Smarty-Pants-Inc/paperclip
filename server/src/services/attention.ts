@@ -108,6 +108,7 @@ import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interac
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
+import { planAskedBy } from "./native-runtime/plan-mode-status.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import {
   decisionRetentionService,
@@ -2025,8 +2026,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             if (!isChat) {
               return {
                 issueId: recovery.sourceIssueId,
-                ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
-                companyScoped: recovery.ownerType === "board" && !providerLimit,
+                // A missing plan goes to the person who asked for it. If only an agent did, it stands in the company's list.
+                ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : planAskedBy(recovery),
+                companyScoped: recovery.ownerType === "board" && !providerLimit && !planAskedBy(recovery),
               };
             }
             if (recovery.ownerType === "board") {

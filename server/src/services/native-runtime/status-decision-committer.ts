@@ -1,3 +1,4 @@
+import { PLAN_NOT_PRODUCED_REASON, errorThatKeepsRunOpen, personWhoAskedForPlan, takeOffSpentOwnTimer } from "./plan-mode-status.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -1099,24 +1100,35 @@ async function materializeDecisionEffect(input: {
   }
   if (effect.kind === "record_finalization_error") {
     failAt("recovery_materialization", input.failpoint);
+    const planMissing = effect.cause === PLAN_NOT_PRODUCED_REASON;
+    const askedBy = planMissing ? await personWhoAskedForPlan(input.tx, { companyId: input.companyId, issueId: input.issue.id }) : null;
+    const timer = planMissing ? await takeOffSpentOwnTimer(input.tx, { companyId: input.companyId, issueId: input.issue.id, decisionId: input.decisionId }) : null;
+    if (timer) {
+      await input.tx.update(issues).set({ ...timer.patch, updatedAt: new Date() }).where(eq(issues.id, input.issue.id));
+      const { publication } = await persistActivity(input.tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "native-status-committer",
+        runId: input.runId, action: "issue.monitor_cleared", entityType: "issue", entityId: input.issue.id,
+        details: { identifier: timer.identifier, nextCheckAt: timer.nextCheckAt.toISOString(), reason: effect.cause } });
+      input.publications?.push(publication);
+    }
     const recovery = await issueRecoveryActionService(
       input.tx,
     ).upsertSourceScoped({
       companyId: input.companyId,
       sourceIssueId: input.issue.id,
       kind: "active_run_watchdog",
-      ownerType: "agent",
-      ownerAgentId: effect.agentId,
+      // The agent was already asked once for its plan. Now a person decides, so the sweep for stalled work stands down.
+      ...(planMissing ? { ownerType: "board" as const, returnOwnerAgentId: effect.agentId }
+        : { ownerType: "agent" as const, ownerAgentId: effect.agentId }),
       cause: effect.cause,
       fingerprint: nativeSha256({
         runId: input.runId,
         decisionId: input.decisionId,
         cause: effect.cause,
       }),
-      evidence: { runId: input.runId, decisionId: input.decisionId },
+      evidence: { runId: input.runId, decisionId: input.decisionId, ...(askedBy ? { planAskedByUserId: askedBy } : {}) },
       nextAction: effect.nextAction,
       wakePolicy: null,
-      maxAttempts: 3,
+      maxAttempts: planMissing ? null : 3,
     });
     return {
       effectKind: effect.kind,
@@ -2551,9 +2563,7 @@ export async function commitNativeStatusDecision(input: {
       }
     }
     const recordCoordinatorDecision = async (decisionId: string) => {
-      const finalizationError = input.decision.effects.find(
-        effect => effect.kind === "record_finalization_error",
-      );
+      const finalizationError = errorThatKeepsRunOpen(input.decision.effects);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, input.companyId);
       await notifyNativeFinalizationWork(tx, input);
       await tx

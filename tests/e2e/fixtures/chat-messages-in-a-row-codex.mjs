@@ -79,7 +79,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   else if (method === "thread/start" || method === "thread/resume") {
     if (method === "thread/resume" && request.params?.threadId) threadId = request.params.threadId;
     send({ id, result: { model: request.params?.model ?? "gpt-test", modelProvider: "openai", thread: { id: threadId, sessionId: threadId } } });
-  } else if (method === "thread/read") send({ id, result: { thread: { id: threadId, turns: [] } } });
+  } else if (method === "thread/read") send({ id, result: { thread: { id: threadId, status: { type: turn ? "active" : "idle" }, turns: [] } } });
   else if (method === "turn/start") {
     const input = JSON.stringify(request.params?.input ?? "");
     const hello = input.includes("Respond only with hello");
