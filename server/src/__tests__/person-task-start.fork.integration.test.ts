@@ -124,6 +124,22 @@ describe("a person writes on a task", () => {
     expect((await t.runs(id)).map(r => r.status)).toEqual(["queued"]);
   });
 
+  it.each(["todo", "in_review"])("brings the same scheduled retry forward on %s", async status => {
+    const t = await setup();
+    const { id } = await t.issue(status);
+    const later = new Date(Date.now() + 3_600_000);
+    const [retry] = await db.insert(heartbeatRuns).values({ ...t.work, issueId: id, status: "scheduled_retry",
+      contextSnapshot: { issueId: id, scheduledRetryAt: later.toISOString() }, scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1, scheduledRetryAt: later }).returning();
+    await db.update(issues).set({ executionRunId: retry!.id }).where(eq(issues.id, id));
+    await t.comment(id);
+    await expect.poll(async () => (await t.runs(id))[0]?.scheduledRetryAt?.getTime() ?? Infinity).toBeLessThan(later.getTime());
+    const [now] = await t.runs(id);
+    expect(now!.id).toBe(retry!.id);
+    expect(now!.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+    expect((await db.select().from(issues).where(eq(issues.id, id)))[0]!.status).toBe(status);
+  });
+
   it("keeps the agent's daily cost stop", async () => {
     const t = await setup(1, { maxDailyCostCents: 0 });
     const { id } = await t.issue();

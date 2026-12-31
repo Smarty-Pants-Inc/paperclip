@@ -56,7 +56,8 @@ import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentM
 import { systemWaitSql, assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyDeferredWakesForIssue, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { isPersonTaskInput } from "../person-task-input.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch, notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -7598,6 +7599,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: opts.idempotencyKey ?? null,
             });
 
+            // Keep the task state and its one retry. Update the deadline only
+            // once the wake is saved. Recheck the pool even on old waits without
+            // a linked failure; provider limits still require their own evidence.
+            if (admission.kind !== "proceed" && holder.status === "scheduled_retry" &&
+                (issue.status === "todo" || issue.status === "in_review") &&
+                holder.agentId === agentId && issue.assigneeAgentId === agentId &&
+                holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON &&
+                opts.requestedByActorType === "user" && await isPersonTaskInput(tx, issue.companyId, issue.id,
+                  opts.requestedByActorId, wakeCommentId, payload?.interactionId)) {
+              const now = new Date();
+              const [advanced] = await tx.update(heartbeatRuns).set({
+                scheduledRetryAt: now, updatedAt: now,
+                contextSnapshot: sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb),
+                  '{scheduledRetryAt}', to_jsonb(${now.toISOString()}::text))`,
+              }).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, holder.id),
+                eq(heartbeatRuns.status, "scheduled_retry"), sql`${heartbeatRuns.scheduledRetryAt} > ${now.toISOString()}::timestamptz`))
+                .returning({ id: heartbeatRuns.id });
+              if (advanced) await notifyScheduledRetryDispatch(tx, { companyId: issue.companyId, runId: advanced.id });
+            }
             if (admission.kind === "coalesced") {
               return {
                 kind: "coalesced" as const,
