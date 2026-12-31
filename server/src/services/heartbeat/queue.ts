@@ -57,6 +57,8 @@ import { systemWaitSql, assignmentWakePayloadSql, isAssignmentWakePayload, nativ
   notifyDeferredExecutionWork, notifyDeferredWakesForIssue, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { isPersonTaskInput } from "../person-task-input.js";
+import { checkpointWait, exhausted } from "../native-runtime/checkpoint-notices.fork.js";
+import { prepareQueuedConversation } from "../native-runtime/checkpoint-wait.fork.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch, notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
@@ -2015,6 +2017,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const context = parseObject(run.contextSnapshot);
     const issueId = readNonEmptyString(context.issueId);
     const projectId = readNonEmptyString(context.projectId);
+
+    if (agent.adapterType === "paperclip_runner" && issueId && isUuidLike(issueId)) {
+      const ready = await prepareQueuedConversation(db, run, issueId, async message => {
+        await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info", message });
+      });
+      if (ready === "exhausted") {
+        const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(), errorCode: checkpointWait, error: exhausted });
+        if (cancelled) {
+          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: exhausted });
+          await appendRunEvent(cancelled, { eventType: "lifecycle", stream: "system", level: "warn", message: exhausted });
+          await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+        }
+      }
+      if (ready !== "ready") return null;
+    }
 
     if (slackMentionResult.status === "rejected") throw slackMentionResult.reason;
     const slackMentionAllowed = slackMentionResult.value;

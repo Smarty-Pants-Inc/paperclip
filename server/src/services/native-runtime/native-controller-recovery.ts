@@ -19,6 +19,7 @@ import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from
 import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
+import { MovedCheckpoint } from "./checkpoint-file.fork.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
   NATIVE_WARM_OWNER_WEDGED } from "./native-recovery-wait-codes.js";
 import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
@@ -648,6 +649,7 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   try {
     checkpoint = await loadNativeRunnerCheckpoint(db, { companyId: input.companyId, issueId: input.issueId, runId: source.id });
   } catch (cause) {
+    if (cause instanceof MovedCheckpoint) throw cause;
     return { kind: "dependency_unavailable", reason: "checkpoint_authority_unreadable", cause };
   }
   if (!checkpoint || checkpoint.recoveryEvidence.runnerInstanceId !== metadata.checkpoint.runnerInstanceId
