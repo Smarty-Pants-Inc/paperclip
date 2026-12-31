@@ -15268,11 +15268,12 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         afterFirstInput, newTurn,
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
       // Only the Runner knows whether recovery adopts a turn. In that case it never asks for a new opening.
-      const readNotes = () => memoryNotesAtStart(input, newTurn);
-      let memoryLine = input.restartRecovery ? undefined : readNotes();
-      const openingNotes = async () => (await (memoryLine ??= readNotes())) ?? "";
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine,
-        downloadRemoteAttachment && await openingNotes()].filter(Boolean).join("\n\n");
+      let memoryLine: Promise<string | null> | undefined;
+      const openingNotes = (staged: string) => memoryLine ??= memoryNotesAtStart(input, newTurn, staged).catch(() => null);
+      const prepareAttachmentPrompt = async () => {
+        const staged = [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+        return downloadRemoteAttachment ? [staged, await openingNotes(staged)].filter(Boolean).join("\n\n") : staged;
+      };
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
@@ -15309,6 +15310,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       };
       preparedInput = { ...input, chatAttachmentReadScope, afterFirstTurnAdmitted };
       if (downloadRemoteAttachment) {
+        // Remote staging waits for a session. Start with the prompt we already have, not the later paths.
+        if (!input.restartRecovery) void openingNotes("");
         return {
           ...preparedInput,
           bindAttachmentSession: (session: NativeSession | null) => {
@@ -15320,8 +15323,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       }
       // Stage local files now as before. Join the notes at the Runner's opening callback so the lookup
       // overlaps bootstrap here too. The callback appends to both task.prompt and compact events.
-      preparedInput.prepareAttachmentPrompt = openingNotes;
       const stagedPrompt = await prepareAttachmentPrompt();
+      if (!input.restartRecovery) void openingNotes(stagedPrompt);
+      preparedInput.prepareAttachmentPrompt = async () => (await openingNotes(stagedPrompt)) ?? "";
       if (nativeSha256(input.execution) !== admissionSha256) throw new Error("native_attachment_admission_changed");
       if (stagedPrompt) {
         // A kept session opens with the compact continuation, not the task prompt: it carries this run's staged paths
