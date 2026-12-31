@@ -1589,8 +1589,8 @@ removal only; their secrets are also deleted by the native owner foreign key.
 
 Trusted worker code can use
 `ctx.projects.getInstanceSecrets(projectId, companyId)` during a company-scoped
-invocation to read its credentials without an external service call. Archived
-or missing projects cannot be read this way. Values never appear in ordinary
+invocation to read its credentials without an external service call. Archived,
+private or missing projects cannot be read this way. Values never appear in ordinary
 lifecycle inbox listings or the company secret catalog. Do not expose values
 through plugin entities, state, data handlers, UI, or logs. Agent instance
 secrets retain their existing lifecycle contract. Back up the tenant's existing
@@ -1645,7 +1645,8 @@ sources added later, rather than a separate project repository approval list.
 The consenting user must retain project read access, and background credential
 export requires the project's existing trust policy to allow standard execution.
 Archived projects keep credential access only for host-issued workspace inspection
-and removal with existing consent; provisioning remains blocked.
+and removal with existing consent; provisioning remains blocked. A private project
+gives a credential only to the workspace preparation of a run that may use it.
 
 The return value is transient raw credential material with the Connector's
 existing permissions. This capability is for trusted execution infrastructure,
