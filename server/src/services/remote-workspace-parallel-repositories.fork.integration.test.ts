@@ -422,6 +422,39 @@ describe("parallel remote workspace repository preparation", () => {
   const missingRef = "remote_workspace_operation_failed: operation=repository exit=1; " +
     "remote_workspace_repository_failed: stage=checkout_ref git=ref_not_found exit=128 program=git";
 
+  it("puts no staged clone into place once ownership is lost after its clone ended", async () => {
+    const fixture = await fresh({ primary: source.urls[0], urls: [source.urls[1]!] });
+    const { gate } = fixture;
+    const lost = new Error("ownership lost between clone and install");
+    const result = outcome(fixture, async () => {
+      if (gate.ends().some(event => event.name === "two")) throw lost;
+    });
+    const starts = await gate.waitForStarts(2);
+    const other = starts.find(event => event.name === "two")!;
+    gate.release(other);
+    expect((await gate.waitForEnd(other.pid)).exitCode).toBe(0);
+    gate.open();
+    expect(await result).toBe(lost);
+    await expectStagingGone(fixture);
+    const roots = await fs.readdir(fixture.workspaceParent);
+    expect(roots).toHaveLength(1);
+    const final = path.join(fixture.workspaceParent, roots[0]!, fixture.repositories[0]!.relativePath);
+    await expect(fs.lstat(final)).rejects.toHaveProperty("code", "ENOENT");
+  }, 120_000);
+
+  it("starts no early clone that is still being probed when the primary fails", async () => {
+    const fixture = await fresh({ primary: source.urls[0], primaryRef: "missing", urls: [source.urls[1]!] });
+    const { gate } = fixture;
+    gate.holdProbe = root => root.includes(".staging-");
+    const result = outcome(fixture);
+    await gate.waitForHeldProbe();
+    gate.open();
+    expect(await result).toHaveProperty("message", "remote_workspace_operation_failed: operation=prepare exit=1; " +
+      "remote_workspace_prepare_failed: stage=checkout_ref git=ref_not_found exit=128 program=git");
+    expect(gate.starts().map(event => event.name)).toEqual(["one"]);
+    await expectStagingGone(fixture);
+  }, 120_000);
+
   it("checks ownership after the early probe and before starting Git", async () => {
     const fixture = await fresh({ primary: source.urls[0], urls: [source.urls[1]!] });
     const lost = new Error("owner_lost");
