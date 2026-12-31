@@ -11,6 +11,7 @@ people write in it at the same time. It is off until the experimental setting
 | `server/src/smarts/service/` | A small program of its own: the live connections, the log of edits, the rooms |
 | `server/src/smarts/supervisor.ts` | Starts, stops and restarts it |
 | `server/src/smarts/passthrough.ts` | Passes the live connections on to it; it listens on `127.0.0.1` only |
+| `server/src/smarts/service/line.ts` | The connection on which the database says that somebody's rights may have changed |
 | `server/src/smarts/service/finish.ts` | When a draft becomes a finished version |
 | `server/src/smarts/versions.ts` | Saves finished versions like any other write of a document |
 | `server/src/smarts/make.ts` | The one way to make a new Smart |
@@ -21,9 +22,13 @@ people write in it at the same time. It is off until the experimental setting
 
 - **Who may do what is Paperclip's answer, never the service's own.** It asks
   `GET /api/smarts/{id}/may` with the person's own sign-in: when they open a
-  document, about once a second while it is open, and for every edit after the
-  edit has arrived and before it is saved. That address uses the checks that
-  hold for any document of the task, and reads them fresh from the database.
+  document, for every edit after the edit has arrived and before it is saved, when
+  somebody's rights may have changed, when the sign-in runs out, and before
+  something new reaches them if the last yes is older than 0.9 seconds. That address
+  uses the checks that hold for any document of the task, and reads them fresh from
+  the database. While nothing happens, nothing is asked.
+- **The database says when rights may have changed,** not the code that changes them.
+  See "Changed rights" below.
 - **An edit is saved before it is confirmed or shown to anyone else.** No answer
   from Paperclip is neither a yes nor a no: the edit waits.
 - **One process writes at a time.** The right to write is the row in
@@ -44,6 +49,31 @@ people write in it at the same time. It is off until the experimental setting
 - **The way a draft is stored has a number,** `smart_documents.storage_version`.
   Raise it with a migration whenever an older service could not read or write the
   new form.
+
+## Changed rights
+
+Whoever loses the right to read an open document is out at once, whichever server or
+program took it away. Each table that the answer of `/may` is read from has a trigger
+that sends a message on the channel `smart_rights` (migration `smart_rights`).
+PostgreSQL passes it on when the change is committed. It names nobody: the process
+then asks once about everybody who has a document open.
+
+- **If `/may` or a check it calls reads something new,** add a trigger for it, or the
+  column to the trigger's `WHEN`. `smart-rights.integration.test.ts` fails until then:
+  it takes every other table and column away from the server and asks again.
+- **The messages come on one connection of their own,** held only while a document is
+  open. The right to write is renewed on it every 5 seconds, and each renewal has to
+  hear itself. If it doesn't within 3 seconds, the connection counts as down.
+- **While it's down, nobody's access counts as confirmed:** nothing reaches a page and
+  nothing is saved. Once it's up again, everybody is asked about once. After 20
+  seconds the pages close, and ask why themselves.
+- **The messages are numbered** (`smart_rights_changes`). If a number is missing, that
+  counts as a change.
+- **That connection may not lead through a pooler.** It uses
+  `PAPERCLIP_DATABASE_LISTEN_URL`, as the rest of Paperclip does, or else the
+  database's own address. Where no message comes through, Smarts don't start.
+- **What sends no message:** `TRUNCATE`, and a restore that switches triggers off.
+  Restart the server after either.
 
 ## Finished versions
 
