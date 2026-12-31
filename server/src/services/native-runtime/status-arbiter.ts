@@ -262,6 +262,8 @@ export function arbitrateNativeStatus(input: {
   hasPendingChildCompletion?: boolean;
   /** A governance interaction created by this run was accepted before the run settled. */
   governanceResolvedForRun?: boolean;
+  /** The server found this run's resolved card and its live or already taken response wake. */
+  interactionResponse?: { id: string; path: "queued" | "taken" } | null;
   externalChatResponseWaitAuthorization?:
     "authorized" | "revoked" | "not_applicable";
   hasUnprovenPreservedResultStatus?: boolean;
@@ -627,8 +629,11 @@ export function arbitrateNativeStatus(input: {
       ],
     };
   }
-  if (
-    input.governanceResolvedForRun === true &&
+  const cardResponse = input.assessment.reportedDisposition === "yielded" &&
+    input.assessment.continuation?.kind === "response_wake" && input.interactionResponse &&
+    input.assessment.continuation.idempotencyKey === `interaction-response:${input.interactionResponse.id}`
+    ? input.interactionResponse.path : null;
+  const acceptedReview = input.governanceResolvedForRun === true &&
     ["needs_review", "blocked"].includes(
       input.assessment.reportedDisposition,
     ) &&
@@ -637,18 +642,16 @@ export function arbitrateNativeStatus(input: {
       (request) =>
         request.ownerClass === "human" &&
         ["review", "approval"].includes(request.kind),
-    )
-  ) {
+    );
+  if (cardResponse || acceptedReview) {
+    // As with a late answer, wait in review until the response turn takes over.
+    // The response owns the next turn, not a new review or an incomplete-work retry.
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-      statusAction: "in_review",
-      toStatus: "in_review",
+      statusAction: cardResponse === "taken" ? "preserve" : "in_review",
+      toStatus: cardResponse === "taken" ? input.priorIssueStatus : "in_review",
       reasonCode: "governance_response_continuation_queued",
       unblockDescriptor: null,
-      // The accepted interaction already queued the response wake. Creating a
-      // second completion-review interaction here would strand that continuation.
-      // Planning turns commonly report `blocked` while awaiting their own
-      // confirmation; once accepted, that response wake is authoritative too.
       effects: [],
     };
   }
