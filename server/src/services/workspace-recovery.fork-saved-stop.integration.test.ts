@@ -200,12 +200,18 @@ describe("a saved remote workspace waiting only for its stop", () => {
     return waiting!;
   }
   /** The stop is confirmed, and the rescue makes its second copy. */
-  async function rescued(f: Awaited<ReturnType<typeof scene>>) {
+  /** `waitsForResult`: the same agent goes on with this turn, so the hold outlasts the rescue until the turn's saved result has gone through the finalizer. */
+  async function rescued(f: Awaited<ReturnType<typeof scene>>, waitsForResult = false) {
     vi.setSystemTime(f.now + 17_000);
     await f.confirm();
     await f.pass();
     expect(await f.state()).toMatchObject({ state: "complete" });
     expect(await f.saves()).toHaveLength(2);
+    if (waitsForResult) {
+      expect(await f.finalizer()).toMatchObject({ phase: "workspace_finalizing" });
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
+      await db.update(nativeRunFinalizations).set({ phase: "committed", nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+    }
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
   }
 
@@ -248,7 +254,7 @@ describe("a saved remote workspace waiting only for its stop", () => {
     }
     expect(await action(f.actionId)).toMatchObject({ status: "active", ownerType: "system" });
     if (blocked || what.startsWith("hands")) expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "todo" });
-    await rescued(f);
+    await rescued(f, !what.startsWith("hands"));
   }, 40_000);
 
   it("leaves a hold to the rescue that took it over while another pass was deciding about it", async () => {
