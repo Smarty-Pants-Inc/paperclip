@@ -170,7 +170,11 @@ export function newInitialRecipe(workspace: Workspace, issueId: string, authorit
 
 /** The prepared transaction opens the receipt. Only confirmed provisioning under the same writer can seal it. */
 export async function sealInitialRecipe(db: Db, expected: InitialRecipe, checkoutUnchanged: boolean) {
+  const { lockWorkspaceRunParents } = await import("./remote-workspaces.js");
   return db.transaction(async tx => {
+    // Fork: task and run before the folder, like every other writer of it. The rows inserted below lock both through their
+    // foreign keys, and an edit of the task holds the task while it asks for the folder.
+    await lockWorkspaceRunParents(tx, expected.companyId, expected.runId, expected.issueId);
     const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, expected.companyId),
       eq(executionWorkspaces.id, expected.workspaceId))).for("update");
     const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
