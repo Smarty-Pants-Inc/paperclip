@@ -59,7 +59,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
 
   // "ordinary check": the same run and the same schedule, but its files are saved the first time.
   async function recover(status: "in_progress" | "in_review", scenario: string, start?: "ordinary check" | "recovered check") {
-    const chat = scenario === "chat";
+    const chat = scenario.startsWith("chat");
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     // Ticks scan the entire database. Retire timers left by this fixture's previous case
@@ -159,7 +159,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     }
     const personBooked = ["a person's check", "person reopens early", "no recovery"].includes(scenario);
-    const response = scenario === "response_wake", booked = scenario === "reused check" || personBooked;
+    const response = scenario.startsWith("response_wake"), booked = scenario === "reused check" || personBooked;
     if (personBooked) await request(board({ db, companyId, userId })).patch(`/api/issues/${issueId}`).send({ executionPolicy: { monitor } }).expect(200);
     if (!response && scenario !== "no monitor" && !booked) await new PaperclipRunnerToolAuthority(db, binding).execute({
       tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "schedule", monitor },
@@ -280,18 +280,22 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       vi.setSystemTime(new Date(Date.parse(monitor.nextCheckAt) + 1));
       onTestFinished(() => { vi.useRealTimers(); });
     }
-    if (busy) {
-      // Somebody else's transaction holds the prerequisite's row, so a try can't prove that it is still done.
+    const unsettled = scenario.endsWith("no try can settle it");
+    if (busy || unsettled) {
+      // Somebody else's transaction holds the prerequisite's row, so a try can't prove that it is still done. Or nobody can
+      // write a decision at all.
       onTestFinished(() => { vi.useRealTimers(); });
       // As the accepted result leaves its run on a real server.
       await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"prpRunTerminalState":"succeeded","prpTurnTerminalState":"completed","prpReportedWorkDisposition":"yielded"}'::jsonb` })
         .where(eq(heartbeatRuns.id, runId));
+      const server = unsettled ? createDb(temporary.connectionString, { statementTimeoutMs: 500 }) : db;
       await db.transaction(async tx => {
-        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, prerequisiteId)).for("update");
+        if (unsettled) await tx.execute(sql`lock table ${statusDecisions} in share mode`);
+        else await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, prerequisiteId)).for("update");
         for (let next: Date | null = new Date(), tries = 0; next && tries < (scenario === "prerequisite busy once" ? 1 : 20); tries++) {
-          await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true, onlyWhenDue: true });
+          await finalizeNativeRun({ db: server, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true, onlyWhenDue: true });
           [{ next }] = await db.select({ next: nativeRunFinalizations.nextAttemptAt }).from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-          expect.soft((await task()).status, `after try ${tries + 1}`).toBe("blocked");
+          if (busy) expect.soft((await task()).status, `after try ${tries + 1}`).toBe("blocked");
           if (next) vi.setSystemTime(new Date(next.getTime() + 1));
         }
       });
@@ -326,7 +330,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       for (const attempt of attempts) {
         if (attempt.status === "rejected") expect(attempt.reason).toMatchObject({ reason: "lease_busy" });
       }
-    } else if (scenario !== "prerequisite busy at every try") await settle();
+    } else if (scenario !== "prerequisite busy at every try" && !unsettled) await settle();
     const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     return { ...recovered, owner };
   }
@@ -454,6 +458,17 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       eq(issueRecoveryActions.cause, "native_finalization_retry_exhausted"), inArray(issueRecoveryActions.status, ["active", "escalated"])))).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, issueId))).toHaveLength(1);
     await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+  }, 60_000);
+
+  // Neither gets a check back. When every try failed, they still go to In review with a notice, as without this repair.
+  it.each(["chat", "response_wake"])("moves to In review when no try could settle it and no check comes back: %s", async kind => {
+    const f = await recover("in_progress", `${kind}, no try can settle it`);
+    expect(f.owner).toMatchObject({ phase: "terminal_failure", failureCode: "native_finalization_retry_exhausted" });
+    const page = await request(board(f)).get(`/api/issues/${f.issueId}?view=core`).expect(200);
+    expect(page.body.status).toBe("in_review");
+    expect(await f.decisions()).toHaveLength(0);
+    expect(await f.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.cause, "native_finalization_retry_exhausted"), eq(issueRecoveryActions.status, "active")))).toHaveLength(1);
   }, 60_000);
 
   it("leaves a chat blocked after its files are recovered", async () => {
