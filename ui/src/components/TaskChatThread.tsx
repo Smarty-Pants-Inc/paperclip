@@ -20,6 +20,7 @@ import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState } from "@/components/task-chat/TaskChatStatusLine";
+import { nativeTurn } from "@/components/task-chat/native-turn.fork";
 import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
@@ -5499,26 +5500,37 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (projectedExecution?.phase === "retry_scheduled" && projectedExecution.cause !== "resume_preparation_failed")) ? null : projectedExecution;
   const tailEnded = tailEntries.some((entry) => entry.kind === "run_terminal") || liveExecution?.phase === "finishing";
   // A slot reserved at send time for one of this run's own opening inputs is not a steer.
-  const tailBeforeTurn = !!liveRun && (!paperclipRunnerTail || !steeringSlotsByRun.get(tailRunId ?? "")?.some(slot =>
-    !openingInputsByRun.get(tailRunId ?? "")?.questionIds.has(slot.id))) && !tailEnded && !isTerminalRunStatus(liveRun.status) &&
+  // Fork: nor does a message that is only sent show that the turn began. The agent must have read it, in the turn that is on.
+  const liveRunEvents = liveRun ? nativeEventsByRun?.get(liveRun.id) : undefined;
+  const turn = useMemo(() => nativeTurn(liveRunEvents ?? [], liveExecution?.attemptStart), [liveRunEvents, liveExecution?.attemptStart]);
+  const turnStart = liveExecution?.turnStart;
+  const liveRunSeq = liveRunEvents?.at(-1)?.seq ?? 0;
+  // The run list can hear of the start before the events do. A claim that names only its time can't be compared with it.
+  const turnBegan = turn.began || Boolean(turnStart?.began && turnStart.seq > liveRunSeq && turnStart.seq > turn.overSeq &&
+    (!liveExecution?.attemptStart || liveExecution.attemptStart.seq !== undefined));
+  const fromTurnOver = (entry: TranscriptEntry) => "eventSeq" in entry && entry.eventSeq !== undefined
+    ? entry.eventSeq <= turn.overSeq : toMs(entry.ts) <= turn.overAtMs;
+  const liveActivityLabel = (runId: string) => runId === liveRun?.id ? turn.activityLabel : nativeActivityLabelByRun?.get(runId);
+  const tailBeforeTurn = !!liveRun && !turnBegan && (!paperclipRunnerTail || !steeringSlotsByRun.get(tailRunId ?? "")?.some(slot =>
+    Number.isFinite(slot.readMs) && slot.readMs > turn.overAtMs && !openingInputsByRun.get(tailRunId ?? "")?.questionIds.has(slot.id))) && !tailEnded && !isTerminalRunStatus(liveRun.status) &&
     (!liveExecution || ["working", "reconnecting"].includes(liveExecution.phase) || (liveExecution.phase === "queued" && !liveExecution.cause)) &&
-    !tailEntries.some(entry => ["assistant", "thinking", "tool_call", "tool_result", "result"].includes(entry.kind) ||
-      (entry.kind === "system" && entry.text === "Turn started"));
+    !tailEntries.some(entry => (["assistant", "thinking", "tool_call", "tool_result", "result"].includes(entry.kind) ||
+      (!turn.known && entry.kind === "system" && entry.text === "Turn started")) && !fromTurnOver(entry));
   const tailResuming = Boolean(liveExecution?.predecessorRunId ||
     tailEntries.some(entry => entry.kind === "system" && entry.text.startsWith("Paperclip session resumed")));
   const tailResumeWaiting = useWaitingToStart(tailBeforeTurn && tailResuming, liveRun ? ((liveRun.startedAt ? toMs(liveRun.startedAt) : null) ?? toMs(liveRun.createdAt)) : null);
   const tailPreparationLabel = tailBeforeTurn
     ? tailResumeWaiting ? tailEntries.some(entry => entry.kind === "system" && entry.text.startsWith("Paperclip session resumed")) ? "Resuming your conversation…" : "Preparing your reply…" : "Starting…" : undefined;
   // The log can own the transcript without owning this wait. A newer live receipt beats a stale run list.
-  const turnStart = liveExecution?.turnStart;
   const saveWords = RUN_STARTUP_STAGE_LABELS.saving_last_turn;
-  const receipt = liveRun && turnStart && turnStart.seq > (nativeEventsByRun?.get(liveRun.id)?.at(-1)?.seq ?? 0)
-    ? turnStart.saving ? saveWords : "Working" : liveRun && nativeActivityLabelByRun?.get(liveRun.id);
-  const turnProgress = receipt === saveWords || (receipt === "Working" && tailBeforeTurn) ? receipt : undefined;
+  const startIsNewest = Boolean(turnStart && turnStart.seq >= liveRunSeq);
+  // Fork: a newest receipt that isn't the wait only ends the wait's words. Whether the agent works is for the turn to say.
+  const turnProgress = !liveRun ? undefined : startIsNewest && turnStart?.saving ? saveWords
+    : turn.activityLabel !== saveWords ? undefined : !startIsNewest ? saveWords : turnBegan ? "Working" : "Starting…";
   // A receipt beats the startup grace, but never a terminal state or a named hold.
   const tailProgressLabel = liveRun?.id === tailRunId && !tailEnded && !isTerminalRunStatus(liveRun?.status ?? "") &&
     (!liveExecution || (["working", "reconnecting", "queued"].includes(liveExecution.phase) && !liveExecution.cause))
-    ? turnProgress ?? (selectedNativeRunIds.has(tailRunId ?? "") && !nativeTranscriptErrorsByRun.has(tailRunId ?? "") ? nativeActivityLabelByRun?.get(tailRunId ?? "") : undefined) ?? (tailBeforeTurn ? liveRun?.status === "queued" ? "Queued" : "Preparing run…" : undefined)
+    ? turnProgress ?? (selectedNativeRunIds.has(tailRunId ?? "") && !nativeTranscriptErrorsByRun.has(tailRunId ?? "") ? liveActivityLabel(tailRunId ?? "") : undefined) ?? (tailBeforeTurn ? liveRun?.status === "queued" ? "Queued" : "Preparing run…" : undefined)
     : undefined;
   const tailExecution = tailResuming && !tailBeforeTurn && liveExecution?.phase === "reconnecting"
     ? null : liveExecution;
@@ -5904,7 +5916,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Before the agent's turn starts, the line names the run's startup step (run-startup-stage.ts), the words the run's
   // tail shows where no line owns the status. A computer the startup receipt says was reused is never named as starting.
   // Any receipt past the startup ones (the turn started, or later work) ends the startup words.
-  const statusLineNativeLabel = statusLineRun ? nativeActivityLabelByRun?.get(statusLineRun.id) : undefined;
+  const statusLineNativeLabel = statusLineRun ? liveActivityLabel(statusLineRun.id) : undefined;
   const statusLineSteering = Boolean(statusLineRun && statusLineFreshTurn && statusLineRun.status === "running" &&
     statusLineInputAt != null && statusLineInputAt > toMs(statusLineRun.createdAt));
   const statusLineBeforeTurn = Boolean(statusLineRun && statusLineRun.id === tailRunId && tailBeforeTurn && !statusLineSteering &&
@@ -5933,6 +5945,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const statusLineReplyItems = useMemo(() => statusLineRepeatsQueuedRow && statusLineRun
     ? transcriptToTaskChatItems(transcriptByRun.get(statusLineRun.id) ?? [], { runId: statusLineRun.id, running: true })
     : statusLineItems, [statusLineRepeatsQueuedRow, statusLineRun, transcriptByRun, statusLineItems]);
+  // Fork: the steps of a turn that is over say nothing about what the agent does now.
+  const statusLineWorkItems = statusLineRun && statusLineRun.id === liveRun?.id && (turn.overSeq > 0 || Number.isFinite(turn.overAtMs))
+    ? transcriptToTaskChatItems((statusLineRepeatsQueuedRow ? transcriptByRun.get(statusLineRun.id) ?? [] : statusLineEntries)
+      .filter(entry => !fromTurnOver(entry)), { runId: statusLineRun.id, running: true })
+    : statusLineReplyItems;
   const statusLineAwaitsInput = statusLineFreshTurn && !statusLineRepeatsQueuedRow;
   // The dock owns the active run's status. Never offer the draft recipient's connection.
   const statusAgent = statusLineRun ? agentMap?.get(statusLineRun.agentId ?? linkedRunMetaById.get(statusLineRun.id)?.agentId ?? "") : undefined;
@@ -5941,7 +5958,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const grokAwaitingPickup = directGrok && !stoppingReply && statusLineRun?.status === "running" && liveExecution?.phase === "waiting_for_provider";
   const grokQueued = directGrok && !stoppingReply && conversationMode && statusLineRun?.status === "queued" && !liveExecution?.cause &&
     !agentQueueWaitOf(liveExecution) && (!liveExecution || liveExecution.phase === "queued") &&
-    !statusLineNativeLabel && !taskChatActivityLabel(statusLineReplyItems) && !tailResuming;
+    !statusLineNativeLabel && !taskChatActivityLabel(statusLineWorkItems) && !tailResuming;
   const waitingSince = grokAwaitingPickup ? toMs(liveExecution.lastConfirmedActivityAt) || null
     : grokQueued ? toMs(statusLineRun.createdAt) || null : null;
   const showGrokConnection = useWaitingToStart(waitingSince !== null, waitingSince);
@@ -5953,7 +5970,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     : stoppingTurnClock ?? (statusLineRun ? runClocksById.get(statusLineRun.id) : undefined);
   // Fork: the agent has taken a message in and begun nothing on it. "Writing the answer" would still speak of the answer before.
   const statusLineNoWordsYet = Boolean(conversationMode && statusLineHeard && statusLineItems.length === 0 &&
-    ["Writing an answer", "Responding"].includes(nativeActivityLabelByRun?.get(statusLineRun?.id ?? "")?.replace(/[.…]+$/, "") ?? ""));
+    ["Writing an answer", "Responding"].includes(liveActivityLabel(statusLineRun?.id ?? "")?.replace(/[.…]+$/, "") ?? ""));
   // Between a turn that broke off and its next try nothing starts and nothing works: name the wait, without a clock.
   const statusLineNextTry = statusLineRun && statusLineRun.id === liveRun?.id && !stoppingReply && !liveExecution
     ? nextTryLabel(statusLineRun.status, projectedExecution) : null;
@@ -5984,8 +6001,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : statusLineFollowup?.deliveryPreview === "steer" || (statusUserComment && steersIntoLiveReply(statusUserComment.id))
             ? "Sending into this reply…" : "Message on its way"
         : undefined) : (selectedNativeRunIds.has(statusLineRun.id) && !nativeTranscriptErrorsByRun.has(statusLineRun.id)
-        ? statusLineNoWordsYet ? undefined : nativeActivityLabelByRun?.get(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineReplyItems) ?? fallbackActivity),
-      items: statusLineGoesOn ? [] : statusLineReplyItems,
+        ? statusLineNoWordsYet ? undefined : liveActivityLabel(statusLineRun.id) : undefined) ?? taskChatActivityLabel(statusLineWorkItems) ?? fallbackActivity),
+      items: statusLineGoesOn ? [] : statusLineWorkItems,
       stopping: stoppingReply,
       reconnecting: statusLineReconnecting,
       // A run sent back to the queue names no step, not even one still held for reading.

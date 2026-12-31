@@ -55,7 +55,10 @@ export interface ExecutionAgentQueue {
 export interface ExecutionProjection {
   /** The board can Stop this run now: any queued or running run, or a failed native run whose retry is still pending. */
   canStop?: boolean;
-  turnStart?: { seq: number; saving: boolean } | null;
+  /** The newest receipt about the run's start: whether it waits for the last turn to be saved. Not saving doesn't say that a turn has begun. */
+  turnStart?: { seq: number; saving: boolean; began?: boolean } | null;
+  /** Where the run was last taken up with a new Runner: its last receipt before that, and when. What came before belongs to turns that are over. */
+  attemptStart?: { seq?: number; at?: string } | null;
   /** Set while the files of this run's ended turn are being saved. Absent once that save ends, or its server is gone. */
   saving?: boolean;
   phase:

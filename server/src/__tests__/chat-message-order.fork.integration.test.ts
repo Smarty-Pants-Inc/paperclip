@@ -9,7 +9,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships,
-  createDb, heartbeatRuns, issueComments, issues, provisionProcessWorkClaims, type Db } from "@paperclipai/db";
+  createDb, heartbeatRuns, issueComments, issues, issueThreadInteractions, provisionProcessWorkClaims, type Db } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
 import { errorHandler } from "../middleware/index.js";
 import { reconsiderQueuedCommentSteering, registerBoardQueuedCommentSteering } from "../modules/wake-queue/index.js";
@@ -26,6 +26,7 @@ import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.j
 import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { crossProcessWorkEnabled, startCrossProcessWork } from "../services/cross-process-work.js";
+import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import * as runs from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -39,7 +40,7 @@ import { createStorageService } from "../storage/service.js";
 
 type Backend = NonNullable<runs.HeartbeatServiceOptions["nativeSessionBackendFactory"]>;
 type Turn = { run: string; pid: number; opening: string; inbox: { id: string; text: string }[] };
-type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers" | "message, then report" | "message, then two reports";
+type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers" | "unread" | "message, then report" | "message, then two reports";
 const shared = crossProcessWorkEnabled();
 const service = runs.heartbeatService;
 
@@ -75,7 +76,8 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
         yield* input("opening");
         const finish = await play({ run, pid: process.pid, opening, inbox }, () => { windingDown = true; active = null; }, stop.promise);
         active = null;
-        for (const message of inbox) yield* input(message.id);
+        // The provider can acknowledge delivery just as it closes, without reading the new input.
+        if (finish !== "unread") for (const message of inbox) yield* input(message.id);
         if (finish === "fail") { yield event("turn.failed", { status: "failed", error: { message: "Report failed" } }); return; }
         if (finish !== "cancel") {
           const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run));
@@ -104,7 +106,7 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
             text: "The watering is on time.", answers: [] }, `${turnId}:final:b0`);
           yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
             text: finish === "first-only" ? "The planter is 30 cm wide." : `Garden reply ${turnId}.`,
-            answers: finish === "first-only" ? answers.slice(0, 1) : answers }, `${turnId}:final:b1`);
+            answers: finish === "unread" ? [] : finish === "first-only" ? answers.slice(0, 1) : answers }, `${turnId}:final:b1`);
         }
         yield event("turn.completed", { status: "completed" });
       },
@@ -188,6 +190,7 @@ if (process.argv[2] === "--report-server") {
     let app: express.Express, companyId: string, agentId: string, issueId: string, url: string, chat: string;
     let turns: Turn[], backend: Backend, stopping: () => Promise<unknown>, closing: Set<number>;
     let gates: Map<number, ReturnType<typeof Promise.withResolvers<Finish>>>;
+    let windDown: () => void;
     const look = () => reconsiderQueuedCommentSteering(db, { companyId, agentId, issueId });
     const hold = (index: number, ending = false) => {
       const gate = Promise.withResolvers<Finish>(); gates.set(index, gate);
@@ -207,6 +210,7 @@ if (process.argv[2] === "--report-server") {
       await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
       backend = provider(db, async (given, ending, cancelled) => {
         const index = turns.length;
+        windDown = ending;
         if (closing.has(index)) ending();
         turns.push(given);
         const gate = gates.get(index);
@@ -256,6 +260,16 @@ if (process.argv[2] === "--report-server") {
       await start(); await send("Prepare the garden."); await turn(0);
       return finish;
     }
+    const monitor = () => owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "issue_monitor_due", triggerDetail: "system",
+      requestedByActorType: "system", requestedByActorId: "monitor", payload: { issueId, mutation: "monitor" },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due", source: "issue.monitor" } });
+    async function askCard(about: { sourceCommentId?: string; sourceRunId?: string } = {}) {
+      const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: turns[0]!.run, ...about, title: "Garden", payload: { version: 1, questions: [
+          { id: "path", prompt: "How wide is the path?", selectionMode: "single", required: true, options: [{ id: "a", label: "30 cm" }, { id: "b", label: "40 cm" }] }] } }).returning();
+      return card!.id;
+    }
+    const answerCard = (id: string) => request(app).post(`${chat}/interactions/${id}/respond`).send({ answers: [{ questionId: "path", optionIds: ["b"] }] }).expect(200);
     const posted = async (live: Turn) => (await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.createdByRunId, live.run))
       .orderBy(issueComments.createdAt)).map(reply => reply.body.replace(/ [0-9a-f-]{36}/, ""));
     async function settled() {
@@ -603,9 +617,7 @@ if (process.argv[2] === "--report-server") {
     it.each(["finished task's report", "monitor's wake-up"])("a %s that waits, too, doesn't split the texts", async kind => {
       const finish = await ending(), next = hold(1);
       for (const word of words.slice(0, 2)) await send(word);
-      if (kind === "monitor's wake-up") await owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "issue_monitor_due", triggerDetail: "system",
-        requestedByActorType: "system", requestedByActorId: "monitor", payload: { issueId, mutation: "monitor" },
-        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due", source: "issue.monitor" } });
+      if (kind === "monitor's wake-up") await monitor();
       else {
         const taskId = randomUUID(), delivery = randomUUID();
         await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
@@ -616,6 +628,27 @@ if (process.argv[2] === "--report-server") {
       await send(words[2]!); finish(); await turn(1);
       await send(words[3]!); await look(); next(); await turn(2);
       expect((await settled()).slice(1)).toEqual([words.slice(0, 4), [""]]);
+    }, 120_000);
+
+    it.each(["monitor's wake-up", "answered card"])("texts that wait behind a %s join its reply before a later one, and nothing it says gets lost", async kind => {
+      const finish = await ending(), next = hold(1);
+      if (kind === "answered card") await answerCard(await askCard()); else await monitor();
+      for (const word of words.slice(0, 2)) await send(word);
+      finish(); const live = await turn(1);
+      await send(words[2]!); await look(); next("two answers");
+      expect((await settled()).slice(1)).toEqual([["", ...words.slice(0, 3)]]);
+      expect(await posted(live)).toEqual(["The watering is on time.", "Garden reply."]);
+    }, 120_000);
+
+    it("a card the person answered between the texts doesn't split them, and goes next", async () => {
+      const finish = await ending(), next = hold(1);
+      const card = await askCard();
+      for (const word of words.slice(0, 2)) await send(word);
+      await answerCard(card);
+      await send(words[2]!); finish(); await turn(1);
+      await send(words[3]!); await look(); next(); await turn(2);
+      expect((await settled()).slice(1)).toEqual([words.slice(0, 4), [""]]);
+      expect(turns[2]!.opening).toContain("40 cm");
     }, 120_000);
 
     it("a text sent after one reply has ended and before the next one exists goes in with the others", async () => {
@@ -658,21 +691,19 @@ if (process.argv[2] === "--report-server") {
       expect(await settled()).toEqual([[words[0]]]);
     }, 120_000);
 
-    it("a run with no opening message uses creation time", async () => {
+    it("a text saved before a reply that no message opened joins it before a later one", async () => {
       const finish = hold(0); await start();
       const saved = new Date();
       await owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "heartbeat_timer", triggerDetail: "system",
         payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
-      const live = await turn(0);
+      await turn(0);
       // A late outbox delivery with a pre-run timestamp, not part of the provider's opening history.
       await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
         body: words[0]!, clientRequestId: randomUUID(), createdAt: saved, updatedAt: saved });
       const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
       await deliverConversationComments(db, issue!, owner!.heartbeat.wakeup);
       await send(words[1]!); await look(); finish();
-      const actual = await settled();
-      expect(live.inbox.map(m => label(m.text))).toEqual([words[1]]);
-      expect(actual.slice(1)).toEqual([[words[0]]]);
+      expect(await settled()).toEqual([["", ...words.slice(0, 2)]]);
     }, 120_000);
 
     it("keeps a different sender between the owner's messages", async () => {
@@ -690,14 +721,123 @@ if (process.argv[2] === "--report-server") {
 
     it("posts what a check without a message found and the answer to a text that joined it", async () => {
       const finish = await ending(), next = hold(1);
-      await owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "issue_monitor_due", triggerDetail: "system",
-        requestedByActorType: "system", requestedByActorId: "monitor", payload: { issueId, mutation: "monitor" },
-        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_monitor_due", source: "issue.monitor" } });
+      await monitor();
       finish(); const check = await turn(1);
       await send(words[0]!); await look(); next("two answers");
       expect((await settled()).slice(1)).toEqual([["", words[0]]]);
-      const replies = await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.createdByRunId, check.run)).orderBy(issueComments.createdAt);
-      expect(replies.map(reply => reply.body.replace(/ [0-9a-f-]{36}/, ""))).toEqual(["The watering is on time.", "Garden reply."]);
+      expect(await posted(check)).toEqual(["The watering is on time.", "Garden reply."]);
+    }, 120_000);
+
+    // With the work shared between servers, the card's answer waits for the next turn, and its wake-up names the text the card was asked about once more.
+    it("a text written after the person answered a card about the opening still joins the running reply", async () => {
+      const finish = hold(0); await start();
+      await send(words[0]!); const live = await turn(0);
+      const card = await askCard();
+      await send(words[1]!); await look();
+      await answerCard(card); await look();
+      await send(words[2]!); await look();
+      expect(inputs(live)).toEqual(words.slice(0, 3));
+      finish();
+      expect(await settled()).toEqual([words.slice(0, 3), [""]]);
+    }, 120_000);
+
+    it("a newer text doesn't pass a waiting one when two texts were given back and open the next reply together", async () => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1);
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      await send(words[0]!); await send(words[1]!); await look();
+      expect(inputs(live)).toEqual(["", words[0], words[1]]);
+      windDown();
+      await send(words[2]!); await look();
+      expect(inputs(live)).toEqual(["", words[0], words[1]]);
+      finish("unread");
+      const reopened = await turn(1);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, reopened.run));
+      expect(run?.driverKind).toBe("pi_rpc");
+      expect(run?.contextSnapshot?.wakeCommentIds).toHaveLength(2);
+      expect((await queue()).entries.map((entry: { comment: { body: string }; automaticHold?: string }) => [entry.comment.body, entry.automaticHold]))
+        .toEqual([[words[2], undefined]]);
+      await send(words[3]!); await look(); next();
+      const heard = (await settled()).slice(1).flat().flatMap(s => s.split("+"));
+      expect(heard).toEqual(words.slice(0, 4));
+    }, 120_000);
+
+    it.each([0, 1])("texts given back together keep their place before a newer one when number %i of them is discarded meanwhile", async gone => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1), sent: string[] = [];
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      for (const word of words.slice(0, 3)) sent.push(await send(word));
+      await look(); expect(inputs(live)).toEqual(["", ...words.slice(0, 3)]);
+      windDown(); await send(words[3]!); await look();
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+      finish("unread");
+      await waitForCondition("the three to come back", async () => Object.keys(((await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, live.run)))[0]?.result?.steeredWakeReleases ?? {}) as object).length === 3, 30_000);
+      const { queueId, revision } = await queue();
+      await request(app).delete(`${chat}/queued-comments/${sent[gone]}`).send({ queueId, revision }).expect(200);
+      await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+      await db.transaction(tx => notifyDeferredExecutionWork(tx, { companyId, requestId: queueId }));
+      await turn(1); await send(words[4]!); await look(); next();
+      const heard = (await settled()).slice(1).flat().flatMap(text => text.split("+"));
+      expect(heard).toEqual([...words.slice(0, 4).filter((_word, index) => index !== gone), words[4]!]);
+    }, 120_000);
+
+    it.each(["a check that came due", "an answered card", "an answered card about the opening"])("texts given back together that wait behind %s go in before a newer one", async what => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1);
+      await start(); const opening = await send("Prepare the garden."); const live = await turn(0);
+      if (what === "a check that came due") await monitor();
+      else await answerCard(await askCard(what === "an answered card" ? {} : { sourceCommentId: opening }));
+      await send(words[0]!); await send(words[1]!); await look();
+      expect(inputs(live)).toEqual(["", ...words.slice(0, 2)]);
+      windDown(); await look(); finish("unread");
+      await turn(1); await send(words[2]!); await look(); next();
+      const heard = (await settled()).slice(1).flat().flatMap(text => text.split("+")).filter(Boolean);
+      expect(heard).toEqual(words.slice(0, 3));
+    }, 120_000);
+
+    it("each text that joined from one request and came back can be discarded", async () => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1), sent: string[] = [];
+      const pause = (status: string) => db.update(agents).set({ status }).where(eq(agents.id, agentId));
+      const back = (run: string) => waitForCondition("the two to come back", async () => Object.keys(((await db.select({ result: heartbeatRuns.resultJson })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, run)))[0]?.result?.steeredWakeReleases ?? {}) as object).length === 2, 30_000);
+      const kept = and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"));
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      for (const word of words.slice(0, 2)) sent.push(await send(word));
+      await look(); windDown(); await look(); await pause("paused"); finish("unread"); await back(live.run);
+      // As a start that failed leaves the request: kept, with no run of its own. The next reply takes both texts from it, one by one.
+      const [wake] = await db.select().from(agentWakeupRequests).where(kept);
+      await db.update(agentWakeupRequests).set({ payload: { ...wake!.payload, preDispatchInputOnly: true } }).where(eq(agentWakeupRequests.id, wake!.id));
+      await pause("idle"); await monitor(); const second = await turn(1); await look(); await look();
+      expect(inputs(second).filter(Boolean)).toEqual(words.slice(0, 2));
+      windDown(); await pause("paused"); next("unread"); await back(second.run);
+      for (const id of [...sent].reverse()) {
+        const { queueId, revision } = await queue();
+        await request(app).delete(`${chat}/queued-comments/${id}`).send({ queueId, revision }).expect(200);
+      }
+      await pause("idle");
+    }, 120_000);
+
+    // The reply has taken the second text in, but the agent has not read it yet when it asks. The card's wake-up then names that text.
+    it.each(["before", "after"])("texts written after a card about a text that joined still join the running reply: that text was saved %s it began", async when => {
+      const finish = hold(0, when === "before"), next = hold(1);
+      await start();
+      if (when === "before") { await send("Prepare the garden."); await turn(0); }
+      await send(words[0]!);
+      const joined = when === "before" ? await send(words[1]!) : (await turn(0), await send(words[1]!));
+      if (when === "before") finish();
+      const live = await turn(when === "before" ? 1 : 0); await look();
+      expect(inputs(live)).toEqual(words.slice(0, 2));
+      await answerCard(await askCard({ sourceRunId: live.run, sourceCommentId: joined })); await look();
+      await send(words[2]!); await send(words[3]!); await look();
+      expect(inputs(live)).toEqual(words.slice(0, 4));
+      finish(); next();
+      expect((await settled()).at(-1)).toEqual([""]);
     }, 120_000);
 
     it("returns just the unanswered order after a partial answer", async () => {
