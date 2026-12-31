@@ -4,6 +4,7 @@ import { formatDateTime } from "./utils";
 
 type RetryAwareRun = {
   status: string;
+  errorCode?: string | null;
   retryOfRunId?: string | null;
   scheduledRetryAt?: string | Date | null;
   scheduledRetryAttempt?: number | null;
@@ -61,7 +62,12 @@ function joinFragments(parts: Array<string | null>) {
   return filtered.length > 0 ? filtered.join(" · ") : null;
 }
 
-export function formatRetryReason(reason: string | null | undefined) {
+export function isAccountWait(errorCode: string | null | undefined) {
+  return errorCode === "connection_on_hold" || errorCode === "account_refused_wait";
+}
+
+export function formatRetryReason(reason: string | null | undefined, errorCode?: string | null) {
+  if (isAccountWait(errorCode)) return "Waiting for the AI account";
   const normalized = readNonEmptyString(reason);
   if (!normalized) return null;
   return RETRY_REASON_LABELS[normalized] ?? normalized.replace(/_/g, " ");
@@ -79,7 +85,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
   const effectiveRetryReason = isLegacyProviderLimitWait
     ? "provider_limit_wait"
     : run.scheduledRetryReason;
-  const reasonLabel = formatRetryReason(effectiveRetryReason);
+  const reasonLabel = formatRetryReason(effectiveRetryReason, run.errorCode);
   const retryOfRunId = readNonEmptyString(run.retryOfRunId);
   const exhaustedReason = readNonEmptyString(run.retryExhaustedReason);
   const dueAt = run.scheduledRetryAt ? formatDateTime(run.scheduledRetryAt) : null;
@@ -96,7 +102,7 @@ export function describeRunRetryState(run: RetryAwareRun): RunRetryStateSummary 
   if (run.status === "scheduled_retry") {
     return {
       kind: "scheduled",
-      badgeLabel: effectiveRetryReason === "provider_limit_wait"
+      badgeLabel: isAccountWait(run.errorCode) ? "AI account" : effectiveRetryReason === "provider_limit_wait"
         ? "Provider usage limit"
         : effectiveRetryReason === "ai_connection_pool_wait"
           ? "Pool exhausted"

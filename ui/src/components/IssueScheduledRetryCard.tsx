@@ -70,7 +70,9 @@ export function IssueScheduledRetryCard({
   const absolute = scheduledRetry.scheduledRetryAt
     ? formatDateTime(scheduledRetry.scheduledRetryAt)
     : null;
-  const reason = formatRetryReason(scheduledRetry.scheduledRetryReason);
+  const accountWait = scheduledRetry.errorCode === "account_refused_wait";
+  // The account wait is already the title. Don't repeat a quota explanation below it.
+  const reason = accountWait ? null : formatRetryReason(reasonCode);
   const attempt =
     typeof scheduledRetry.scheduledRetryAttempt === "number"
     && Number.isFinite(scheduledRetry.scheduledRetryAttempt)
@@ -78,9 +80,8 @@ export function IssueScheduledRetryCard({
       ? scheduledRetry.scheduledRetryAttempt
       : null;
 
-  const accountWait = scheduledRetry.errorCode === "account_refused_wait";
-  const manualQuotaWait = reasonCode === "provider_limit_wait" && !dueAtIso;
-  const badgeLabel = toolLimit ? reason : manualQuotaWait ? "Retry paused" : continuation ? "Continuation scheduled" : "Retry scheduled";
+  const manualQuotaWait = !accountWait && reasonCode === "provider_limit_wait" && !dueAtIso;
+  const badgeLabel = toolLimit ? reason : manualQuotaWait || accountWait ? "Retry paused" : continuation ? "Continuation scheduled" : "Retry scheduled";
   const titleAction = continuation ? "Automatic continuation" : "Automatic retry";
   let titleSuffix: string;
   if (relative === "now") {

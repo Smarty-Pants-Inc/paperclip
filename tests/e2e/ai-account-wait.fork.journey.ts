@@ -162,7 +162,7 @@ for (const width of [1280, 390]) {
       for (const tab of [task, chat]) await expect(tab.getByText(waiting)).toHaveCount(0);
     });
 
-    test("one Inbox notice for a waiting task and chat clears on the first answer", async ({ page, account }) => {
+    test("one Inbox notice for a waiting task and chat clears on the first answer", async ({ browser, page, account }) => {
       const { root, config, company, connectionId, grantId, writer } = account;
       const inbox = `${root}/decisions`;
       await page.goto(inbox);
@@ -196,6 +196,28 @@ for (const width of [1280, 390]) {
       await expect(notice).toBeVisible();
       await expect(page.locator("[data-attention-card]")).toHaveCount(1);
       await expect(page.getByText(/Tasks and chats waiting: 2\./)).toBeVisible();
+
+      // The same retry appears in Classic's Activity tab, not as a usage limit.
+      const workspace = (coordinatorWorkspaceEnabled: boolean) => page.request.put(
+        `${account.origin}/api/${account.scope}/workspace-preferences/me`,
+        { headers: account.headers, data: { coordinatorWorkspaceEnabled } },
+      );
+      const experimental = await page.request.patch(`${account.origin}/api/instance/settings/experimental`, {
+        headers: account.headers, data: { enableClassicTaskInterface: true },
+      });
+      expect(experimental.ok()).toBe(true);
+      expect((await workspace(false)).ok()).toBe(true);
+      const classic = await browser.newPage({ viewport, isMobile: width === 390, hasTouch: width === 390 });
+      await classic.context().addCookies(await page.context().cookies());
+      await classic.goto(task.url());
+      const activity = classic.getByRole("tab", { name: /Activity/i }).first();
+      await expect(activity).toBeVisible();
+      await activity.click();
+      await expect(classic.getByText("Tries this task now", { exact: true })).toBeVisible();
+      await expect(classic.getByText(/Waiting for provider usage to reset|Provider usage limit/)).toHaveCount(0);
+      await expect(classic.getByText("Waiting for the AI account", { exact: true }).first()).toBeVisible();
+      await classic.close();
+      expect((await workspace(true)).ok()).toBe(true);
 
       // Keep the second answer back so the first alone has to clear the notice.
       try {
