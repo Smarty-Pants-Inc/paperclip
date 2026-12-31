@@ -1048,7 +1048,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     .every(hold => hold.cause === "native_workspace_sync_out_retry_exhausted" && spentProviderSave(readSystemRecovery(hold.evidence)))
     ? holds.find(blocksExecution) : undefined;
 
-  const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  // This watchdog already owns one exact resume. A dispatch the gate cancelled before it
+  // started neither needs a new Retry nor displaced the writer. Real successors still win below.
+  const [refused] = crash ? [] : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
@@ -1235,6 +1237,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const review = supersededReview ? await lockHeldReview(tx, input, input.heldReview) : null;
   if (supersededReview && !review && (!personAsked || input.heldReview !== undefined)) return { kind: "person_owned", reason: "retry_needed" };
   const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
+    actorId: agentWakeupRequests.requestedByActorId, agentId: agentWakeupRequests.agentId,
+    reason: agentWakeupRequests.reason, requestedAt: agentWakeupRequests.requestedAt,
     personOwn: sql<boolean>`${personOwnWake()}` }).from(agentWakeupRequests).where(and(
       waitingPersonReceipt(companyId, issue.id), review ? eq(agentWakeupRequests.id, review.id) : undefined))
     // Read past receipts whose input was already delivered: those are skipped below, not counted against a limit.
@@ -1263,13 +1267,22 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     && !(await undeliveredPersonCommentIds(tx, companyId, issue.id, run.agentId,
       savedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))).length) return { kind: "person_owned", reason: "retry_needed" };
 
-  // A Pi provider crash the system holds continues only in its own saved session, and only while no input waits for the
-  // task: decided here, under the task lock and before the delivery, so every carrier gets the same answer.
+  // A Pi provider crash the system holds continues only in its own saved session.
   const providerCrash = crash && owned.includes(crash);
   if (run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && !providerCrash)
     return { kind: "person_owned", reason: run.errorCode };
   if (crash && run.errorCode !== crash.cause) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
-  if (providerCrash && savedInput) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
+  if (providerCrash && savedInput) {
+    // The owner's new comments join the recorded resume, not a separate start. Leave input
+    // already waiting at the crash, another person's input and explicit retries to the board.
+    const finishedAt = run.finishedAt;
+    if (!run.responsibleUserId || !savedWakes.every(wake => wake.personOwn && wake.actorId === run.responsibleUserId
+      && wake.agentId === run.agentId && wake.reason === "issue_commented" && wake.requestedAt > finishedAt
+      && queuedCommentIdsFromWakePayload(wake.payload).length > 0 && !object(wake.payload).taskRetry)) {
+      return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[0] };
+    }
+    savedInput = undefined;
+  }
   if (providerCrash) {
     const keep = await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
       adapterType: "paperclip_runner", sourceRunId: run.id });
