@@ -443,7 +443,6 @@ export function ActivityFeed({ className, visible = true }: ActivityFeedProps) {
     queryKey: [...queryKeys.issues.listIndex(selectedCompanyId ?? ""), "moved-to-blocked", movedIds],
     queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index", ids: movedIds }, { signal }),
     enabled: !!selectedCompanyId && movedIds.length > 0,
-    retry: false,
   });
   const quietMoves = useMemo(() => {
     if (!isSuccess) return new Set<string>();

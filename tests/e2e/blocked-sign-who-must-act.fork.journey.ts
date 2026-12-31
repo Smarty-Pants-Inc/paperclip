@@ -915,7 +915,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
         values (${card.id}, ${company.id}, 'local-board', 'The fair', 'The fair', ${sql.json({ mode: "manual", triggers: {
           statusTransitions: false, membershipChanges: false, humanComments: false, assigneeChanges: false, anyUpdate: false } })},
           'active', ${sql.json(all.map((task) => task.id))})`;
-      const [attachedRow] = await sql`select id from record_requirements where record_id = ${record.id}`;
+      const [attachedRow] = await sql`select id from record_requirements where company_id = ${company.id} and record_id = ${record.id}`;
       for (const task of all) {
         await sql`insert into issue_requirement_links (company_id, issue_id, record_requirement_id, role)
           values (${company.id}, ${task.id}, ${attachedRow!.id}, 'fulfills')`;
@@ -1928,10 +1928,10 @@ async function seedStill(request: APIRequestContext) {
   const checked = await create("Wait for the printer");
   const sql = await database();
   try {
-    await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where id = ${stuck.id}`;
-    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id} where id = ${idling.id}`;
+    await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where company_id = ${company.id} and id = ${stuck.id}`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id} where company_id = ${company.id} and id = ${idling.id}`;
     await sql`update issues set status = 'in_progress', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
-      where id = ${checked.id}`;
+      where company_id = ${company.id} and id = ${checked.id}`;
   } finally {
     await sql.end();
   }
@@ -1959,16 +1959,16 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     const [workspace] = [randomUUID()];
     const sql = await database();
     try {
-      await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where id = ${held.id}`;
+      await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id} where company_id = ${company.id} and id = ${held.id}`;
       // A message that waits until the task is unblocked: it is not queued work.
       await sql`insert into agent_wakeup_requests (company_id, agent_id, source, status, payload)
         values (${company.id}, ${idle.id}, 'automation', 'deferred_issue_execution', ${sql.json({ issueId: held.id })})`;
       await sql`update issues set status = 'blocked', assignee_agent_id = ${idle.id}, monitor_next_check_at = now() + interval '1 hour'
-        where id = ${paused.id}`;
+        where company_id = ${company.id} and id = ${paused.id}`;
       // Done, but its workspace has work that is not saved yet.
       await sql`insert into execution_workspaces (id, company_id, project_id, mode, strategy_type, name)
-        select ${workspace!}, ${company.id}, project_id, 'isolated_workspace', 'git_worktree', 'floor plan' from issues where id = ${saving.id}`;
-      await sql`update issues set status = 'done', execution_workspace_id = ${workspace!} where id = ${saving.id}`;
+        select ${workspace!}, ${company.id}, project_id, 'isolated_workspace', 'git_worktree', 'floor plan' from issues where company_id = ${company.id} and id = ${saving.id}`;
+      await sql`update issues set status = 'done', execution_workspace_id = ${workspace!} where company_id = ${company.id} and id = ${saving.id}`;
       await sql`insert into workspace_operations (company_id, execution_workspace_id, issue_id, phase, status, started_at, finished_at)
         values (${company.id}, ${workspace!}, ${saving.id}, 'workspace_provision', 'succeeded', now(), now())`;
     } finally {
@@ -2006,8 +2006,8 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     const waitsForOther = { owner: { agentId: other.id }, action: "Order them" };
     let sql = await database();
     try {
-      await sql`update issues set unblock_descriptor = ${sql.json(waitsForOther)} where id = ${stuck.id}`;
-      await sql`update issues set status = 'done' where id = ${idling.id}`;
+      await sql`update issues set unblock_descriptor = ${sql.json(waitsForOther)} where company_id = ${company.id} and id = ${stuck.id}`;
+      await sql`update issues set status = 'done' where company_id = ${company.id} and id = ${idling.id}`;
       // More stalled waits than one page holds, all older than the one that comes back, so it sorts last.
       await sql`with made as (insert into issues (company_id, title, status, issue_number, identifier, updated_at)
           select ${company.id}, 'Old wait ' || n, 'blocked', 1000 + n, ${prefix} || '-' || (1000 + n), now() - interval '1 day'
@@ -2033,7 +2033,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     sql = await database();
     try {
       await sql`update issues set status = 'blocked', monitor_next_check_at = null, unblock_descriptor = ${sql.json(waitsForOther)}
-        where id = ${checked.id}`;
+        where company_id = ${company.id} and id = ${checked.id}`;
     } finally {
       await sql.end();
     }
@@ -2056,7 +2056,7 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
     const sql = await database();
     try {
       // A plugin's own task: the task list leaves it out, so no answer of it holds this task.
-      await sql`update issues set origin_kind = 'plugin:probe:operation' where id = ${plugin.id}`;
+      await sql`update issues set origin_kind = 'plugin:probe:operation' where company_id = ${company.id} and id = ${plugin.id}`;
     } finally {
       await sql.end();
     }
@@ -2134,8 +2134,8 @@ for (const [device, viewport] of [["desktop", { width: 1440, height: 1500 }], ["
 }
 
 // The card's words and picture come from the record the server keeps for a sent link; only the colour of its dot is new.
-test("the card of a task that needs somebody has a red dot in review too", async ({ request }, info) => {
-  const { company, idle } = await seedStill(request);
+test("the card of a task that needs somebody has a red dot in review too", async ({ request, baseURL }, info) => {
+  const { company, idle, create, patch } = await seedStill(request);
   const [application, connection, endpoint] = [randomUUID(), randomUUID(), randomUUID()];
   const secret = Buffer.from(randomUUID().replaceAll("-", ""), "hex").toString("base64url");
   const token = `${Buffer.from(endpoint.replaceAll("-", ""), "hex").toString("base64url")}.${secret}`;
@@ -2161,4 +2161,26 @@ test("the card of a task that needs somebody has a red dot in review too", async
   const at = (120 * size.width + 946) * size.channels;
   expect(`#${[data[at], data[at + 1], data[at + 2]].map((v: number) => v.toString(16).padStart(2, "0")).join("")}`).toBe("#ef4444");
   expect(await (await request.get(`/p/${token}`)).text()).toContain('<meta property="og:description" content="In Review · Paperclip task" />');
+
+  // The cards the server makes: a task with an open question stays without red while it is shown as to do.
+  const { createDb } = await import("../../packages/db/src/client.js");
+  const { mintPhotonLinkPreviewUrl } = await import("../../server/src/services/photon/link-preview-cards.js");
+  const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const db = createDb(config.database.connectionString);
+  const asked = await create("Choose the flowers");
+  await json(await request.post(`/api/issues/${asked.id}/interactions`, { data: QUESTION }));
+  const dot = async (pill: string) => {
+    const link = await mintPhotonLinkPreviewUrl(db, { companyId: company.id, endpointId: endpoint, assignedAgentId: idle.id,
+      baseUrl: baseURL, url: `${baseURL}/issues/${asked.identifier}` });
+    const image = await (await request.get(`${new URL(link).pathname}/card.png`)).body();
+    fs.writeFileSync(info.outputPath(`card-made-${pill.replace(" ", "-")}.png`), image);
+    const pixels = await sharp(image).raw().toBuffer({ resolveWithObject: true });
+    // The pill is as wide as its words need, and ends at the same place; its dot sits 30 points in.
+    const x = 1116 - Math.max(150, pill.length * 14 + 74) + 30;
+    const offset = (120 * pixels.info.width + x) * pixels.info.channels;
+    return `#${[0, 1, 2].map((n) => pixels.data[offset + n]!.toString(16).padStart(2, "0")).join("")}`;
+  };
+  expect.soft(await dot("Todo"), "the made card of a to-do task").not.toBe("#ef4444");
+  await patch(asked, { status: "in_review" });
+  expect.soft(await dot("In Review"), "the made card of the task in review").toBe("#ef4444");
 });

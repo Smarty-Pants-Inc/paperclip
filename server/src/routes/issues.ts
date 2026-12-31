@@ -9297,7 +9297,8 @@ export function issueRoutes(
     try {
       return { actionRequired: (await readActionRequired(db, issue.companyId, [issue.id])).get(issue.id) };
     } catch (err) {
-      logger.warn({ err, issueId: issue.id }, "failed to read who must act for a written task");
+      logger.warn({ issueId: issue.id, errorName: err instanceof Error ? err.name : typeof err },
+        "failed to read who must act for a written task");
       return {};
     }
   }

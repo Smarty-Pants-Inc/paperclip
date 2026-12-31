@@ -215,7 +215,9 @@ export async function mintPhotonLinkPreviewUrl(
       title: truncateText(issue.title || "Open task in Paperclip", 120),
       subtitle: assigneeName ? `Assigned to ${truncateText(assigneeName, 40)}` : "Paperclip task",
       status: statusLabel,
-      actionRequired: Boolean((await readActionRequired(db, input.companyId, [issue.id])).get(issue.id)),
+      // Red only where the app's own sign is red: on a task shown as blocked or in review, not on one shown as to do.
+      actionRequired: (issue.status === "blocked" || issue.status === "in_review")
+        && Boolean((await readActionRequired(db, input.companyId, [issue.id])).get(issue.id)),
       destinationPath: target.destinationPath,
       previewExpiresAt,
     };
