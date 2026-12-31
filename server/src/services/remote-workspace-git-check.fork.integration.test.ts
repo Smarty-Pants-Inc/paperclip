@@ -378,22 +378,32 @@ exec "${realGit}" "$@"
     const realGit = (await exec("which", ["git"])).stdout.trim();
     await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
 copy=$(echo "$TMPDIR"/pc-workspace-capture-*/tree); pack=$(echo "$copy"/.git/objects/pack/*.pack)
-write() { chmod u+w "$pack"; cat "$1" > "$pack"; touch -r "$STATE/good" "$pack"; chmod u-w "$pack"; }
+write() { [ -w "$STATE/good" ]; closed=$?; chmod u+w "$pack"; cat "$1" > "$pack"; touch -r "$STATE/good" "$pack"; [ "$closed" = 0 ] || chmod u-w "$pack"; }
 damage() { cp -p "$pack" "$STATE/good"; cp "$pack" "$STATE/bad"; chmod u+w "$STATE/bad"
-  printf '\\377\\377' | dd of="$STATE/bad" bs=1 seek="$AT" conv=notrunc 2>/dev/null; write "$STATE/bad"; }
+  printf '\\377\\377' | dd of="$STATE/bad" bs=1 seek="$AT" conv=notrunc 2>/dev/null; write "$STATE/bad"; echo done > "$STATE/done"; }
 until_there() { tries=0; while [ ! -s "$1" ]; do tries=$((tries + 1)); [ "$tries" -gt 600 ] && exit 99; sleep 0.1; done; }
 case "$WHEN:$*" in
   "until archived:"*" version"|"twice:"*" version") damage ;;
   "until archived:"*" index-pack "*) until_there "$ARCHIVE"; write "$STATE/good" ;;
   "twice:"*" index-pack "*) until_there "$ARCHIVE"; write "$STATE/good"; "${realGit}" "$@"; code=$?; write "$STATE/bad"; exit "$code" ;;
   "once known:"*"-C $copy rev-parse"*"--git-path objects") damage ;;
-  "once known:"*" symbolic-ref "*) [ ! -e "$copy/.git/packed-refs" ] || until_there "$STATE/bad" ;;
 esac
 exec "${realGit}" "$@"
 `, { mode: 0o755 });
+    // The archive reads the copy beside all this, so it waits until the damage is written.
+    const wait = path.join(directory, `${randomUUID()}.cjs`);
+    await fs.writeFile(wait, `const fs = require("node:fs"), files = require("node:fs/promises"), open = files.open;
+files.open = async (file, ...rest) => {
+  for (let tries = 0; process.env.WHEN !== "never" && file === process.env.ARCHIVE && !fs.existsSync(process.env.STATE + "/done") && tries < 600; tries++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  return open(file, ...rest);
+};
+require("node:module").syncBuiltinESMExports();
+`);
     const capture = async (when: string, checked?: unknown) => {
       const archive = path.join(directory, `${randomUUID()}.pcws`), state = await fs.mkdtemp(path.join(directory, "state-"));
-      const outcome = await exec(process.execPath, [helper, "capture", root, archive, ...(checked ? ["0", "0", JSON.stringify(checked)] : [])], {
+      const outcome = await exec(process.execPath, ["--require", wait, helper, "capture", root, archive, ...(checked ? ["0", "0", JSON.stringify(checked)] : [])], {
         env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch, ARCHIVE: archive, STATE: state, WHEN: when, AT: String(Number(offset) + Number(size) - 2) },
       }).then(({ stdout }) => JSON.parse(stdout), (error: { stderr: string }) => error.stderr);
       return { outcome, archived: await fs.access(archive).then(() => true, () => false), scratch: await fs.readdir(scratch),
@@ -403,8 +413,46 @@ exec "${realGit}" "$@"
     expect(await capture("never", gitCheck)).toMatchObject({ outcome: { gitCheckRuns: NOTHING }, archived: true, wrote: false });
     const refused = { outcome: "remote_workspace_archive_changed: check=git_copy key=sha256", archived: false, scratch: [], wrote: true };
     expect(await capture("until archived")).toEqual(refused);
-    expect(await capture("twice")).toEqual(refused);
     expect(await capture("once known", gitCheck)).toEqual(refused);
+    // The same bytes before and after the check don't tell which ones Git read. So nothing is called checked, and the next
+    // save checks everything.
+    const twice = await capture("twice");
+    expect(twice).toMatchObject({ outcome: { gitCheckRuns: EVERYTHING }, archived: true, scratch: [], wrote: true });
+    expect(twice.outcome).not.toHaveProperty("gitCheck");
+  }, 120_000);
+
+  it("save a healthy repository to which Git itself writes while it checks, each time and without a record", async () => {
+    const first = await nextRun(), plain = path.join(first.root, "plain"), forms = ["sparse", "sparse with a staged file", "sparse and packed", "split"];
+    await fs.mkdir(plain); await repository(plain);
+    const answers = async (root: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage"], ["ls-files", "--stage", "--sparse"],
+      ["config", "--get-regexp", "sparse"], ["show-ref", "--dereference"], ["count-objects", "-v"]].map(command => git(root, ...command).catch((error: { code: number }) => `exit ${error.code}`)));
+    const before: Record<string, string[]> = {};
+    for (const form of forms) {
+      const root = path.join(first.root, form);
+      await fs.mkdir(root); await repository(root);
+      for (const file of ["kept/a", "left/b", "left/deep/c"]) { await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true }); await fs.writeFile(path.join(root, file), file); }
+      await git(root, "add", "."); await git(root, "commit", "--quiet", "-m", "Folders");
+      if (form.endsWith("packed")) await git(root, "gc", "--quiet");
+      if (form !== "split") await git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+      if (form.endsWith("staged file")) { await fs.writeFile(path.join(root, "kept/a"), "staged"); await git(root, "add", "kept/a"); }
+      if (form === "split") await git(root, "update-index", "--split-index");
+      before[form] = await answers(root);
+      if (form !== "split") expect(before[form][2]).toMatch(/^040000 /mu);
+    }
+    const saved = await first.save(), all = { repositories: 1 + forms.length, histories: 1 + forms.length, packs: 1 + forms.length };
+    expect(saved.checks).toEqual(all);
+    const known = await record(saved.snapshotId);
+    expect(known.states).toHaveLength(1);
+
+    const second = await nextRun(first.workspaceId);
+    for (const form of forms) expect(await answers(path.join(second.root, form)), form).toEqual(before[form]);
+    for (const round of ["one", "two"]) {
+      await fs.writeFile(path.join(second.root, "notes.txt"), `${round}\n`);
+      const next = await second.save({ boundary: round });
+      expect(next.checks).toMatchObject({ repositories: all.repositories, histories: forms.length });
+      expect((await record(next.snapshotId)).states).toEqual(known.states);
+    }
+    for (const form of forms) await git(path.join(second.root, form), "fsck", "--full");
   }, 120_000);
 
   it("name the damaged repository, although the capture was reading another one when they failed", async () => {
@@ -423,12 +471,13 @@ exec "${realGit}" "$@"
 until_there() { tries=0; while [ ! -s "$1" ]; do tries=$((tries + 1)); [ "$tries" -gt 600 ] && exit 99; sleep 0.1; done; }
 case "$*" in
   *paperclip-save*" fsck "*) until_there "$FAILED.reading"; "${realGit}" "$@"; code=$?; echo "$code" > "$FAILED"; exit "$code" ;;
-  *"/second rev-parse --verify "*) echo reading > "$FAILED.reading"; until_there "$FAILED"; sleep 1 ;;
+  *"/second rev-parse --verify "*) [ ! -s "$ARCHIVE" ] || { echo reading > "$FAILED.reading"; until_there "$FAILED"; sleep 1; } ;;
 esac
 exec "${realGit}" "$@"
 `, { mode: 0o755 });
     const archive = path.join(directory, `${randomUUID()}.pcws`);
-    await expect(exec(process.execPath, [helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch, FAILED: failed } }))
+    await expect(exec(process.execPath, [helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch,
+      ARCHIVE: archive, FAILED: failed } }))
       .rejects.toMatchObject({ stderr: "remote_workspace_archive_git_object_missing: repo=first" });
     expect(await fs.readFile(failed, "utf8")).toBe("2\n");
     expect(await fs.readdir(scratch)).toEqual([]);

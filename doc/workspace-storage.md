@@ -254,10 +254,12 @@ capture gets the record of its parent snapshot as an argument:
   index don't count, because `git status` rewrites them after a restore.
 - In any other repository the history check runs in full, and so does the check
   of each pack that the record doesn't name.
-- Loose objects are hashed every time.
-- A record holds only for the bytes that are in the archive. Git and the archive read the copy at different times, so the copy
-  is hashed before and after the checks, and the archive's own list must name the same content. Otherwise the capture is
-  refused as changed (`check=git_copy`), like a workspace that changed while it was read.
+- The loose objects of a repository that changed are all hashed.
+- A record holds only for the bytes that are in the archive. Git and the archive read the copy at different times, so the
+  copy is hashed before and after the checks, and the archive's own list must name the same content. Otherwise the capture
+  is refused as changed (`check=git_copy`), like a workspace that changed while it was read.
+- If anything wrote to the copy during the checks, even the same bytes, the save goes on without a record of that
+  repository, and the next one checks it again. Git itself does that to a repository with a sparse index.
 
 The check's version, Git's version and the object format are part of each digest.
 A record that is missing, cut to its limit of 150 digests, or made for anything

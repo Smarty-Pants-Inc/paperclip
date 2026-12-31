@@ -642,16 +642,23 @@ export async function workspaceArchive(input: {
     return { files, packs, state: !regular || index && !indexDigest ? null
       : digest("repository", [...files.keys()].sort().map(name => [name, name === "index" ? indexDigest : files.get(name)!.sha256])) };
   };
-  // What passed belongs to the bytes that Git read, and Git reads the copy by itself. So the copy is read once before the checks
-  // and once after them: with the same content, and no write to any of its files in between, these are the bytes that Git
-  // checked. The archive reads the copy by itself, too, at any time beside the checks. So its own list, made from the bytes
-  // that it holds, must name the same content (assertCheckedCopies). Otherwise nothing is saved, and no record is left.
+  // What passed belongs to the bytes that Git read, and Git and the archive read the copy by themselves, side by side. The
+  // archive must hold what was read before the checks (assertCheckedCopies), and nothing may have changed that content by
+  // their end. Otherwise nothing is saved. A record needs more: that nobody wrote to the copy in between, not even the same
+  // bytes. Git itself does. To check a sparse index it writes the folder lists that the index leaves out, and it gives a
+  // new time to objects that it would have written again. Such a repository is saved without a record, and the next save
+  // checks it again. The files that Git added are not saved: the copies are listed before their checks begin.
   const checkedCopies = new Map<string, GitFiles>();
-  const assertUnchangedCopy = async (repo: string, checked: GitFiles) => {
+  const isUntouchedCopy = async (repo: string, checked: GitFiles) => {
     const { files } = await readGitFiles(repo);
-    // Git gives the shared part of a split index a new time whenever it reads it. No record names a repository with one.
-    if (files.size !== checked.size || [...checked].some(([name, file]) => files.get(name)?.sha256 !== file.sha256
-      || files.get(name)?.identity !== file.identity && !name.startsWith("sharedindex."))) failChanged("git_copy", "sha256");
+    let untouched = files.size === checked.size;
+    for (const [name, { sha256, identity }] of checked) {
+      const now = files.get(name);
+      if (now?.sha256 !== sha256) failChanged("git_copy", "sha256");
+      // Git gives the shared part of a split index a new time whenever it reads it. No record names a repository with one.
+      if (now?.identity !== identity && !name.startsWith("sharedindex.")) untouched = false;
+    }
+    return untouched;
   };
   const assertCheckedCopies = (tree: string, archived: Entry[]) => {
     const saved = new Map(archived.filter(entry => /(?:^|\/)\.git\//u.test(entry.path)).map(entry => [entry.path, entry.sha256]));
@@ -672,7 +679,7 @@ export async function workspaceArchive(input: {
   // connectivity check found came from it. It stays in the copy as it is, because
   // nothing here can tell whether another store has what it holds.
   // What the parent save's capture checked is not checked again if its content is the same: a whole repository, or a
-  // pack in one that changed. Loose objects are hashed each time.
+  // pack in one that changed. The loose objects of one that changed are all hashed.
   const verifyGitObjects = async (repo: string) => {
     const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
     if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
@@ -687,7 +694,7 @@ export async function workspaceArchive(input: {
     const listing = async (directory: string) => fs.readdir(directory)
       .catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return [] as string[]; throw error; });
     const loose = new RegExp(`^[0-9a-f]{${format === "sha1" ? 38 : 62}}$`, "u");
-    for (const prefix of (await listing(objects)).filter(name => /^[0-9a-f]{2}$/u.test(name)).sort()) {
+    for (const prefix of unchanged ? [] : (await listing(objects)).filter(name => /^[0-9a-f]{2}$/u.test(name)).sort()) {
       for (const rest of (await listing(path.join(objects, prefix))).filter(name => loose.test(name)).sort()) {
         check();
         const hash = crypto.createHash(format);
@@ -701,18 +708,19 @@ export async function workspaceArchive(input: {
     }
     const packs = path.join(objects, "pack");
     const threads = Math.max(1, Math.min(8, os.availableParallelism?.() ?? os.cpus().length));
-    const names = new Set(await listing(packs));
+    const names = new Set(await listing(packs)), checkedPacks: Array<{ digest: string; size: number }> = [];
     for (const name of [...names].filter(name => name.endsWith(".pack") && names.has(`${name.slice(0, -5)}.idx`)).sort()) {
-      const pack = contents.packs.get(name);
-      if (!unchanged && !(pack && checkedGit.has(pack.digest))) {
+      const pack = contents.packs.get(name), known = pack && checkedGit.has(pack.digest);
+      if (!unchanged && !known) {
         gitCheckRuns.packs++;
         await git(repo, ["index-pack", "--verify", `--threads=${threads}`, path.join(packs, name)]);
       }
-      if (pack) gitPacks.set(pack.digest, pack.size);
+      if (pack && known) gitPacks.set(pack.digest, pack.size); else if (pack) checkedPacks.push(pack);
     }
-    // Known content was named by the reading above and not by Git, so there is nothing to compare it with here.
-    if (!unchanged) await assertUnchangedCopy(repo, contents.files);
     checkedCopies.set(repo, contents.files);
+    // Known content was named by the reading above and not by Git, so there is nothing to compare it with here.
+    if (!unchanged && !await isUntouchedCopy(repo, contents.files)) return;
+    for (const { digest, size } of checkedPacks) gitPacks.set(digest, size);
     if (contents.state !== null) gitStates.add(contents.state);
   };
   const gitStateHash = async (repo: string, name: string) => {
@@ -984,9 +992,8 @@ export async function workspaceArchive(input: {
           await fs.copyFile(path.join(sourceGit, name), path.join(destination, name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
         }
         for (const name of ["REBASE_HEAD", "MERGE_MODE", "AUTO_MERGE"]) await copyGitFile(path.join(sourceGit, name), path.join(destination, name));
-        let split = false;
         for (const directory of new Set([sourceGit, sourceCommon])) {
-          for (const name of await fs.readdir(directory)) if (/^sharedindex\.[a-f0-9]+$/.test(name)) { await fs.copyFile(path.join(directory, name), path.join(destination, name)); split = true; }
+          for (const name of await fs.readdir(directory)) if (/^sharedindex\.[a-f0-9]+$/.test(name)) await fs.copyFile(path.join(directory, name), path.join(destination, name));
         }
         for (const name of ["exclude", "attributes"]) {
           await fs.mkdir(path.join(destination, "info"), { recursive: true });
@@ -1028,16 +1035,13 @@ export async function workspaceArchive(input: {
           await git(restoredRepo, ["cat-file", "-e", `${object}^{${type}}`]);
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
-        if (!singlePass) {
-          checkBeside(repo, () => verifyGitObjects(restoredRepo));
-          // Then the archive must not read that shared part while a check gives it a new time.
-          if (split) { await gitChecks; check(); }
-          if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
-        }
+        if (!singlePass && await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
       }
       reading = undefined;
-      const originals = new Map(before.map(entry => [entry.path, entry]));
-      const entries = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path))]
+      const originals = new Map(before.map(entry => [entry.path, entry])), copied = await walk(tree, false, true);
+      // From here on Git may write to the copies (isUntouchedCopy).
+      for (const relative of singlePass ? [] : repositories) checkBeside(path.join(root, relative), () => verifyGitObjects(path.join(tree, relative)));
+      const entries = [...before, ...copied.filter(entry => !originals.has(entry.path))]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
       const manifest = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(), entries };
       let body = Buffer.from(JSON.stringify(manifest));
@@ -1088,7 +1092,7 @@ export async function workspaceArchive(input: {
             const observed = await readStableFile(sourcePath, async bytes => {
               buffered += bytes.length; if (buffered > size) failChanged("archive_entry", "size", nextEntry.path);
               chunks.push(Buffer.from(bytes));
-            }, !singlePass, nextEntry.path);
+            }, !singlePass && originals.has(nextEntry.path), nextEntry.path);
             const packed = deflates(nextEntry) ? await deflate(chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks), zlib.constants.Z_FINISH) : null;
             return packed && packed.length < buffered ? { ...observed, chunks: [packed], deflated: true } : { ...observed, chunks, deflated: false };
           })();
@@ -1127,7 +1131,7 @@ export async function workspaceArchive(input: {
                 await append(packed ? first : bytes);
               } else if (!packed) await appendWrite(bytes);
               else if (batch.push(Buffer.from(bytes)) === 4) await drain();
-            }, !singlePass, entry.path);
+            }, !singlePass && originals.has(entry.path), entry.path);
             if (packed) { await drain(); await append(Buffer.from([3, 0])); }
             writeRow(i, packed === true, packed ? stored : observed.size);
             if (observed.size !== entry.size) failChanged("archive_entry", "size", entry.path);
