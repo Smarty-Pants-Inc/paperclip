@@ -1839,9 +1839,13 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
   return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true };
 }
 
-/** The same CommonJS program, as a short one that unpacks it and runs it in its own module, with the same arguments. */
+/**
+ * The same CommonJS program, as a short one that unpacks it and runs it in its own module, with the same arguments. It runs
+ * from a file and through `node -e`, where the file's name is only "[eval]": Node before 20.12 can't import() from a name
+ * that isn't a full path.
+ */
 export function packedNodeProgram(source: string): string {
-  return `module._compile(require("node:zlib").inflateRawSync(Buffer.from("${deflateRawSync(source).toString("base64")}","base64")).toString(),__filename);\n`;
+  return `module._compile(require("node:zlib").inflateRawSync(Buffer.from("${deflateRawSync(source).toString("base64")}","base64")).toString(),require("node:path").resolve(__filename));\n`;
 }
 
 export function remoteWorkspaceArchiveScript(): string {
