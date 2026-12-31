@@ -227,7 +227,7 @@ for (const [state, label] of [
         values (${reply.runId}, ${reply.companyId}, ${reply.issueId}, 'retryable_failure', 'resuming_session', 'native_session_interrupted',
           ${sql.json({ originalFailureCode: "native_session_interrupted", message: "The connection broke off." })}, now() + interval '10 minutes')`;
       await open();
-      await expect(page.getByText("Retry scheduled").first()).toBeVisible({ timeout: 60_000 });
+      await expect(page.getByText("The agent will continue.").first()).toBeVisible({ timeout: 60_000 });
     } else {
       if (state === "previous_run_settling") {
         const previous = { id: randomUUID() };
