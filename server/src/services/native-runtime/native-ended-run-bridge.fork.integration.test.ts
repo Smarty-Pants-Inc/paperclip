@@ -48,11 +48,13 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
   let t: Task;
   let frozen: number[] = [];
 
-  async function begin() {
+  async function begin(shippedWait = false) {
     looks.clear();
     commands.length = 0;
     subscribe("child_process", onCommand);
     vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", String(LOOK_MS));
+    // One wait in the box is one long look. Keep it below SILENT_MS unless the case allows for the shipped wait.
+    vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS", shippedWait ? undefined : "1000");
     t = await refusingSandboxTask(fixture);
     // The company has GitHub connected, so each session gets a bridge. No account answers for this run; the bridge says so.
     const applicationId = randomUUID(), connectionId = randomUUID();
@@ -87,9 +89,10 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     signal("SIGSTOP");
   }
   const freezeRunner = () => freeze("paperclip-runnerd");
-  const asking = () => {
+  const asking = (shippedWait = false) => {
     const from = Date.now();
-    return expect.poll(() => allLooks().filter(at => at > from).length, { timeout: 15_000, message: "the bridge asks its box" }).toBeGreaterThan(1);
+    const timeout = shippedWait ? 45_000 : 15_000;
+    return expect.poll(() => allLooks().filter(at => at > from).length, { timeout, message: "the bridge asks its box" }).toBeGreaterThan(1);
   };
   const silent = () => expect.poll(() => Date.now() - (allLooks().at(-1) ?? Date.now()), { timeout: 15_000, message: "ms since the bridge asked its box" })
     .toBeGreaterThan(SILENT_MS);
@@ -189,18 +192,21 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
   }, 400_000);
 
   boxIt.each([
-    ["at its start", (words: string) => silentTurn(words)],
-    ["in a turn", (words: string) => silentWork(words)],
-  ])("sends the box no command once its run was lost to another controller: %s", async (_when, work) => {
-    await begin();
+    ["at its start", (words: string) => silentTurn(words), false],
+    ["in a turn", (words: string) => silentWork(words), false],
+    ["in a turn with the shipped wait", (words: string) => silentWork(words), true],
+  ])("sends the box no command once its run was lost to another controller: %s", async (_when, work, shippedWait) => {
+    await begin(shippedWait);
     await firstTurn();
     const run = await work("Check April too.");
-    await asking();
+    await asking(shippedWait);
     const sent = commands.length;
     await t.db.update(nativeRunFinalizations).set({ controllerBootId: randomUUID(), controllerGeneration: 9, leaseOwner: "the other controller",
       leaseExpiresAt: new Date(Date.now() + 600_000) }).where(eq(nativeRunFinalizations.runId, run.id));
     // It learns of the loss when it next renews its claim or writes for the run. Until then it looks for requests, no more.
-    await expect.poll(() => Date.now() - allLooks().at(-1)!, { timeout: 40_000 }).toBeGreaterThan(SILENT_MS);
+    // A normal 8 s look must not count as silence while the old controller still owns the bridge.
+    await expect.poll(() => Date.now() - allLooks().at(-1)!, { timeout: shippedWait ? 90_000 : 40_000 })
+      .toBeGreaterThan(shippedWait ? 12_000 : SILENT_MS);
     const lastLook = allLooks().at(-1)!;
     // Not when the lost execution comes back either.
     signal("SIGCONT");
