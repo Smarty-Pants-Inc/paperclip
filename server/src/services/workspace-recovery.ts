@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { sandboxRunnerLineageEnded } from "./native-runtime/sandbox-runner-port-holders.js";
+import { keepEarlierConversation } from "./native-runtime/earlier-conversation.fork.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
@@ -412,6 +413,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
       await observeActive();
       const inspected = await inspectWorkspaceRecoverySource(db, input);
       let sourceUnavailable = false;
+      let conversation: Awaited<ReturnType<typeof keepEarlierConversation>> | undefined;
       for (const source of inspected.sources) {
         const { lease, environment, remoteCwd } = source;
         if (hasRemoteTerminationReceipt(lease)
@@ -523,11 +525,15 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           // new boot since they started, or, for Runners of ended runs, each one stopped and the lineage its
           // journal recorded reaped. Otherwise the hold stays, the sandbox is stopped again below, and the
           // save is tried again later. Fork: so it is with a sandbox that an Emergency STOP stopped without its holder.
-          if ((reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE || stoppedForHolder(lease))
-            && !await sandboxRunnerLineageEnded({ db, companyId: input.companyId, runner: target.runner,
+          const requiresProof = reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE || stoppedForHolder(lease);
+          if (requiresProof && !await sandboxRunnerLineageEnded({ db, companyId: input.companyId, runner: target.runner,
               runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner") }))
             throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
           await progress({ phase: "preserve_files" });
+          if (reopened.sources.length === 1 && reopened.run.driverKind === "pi_rpc") {
+            conversation = await keepEarlierConversation(db, reopened.run, target.runner, remoteCwd, requiresProof)
+              .catch(() => ({ earlierConversation: "unreadable" as const }));
+          }
           let operationId: string;
           if (source.remoteReference && source.remoteWorkspace) {
             const [workspace] = await db.select().from(executionWorkspaces).where(and(
@@ -643,7 +649,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
         await notifyNativeStatusReassessment(tx, input);
         await tx.insert(workspaceOperations).values({ companyId: input.companyId, issueId: input.issueId,
           heartbeatRunId: input.runId, phase: "workspace_finalize", status: "succeeded", finishedAt: new Date(),
-          metadata: { owningService: "workspace_recovery", preservationOperationIds: next.preservationOperationIds } });
+          metadata: { owningService: "workspace_recovery", preservationOperationIds: next.preservationOperationIds, ...conversation } });
         if (!await updateSystemRecovery(tx as unknown as Db, input, current!, next))
           throw new Error("workspace_recovery_generation_changed");
         if (inspected.action.evidence.nativeSourceRetention && !await settleRecoveredNativeSourceRetention(tx as unknown as Db, input, next.preservationOperationIds))

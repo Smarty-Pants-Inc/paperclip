@@ -10,6 +10,7 @@ import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { takenBackByStop } from "../person-stop-result.js";
 import { describeForgottenTurns } from "./forgotten-turns.fork.js";
+import { earlierConversationNotice, type ConversationRecipient } from "./earlier-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -22,9 +23,11 @@ const EARLIER_LIMIT = 100;
 
 export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
 
-export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): () => Promise<string | null> {
+export type NativeSessionHandoffLoader = (recipient?: ConversationRecipient) => Promise<string | null>;
+
+export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): NativeSessionHandoffLoader {
   let packet: Promise<string | null> | undefined;
-  return () => packet ??= buildNativeSessionHandoff(input);
+  return recipient => packet ??= buildNativeSessionHandoff(input, recipient);
 }
 
 /** Deterministic background, never a substitute for the current authorized wake. */
@@ -86,7 +89,7 @@ export async function buildNativeSessionHandoff(input: {
   throughCommentId?: string | null; excludeCommentIds?: string[];
   /** Fork: whom the new turn works for. Without it nothing is said about earlier turns. */
   responsibleUserId?: string | null;
-}): Promise<string | null> {
+}, recipient?: ConversationRecipient): Promise<string | null> {
   const { db, companyId, issueId, agentId } = input;
   const [issue] = await db.select({
     id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
@@ -242,7 +245,9 @@ export async function buildNativeSessionHandoff(input: {
   // Fitted after every slot above, into the bytes they leave (renderNativeSessionHandoff).
   const earlier: HandoffEntry[] = [];
   recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message", earlier));
-  if (!entries.length) return null;
+  const conversation = recipient ? await earlierConversationNotice(db, { ...input, recipient, values: mask.values, after: boundary?.createdAt,
+    generation: issue.conversationAgentId ? issue.generation : null }).catch(() => null) : null;
+  if (!entries.length && !conversation) return null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
   // with older messages. A long recent exchange cannot crowd out every answer
@@ -257,7 +262,7 @@ export async function buildNativeSessionHandoff(input: {
   const why = await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF : undefined; // Fork
   const forgotten = input.responsibleUserId === undefined ? null // Fork
     : await describeForgottenTurns(db, { companyId, issueId, agentId, before: input.before, after: boundary?.createdAt, responsibleUserId: input.responsibleUserId });
-  const done = forgotten ? maskProviderCredentials(forgotten, mask, redactNativeReplyText) : undefined;
+  const done = [conversation, forgotten ? maskProviderCredentials(forgotten, mask, redactNativeReplyText) : undefined].filter(Boolean).join("\n");
   return renderNativeSessionHandoff({ why, done, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),

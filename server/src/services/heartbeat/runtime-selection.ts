@@ -3,6 +3,7 @@ import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contrac
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { conversationsGoBack } from "../native-runtime/last-saved-turn-pin.fork.js";
+import type { NativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -257,7 +258,7 @@ export interface HeartbeatRuntimeSelectionInput {
       skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
     }>;
     isFailedChatRunRetry: boolean;
-    getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+    getFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   };
   workspace: {
     persistedExecutionWorkspace: Pick<typeof executionWorkspaces.$inferSelect,
@@ -315,7 +316,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
-  getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  getNativeFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
   /** Fork: the checkpoint selection's authorization for any change of settings. */
   allowPiSettingsChange?: boolean;
@@ -595,7 +596,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let allowPiInstructionRecovery: boolean | undefined;
   let allowPiSkillRecovery: boolean | undefined;
   let allowPiSettingsRecovery: boolean | undefined;
-  let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  let getNativeFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
   let nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>> = null;

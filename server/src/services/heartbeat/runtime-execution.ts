@@ -890,6 +890,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               }),
             );
             let nativeRunnerEnvironment: Record<string, string> = {};
+            let removeConversation: (() => Promise<void>) | undefined;
             return executePaperclipNativeSession({
               ...(clippedChatWakeComment ? { clippedChatWakeComment } : {}),
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
@@ -897,7 +898,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               execution: nativeExecution,
               observability,
-              getFreshSessionHandoff: getNativeFreshSessionHandoff,
+              getFreshSessionHandoff: getNativeFreshSessionHandoff && nativeExecution.provider.kind === "pi_rpc"
+                ? () => getNativeFreshSessionHandoff({ runId: run.id, context, target: executionTarget,
+                  onCleanup: remove => { removeConversation = remove; } }) : getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true || input.runtime.settingsChanged === true,
               otherConfiguredEnvironmentDigest: otherConfiguredEnvironmentDigest(configuredTaskEnvironment),
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
@@ -1040,7 +1043,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 markDispatchStarted();
                 await persistRunProcessMetadata(run.id, { ...meta, targetKind: executionTarget?.kind ?? "local" });
               },
-            });
+            }).finally(() => removeConversation?.());
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
