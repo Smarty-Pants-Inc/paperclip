@@ -50,7 +50,7 @@ afterEach(() => {
   for (const name of ["COMPANY_CAPTURE_MAX_BYTES", "CAPTURE_REMEASURE_SECONDS"]) vi.stubEnv(`PAPERCLIP_RUNNER_API_${name}`, undefined);
 });
 
-const isFull = (entry: Sum) => /sum\("assets"\."byte_size"\)/.test(entry.sql);
+const isFull = (entry: Sum) => entry.sql.includes("captured_assets as (");
 function readLog() {
   sums.push(...meter.stopLog().filter(entry => isFull(entry) || /inserted_xact >=/.test(entry.sql)));
   meter.startLog();
@@ -218,7 +218,7 @@ it("counts a reservation that was still open while the full sum ran", async () =
     // The save gets its reservation and starts the full sum, which now waits for the files.
     await reservations`commit`;
     await filesLocked;
-    await waits('%sum("assets"."byte_size")%');
+    await waits("%captured_assets as (%");
     // Another server reserves 3 GiB. That is still open when the sum runs, and a later transaction is already over.
     await companyLocked;
     await other`insert into runner_api_response_reservations (company_id, reserved_bytes) select ${companyId}, ${GIB} from generate_series(1, 3)`;
