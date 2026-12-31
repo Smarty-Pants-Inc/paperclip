@@ -438,7 +438,7 @@ async function turnEndBackupHolds(tx: Transaction, input: TurnEndKeep) {
   const stamp = input.stampFor(lease.providerLeaseId);
   if (stamp.manifestSha256 !== stored.manifestSha256 || stamp.sessionScopeSha256 !== stored.scopeDigest) return "stamp_changed";
   // A restore refuses a backup when provider work is newer than its stamp, and this stamp keeps the turn's time.
-  if (await hasWorkSinceIdleSave(tx, stored.companyId, stamp)) return "later_work";
+  if (await hasWorkSinceIdleSave(tx, owner, stamp)) return "later_work";
   const unstamped: Array<{ id: string; runId: string | null }> = [];
   // This stamp may fill an empty place or replace an older one of this session. Any other stamp there is not ours to change.
   const mayCarry = (id: string, row: typeof lease) => {
