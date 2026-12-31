@@ -25,7 +25,7 @@ type World = {
   agent: (name?: string, adapterConfig?: object) => Promise<{ id: string; name: string }>;
   /** The database itself: what another server, or an operator, changes in it. This server isn't told. */
   sql: any;
-  /** One more server on the same database, with the same sign-ins. On the same port it is the first one's restart. */
+  /** One more server on the same database, with the same sign-ins. On the same port it is the first one's restart. Without a word it has no setting. */
   beside: (setting?: string, port?: number) => Promise<{ origin: string; port: number; stop: () => Promise<void> }>;
 };
 
@@ -70,7 +70,7 @@ const test = base.extend<object, { world: World }>({
       });
       return { origin, port, stop };
     };
-    const { origin, stop } = await start("tests/e2e/start-e2e-server.ts");
+    const { origin, stop } = await start("tests/e2e/start-e2e-server.ts", "on");
     const { connectionString } = JSON.parse(await readFile(config, "utf8")).database;
     const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(connectionString, { max: 1 });
     try {
@@ -371,7 +371,7 @@ test("switched off for the server: a restart deletes what was saved, in an open 
   const person = await world.member(browser);
   const chats = [await chat(world, person), await chat(world, person)];
   const count = (page: Page) => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith("paperclip:last-screen:")).length);
-  let server = await world.beside();
+  let server = await world.beside("on");
   const here = { ...world, origin: server.origin };
   const [mine, second] = chats.map(one => ({ ...one, url: one.url.replace(world.origin, server.origin) }));
   const say = async () => {
@@ -401,9 +401,9 @@ test("switched off for the server: a restart deletes what was saved, in an open 
     expect(await count(open)).toBe(0);
     await context.close();
 
-    // The other word for it.
+    // A server without the setting has it off, too.
     await server.stop();
-    server = await world.beside("false", server.port);
+    server = await world.beside(undefined, server.port);
     for (const [where, url] of [["another page", `${here.origin}/${world.company.issuePrefix}/inbox`], ["the chat", mine.url]] as const) {
       const later = await browser.newContext({ storageState: before, serviceWorkers: "block" });
       const page = await later.newPage();
@@ -420,8 +420,8 @@ test("switched off for the server: a restart deletes what was saved, in an open 
       expect((await seen(page)).pictures).toBe(0);
       await later.close();
     }
-    // And the last two words for it.
-    for (const word of ["no", "0"]) {
+    // So has every word but one.
+    for (const word of ["false", "no", "0", "true"]) {
       await server.stop();
       server = await world.beside(word, server.port);
       expect(await (await person.request.get(`${here.origin}/${world.company.issuePrefix}/inbox`)).text(), word).toContain('<meta name="paperclip-last-screen" content="off"');
@@ -440,7 +440,7 @@ test("switched off for the server: a restart deletes what was saved, in an open 
   } finally { await server.stop(); }
 });
 
-test("with no setting two people have their own last screen at the same address, and neither gets the other's", async ({ world, browser }) => {
+test("two people have their own last screen at the same address, and neither gets the other's", async ({ world, browser }) => {
   const people = [await world.member(browser), await world.member(browser)];
   const first = await chat(world, people[0], { long: true });
   const chats = [first, await chat(world, people[1], { long: true, agent: first.agent })];

@@ -107,7 +107,7 @@ Confirms whose agent chat an address is, for a browser that saved that chat's la
 - **Authentication & authorization**: A browser session only (`401` for API keys, agents, Cloud logins and the local operator). The rights are those of the early bootstrap above, and an active membership, also for an instance admin. All of them are read from the database at one moment, never from a cache.
 - **Query parameters**: Accepts none (`400`).
 - **Response shape**: `{ userId, companyId, agentId, conversationId, mayRead: true, signIn }` with `Cache-Control: private, no-store`. `signIn` is an opaque name for the current sign-in: it changes with every new sign-in.
-- **Error responses**: `401` without a browser session, and for everybody on a server with `PAPERCLIP_CHAT_LAST_SCREEN=off`. Every other refusal, including an unknown company or agent, an ambiguous `agentRef` and a chat that doesn't exist or can't be read, is the same `404`.
+- **Error responses**: `401` without a browser session, and for everybody on a server without `PAPERCLIP_CHAT_LAST_SCREEN=on`. Every other refusal, including an unknown company or agent, an ambiguous `agentRef` and a chat that doesn't exist or can't be read, is the same `404`.
 
 ## Pull request work products
 

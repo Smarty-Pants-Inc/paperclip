@@ -22,8 +22,8 @@ function answer(res: Response, status: number, body: object) {
  * and an active membership besides, also for an administrator of the instance.
  *
  * Only a person signed in through a browser session gets an answer: no key, agent, support login or local operator.
- * Every other no is one and the same, after the same steps, whatever is missing. On a server that has the last screen
- * switched off nobody gets an answer: after that 401 a browser deletes every last screen it holds, and saves none.
+ * Every other no is one and the same, after the same steps, whatever is missing. On a server that hasn't the last screen
+ * switched on nobody gets an answer: after that 401 a browser deletes every last screen it holds, and saves none.
  *
  * The decision is one look at the database at one moment. It takes only the person and the session from the request:
  * what the server remembers of memberships and rights can be seconds old, and here a yes puts private text on a screen.
