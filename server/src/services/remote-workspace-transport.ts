@@ -10,7 +10,7 @@ import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sd
 import { findTransientEnvironmentRpcUnavailableError } from "./environment-provider-unavailable-error.js";
 import { isSandboxProviderDiskFullError } from "./native-runtime/native-sandbox-disk-full.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
-import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
+import { captureRemoteWorkspaceDirectory, packedNodeProgram, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -392,7 +392,8 @@ function remoteWorkspaceTreeSizeLimit() {
  * reverse. The record is kept only when no entry changed in the 2 s before the walk (as Git treats racily
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
  * save whose fingerprint matches returns that receipt without reading the files; the server then accepts it
- * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
+ * only if it names the committed parent snapshot exactly. Any other case runs the full capture. A save that needs a
+ * base leaves no record (the header check below): the server would accept it again without asking for that base.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
 /** Exported for its own test. */
@@ -849,7 +850,10 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
 }
 
 // The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
-// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
+// most 131,071 bytes there, and the built helper alone would pass that as base64: the build keeps its comments, which
+// the test loader drops. So the helper is sent as a small program that unpacks itself and then runs as it is.
+let archiveHelperProgram: string | undefined;
+const packedArchiveHelper = () => archiveHelperProgram ??= Buffer.from(packedNodeProgram(remoteWorkspaceArchiveScript())).toString("base64");
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -868,7 +872,7 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
     await new Promise(done=>process.stdout.write(JSON.stringify({treeBytes:treeSize}),done));process.exit(0);}
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
-  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
+  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, packedArchiveHelper(),
     ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])]);
   let treeBytes: number | null = null;
   if (options.measureTree) {
@@ -1234,6 +1238,7 @@ async function readUnchangedWorkspaceCapture(target: RemoteWorkspaceTarget, remo
     manifestPath: path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-capture-cache", "manifest.pcws") };
 }
 
+// For a save that needs a base this fails, and the caller takes the whole archive. No capture of this build is one.
 async function transferCapturedManifest(target: RemoteWorkspaceTarget, operationId: string, directory: string,
   sandboxArchive: string, manifestDigest: string) {
   const manifestPath = path.posix.join(directory, `manifest-${manifestDigest}`, "workspace.pcws");
@@ -1556,7 +1561,11 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   // Extraction writes and verifies every file of the archive: its budget follows the archive's expanded size.
   const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(expandedBytes);
   await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),
-    undefined, extractTimeoutMs));
+    undefined, extractTimeoutMs)).catch((error: unknown) => {
+    // The box counted the Git objects before it put the folder in place, and some are missing.
+    throw error instanceof Error && / archive=git_objects_missing(?: |$)/.test(error.message)
+      ? new Error("remote_workspace_snapshot_delta_invalid", { cause: error }) : error;
+  });
   // Publish the restored location before cleanup can fail, stall, or lose its
   // reply. The owner journals this receipt and then reclaims disposable staging.
   return { operationId, stagingRoot: parent, cleanupPending: true };
