@@ -8776,6 +8776,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                         status: "running",
                         runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${directProfilePatchJson}::jsonb`,
                         ...legacyControllerClaim(newRun.runtimeMode),
+                        contextSnapshot: contextUnderWorkCosting(),
                         startedAt: claimedAt,
                         updatedAt: claimedAt,
                       })

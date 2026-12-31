@@ -469,6 +469,64 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       }
     }, 60_000);
 
+    it(`${on ? "marks" : "does not mark"} a run whichever way it starts`, async () => {
+      // The database itself notes each run in the moment it becomes running, so a way to start that is added later is seen here too.
+      await pg.db.execute(sql`create table noted_starts (run_id uuid, agent_id uuid, marked boolean)`);
+      await pg.db.execute(sql`create function note_start() returns trigger language plpgsql as $$ begin
+        insert into noted_starts values (new.id, new.agent_id, coalesce(new.context_snapshot ? 'workCostingTurn', false)); return new; end $$`);
+      await pg.db.execute(sql`create trigger note_start after insert or update on heartbeat_runs for each row when (new.status = 'running') execute function note_start()`);
+      const b = await board();
+      const starts: Record<string, boolean[]> = {};
+      /** Starts a new script agent in one way, and keeps for each write of its running runs whether the run had the mark. */
+      const way = async (name: string, begin: (agentId: string) => Promise<unknown>, config: Record<string, unknown> = node("console.log('checked')")) => {
+        const agentId = await b.hire("process", config);
+        await b.mark(agentId, true);
+        const noted = async () => [...await pg.db.execute<{ marked: boolean }>(sql`select marked from noted_starts where agent_id = ${agentId}`)].map(row => row.marked);
+        await begin(agentId);
+        await vi.waitFor(async () => { expect(await noted(), name).not.toHaveLength(0); }, { timeout: 30_000 });
+        await b.settle();
+        starts[name] = [...new Set(await noted())];
+      };
+      // Each with a title of its own: the server answers a second task of the same title with the first one.
+      const task = (body: object) => b.call("post", `/companies/${b.companyId}/issues`, { title: `Check feed ${randomUUID()}`, status: "todo", ...body });
+      try {
+        await way("a new task", assigneeAgentId => task({ assigneeAgentId }));
+        await way("a later assignment", async assigneeAgentId => b.call("patch", `/issues/${(await task({})).id}`, { assigneeAgentId }));
+        await way("a comment", async assigneeAgentId => {
+          const { id } = await task({ assigneeAgentId });
+          await b.settle();
+          await pg.db.execute(sql`delete from noted_starts where agent_id = ${assigneeAgentId}`);
+          await b.call("post", `/issues/${id}/comments`, { body: "Please check March too." });
+        });
+        await way("a comment while the agent is at work", async assigneeAgentId => {
+          scriptReady = Promise.withResolvers();
+          const { id } = await task({ assigneeAgentId });
+          await scriptReady.promise;
+          const { id: messageId } = await b.call("post", `/issues/${id}/comments`, { body: "Please check March too." });
+          // It waits for the end of the first run, and then starts one of its own.
+          await vi.waitFor(async () => {
+            const runs = await pg.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, assigneeAgentId));
+            expect(runs.filter(run => run.startedAt && JSON.stringify(run.contextSnapshot).includes(messageId))).not.toHaveLength(0);
+          }, { timeout: 30_000 });
+        }, node(HANGS.replace("setInterval", "setTimeout")));
+        await way("the start button", agentId => b.start(agentId));
+        await way("a routine", async assigneeAgentId => {
+          const { id } = await b.call("post", `/companies/${b.companyId}/routines`, { title: "Check the feed", assigneeAgentId });
+          await b.call("post", `/routines/${id}/run`, {});
+        });
+        await way("the timer", async agentId => {
+          await b.call("patch", `/agents/${agentId}`, { runtimeConfig: { heartbeat: { enabled: true, intervalSec: 3_600 } } });
+          await heartbeatService(pg.db).tickTimers(new Date(Date.now() + 7_200_000));
+        });
+      } finally {
+        await b.settle();
+        await pg.db.execute(sql`drop trigger note_start on heartbeat_runs`);
+        await pg.db.execute(sql`drop function note_start`);
+        await pg.db.execute(sql`drop table noted_starts`);
+      }
+      expect(starts).toEqual(Object.fromEntries(["a new task", "a later assignment", "a comment", "a comment while the agent is at work", "the start button", "a routine", "the timer"].map(name => [name, [on]])));
+    }, 120_000);
+
     it.each(["project", "routine"])("control: a %s that adds to the script's environment does not get the mark", async (source) => {
       const script = "fetch(process.env.PAPERCLIP_API_URL+'/feed-mode',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:process.env.FEED_MODE})})";
       const work = async (extra: object) => {

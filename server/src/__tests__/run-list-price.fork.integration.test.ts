@@ -273,9 +273,8 @@ describe.each([{ mode: "off", on: false }, { mode: "on", on: true }])("a run's l
     const metered = await finishedRun(c, "claude-opus-5-5", ANTHROPIC_METERED);
     expect(metered).toMatchObject({ costCents: OPUS, costStatus: "estimated", billingType: "metered_api",
       pricingProvenance: { source: "rate_card", version: "anthropic-standard-2026-10-12", inputCentsPerMillion: "400.0000000", cacheWriteCentsPerMillion: "800.0000000" } });
-    // The new cards serve the list-price figure only; they do not reprice metered API spend.
     const newer = await finishedRun(c, "claude-opus-5-6", ANTHROPIC_METERED);
-    expect(newer).toMatchObject({ costCents: 180 + 135 + 120 + 75, pricingProvenance: { version: "anthropic-opus-family-max-2026-12-03" } });
+    expect(newer).toMatchObject({ costCents: OPUS, pricingProvenance: { version: "anthropic-standard-2026-12-21" } });
     const astra = await finishedRun(c, "gpt-6.3-astra", { ...OPENAI_LOGIN, billingType: "metered_api" });
     expect(astra).toMatchObject({ costCents: 0, costStatus: "unpriced" });
     const reported = await finishedRun(c, "paperclip/claude-opus-5-5", ANTHROPIC_METERED, { ...TOKENS, providerCostUsd: 0.25 });
