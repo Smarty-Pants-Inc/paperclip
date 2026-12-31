@@ -18,6 +18,8 @@ export function registerDeadlineWork(
     continuationMs?: number;
     // Optional batching latency for notifications; already-known deadlines still preempt it.
     notificationCoalesceMs?: number;
+    /** A settled event that must not wait for batching or a previous retry. */
+    immediateHint?: string;
 
     minimumSpacingMs?: number;
     bypassConcurrencyLimit?: boolean;
@@ -33,18 +35,28 @@ export function registerDeadlineWork(
   let requested = 1, reconciled = 0;
   let next: number | null = null;
   let earliest = 0;
-  let coalesceUntil = 0;
+  let coalesceUntil = 0, immediate = false;
   const worker = coordinator.register(queue, {
     retryMs: task.retryMs,
     bypassConcurrencyLimit: task.bypassConcurrencyLimit,
     pausePassiveMaintenance: true,
     onStop: () => { stopped = true; revision++; task.onStop?.(); },
     onDispatchBlocked: task.onBlocked,
-    onSettled: hints => { revision++; requested++; task.onSettled?.(hints); },
+    onSettled: hints => {
+      revision++; requested++;
+      if (task.immediateHint && hints?.has(task.immediateHint)) immediate = true;
+      task.onSettled?.(hints);
+    },
     run: async signal => {
       revision++; running = true;
       try {
         if (!canRun()) { requested++; return; }
+        // Consume here, not in onSettled: an older run can still be setting
+        // its deadlines when the event arrives. Never bypass dispatch admission.
+        if (immediate) {
+          immediate = false;
+          earliest = coalesceUntil = 0;
+        }
         if (Date.now() < earliest) { next = earliest; return; }
         if (Date.now() < coalesceUntil && (next === null || next > Date.now())) {
           next = next === null ? coalesceUntil : Math.min(next, coalesceUntil);
