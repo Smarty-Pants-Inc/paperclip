@@ -37,6 +37,7 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
+import { noticesFollowCancelledRequests } from "./deferred-execution-wait.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 
@@ -1421,7 +1422,7 @@ export function issueTreeControlService(db: Db) {
       }
       for (const agentId of new Set(affected.map(wake => wake.agentId))) await notifyStrandedAgentStatus(tx, { companyId, agentId });
       await notifyChatInboundWakeNotices(tx, { companyId });
-      return tx
+      const cancelled = await tx
         .update(agentWakeupRequests)
         .set({
           status: "cancelled",
@@ -1436,6 +1437,8 @@ export function issueTreeControlService(db: Db) {
           reason: agentWakeupRequests.reason,
           payload: agentWakeupRequests.payload,
         });
+      noticesFollowCancelledRequests(db, cancelled.map(wake => wake.id));
+      return cancelled;
     });
   }
 

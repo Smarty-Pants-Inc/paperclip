@@ -26,14 +26,17 @@ if (fixture) {
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   fs.writeFileSync(
     path.join(fixtureDir, "codex"),
-    `#!/bin/sh\nexec ${quote(fixture)} --state-file ${quote(fixtureDir)}/state-$$.json --call-log ${quote(logPath)} "$@"\n`,
+    // While the file "<log>.hold" exists, a provider that starts is busy until it is stopped (fixtures/busy-codex.mjs).
+    `#!/bin/sh\nset -- ${quote(fixture)} --state-file ${quote(fixtureDir)}/state-$$.json --call-log ${quote(logPath)} "$@"
+[ -e ${quote(`${logPath}.hold`)} ] && exec env -u NODE_OPTIONS ${quote(process.execPath)} ${quote(path.resolve(import.meta.dirname, "fixtures/busy-codex.mjs"))} "$@"
+exec "$@"\n`,
     { mode: 0o755 },
   );
 }
 const server = base.webServer as Exclude<typeof base.webServer, unknown[] | undefined>;
 export default defineConfig({
   ...base,
-  testMatch: ["chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts"],
+  testMatch: ["chat-report-reopened.fork.journey.ts", "agent-chat-runner-reply-permalink.fork.journey.ts", "chat-new-session-reason.fork.journey.ts", "stopped-agent-message-notice.fork.journey.ts"],
   timeout: 180_000,
   webServer: {
     ...server,

@@ -2413,6 +2413,7 @@ const BOARD_COMMENT_PRODUCING_ACTIONS = new Set([
   "board.task.dependencies_changed",
   "issue.thread_interaction_created",
   "issue.thread_interaction_resolved",
+  "issue.waiting_notice_written", // Fork: the notice that agent messages wait for the person.
 ]);
 
 /**

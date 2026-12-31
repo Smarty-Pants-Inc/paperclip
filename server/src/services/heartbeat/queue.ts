@@ -353,15 +353,23 @@ function holdCutoffParameter(shape: DeferredScopeShape) {
   return shape[2] === "t" ? columnPlaceholder("cutoff", agentWakeupRequests.requestedAt) : null;
 }
 
+/** Fork: a message whose wait names nothing, or only a recovery, on a task whose last run was cancelled or failed: a person's Stop can have left it. Only
+ * a hint, the notice looks closer. The usual message behind a running turn ends at the task's own column. Another agent's words can stand in a request of anybody: a
+ * person's, or the server's own report that a child task is done. */
+const leftByStopSql = sql`(coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', 'execution_recovery') = 'execution_recovery' and ${issues.executionRunId} is null
+  and (select last_run.status in ('cancelled', 'failed') from heartbeat_runs last_run where last_run.company_id = ${issues.companyId}
+    and last_run.context_snapshot->>'issueId' = ${issues.id}::text order by last_run.created_at desc limit 1))`;
+
 function parkedAgentTasksQuery(db: Db, scope: HoldReadScope) {
   return db.selectDistinct({ companyId: issues.companyId, issueId: issues.id })
     .from(agentWakeupRequests).innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
-      sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`))
+      // As uuid, so the task is found by its key: messages behind running turns get this far now.
+      sql`${issues.id} = ${WAKEUP_PAYLOAD_ISSUE_UUID_SQL}`))
     .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
       scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
-      sql`${agentWakeupRequests.requestedByActorType} = 'agent'`,
-      sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
+      or(sql`(${agentWakeupRequests.requestedByActorType} = 'agent' and ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery')`,
+        leftByStopSql)));
 }
 
 const parkedAgentTasksStatements = preparedStatements((db: Db, shape: DeferredScopeNoCutoffShape) =>
