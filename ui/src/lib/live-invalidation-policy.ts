@@ -900,6 +900,22 @@ export function shouldRefreshInboxMineForHeartbeat(
   return classifyInboxMineHeartbeatRefresh(queryClient, companyId, payload, eventType, options) !== "none";
 }
 
+function isRequestCommentRunBatchKey(queryKey: readonly unknown[]): boolean {
+  return queryKey[0] === "issues" && queryKey[1] === "runs" && queryKey[3] === "request-window";
+}
+
+/**
+ * Recovery can set a failed native run to running again under the same id. The
+ * page lets a terminal row of this batch win over the recent-run window, so a
+ * failure that was undone before the first subscription would stay on screen.
+ */
+function holdsRunThatCanResume(data: unknown): boolean {
+  return Array.isArray(data) && data.some((run) => {
+    const record = readRecord(run);
+    return record?.status === "failed" && record.runtimeMode !== "legacy";
+  });
+}
+
 function isInitialOpenFreshSkippableQuery(
   companyId: string,
   queryKey: readonly unknown[],
@@ -924,6 +940,10 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
     startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
     startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
+    // Fresh request-comment run batches are keyed by the exact cold-open id
+    // set; a new message produces a new batch key and still reads. A batch
+    // with a run that can go on under its own id is read again, see below.
+    isRequestCommentRunBatchKey(queryKey) ||
     startsWithQueryKey(queryKey, ["issues", "decision-receipts"]) ||
     startsWithQueryKey(queryKey, ["issues", "chat-handoffs"]) ||
     startsWithQueryKey(queryKey, ["issues", "pending-questions"]) ||
@@ -982,6 +1002,7 @@ export function shouldReconcileOnInitialHealthyOpen(
       startsWithQueryKey(queryKey, ["issues", "queued-comments"]) ||
       startsWithQueryKey(queryKey, ["email-thread"]);
   }
+  if (isRequestCommentRunBatchKey(queryKey) && holdsRunThatCanResume(query.state.data)) return true;
   const updatedAt = query.state.dataUpdatedAt;
   if (
     isInitialOpenFreshSkippableQuery(companyId, queryKey, options?.onAttentionSurface ?? false) &&
