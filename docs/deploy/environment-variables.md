@@ -253,8 +253,8 @@ Daytona snapshot for future leases.
   account menus are shorter. On a person's first visit the pages they lack are
   added to their saved pins once; their own order and their other pins stay. The
   app opens with the person's own main agent, or with the Dashboard if they have
-  none. Where Responsibilities is on, it still opens first and is the Dashboard
-  row. Every address still opens.
+  none. Where Responsibilities is on, it still opens first, and the Dashboard row
+  is fixed and leads to it, as in the full sidebar. Every address still opens.
 - `routines.addWebhook` hides the "Add webhook" button in a routine's Edit
   window. Saved webhooks stay, and can still be opened, changed and removed. This
   key only controls UI visibility: the API still adds new webhooks.
