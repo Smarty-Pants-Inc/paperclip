@@ -53,3 +53,15 @@ it("does not spool unrelated context fields on company and agent run pages", asy
     expect(await tempBlocks("paged_runs_cte")).toBe(0);
   }
 });
+
+it("keeps the result preview without spooling unrelated result fields", async () => {
+  await db.execute(sql`update heartbeat_runs set result_json = jsonb_build_object(
+    'summary', 'Ready', 'ignored', repeat('z', 6000000)) where company_id = ${companyId} and id <> ${runId}`);
+  const state = createHeartbeatRunState(db);
+  for (const summary of [true, false]) {
+    sent.length = 0;
+    const [row] = await state.listRuns(companyId, agentId, 1, { summary });
+    expect(row?.resultJson).toMatchObject({ summary: "Ready" });
+    expect(await tempBlocks("paged_runs_cte")).toBe(0);
+  }
+});
