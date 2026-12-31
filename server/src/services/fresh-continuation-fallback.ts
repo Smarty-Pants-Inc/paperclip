@@ -1150,7 +1150,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     .every(hold => hold.cause === "native_workspace_sync_out_retry_exhausted" && spentProviderSave(readSystemRecovery(hold.evidence)))
     ? holds.find(blocksExecution) : undefined;
 
-  const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  // This watchdog already owns one exact resume. A dispatch the gate cancelled before it
+  // started neither needs a new Retry nor displaced the writer. Real successors still win below.
+  const [refused] = crash ? [] : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
