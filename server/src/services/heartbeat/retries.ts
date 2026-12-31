@@ -655,6 +655,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           : serverRestartLane ? SERVER_RESTART_RETRY_MAX_ATTEMPTS : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS),
       ),
     );
+    if (retryReason === WORKSPACE_BUSY_RETRY_REASON && (await personTaskRunIds(db, [run.id])).has(run.id)) {
+      opts = { ...opts, delayMs: 60_000 };
+    }
     const consumedAttempts = serverRestartLane
       ? serverRestartAttemptCount(run, now) : executionRetryAttemptCount(run, retryReason);
     // An exhausted undated quota wait still owns its task and exact input.

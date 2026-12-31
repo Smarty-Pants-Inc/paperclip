@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns, issueComments, issues, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
+import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 
 // Each case writes just the requested turn and its wait. The real scheduler
@@ -52,4 +53,19 @@ describe("task resource checks", () => {
     expect((await t.read()).scheduledRetryAt!.getTime() - t.now.getTime()).toBe(97_000);
   });
 
+  it("checks a still occupied folder every minute without starting a second run", async () => {
+    const holderRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, id: holderRunId, status: "running", invocationSource: "automation", startedAt: new Date() });
+    const t = await waiting("workspace_busy", 97_000, true, { workspaceBusyWait: {
+      key: "project:" + randomUUID(), holderRunId, waitingSince: new Date().toISOString(),
+      issueExecutionWorkspaceId: null, issueProjectWorkspaceId: null,
+    } });
+    const retry = await t.read();
+    const due = retry.scheduledRetryAt!;
+    expect.soft(due.getTime() - t.now.getTime()).toBe(60_000);
+    await createRunDispatch(db).promoteScheduledRetry({ companyId, runId: retry.id, now: due });
+    const later = await t.read();
+    expect(later).toMatchObject({ id: retry.id, status: "scheduled_retry" });
+    expect(later.scheduledRetryAt!.getTime() - due.getTime()).toBe(60_000);
+  });
 });

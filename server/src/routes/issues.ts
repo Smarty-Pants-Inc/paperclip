@@ -42,6 +42,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { canonicalExecutionUuid } from "../services/execution-identity.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
@@ -9381,6 +9382,24 @@ export function issueRoutes(
   }
 
   /** `GET /issues/:id?view=core`, shared with the chat bootstrap. */
+  // Resolve the holder only for a task detail read. A shared folder is not
+  // permission to see the other task, even within the same company.
+  async function visibleScheduledRetry(req: Request, issue: { id: string; companyId: string }) {
+    const retry = await svc.getCurrentScheduledRetry(issue.id, { companyId: issue.companyId });
+    if (retry?.status !== "scheduled_retry" || retry.scheduledRetryReason !== "workspace_busy") return retry;
+    const [holder] = await db.execute<{ issue_id: string }>(sql`
+      select coalesce(h.issue_id, h.native_issue_id) as issue_id
+      from heartbeat_runs waiting join heartbeat_runs h on h.company_id = waiting.company_id
+        and h.id = ${canonicalExecutionUuid(sql`waiting.context_snapshot #>> '{workspaceBusyWait,holderRunId}'`)}
+      where waiting.company_id = ${issue.companyId} and waiting.id = ${retry.runId}
+        and waiting.issue_id = ${issue.id} and waiting.status = 'scheduled_retry'
+        and h.status = 'running'`);
+    if (!holder?.issue_id || holder.issue_id === issue.id) return retry;
+    const task = await getIssueById(req, holder.issue_id);
+    if (!task?.identifier || task.companyId !== issue.companyId || !(await decideIssueAccess(req, task, "issue:read")).allowed) return retry;
+    return { ...retry, workspaceHolderIdentifier: task.identifier };
+  }
+
   async function readIssueCore<
     T extends Parameters<typeof documentsSvc.getIssueDocumentPayload>[0] & {
       id: string;
@@ -11520,7 +11539,7 @@ export function issueRoutes(
         .then((map) => map.get(issue.id) ?? null)),
       timing.time("references", () => issueReferencesSvc.listIssueReferenceSummary(issue.id, undefined, { companyId: issue.companyId })),
       timing.time("handoff", async () => withoutHandoffTextForSupportSession(req.actor, await listSuccessfulRunHandoffStates(db, issue.companyId, [issue.id]))),
-      timing.time("retry", () => svc.getCurrentScheduledRetry(issue.id, { companyId: issue.companyId })),
+      timing.time("retry", () => visibleScheduledRetry(req, issue)),
       timing.time("recovery", () => recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)),
       inboxArchiveFieldsPromise,
       timing.time("channel", async () => {

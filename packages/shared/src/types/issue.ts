@@ -717,6 +717,8 @@ export interface IssueScheduledRetry {
   scheduledRetryAt: Date | string | null;
   scheduledRetryAttempt: number;
   scheduledRetryReason: string | null;
+  /** Task detail only, when the viewer can read the task holding this folder. */
+  workspaceHolderIdentifier?: string;
   retryExhaustedReason?: string | null;
   error?: string | null;
   errorCode?: string | null;

@@ -1,6 +1,7 @@
 import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { personTaskRunIds } from "../../../services/person-task-input.js";
 import { notifyScheduledRetryDispatch } from "../../../services/run-dispatch-notifications.js";
 import { parkScheduledRetryInTx } from "./scheduled-retry-park.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
@@ -39,6 +40,7 @@ export async function parkWorkspaceBusyRetryInTx(tx: Db, run: HeartbeatRun, now:
   // normal dispatch re-resolves the workspace and its holder.
   if (!(await taskStillUsesWaitedWorkspace(tx, run, wait))) return false;
 
+  const recheckMs = (await personTaskRunIds(tx, [run.id])).has(run.id) ? 60_000 : WORKSPACE_BUSY_PARKED_RECHECK_MS;
   const [holder] = await tx
     .select({
       status: heartbeatRuns.status,
@@ -57,7 +59,7 @@ export async function parkWorkspaceBusyRetryInTx(tx: Db, run: HeartbeatRun, now:
   if (settlingSince && issueId && run.contextSnapshot?.explicitUserContinuation && await getExecutionBlocker(tx, run.companyId, issueId)) return false;
   const holderStaleAt = holder?.status === "running"
     ? Math.max(new Date(holder.lastActivityAt).getTime() + WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
-      holder.ownerFenceHeld === true ? now.getTime() + WORKSPACE_BUSY_PARKED_RECHECK_MS : 0)
+      holder.ownerFenceHeld === true ? now.getTime() + recheckMs : 0)
     : settlingSince ? settlingSince.getTime() + WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS : null;
   const holderLive = holderStaleAt !== null && holderStaleAt > now.getTime();
 
@@ -82,7 +84,7 @@ export async function parkWorkspaceBusyRetryInTx(tx: Db, run: HeartbeatRun, now:
   if (!holderLive && !earlierWaiter) return false;
 
   const recheckAt = new Date(Math.min(
-    now.getTime() + (holderLive && settlingSince ? WORKSPACE_BUSY_SETTLING_RECHECK_MS : WORKSPACE_BUSY_PARKED_RECHECK_MS),
+    now.getTime() + (holderLive && settlingSince ? WORKSPACE_BUSY_SETTLING_RECHECK_MS : recheckMs),
     holderLive ? holderStaleAt! + 1_000 : Number.POSITIVE_INFINITY,
   ));
   return parkScheduledRetryInTx(tx, run, now, recheckAt);

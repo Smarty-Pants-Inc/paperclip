@@ -78,6 +78,7 @@ export function buildMonitorSurfaceCopy(
   hasActiveRun = false,
   quietUntil: number | null = null,
   continuation = isContinuationReason(scheduledRetryReason),
+  workspaceHolderIdentifier?: string,
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
   if (derived.source === "monitor" && hasActiveRun) return null;
@@ -145,7 +146,8 @@ export function buildMonitorSurfaceCopy(
       bannerTitle: "Waiting for workspace",
       stripTitle: "Waiting for workspace",
       bannerMeta: ["Another task is using this workspace. Work starts automatically when it is available."],
-      stripMeta: ["Work starts automatically when the workspace is available."],
+      stripMeta: [workspaceHolderIdentifier ? `${workspaceHolderIdentifier} is using this folder.`
+        : "Another task is using this folder."],
       stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,
@@ -313,7 +315,7 @@ function useMonitorSurfaceCopy(
     const derived = deriveMonitorState(issue, now);
     if (derived.source === "scheduled-retry" && placement && placement !== "strip") return null;
     return buildMonitorSurfaceCopy(derived, now, scheduled?.scheduledRetryReason,
-      pendingPullRequestReviews, issue.status, hasActiveRun, quietUntil, placement === "strip");
+      pendingPullRequestReviews, issue.status, hasActiveRun, quietUntil, placement === "strip", scheduled?.workspaceHolderIdentifier);
   }, [issue, now, scheduled, pendingPullRequestReviews, hasActiveRun, quietUntil, placement]);
 }
 
