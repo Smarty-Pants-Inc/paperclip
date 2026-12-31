@@ -84,10 +84,28 @@ export function registerEnvironmentCleanupWork(
           signal.addEventListener("abort", finish, { once: true });
         });
       }
+      const gap = Math.max(1, minimumSpacing);
+      // A refusal is for one pass. Joining here would park this worker behind
+      // the slow stop even after the scan lease or dispatch becomes available.
+      async function admitNextPass() {
+        while (active.size && !signal.aborted) {
+          let retryAt: number | null = null;
+          try {
+            if (await admit(signal)) return true;
+            if (sharedDenied) retryAt = next;
+          } catch (error) { failure ??= { error }; }
+          continueStartup();
+          const now = Date.now();
+          const at = retryAt !== null && retryAt > now ? retryAt : now + gap;
+          // A cleanup hint doesn't end a denial or an admission backoff.
+          while (active.size && !signal.aborted && Date.now() < at) await waitUntil(at);
+        }
+        return false;
+      }
       try {
         do {
           const generation = requested, started = Date.now();
-          earliest = started + Math.max(1, minimumSpacing);
+          earliest = started + gap;
           if (active.size < PENDING_CLEANUP_SWEEP_CONCURRENCY) {
             const pass = run().then(() => {}, error => { failure ??= { error }; request(); }).finally(() => {
               active.delete(pass);
@@ -99,7 +117,11 @@ export function registerEnvironmentCleanupWork(
             // Read before sleeping, and again if a commit changes the deadline
             // inside the spacing window. A hint alone cannot bypass spacing.
             const observed = requested;
-            const due = await readDeadline(started);
+            const due = await readDeadline(started).catch(error => {
+              // Keep a retry even if we couldn't read the next deadline.
+              failure ??= { error };
+              return earliest;
+            });
             const at = Math.min(earliest, due ?? earliest);
             if (observed === requested) await waitUntil(at);
             if (!active.size || signal.aborted || !input.canRun()) break;
@@ -108,7 +130,7 @@ export function registerEnvironmentCleanupWork(
             if (generation === requested) await waitUntil(due);
             break;
           }
-        } while (active.size && await admit(signal));
+        } while (await admitNextPass() && !signal.aborted);
       } finally {
         await Promise.all(active);
       }
