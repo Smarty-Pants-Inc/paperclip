@@ -55,6 +55,11 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-stop-then-send.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,
