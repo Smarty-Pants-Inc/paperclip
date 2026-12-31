@@ -160,6 +160,14 @@ export async function readNativeSupersededMonitorWait(db: Db, binding: MonitorBi
   return handoff ? { ...handoff, commentId: null, agentId: binding.agentId, resultId: source.resultId } : null;
 }
 
+// A task event moves the scheduler key, not the booking receipt. Only a
+// scheduler wake bound to its actual dispatch time may attest to the old date.
+const originalBooking = sql<string>`case when ${agentWakeupRequests.requestedByActorType} = 'system'
+  and ${agentWakeupRequests.requestedByActorId} = 'heartbeat_scheduler'
+  and ${agentWakeupRequests.idempotencyKey} = 'issue-monitor:' || (${agentWakeupRequests.payload}->>'issueId')
+    || ':' || (${agentWakeupRequests.payload}->>'nextCheckAt')
+  then ${agentWakeupRequests.payload}->>'monitorBookedFor' end`;
+
 export async function readNativeMonitorSource(
   db: Pick<Db, "select">,
   binding: { companyId: string; issueId: string; runId: string },
@@ -187,7 +195,7 @@ export async function readNativeMonitorSource(
         where receipt.value->>'operationId' = 'set_task_monitor'
           and receipt.value->'result'->>'taskId' = ${binding.issueId}
           and receipt.value->'result'->'monitor'->>'status' = 'scheduled'
-          and receipt.value->'result'->'monitor'->>'nextCheckAt' = ${agentWakeupRequests.payload}->>'nextCheckAt')`,
+          and receipt.value->'result'->'monitor'->>'nextCheckAt' = coalesce(${originalBooking}, ${agentWakeupRequests.payload}->>'nextCheckAt'))`,
     ))
     .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
       eq(boundRunIssueIdSql(), binding.issueId)))
@@ -233,7 +241,8 @@ export async function readNativeMonitorDelivery(
     eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.reason, "issue_monitor_due"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${binding.issueId}`,
-    inArray(agentWakeupRequests.idempotencyKey, keys),
+    or(inArray(agentWakeupRequests.idempotencyKey, keys),
+      inArray(sql<string>`'issue-monitor:' || ${binding.issueId} || ':' || (${originalBooking})`, keys)),
   )).orderBy(desc(agentWakeupRequests.createdAt), desc(agentWakeupRequests.id)).limit(1);
   return delivery ?? null;
 }

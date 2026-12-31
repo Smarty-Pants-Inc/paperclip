@@ -181,6 +181,7 @@ export const DELIVERY_QUEUES = {
   routineSchedules: "routine-schedules",
   coordinationDeadlines: "coordination-deadlines",
   issueMonitors: "issue-monitors",
+  githubMonitors: "github-monitors",
   agentTimers: "agent-timers",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",

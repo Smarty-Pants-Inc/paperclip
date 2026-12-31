@@ -862,6 +862,7 @@ type PaperclipWakePayload = {
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
   /** Fork: the server's own sentence about a Runner lost in the middle of the turn this wake continues. */
+  monitorEvent?: string;
   runnerLost: string | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
   interactionId: string | null;
@@ -1977,6 +1978,7 @@ export function normalizePaperclipWakePayload(
     annotationDeltas,
     dispositionRepair,
     livenessContinuation,
+    ...(payload.monitorEvent ? { monitorEvent: asString(payload.monitorEvent, "").replace(/\s+/g, " ").slice(0, 500) } : {}),
     runnerLost,
     taskWatchdog,
     interactionId: asString(payload.interactionId, "").trim() || null,
@@ -2679,6 +2681,7 @@ function renderPaperclipWakePromptBody(
     ...(normalized.executionContinuation?.trigger?.retriedReason
       ? [`- retried wake: ${normalized.executionContinuation.trigger.retriedReason} (this Retry re-delivers the wake the failed run did not finish; handle it as that wake)`]
       : []),
+    ...(normalized.monitorEvent ? [`- monitor: ${normalized.monitorEvent}`] : []),
     ...(normalized.runnerLost ? [`- previous turn failed: ${normalized.runnerLost}`] : []),
     `- issue: ${normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown"}${normalized.issue?.title ? ` ${normalized.issue.title}` : ""}`,
     ...(hasWakeCommentBatch
