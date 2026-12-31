@@ -9,6 +9,8 @@ import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { REFUSED_ASSIGNMENT_POLICY } from "../project-access-denial.js";
+import { savedFilesNotWhole, UNREADABLE_SAVE_AGENT_MS, UNREADABLE_SAVE_POLICY } from "../remote-workspace-missing-save-reason.fork.js";
+import { RETRY_FROM_SAVED_WORK_NEXT_ACTION } from "./stranded-notice.js";
 
 type Task = Omit<typeof issues.$inferSelect, "description">;
 
@@ -84,6 +86,16 @@ export async function refusedAssignmentRoute(db: Db, task: Task, receivingRunId?
     "Reassign the task to an agent that may work there, or cancel it." };
 }
 
+/** Fork: who hears first that a task's saved files can't be opened. It is the agent who gave the task away, on the task that he did it from. Without him, or once
+ * the task has stopped for another reason than that, it is a person. */
+export async function unreadableSaveRoute(db: Db, task: Task, failedRunId: unknown, receivingRunId?: string) {
+  const [run] = typeof failedRunId === "string" ? await db.select({ agentId: heartbeatRuns.agentId, error: heartbeatRuns.error }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, failedRunId))) : [];
+  const unreadable = savedFilesNotWhole(run?.error);
+  return { maker: unreadable && run!.agentId === task.assigneeAgentId ? await assignmentMaker(db, task, receivingRunId) : null,
+    nextAction: unreadable?.nextAction ?? RETRY_FROM_SAVED_WORK_NEXT_ACTION };
+}
+
 /** The original assignment or the maker's ability to act can disappear before delivery. */
 export async function recheckRefusedAssignment(db: Db,
   prior: Pick<typeof issueRecoveryActions.$inferSelect, "companyId" | "sourceIssueId" | "id" | "cause" | "ownerType">,
@@ -95,20 +107,22 @@ export async function recheckRefusedAssignment(db: Db,
     const [current] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.id, id), eq(issueRecoveryActions.sourceIssueId, sourceIssueId), eq(issueRecoveryActions.status, "active"),
       eq(issueRecoveryActions.cause, prior.cause), eq(issueRecoveryActions.ownerType, prior.ownerType),
-      sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`)).for("update");
+      inArray(sql`${issueRecoveryActions.evidence}->>'routingPolicy'`, [REFUSED_ASSIGNMENT_POLICY, UNREADABLE_SAVE_POLICY]))).for("update");
     if (!current) return false;
+    const unreadable = current.evidence.routingPolicy === UNREADABLE_SAVE_POLICY; // Fork
     const receiving = delivery === "exhausted" ? undefined : delivery;
     if (receiving && (current.ownerAgentId !== receiving.agentId || current.evidence.makerIssueId !== receiving.originId)) return false;
     const actions = issueRecoveryActionService(tx);
-    const route = task.assigneeAgentId === current.returnOwnerAgentId
-      ? await refusedAssignmentRoute(tx as unknown as Db, task, receiving?.runId) : null;
+    const route = unreadable ? await unreadableSaveRoute(tx as unknown as Db, task, current.evidence.latestRunId ?? current.evidence.runId, receiving?.runId)
+      : task.assigneeAgentId === current.returnOwnerAgentId ? await refusedAssignmentRoute(tx as unknown as Db, task, receiving?.runId) : null;
     if (!route) {
       await actions.resolveActiveForIssue({ companyId, sourceIssueId, actionId: id, status: "resolved", outcome: "restored",
         resolutionNote: "The assignment changed or its boundary no longer refuses it." });
       return true;
     }
     if (current.ownerType !== "agent") return false;
-    if (delivery !== "exhausted" && route.maker && route.maker.agentId === current.ownerAgentId &&
+    const late = unreadable && Date.now() - current.createdAt.getTime() >= UNREADABLE_SAVE_AGENT_MS;
+    if (delivery !== "exhausted" && !late && route.maker && route.maker.agentId === current.ownerAgentId &&
         route.maker.issueId === current.evidence.makerIssueId && route.maker.runId === current.evidence.makerRunId) return false;
     await actions.upsertSourceScoped({ companyId, sourceIssueId, kind: "stranded_assigned_issue", cause: current.cause,
       ownerType: "board", previousOwnerAgentId: current.ownerAgentId, returnOwnerAgentId: current.returnOwnerAgentId,
