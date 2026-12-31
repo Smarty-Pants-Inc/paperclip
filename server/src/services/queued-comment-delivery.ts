@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { agentDirectionCommentIds } from "./agent-direction.fork.js";
+import { crashInputReturnedSql } from "./native-runtime/crash-input-returned.fork.js";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
@@ -86,7 +87,7 @@ async function undeliveredCommentIds(
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
       and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
       -- Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
-      and not coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb, false)
+      and not ${crashInputReturnedSql(issueId)}
       -- A run a manual Pause stopped before provider work sent no prompt: its input waits on the
       -- Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
       -- receipt by its identity, not its wait reason: a later admission may rewrite the reason.

@@ -5,7 +5,7 @@
 import { and, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { activityLog } from "@paperclipai/db";
-import { ANSWER, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewHeardOnce, inReviewRefused, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, times, WORDS, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
+import { ANSWER, askedPersons, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, times, WORDS, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 
@@ -37,7 +37,6 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     }
     s.holdsStarts();
   }
-  const askedPersons = async (s: Scene) => (await s.cards()).filter(card => ["recovery_action", "blocker_attention"].includes(card.kind));
 
   boxIt("goes before a monitor that falls due at the same moment, and the monitor's check comes too", async () => {
     const s = await review(false, monitor(minutes(30)));
@@ -198,6 +197,12 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     await stayedInReview(s);
   }, LIMIT);
 
+  boxIt.each([["the agent", "its own", ""], ["the person", "its own", ""], ["the agent", "a second", ""], ["the agent", "its own", ", at the limit an hour"]] as const)("an agent's comment and a person's that one run carried are each heard once: %s wrote first, %s person%s", async (first, person, limit) => {
+    const s = await review();
+    if (limit) await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
+    await inReviewBothHeard(s, first, person === "a second" ? s.second : s.first);
+  }, LIMIT);
+
   boxIt.each(again)("two writers whose comments the run carried are each heard once, in a run for each (%i)", async () => {
     const s = await review();
     let theirs = { id: "" };
@@ -227,19 +232,7 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
   }, LIMIT);
 
   boxIt.each([["an agent's", false], ["a person's", true]] as const)("a second crash asks a person at once, and no third run starts: %s", async (_, byPerson) => {
-    const s = await review();
-    const comment = await s.crashes(() => byPerson ? s.says(WORDS) : s.colleagueSays(WORDS));
-    await s.stage.crashNextOpening();
-    await s.goesOn(12, async () => (await s.nextRuns()).some(run => run.status === "failed"));
-    await s.pass();
-    expect((await s.nextRuns()).map(run => run.errorCode), await s.story()).toEqual([CRASHED]);
-    expect(await askedPersons(s), `at once: ${await s.story()}`).toHaveLength(1);
-    await s.lastGoodSaveStands();
-    await s.goesOn(75);
-    expect((await s.nextRuns()).length, await s.story()).toBe(1);
-    expect(await askedPersons(s), "the card stays").toHaveLength(1);
-    expect(await s.heard(comment, WORDS)).toBe(0);
-    await s.lastGoodSaveStands();
+    await inReviewSecondCrash(await review(), byPerson);
   }, LIMIT);
 
   boxIt("a run that a monitor's check had asked for, and that took the comment along, brings nothing back, and a person is asked", async () => {

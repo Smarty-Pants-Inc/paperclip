@@ -53,7 +53,8 @@ export async function commentsOfFallenOpening(tx: Db, run: Run, issueId: string)
   return again.size ? [...again.values()] : null;
 }
 
-/** Saves each writer's comments again as that writer's own request. The caller holds the task and records their ids on the hold. */
+/** Saves each writer's comments again as that writer's own request. The caller holds the task and records their ids on the hold. By that record it is
+ * known that the fallen run gave them to nobody (crash-input-returned.fork.ts). The run itself stays as it ended. */
 export async function saveCommentsAgain(tx: Db, run: Run, issueId: string, holdId: string, again: CommentAgain[], now: Date): Promise<void> {
   const { companyId, agentId } = run, wait = { reason: "execution_recovery", recoveryActionId: holdId, message: WAITS_TEXT, expediteAt: now.getTime() };
   for (const { wakeId, writer, ids, asked, at } of again) {
@@ -65,9 +66,6 @@ export async function saveCommentsAgain(tx: Db, run: Run, issueId: string, holdI
       idempotencyKey: `comment-after-crash:${run.id}:${ids[0]}`,
       payload: withQueuedCommentIdsInWakePayload({ ...told, issueId, mutation: "comment", _paperclipWakeContext: context, executionWait: wait }, ids) });
   }
-  // The fallen run gave them to nobody, so that it names them proves no delivery (queued-comment-delivery.ts).
-  await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"crashInputReturned":true}'::jsonb` })
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
   // Who wrote meanwhile waits behind them now. That wait ends with them, also when they are deleted before their run starts.
   await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}', ${JSON.stringify({ ...wait, message: BEHIND_TEXT })}::jsonb)` })
     .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),

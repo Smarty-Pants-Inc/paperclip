@@ -56,6 +56,7 @@ import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
+import { crashInputReturned } from "./native-runtime/crash-input-returned.fork.js";
 import { canResumePreservedResultFinalization, newerResultAttempt } from "./preserved-result-finalization.js";
 import { retireSavedResult, savedResultRetirementProof, type SavedResultRetirement } from "./superseded-preserved-result.fork.js";
 import { ownStopOnMessage, savedInputFollowsStops } from "./saved-receipt-authority.js";
@@ -571,8 +572,8 @@ export async function admitExplicitNativeContinuation(input: {
     // Saved input is a request for a new turn, never permission to undo an
     // operator Stop or redeliver a message already consumed by this run.
     // Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
-    if (queuedRequest && !queuedInterrupt && run.resultJson?.crashInputReturned !== true && (run.contextSnapshot?.wakeCommentId === commentId ||
-        (Array.isArray(run.contextSnapshot?.wakeCommentIds) && run.contextSnapshot.wakeCommentIds.includes(commentId)))) return null;
+    if (queuedRequest && !queuedInterrupt && (run.contextSnapshot?.wakeCommentId === commentId ||
+        (Array.isArray(run.contextSnapshot?.wakeCommentIds) && run.contextSnapshot.wakeCommentIds.includes(commentId))) && !await crashInputReturned(db, run, issueId)) return null;
     let historicalAdapter: string | null = null;
     if (legacyUserTurn && !failedPreparation) {
       historicalAdapter = await historicalAdapterType(db, run);

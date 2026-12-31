@@ -1,7 +1,7 @@
 // Fork: crash-on-a-task-in-review.fork.integration.test.ts, the cases that are played on the server's own disk too. A file of its own: the product
 // keeps its first store for the life of the process.
 import { expect } from "vitest";
-import { crashScene, crashStage, inReviewHeardOnce, inReviewRefused, inReviewSecondPersonAfterwards } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
+import { crashScene, crashStage, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
 
 const LIMIT = 900_000, again = Array.from({ length: Number(process.env.CASE_RUNS ?? 1) }, (_, n) => n + 1);
@@ -21,6 +21,18 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
 
   boxIt.each(again)("a second person who writes after the crash gets a run of their own after it (%i)", async () => {
     await inReviewSecondPersonAfterwards(await crashScene(await open()));
+  }, LIMIT);
+
+  boxIt.each(["the agent", "the person"] as const)("an agent's comment and its own person's that one run carried are each heard once: %s wrote first", async first => {
+    const s = await crashScene(await open());
+    await s.begins("in_review");
+    await inReviewBothHeard(s, first, s.first);
+  }, LIMIT);
+
+  boxIt.each([["an agent's", false], ["a person's", true]] as const)("a second crash asks a person at once, and no third run starts: %s", async (_, byPerson) => {
+    const s = await crashScene(await open());
+    await s.begins("in_review");
+    await inReviewSecondCrash(s, byPerson);
   }, LIMIT);
 
   boxIt("asks a person when Pi itself can't open the saved conversation", async () => {

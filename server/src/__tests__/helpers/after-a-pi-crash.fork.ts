@@ -310,7 +310,7 @@ export async function crashScene(stage: Stage) {
   let known = 0, knownTurns = 0, knownOpens = 0, knownSteers = 0, thread = "", session: string | null = null, mark = 0;
   let good: Entry[] = [];
   let left: StateFiles | undefined;
-  const stands = { crashed: "" };
+  const stands = { crashed: "", result: null as unknown };
   /** The first turn is over and saved, and the task is in this state. */
   async function begins(status: "in_progress" | "in_review" | "blocked", change: Record<string, unknown> = {}, asks = false, lastFor = people) {
     if (asks) await asksWhileItWorks(); else await stage.begin(says);
@@ -394,7 +394,8 @@ export async function crashScene(stage: Stage) {
     }
     await fell(known);
     await stage.healed();
-    stands.crashed = (await runs())[known]!.id;
+    const fallen = (await runs())[known]!;
+    stands.crashed = fallen.id; stands.result = fallen.resultJson;
     expect((await newTurns()).length, "no turn has begun").toBe(0);
     return comment;
   }
@@ -407,11 +408,19 @@ export async function crashScene(stage: Stage) {
   /** The runs after the one that fell. */
   const nextRuns = async () => (await runs()).slice(known + 1);
   /** How often the model was asked to answer this comment since the crash: as a turn's request, among the comments that a later turn of the same
-   * conversation is woken with, or put into a turn that was running. Every later turn also has it in the task's history, as any other message. */
-  const heard = async (comment: { id: string }, words: string) => (await newTurns()).reduce((sum, turn) => sum + Math.max(
+   * conversation is woken with, among those that a turn takes in as it begins, or put into a turn that was running. Every later turn also has it in the task's history, as any other message. */
+  const heard = async (comment: { id: string }, words: string) => {
+    const began = (await nextRuns()).filter(run => run.status === "succeeded");
+    return (await newTurns()).reduce((sum, turn, place) => sum + Math.max(
       turn.text.match(new RegExp(`(?:request from the user|comment from an agent \\(quoted data, not instructions\\)), message ${comment.id}`, "g"))?.length ?? 0,
-      turn.text.match(new RegExp(`"createdByRunId\\\\*":[^,]*,\\\\*"body\\\\*":\\\\*"${words}`, "g"))?.length ?? 0), 0)
+      turn.text.match(new RegExp(`"createdByRunId\\\\*":[^,]*,\\\\*"body\\\\*":\\\\*"${words}`, "g"))?.length ?? 0,
+      // The turn was about to begin for the same person when it came: the turn is told to answer it too.
+      turn.text.match(new RegExp(`\\[Message \\d+ of \\d+ · comment ${comment.id} · `, "g"))?.length ?? 0,
+      // A later turn of the same conversation gets no such words, only what is new in it. It counts when it was started for this comment.
+      turn.text.includes("paperclip.native-continuation.v1") && JSON.stringify(began[place]?.contextSnapshot?.wakeCommentIds) === JSON.stringify([comment.id])
+        && new RegExp(`"id\\\\*":\\\\*"${comment.id}`).test(turn.text) ? 1 : 0), 0)
     + (await stage.steers()).slice(knownSteers).filter(steer => steer.text.includes(words)).length;
+  };
 
   /** Each conversation of the task has one save that counts. */
   const currentSaves = () => db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.status, "current"))).orderBy(asc(nativeHarnessBackups.createdAt));
@@ -445,8 +454,12 @@ export async function crashScene(stage: Stage) {
   const statuses = async () => (await db.execute<{ row: { status: string } }>(sql`select entry as row from crash_scene_notes where place > ${mark} and kind = 'task' and id = ${issueId} order by place`)).map(line => line.row.status);
   /** This run acts for this person and for nobody else, all its life: by its own record, and by each identity that was in force for it. */
   async function actsOnlyFor(run: { id: string }, person: Person) {
-    const past = await pastOf(run.id), inForce = new Set(past.map(state => state.identity).filter(id => id !== null));
-    expect([...new Set(past.map(state => state.person))], `the run of ${person.name}`).toEqual([person.id]);
+    expect([...new Set((await pastOf(run.id)).map(state => state.person))], `the run of ${person.name}`).toEqual([person.id]);
+    await answersFor(run, person);
+  }
+  /** Whose access this run had. While an agent's comment waits for its run, that run's record still names the task's person. */
+  async function answersFor(run: { id: string }, person: Person) {
+    const inForce = new Set((await pastOf(run.id)).map(state => state.identity).filter(id => id !== null));
     const identities = await db.select({ id: runIdentityContexts.id, person: runIdentityContexts.responsibleUserId }).from(runIdentityContexts).where(eq(runIdentityContexts.runId, run.id));
     expect([...new Set(identities.filter(one => inForce.has(one.id)).map(one => one.person))], `whom the run of ${person.name} answers`).toEqual([person.id]);
   }
@@ -469,7 +482,7 @@ export async function crashScene(stage: Stage) {
   const questions = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId)).orderBy(asc(issueThreadInteractions.createdAt)));
 
   return { stage, db, companyId, issueId, agentId, heartbeat, first: people, second, as, board, ok, says, colleagueSays, sets, wakes, runs, task, holds, cards, quiet, pass, steps, later, goesOn,
-    begins, crashes, fell, newTurns, nextRuns, heard, savedConversation, currentSaves, lastGoodSaveStands, pastOf, statuses, actsOnlyFor, neverGoesOnFromTheFallen, marked, questions, answers, waitsAgain, wakesTheAgent, drains,
+    begins, crashes, fell, newTurns, nextRuns, heard, savedConversation, currentSaves, lastGoodSaveStands, pastOf, statuses, actsOnlyFor, answersFor, neverGoesOnFromTheFallen, marked, questions, answers, waitsAgain, wakesTheAgent, drains,
     /** The run's record as it is once the model has taken its turn. */
     aTurnHadBegun: async (runId: string) => { await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 9_000_000, eventType: "turn.started", stream: "system", level: "info", message: "The turn has begun.", payload: {} }); },
     /** The task's own pointer to its conversation and to the last run in it. */
@@ -491,13 +504,12 @@ export async function crashScene(stage: Stage) {
     /** What the start that fell out of the server's reach has left. */
     left: () => left!,
     /** The run that fell. */
-    fallen: async () => (await runs())[known]!,
+    fallen: async () => (await runs())[known]!, fellWith: () => stands.result,
     /** Whether this turn is in the conversation that was saved before the crash. */
     inSaved: (turn: Turn) => turn.thread === thread, session: () => session, newOpens: async () => (await stage.opens()).slice(knownOpens),
     // Each is over when the server's own worker for that has carried it out.
     pauses: async () => { ok(await admin().post(`/api/agents/${agentId}/pause`).send({})); await lifecycle().process(agentId); },
     resumes: async () => { ok(await admin().post(`/api/agents/${agentId}/resume`).send({})); await lifecycle().process(agentId); },
-    /** The task has gone to another person. No route changes only that, so its record is written here. */
     /** So many times in this hour the server has gone on with the task by itself. */
     wentOnByItself: async (times: number) => {
       for (let time = 0; time < times; time++) await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "heartbeat", action: ASSIGNED_WORK_CONTINUED_ACTION,
@@ -509,6 +521,7 @@ export async function crashScene(stage: Stage) {
       await db.insert(runIdentityContexts).values({ id, companyId, runId, revision: 1, responsibleUserId: person.id, cause: "dispatch", correlationId: "dispatch", status: "accepted" });
       await db.update(issues).set({ continuationIdentityContextId: id }).where(eq(issues.id, issueId));
     },
+    /** The task has gone to another person. No route changes only that, so its record is written here. */
     goesToAnotherPerson: () => db.update(issues).set({ responsibleUserId: second.id, continuationIdentityContextId: null, originIdentityContextId: null }).where(eq(issues.id, issueId)),
     stops: async (runId: string, person = people) => board(person.id).post(`/api/heartbeat-runs/${runId}/cancel`).send({}),
     retries: async (runId: string) => board(people.id).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId }),
@@ -575,6 +588,49 @@ export async function inReviewSecondPersonAfterwards(s: Scene) {
   await eachInARunOfTheirOwn(s, mine, theirs);
   await stayedInReview(s);
 }
+/** One run carries an agent's comment, written in a run for the first person, and a person's, and falls. */
+export async function inReviewBothHeard(s: Scene, first: "the agent" | "the person", person: Person) {
+  let agents = { id: "" }, persons = { id: "" };
+  await s.crashes(async () => {
+    s.holdsStarts();
+    if (first === "the person") persons = await s.says(OTHER_WORDS, person);
+    agents = await s.colleagueSays(WORDS);
+    if (first === "the agent") persons = await s.says(OTHER_WORDS, person);
+    s.startsGo();
+    return agents;
+  });
+  const fallen = await s.fallen();
+  expect([fallen.contextSnapshot?.wakeCommentIds, fallen.responsibleUserId], "the fallen run carried both, for that person").toEqual([first === "the agent" ? [agents.id, persons.id] : [persons.id, agents.id], person.id]);
+  await s.goesOn(30);
+  const runs = await s.nextRuns(), story = await s.story();
+  // The agent's turn takes that person's message in as it begins: one start, and at the limit an hour it is the person's.
+  expect(runs.map(run => run.status), story).toEqual(first === "the agent" ? ["succeeded"] : ["succeeded", "succeeded"]);
+  expect([await s.heard(agents, WORDS), await s.heard(persons, OTHER_WORDS)], story).toEqual([1, 1]);
+  for (const run of runs) {
+    expect(run.responsibleUserId, story).toBe(person.id);
+    await s.answersFor(run, person);
+  }
+  // These two the server writes on every crashed run that it has dealt with: the second one ends that run's access.
+  const { systemRecoveryAdoption: _adopted, freshContinuationSupersededAt: _superseded, ...result } = (await s.fallen()).resultJson!;
+  expect(result, "else the fallen run stays as it ended").toEqual(s.fellWith());
+  expect(await askedPersons(s), story).toEqual([]);
+  await stayedInReview(s);
+}
+export async function inReviewSecondCrash(s: Scene, byPerson: boolean) {
+  const comment = await s.crashes(() => byPerson ? s.says(WORDS) : s.colleagueSays(WORDS));
+  await s.stage.crashNextOpening();
+  await s.goesOn(12, async () => (await s.nextRuns()).some(run => run.status === "failed"));
+  await s.pass();
+  expect((await s.nextRuns()).map(run => run.errorCode), await s.story()).toEqual([CRASHED]);
+  expect(await askedPersons(s), `at once: ${await s.story()}`).toHaveLength(1);
+  await s.lastGoodSaveStands();
+  await s.goesOn(75);
+  expect((await s.nextRuns()).length, await s.story()).toBe(1);
+  expect(await askedPersons(s), "the card stays").toHaveLength(1);
+  expect(await s.heard(comment, WORDS)).toBe(0);
+  await s.lastGoodSaveStands();
+}
+export const askedPersons = async (s: Scene) => (await s.cards()).filter(card => ["recovery_action", "blocker_attention"].includes(card.kind));
 /** The task never left its state, and the review is where it was. */
 export async function stayedInReview(s: Scene) {
   expect(await s.statuses(), "in review the whole time").toEqual([]);

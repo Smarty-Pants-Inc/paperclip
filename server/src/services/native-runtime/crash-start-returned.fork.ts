@@ -12,6 +12,7 @@ import type { SavedDecision } from "../saved-receipt-authority.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 import { ownStopHolds, personStopRecords, stoppedAt } from "./crash-start-stop.fork.js";
 import { providerWorkedFor, runFellOpeningConversation } from "./fallen-start.fork.js";
+import { crashInputReturnedSql } from "./crash-input-returned.fork.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 import { personBlockedTaskDuringRun } from "./person-block.fork.js";
@@ -193,7 +194,7 @@ async function queueAgain(tx: Tx, run: { id: string; companyId: string; issueId:
 export async function returnOthersInputOfStoppedFall(db: Db, scope: { id: string; companyId: string; issueId: string }, holdId: string, stopper: string | null, now: Date): Promise<void> {
   const { companyId, issueId } = scope;
   const [run] = await db.select({ agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot, resultJson: personStopRecords,
-    settled: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
+    settled: sql<boolean>`${crashInputReturnedSql(issueId)} or coalesce(${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb, false)` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.id))).for("update");
   if (!run || run.settled || !await runFellOpeningConversation(db, { companyId, runId: scope.id })) return;
   // The task has another agent now: that one reads the messages in the task, and nothing goes back to this one.
