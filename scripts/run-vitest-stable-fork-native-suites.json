@@ -260,5 +260,6 @@
   "server/src/services/native-runtime/pre-turn-busy-upload.hq.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.hq.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-two-broken-turns.hq.fork.integration.test.ts",
-  "server/src/services/native-runtime/startup-stop-keeps-conversation.hq.fork.integration.test.ts"
+  "server/src/services/native-runtime/startup-stop-keeps-conversation.hq.fork.integration.test.ts",
+  "server/src/services/native-runtime/idle-runner-permit-ended.fork.integration.test.ts"
 ]
