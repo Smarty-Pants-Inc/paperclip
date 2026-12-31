@@ -31,6 +31,11 @@ describe("status-line slot wait", () => {
         state={taskChatLineState({ status, execution: projection, stopping, reconnecting: false, items: [] })} />
     </MemoryRouter>));
   }
+  it("keeps non-model holds on their own label", () => {
+    render("queued", { ...execution, cause: "server_at_capacity", agentQueue: null,
+      label: "Waiting for server capacity", nextAction: "No action needed." });
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("Waiting for server capacity");
+  });
   it("names a taken run slot in plain words, with no count and no Configure link", () => {
     render();
     const label = container.querySelector('[role="status"]')!;

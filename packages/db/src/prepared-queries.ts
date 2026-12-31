@@ -51,9 +51,8 @@ export type PreparedQueryState = {
   pinsTaken: number;
   /** Pin slots taken per pin name. */
   pinNames: Map<string, number>;
-  /** How long a marked text may be, and the marks already reported because their text holds no slot. */
+  /** How long a marked text may be. */
   markedMaxLength: number;
-  reported: Set<string>;
   /** The one hinted long SELECT, held outside both budgets. */
   long: string | null;
   demoted: Set<string>;
@@ -86,7 +85,6 @@ export function createPreparedQueryState(options: { limit?: number; maxLength?: 
     pinNames: new Map(),
     // Keep an explicit caller limit a hard cap, even for marked texts.
     markedMaxLength: options.maxLength ?? MARKED_PREPARED_QUERY_TEXT_MAX_LENGTH,
-    reported: new Set(),
     long: null,
     demoted: new Set(),
     stats: { unprepared: 0, demoted: 0, retried: 0, restartedTransactions: 0 },
@@ -97,7 +95,7 @@ export function preparedQueryStats(state: PreparedQueryState): PreparedQueryStat
   return { texts: state.texts.size, pinned: state.pinned.size, ...state.stats };
 }
 
-export function isPreparedStatementFailure(error: unknown): boolean {
+export function isPreparedStatementFailure(error: unknown): error is { code: "26000" | "42P05" | "0A000" } {
   if (typeof error !== "object" || error === null) return false;
   const { code, routine, message } = error as { code?: unknown; routine?: unknown; message?: unknown };
   if (code === "26000" || code === "42P05") return true;
@@ -105,11 +103,15 @@ export function isPreparedStatementFailure(error: unknown): boolean {
     || (typeof message === "string" && message.includes("cached plan must not change result type")));
 }
 
-/** A mark whose text holds no slot is planned on every call again, and nothing else shows it. Once for each name and cause. */
-function reportUnheld(state: PreparedQueryState, name: string, text: string, cause = ""): void {
-  if (state.reported.has(name + cause)) return;
-  state.reported.add(name + cause);
-  console.warn(`Prepared statement mark "${name}" holds no slot of its own: ${cause}${text.length} characters (limit ${state.markedMaxLength}), `
+// Report each name and cause once per process, even across clients with separate slot budgets.
+const reportedUnheld = new Set<string>();
+function reportUnheld(state: PreparedQueryState, name: string, text: string, cause: string): void {
+  const key = `${name}:${cause}`;
+  if (reportedUnheld.has(key)) return;
+  reportedUnheld.add(key);
+  const size = `${text.length} characters (limit ${state.markedMaxLength})`;
+  const detail = cause === "too long" ? `${size} is too long` : `${cause}, ${size}`;
+  console.warn(`Prepared statement mark "${name}" holds no slot of its own: ${detail}, `
     + `${state.pinNames.get(name) ?? 0} of ${PREPARED_QUERY_PIN_TEXTS_PER_NAME} texts of this name and ${state.pinsTaken} of ${state.pinLimit} slots taken`);
 }
 const markIn = (text: string) => { const mark = ANY_MARK.exec(text); return mark && (mark[1] ?? "long"); };
@@ -121,7 +123,10 @@ function shouldPrepare(state: PreparedQueryState, text: string): boolean {
   // The one hinted long SELECT takes its own slot, whatever the other budgets hold. A demoted one may still occupy
   // backend memory, so its slot is not reused.
   if (text.length > state.maxLength && text.startsWith(`select ${LONG_PREPARED_SELECT_HINT} `)) {
-    if (!state.longSelectAvailable || text.length > state.markedMaxLength) return reportUnheld(state, "long", text), refuse();
+    if (!state.longSelectAvailable || text.length > state.markedMaxLength) {
+      reportUnheld(state, "long", text, text.length > state.markedMaxLength ? "too long" : "the long slot is taken");
+      return refuse();
+    }
     state.longSelectAvailable = false;
     state.long = text;
     return true;
@@ -135,11 +140,12 @@ function shouldPrepare(state: PreparedQueryState, text: string): boolean {
       state.pinned.add(text);
       return true;
     }
-    reportUnheld(state, pinName, text);
+    reportUnheld(state, pinName, text, text.length > state.markedMaxLength ? "too long"
+      : pinsOfName >= PREPARED_QUERY_PIN_TEXTS_PER_NAME ? "no slot left for this name" : "no pin slots left");
   } else {
     const misplaced = markIn(text);
     // A short text with the hint for a long one takes a first-come slot like any other.
-    if (misplaced && (misplaced !== "long" || text.length > state.maxLength)) reportUnheld(state, misplaced, text, "the mark does not begin the statement, ");
+    if (misplaced && (misplaced !== "long" || text.length > state.maxLength)) reportUnheld(state, misplaced, text, "the mark does not begin the statement");
   }
   if (text.length > state.maxLength) return refuse();
   // A pinned text past its name's bound or the pin limit competes for a first-come slot like any other.
@@ -148,7 +154,7 @@ function shouldPrepare(state: PreparedQueryState, text: string): boolean {
   return true;
 }
 
-function demote(state: PreparedQueryState, text: string): void {
+function demote(state: PreparedQueryState, text: string, code: string): void {
   if (state.demoted.has(text)) return;
   state.texts.delete(text);
   state.pinned.delete(text);
@@ -156,7 +162,11 @@ function demote(state: PreparedQueryState, text: string): void {
   state.demoted.add(text);
   state.stats.demoted++;
   const lost = markIn(text);
-  if (lost) reportUnheld(state, lost, text, "what it returns has changed, so it is planned at every call until this process ends, ");
+  if (!lost) return;
+  const cause = code === "26000" ? "the prepared statement is gone"
+    : code === "42P05" ? "the statement name is taken"
+    : code === "0A000" ? "what it returns has changed" : "cause not known";
+  reportUnheld(state, lost, text, `${cause}, so it is planned at every call until this process ends (${code})`);
 }
 
 const TRANSACTION_SETUP = /^\s*set\s+transaction\b/i;
@@ -213,7 +223,7 @@ export function installPreparedQueries(client: unknown, state: PreparedQueryStat
         const reject = query.reject;
         query.reject = (error: unknown) => {
           if (tracked.explicit() !== undefined || !isPreparedStatementFailure(error)) return reject(error);
-          demote(state, text);
+          demote(state, text, error.code);
           if (query.cursorFn || query.forEachFn || query.onlyDescribe || options?.onexecute) return reject(error);
           const params = index === 2 ? args[1] : [];
           const unprepared = { ...options, prepare: false };

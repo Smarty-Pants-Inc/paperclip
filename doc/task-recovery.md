@@ -58,7 +58,8 @@ the run's own, no resume of it was refused and the task has no external chat.
 When the server's own second try, or an earlier Retry in that session, broke off
 too, it does so as long as one of the session's last two runs got something done:
 words, thinking or a tool call. After two runs that did nothing, after a refusal
-and after a request that the provider rejected, the Retry starts fresh.
+and after a request that the provider rejected, the Retry starts fresh, also when
+a run that did nothing came after the refusal or rejection.
 
 Either choice consumes the generation's one alternative attempt. Preparing the
 same attempt again after a restart reuses the directory that attempt already

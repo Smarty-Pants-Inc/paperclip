@@ -110,6 +110,8 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
   // and emit only small scalar fields so PostgreSQL neither re-detoasts large
   // TOASTed `heartbeat_run_events.payload` blobs nor spills multi-KB JSONB rows
   // to temp disk in downstream Hash/Sort nodes.
+  // No activity id map means no possible match. The lateral OFFSET 0 keeps that test
+  // outside the values scan even in a nested loop, without capping matches.
   return sql`(
     select ${runIdSelect}kind, identity, min(seq) first_seq, (array_agg(observed_at order by seq))[1] first_at,
       min(seq) filter (where event_type in ('tool.execution.started','tool.execution.progressed')) execution,
@@ -216,8 +218,12 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
           and er."eventType" = e.event_type
         offset 0
       ) e
-      left join (values ${activityRows}) activity(type, schema, id_key, name)
-        on activity.type = e.event_type and e.p_schema = activity.schema and (e.p_activity_ids ->> activity.id_key) is not null
+      left join lateral (
+        select * from (values ${activityRows}) a(type, schema, id_key, name)
+        where e.p_activity_ids is not null and a.type = e.event_type and e.p_schema = a.schema
+          and (e.p_activity_ids ->> a.id_key) is not null
+        offset 0
+      ) activity on true
       where case when e.reasoning then e.reasoning_id is not null else (
           (e.event_type in ('tool.execution.started','tool.execution.progressed','tool.execution.completed') and e.p_schema = 'paperclip.tool.execution.v1')
           or (e.event_type in ('item.started','item.completed') and e.item_type in ('tooluse','toolresult'))

@@ -40,6 +40,8 @@ export async function runnerApplicationFrontier(db: Db, binding: { companyId: st
   for (;;) {
     const rows = await db.select({
       sourceSeq: heartbeatRunEvents.sourceSeq,
+      sourceEventId: heartbeatRunEvents.sourceEventId,
+      emittedAt: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,emittedAt}'`,
       eventType: heartbeatRunEvents.eventType,
       turnId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}'`,
       itemId: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,itemId}'`,
@@ -62,7 +64,12 @@ export async function runnerApplicationFrontier(db: Db, binding: { companyId: st
       }
       if (frontier === null) frontier = { sourceEventId: row.deliveryEventId, sourceSeq: deliverySeq, committed: [] };
       else if (row.deliveryEventId !== frontier.sourceEventId) return frontier;
+      // A checkpoint can trail the transcript. Preserve the driver's identity as well as
+      // the Runner's so its existing append receipt can acknowledge the same end again.
       frontier.committed.push({ eventType: row.eventType, ordinal: Number(row.ordinal),
+        ...(row.sourceSeq && row.sourceEventId && row.emittedAt ? { original: {
+          sourceEventId: row.sourceEventId, sourceSeq: row.sourceSeq, emittedAt: row.emittedAt,
+        } } : {}),
         ...(row.turnId ? { turnId: row.turnId } : {}), ...(row.itemId ? { itemId: row.itemId } : {}) });
     }
     // No row names a Runner event. If one still came from a Runner event (a

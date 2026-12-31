@@ -348,17 +348,24 @@ describe("a manual Pause during a person's Stop", () => {
     }
   }
 
-  it.each(["cancelled", "done"] as const)("a person's fresh comment still reaches a task already %s", async status => {
+  it.each(["cancelled", "done"] as const)("a fresh comment on a %s task respects cancellation until Resume", async status => {
     const { agentId, companyId, member, runId } = await stopped();
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     const [issue] = await db.insert(issues).values({ companyId, title: "Reopen", status,
       assigneeAgentId: agentId, responsibleUserId: member, [status === "cancelled" ? "cancelledAt" : "completedAt"]: new Date() }).returning();
     const issueId = issue!.id;
     const { id } = await issueService(db).addComment(issueId, "A new question after the task closed.", { userId: member });
-    await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_reopened_via_comment",
+    const wake = () => heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_reopened_via_comment",
       payload: { issueId, commentId: id }, requestedByActorType: "user", requestedByActorId: member,
       contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_reopened_via_comment",
         commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+    await wake();
+    if (status === "cancelled") {
+      expect(await claimWithIdentity(companyId, agentId, issueId)).toEqual([]);
+      // A note alone cannot undo cancellation. An explicit Resume reopens before sending the wake.
+      await db.update(issues).set({ status: "todo", cancelledAt: null }).where(eq(issues.id, issueId));
+      await wake();
+    }
     expect(await claimWithIdentity(companyId, agentId, issueId)).toMatchObject([{ active: member, ids: [id], message: id }]);
   });
 
@@ -440,6 +447,11 @@ describe("a manual Pause during a person's Stop", () => {
         }
       }
       if (first === "budget alone") return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
+      if (first === "unrelated") {
+        // Break the predecessor link before Pause can start either cancellation sweep.
+        await db.update(agentWakeupRequests).set({ payload: { ...(await wake()).payload, promotedAfterPersonStopRunId: randomUUID() } })
+          .where(eq(agentWakeupRequests.id, queued[0]!.wakeupRequestId!));
+      }
       if (first === "pause after prefetch") {
         let paused = false;
         const raced = await claimWithIdentity(f.companyId, f.agentId, f.issueId, async () => {
@@ -456,17 +468,15 @@ describe("a manual Pause during a person's Stop", () => {
         expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null }]);
         expect(await wake()).toMatchObject({ status: "queued", runId: queued[0]!.id });
       } else await lifecycle.pauseAgent(f.agentId);
+      if (first === "route" || first === "unrelated") await heartbeat.cancelActiveForAgent(f.agentId);
+      // The worker can win the run cancellation and still be settling its wake when the route returns.
+      await work.process(f.agentId);
+      expect(await state()).toBe("paused");
       if (first === "unrelated") {
-        // The label alone must not exempt a run with no matching predecessor.
-        await db.update(agentWakeupRequests).set({ payload: { ...(await wake()).payload, promotedAfterPersonStopRunId: randomUUID() } })
-          .where(eq(agentWakeupRequests.id, queued[0]!.wakeupRequestId!));
-        await heartbeat.cancelActiveForAgent(f.agentId);
+        expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "cancelled", startedAt: null }]);
         expect((await wake()).status).toBe("cancelled");
         return;
       }
-      if (first === "route") await heartbeat.cancelActiveForAgent(f.agentId);
-      await work.process(f.agentId);
-      expect(await state()).toBe("paused");
       if (first === "worker") await heartbeat.cancelActiveForAgent(f.agentId);
       expect(await wake()).toMatchObject({ status: "queued", runId: queued[0]!.id });
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null }]);

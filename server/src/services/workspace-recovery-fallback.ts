@@ -9,7 +9,7 @@ import {
   agentWakeupRequests, assets, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
   agents, issueAttachments, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, statusDecisionEffects, toolInvocations, workspaceOperations, type Db,
 } from "@paperclipai/db";
-import { isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation } from "@paperclipai/shared";
+import { isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type Environment, type EnvironmentLease, type ExecutionReconciliation, requiresExecutionReconciliation } from "@paperclipai/shared";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { boundedErrorFields } from "../lib/bounded-log.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
@@ -29,9 +29,11 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, SANDBOX_ALLOCATION_HOLDER_STATUSES, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
+import { isRestartClassFailureCode } from "./continuation-cause.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { blockedBesideUnreceiptedHold, holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { isSystemHeldProviderCrash, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
@@ -420,10 +422,14 @@ async function runBlockedTask(tx: Db, action: typeof issueRecoveryActions.$infer
   const receipts = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
   if (action.evidence.workspaceFinalizationBlock !== undefined) receipts.push(action);
-  // While another hold of the run is open, the block is still that one's: its own next start knows why a saved conversation can't go on.
-  if (receipts.some(hold => hold.id !== action.id && ["active", "escalated"].includes(hold.status))) return false;
-  return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run)) && "receipt"
-    : !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run) && "timing";
+  const timing = () => !issue.unblockDescriptor && holdOwnsBlockedStatus(action, issue, run) && "timing" as const;
+  // While another hold of the run is open that the server goes on from by itself, the block is still that one's: its own next start knows why
+  // a saved conversation can't go on. Nobody goes on from any other: there the files' own rule decides, or the task would stand.
+  const open = receipts.filter(hold => hold.id !== action.id && ["active", "escalated"].includes(hold.status));
+  if (open.some(hold => isRestartClassFailureCode(hold.cause) || requiresExecutionReconciliation(hold.cause) || isSystemHeldProviderCrash(hold)
+    || systemSignInWait(hold))) return false;
+  if (open.length) return timing();
+  return receipts.length ? receipts.some(hold => holdOwnsBlockedStatus(hold, issue, run)) && "receipt" : timing();
 }
 
 /** The person's route on a stopped run's kept block: a Stop is never continued by itself. */

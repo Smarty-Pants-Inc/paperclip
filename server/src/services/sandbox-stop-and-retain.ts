@@ -2,7 +2,6 @@ import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cl
 import { cleanupLastUsedAt } from "./reusable-sandbox-kept-marker.js";
 import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { ABANDONED_WORKSPACE_FILES_RETENTION_MS } from "./remote-workspace-epoch-abandonment.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { readSandboxOpenInDoubt, SANDBOX_OPEN_IN_DOUBT_KEY, sandboxStillInDoubt } from "./sandbox-open-in-doubt.fork.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
@@ -14,10 +13,67 @@ import { environmentLeases, heartbeatRuns, sandboxCreationOperations, type Db } 
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasNativeWorkspaceExportResume, readNativeWorkspaceExportResume, settleNativeWorkspaceExportResume } from "./native-runtime/native-workspace-export-resume.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
 import type { SandboxAbsenceProof } from "./sandbox-absence-proof.js";
+
+/** Fork: on a lease whose sandbox was stopped by somebody else than the server that held its agent. His program can still be in it.
+ * `stoppedAt` is the Emergency STOP that it was stopped for, if there was one. */
+export const STOPPED_FOR_HOLDER_KEY = "stoppedForHolder";
+
+/** A running sandbox that is kept between turns. Every other lease goes the ordinary way of the press, also one that has its note already. */
+export function keptSandboxRunning() {
+  return sql`(${environmentLeases.status} in ('active', 'retained')
+    and ${environmentLeases.leasePolicy} = 'reuse_by_environment' and ${environmentLeases.metadata}->>'driver' = 'sandbox'
+    and ${environmentLeases.heartbeatRunId} is not null and ${environmentLeases.providerLeaseId} is not null
+    and ${environmentLeases.provider} <> 'local'
+    and not (${environmentLeases.metadata} ?| array['sandboxStopAndRetain', 'nativeWorkspaceExportResume']))`;
+}
+
+/** The same, until the sandbox is down: the holder writes his note, and then needs seconds to close the session before he stops
+ * it. A record of files to be saved changes the policy. Not once it is stopped for him. */
+export function sandboxOfItsHolder() {
+  return sql`coalesce(${environmentLeases.status} in ('active', 'retained', 'pending_cleanup')
+    and coalesce(${environmentLeases.metadata}#>>'{workspaceRestoreRecovery,originalLeasePolicy}', ${environmentLeases.leasePolicy}) = 'reuse_by_environment'
+    and ${environmentLeases.metadata}->>'driver' = 'sandbox' and ${environmentLeases.heartbeatRunId} is not null
+    and ${environmentLeases.providerLeaseId} is not null and ${environmentLeases.provider} <> 'local'
+    and not (${environmentLeases.metadata} ? 'nativeWorkspaceExportResume')
+    and ${environmentLeases.metadata}#>>'{stoppedForHolder,leaseId}' is distinct from ${environmentLeases.id}::text, false)`;
+}
+
+/** For the write of any note: during a STOP it is the holder's, whoever has closed the run. Only a note that says that it was
+ * written for him is not. A save of the files writes one as well, and took the sandbox from under a program still ending. */
+export function sandboxNotLeftToHolder() {
+  return sql`not (${sandboxOfItsHolder()} and ${environmentLeases.metadata}#>>'{leaseController,bootId}' is distinct from ${currentControllerBootId()}
+    and exists (select 1 from companies company where company.id = ${environmentLeases.companyId}
+      and company.status = 'paused' and company.pause_reason = 'emergency_stop'))`;
+}
+
+const stoppedForHolderMark = () => sql`jsonb_build_object(${STOPPED_FOR_HOLDER_KEY}::text, jsonb_build_object('leaseId', ${environmentLeases.id}::text,
+  'stoppedAt', (select company.stopped_at from companies company where company.id = ${environmentLeases.companyId})))`;
+
+/** The holder's note is there, and he has not begun the stop: the next cleanup sends it, for him. */
+export function notedAndNotStopped() {
+  return sql`(${environmentLeases.status} = 'pending_cleanup' and ${environmentLeases.metadata} ? 'sandboxStopAndRetain' and ${sandboxOfItsHolder()}
+    and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'
+    and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0')`;
+}
+
+export async function sendHoldersStopForHim(tx: Db, lease: { id: string; companyId: string; heartbeatRunId: string | null }): Promise<boolean> {
+  const marked = await writeEnvironmentCleanup(tx, write => write.update(environmentLeases)
+    .set({ metadata: sql`${environmentLeases.metadata} || ${stoppedForHolderMark()}` })
+    .where(and(eq(environmentLeases.id, lease.id), notedAndNotStopped())).returning({ id: environmentLeases.id }),
+  { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
+  return marked.length > 0;
+}
+
+/** Fork: on the old lease of a sandbox that is being woken (`until`: no answer can come after it), or whose wake got no
+ * answer (`until` 0). There is no new lease yet, and the old one still says that the sandbox is stopped. */
+export const SANDBOX_WAKE_KEY = "sandboxWakeAttempt";
 
 type Lease = Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "metadata">;
+/** Fork: how long a sandbox is kept that was put away, or that holds folders which a save left out. */
+export const KEPT_SANDBOX_MS = 30 * 24 * 60 * 60_000;
 export const SANDBOX_STOP_AND_RETAIN_KEY = "sandboxStopAndRetain";
 /** Fork: what a cleanup answers when a provider without a stop call has put a sandbox away for its next use. */
 export const SANDBOX_PUT_AWAY = Symbol("sandbox put away");
@@ -152,7 +208,8 @@ export async function confirmSandboxRecoveryRestart(db: Db, lease: typeof enviro
  * it can be up all the same, so the lease says so, and the cleanup stops it later (stopSandboxesOpenedInDoubt). */
 export async function restoreSandboxStopAfterFailedRestart(db: Db, lease: typeof environmentLeases.$inferSelect, options: { attemptId: string }) {
   const prior = suspendedSandboxStop(lease);
-  if (!prior) return null;
+  // A reusable sandbox may have woken even if its reply was lost. Keep the stop pending until the provider confirms it again.
+  if (!prior || lease.leasePolicy === "reuse_by_environment") return null;
   const restored = { remoteExecutionTermination: prior.remoteExecutionTermination,
     ...(prior.sandboxStopAndRetainReceipt === undefined ? {} : { sandboxStopAndRetainReceipt: prior.sandboxStopAndRetainReceipt }) };
   if ((restored.remoteExecutionTermination as { state?: unknown } | undefined)?.state !== "stopped"
@@ -201,17 +258,19 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
  * whatever cleanup it was waiting on: its pending-cleanup sweep then dispatches
  * the stop and retries it until the provider confirms. A destroyed sandbox, a
  * stop already in progress and a sandbox another lease holds are left alone;
- * the caller verifies that the run has ended. */
-export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect) {
+ * the caller verifies that the run has ended, or that its company is on Emergency STOP (`metadata` then says so). */
+export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
+  metadata?: Record<string, unknown>) {
   if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId
     || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)
     || (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") return null;
-  return prepareStopAndRetain(db, lease, lease.status);
+  return prepareStopAndRetain(db, lease, lease.status, {}, metadata && { leasePolicy: lease.leasePolicy, metadata });
 }
 
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},
   retention?: { leasePolicy: string; metadata: Record<string, unknown> }, condition?: SQL, claim?: Record<string, unknown>) {
   const requestId = randomUUID(), now = new Date();
+  const forHolder = recovery.recoveredOrphanedRunLease === true || retention?.metadata[STOPPED_FOR_HOLDER_KEY] !== undefined;
   const intent = { schema: "paperclip.sandbox-stop-and-retain.v1", requestId,
     companyId: lease.companyId, runId: lease.heartbeatRunId, leaseId: lease.id,
     provider: lease.provider, providerLeaseId: lease.providerLeaseId,
@@ -222,20 +281,21 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     ...(retention ? { leasePolicy: retention.leasePolicy } : {}),
     // A destroy claim turned into this stop drops its recorded destroy method.
     metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'
-      - ${fromStatus === "pending_cleanup" ? "pluginLeaseCleanupMethod" : ""}::text - ${claim ? "pendingCleanupController" : ""}::text) || ${JSON.stringify({
+      - ${fromStatus === "pending_cleanup" ? "pluginLeaseCleanupMethod" : ""}::text - ${claim ? "pendingCleanupController" : ""}::text
+      - (case when (${environmentLeases.metadata}#>>'{sandboxWakeAttempt,until}')::numeric > ${Date.now()} then '' else ${SANDBOX_WAKE_KEY} end)::text) || ${JSON.stringify({
       [SANDBOX_STOP_AND_RETAIN_KEY]: intent, pendingCleanupAttemptId: requestId,
       ...(fromStatus === "active" && Object.keys(recovery).length
         ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { ...recovery, runId: lease.heartbeatRunId, recoveredAt: now.toISOString() } } : {}),
       pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0,
       pendingCleanupRetryAfterMs: 0, pendingCleanupRetryAttempts: 0, pendingCleanupRetryCapWarned: false,
       ...retention?.metadata, ...claim,
-    })}::jsonb`,
+    })}::jsonb || ${forHolder ? stoppedForHolderMark() : sql`'{}'::jsonb`}`,
   }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId),
     eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId!), eq(environmentLeases.status, fromStatus),
     sql`${environmentLeases.provider} is not distinct from ${lease.provider}`,
     sql`${environmentLeases.providerLeaseId} is not distinct from ${lease.providerLeaseId}`,
     sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`,
-    condition,
+    condition, forHolder ? undefined : sandboxNotLeftToHolder(),
   )).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return updated ?? null;
 }
@@ -267,7 +327,11 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
   const receipt = remoteTerminationReceipt(lease, options.receipt);
   const record = (connection: Db) => recordStopOnlyReceipt(connection, lease, options, intent, receipt);
   const runId = lease.heartbeatRunId;
-  if (!receipt || !runId || !readWarmCloseOwed(lease)?.borrowedCloseBootId) return record(db);
+  // Fork: so may the first settlement of any start that was stopped before its dispatch, on whatever computer.
+  const [stoppedStart] = receipt && runId ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+    eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
+    sql`${heartbeatRuns.resultJson}->>'preDispatchCancellationSettledAt' is not null`)) : [];
+  if (!receipt || !runId || !stoppedStart && !readWarmCloseOwed(lease)?.borrowedCloseBootId) return record(db);
 
   // The cancelled waiter's first settlement may have preceded this receipt. Retry in the
   // receipt transaction (task → run → lease), whether release or the cleanup sweep delivered it.
@@ -278,7 +342,7 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
     await lockWorkspaceRunParents(tx, lease.companyId, runId);
     const connection = tx as unknown as Db;
     const released = await record(connection);
-    if (!released || !readWarmCloseOwed(released)?.borrowedCloseBootId) return released;
+    if (!released || !stoppedStart && !readWarmCloseOwed(released)?.borrowedCloseBootId) return released;
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
       eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
       eq(heartbeatRuns.status, "cancelled")));
@@ -305,7 +369,7 @@ async function settlePutAwaySandbox(db: Db, lease: Lease, attemptId: string) {
     return tx.update(environmentLeases).set({
       status: "retained", cleanupStatus: "success", failureReason: null, lastUsedAt: cleanupLastUsedAt(now), updatedAt: now,
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetain') || ${JSON.stringify({
-        [SANDBOX_PUT_AWAY_KEY]: { at: now.toISOString(), until: new Date(now.getTime() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() },
+        [SANDBOX_PUT_AWAY_KEY]: { at: now.toISOString(), until: new Date(now.getTime() + KEPT_SANDBOX_MS).toISOString() },
         pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
     }).where(stopOnlyAttempt(lease, attemptId)).returning();
   }, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });

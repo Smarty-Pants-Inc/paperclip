@@ -57,6 +57,12 @@ export function preloadIssueDetail(): Plugin {
       const chatDependencies = agentChat
         ? [...new Set([...collectDependencies(agentChat.fileName), ...issueDependencies])]
         : issueDependencies;
+      const interactionCard = Object.values(bundle ?? {}).find((chunk) =>
+        chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/components/task-chat/TaskChatInteractionCard.tsx")),
+      );
+      const chatCardDependencies = interactionCard
+        ? collectDependencies(interactionCard.fileName).filter((href) => !chatDependencies.includes(href))
+        : [];
       const issuesCollectionDependencies = issuesCollection ? collectDependencies(issuesCollection.fileName) : [];
       const inboxCollectionDependencies = inboxCollection ? collectDependencies(inboxCollection.fileName) : [];
       return [{
@@ -150,6 +156,13 @@ export function preloadIssueDetail(): Plugin {
                       .then(response => response.ok
                         ? response.json()
                         : (response.status === 401 || response.status === 403 || response.status === 404 ? { __earlyBootstrapHttpStatus: response.status } : null))
+                      .then(data => {
+                        // The chat waits for its cards' code. Fetch it only when this chat has cards.
+                        if (data?.bootstrap?.interactions?.length) {
+                          for (const href of ${JSON.stringify(chatCardDependencies)}) append(href);
+                        }
+                        return data;
+                      })
                       .catch(() => null),
                   };
                 }

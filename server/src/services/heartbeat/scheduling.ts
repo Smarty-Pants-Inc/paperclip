@@ -22,6 +22,7 @@ import {
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   EXECUTION_RECONCILIATION_CAUSES,
   isUuidLike,
+  isAgentStatusInvokable,
 } from "@paperclipai/shared";
 import {
   and,
@@ -61,7 +62,6 @@ import { logger } from "../../middleware/logger.js";
 import { REFUSED_TEXT_STANDS_REASON } from "../issue-dependency-wakeups.js";
 import { refusedTextStandsForAgents } from "../native-runtime/refused-conversation.fork.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
-import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
@@ -1412,14 +1412,29 @@ export function createHeartbeatScheduling(
     const agentsByCompany = groupAgentOrgRowsByCompany(
       allAgents.map(toAgentOrgRow),
     );
+    // Fork: timers need only the verdict from getAgentOrgChainHealth. Walk
+    // down once per company: cycles and missing or foreign managers cannot
+    // be reached from a root. Only terminated managers cut off descendants.
+    const rooted = new Set<string>();
+    for (const company of agentsByCompany.values()) {
+      const children = new Map<string, typeof company>();
+      const pending: typeof company = [];
+      for (const agent of company) {
+        if (!agent.reportsTo) { pending.push(agent); continue; }
+        const reports = children.get(agent.reportsTo) ?? [];
+        reports.push(agent);
+        children.set(agent.reportsTo, reports);
+      }
+      for (const agent of pending) {
+        if (agent.status === "terminated") continue;
+        rooted.add(agent.id);
+        for (const report of children.get(agent.id) ?? []) pending.push(report);
+      }
+    }
     const eligible: Array<{ agent: typeof agents.$inferSelect; intervalSec: number }> = [];
 
     for (const agent of allAgents) {
-      const invokability = evaluateAgentInvokability(
-        toAgentOrgRow(agent),
-        agentsByCompany.get(agent.companyId) ?? [],
-      );
-      if (!invokability.invokable) continue;
+      if (!rooted.has(agent.id) || !isAgentStatusInvokable(agent.status)) continue;
       if (!supportsUnscopedTimerHeartbeat(agent)) continue;
       const policy = parseHeartbeatPolicy(agent);
       if (!policy.enabled || policy.intervalSec <= 0) continue;

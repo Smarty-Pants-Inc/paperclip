@@ -5,10 +5,12 @@
 // inbound steering alike. The copy is masked with every value registered for the issue's runs AND the live run, in both
 // registries (paperclipSecretRedactions, and paperclipOutputSecretRedactions: the run's resolved environment secrets).
 // When a registry cannot be read, nothing is sent and the message keeps its normal queued path.
-// A follow-up with files is not steered either: steering carries only text, and the files reach the run only through
-// the normal wake's file handoff.
+// A follow-up with files is steered with a line for each file, masked as the text is. One whose files the live turn
+// can't take keeps its queued wake, and the normal wake's file handoff.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { readUnreadSteeredMessages } from "../services/native-runtime/unread-steered-messages.js";
+import { buildLowTrustSourceTrust } from "../services/source-trust.js";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -77,7 +79,7 @@ const support = await getEmbeddedPostgresTestSupport();
   beforeEach(() => { sent.length = 0; });
 
   /** A chat run that already replied, a value registered for its issue, and a follow-up carrying it, saved mid-turn. */
-  async function chat(input: { file?: boolean; beforeReply?: boolean } = {}) {
+  async function chat(input: { file?: { byteSize?: number; originalFilename?: string }; beforeReply?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const runCreatedAt = new Date(Date.now() - 300_000);
     const at = (ms: number) => new Date(runCreatedAt.getTime() + ms);
@@ -104,7 +106,7 @@ const support = await getEmbeddedPostgresTestSupport();
       authorUserId: userId, body: `the log says token=${SECRET} failed`, createdAt: at(30_000) });
     if (input.file) {
       const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: `steer/${followUpId}`,
-        contentType: "text/plain", byteSize: 3, sha256: "0".repeat(64) }).returning();
+        contentType: "text/plain", byteSize: 3, sha256: "0".repeat(64), ...input.file }).returning();
       await db.insert(issueAttachments).values({ companyId, issueId: issue!.id, assetId: asset!.id, issueCommentId: followUpId });
     }
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
@@ -161,11 +163,60 @@ const support = await getEmbeddedPostgresTestSupport();
       .toEqual({ sent: 0, unmasked: false, wake: "deferred_issue_execution" });
   });
 
-  it("automatic steer: a follow-up with a file is not steered; it keeps its queued wake for the file handoff", async () => {
-    const f = await chat({ file: true });
+  it("automatic steer: a follow-up with a file joins the reply, with its secret masked", async () => {
+    const f = await chat({ file: { originalFilename: `log ${SECRET}.txt` } });
+    const stored = () => db.select().from(issueComments).where(eq(issueComments.id, f.followUpId));
+    const before = await stored();
+    expect(before[0]!.body).toContain(SECRET);
     await attempt(f.scope);
-    expect({ sent: sent.length, wake: await f.wakeStatus() }).toEqual({ sent: 0, wake: "deferred_issue_execution" });
+    const [asset] = await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, f.companyId));
+    expect(sent).toHaveLength(1);
+    expect({ unmasked: sent[0]!.includes(SECRET), keepsTheRest: sent[0]!.startsWith("the log says token="),
+      tool: sent[0]!.includes("download_artifact"), notForACommit: sent[0]!.includes("don't commit it, and take it out of the folder before you commit or propose a pull request"), file: sent[0]!.includes(`artifactId: ${asset!.id}, byteSize: 3,`) })
+      .toEqual({ unmasked: false, keepsTheRest: true, tool: true, notForACommit: true, file: true });
+    expect(await stored()).toEqual(before);
   });
+
+  it("gives two pictures different destinations even when their first eight digits match", async () => {
+    const f = await chat({ file: { originalFilename: "one.png" } });
+    const [one] = await db.select().from(assets).where(eq(assets.companyId, f.companyId));
+    const id = one!.id.slice(0, 8) + randomUUID().slice(8);
+    await db.insert(assets).values({ id, companyId: f.companyId, provider: "local_disk", objectKey: `steer/${id}`,
+      contentType: "image/png", originalFilename: "two.png", byteSize: 4, sha256: "1".repeat(64) });
+    await db.insert(issueAttachments).values({ companyId: f.companyId, issueId: f.issueId, assetId: id, issueCommentId: f.followUpId });
+    await attempt(f.scope);
+    expect(sent).toHaveLength(1);
+    const paths = [...sent[0]!.matchAll(/destination: ([^,]+)/g)].map(match => match[1]);
+    expect(paths).toHaveLength(2);
+    expect(new Set(paths).size).toBe(2);
+  });
+
+  it("on restart, never silently hands on just the words when the file tool is no longer available", async () => {
+    const f = await chat({ file: { originalFilename: `log ${SECRET}.txt` } });
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.scope.agentId,
+      seq: 2, eventType: "item.completed", sourceEventId: randomUUID(), payload: { prpEvent: { turnId: "turn-1",
+        itemId: `turn-1:steer:${f.followUpId}`, payload: { kind: "steering_acknowledgement" } } } });
+    const replay = async () => (await readUnreadSteeredMessages(db, f))[0]!.text;
+    expect(await replay()).toContain("download_artifact");
+    await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, f.issueId));
+    const text = await replay();
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain("download_artifact");
+    expect(text).toContain("file");
+  });
+
+  // The next turn opens with these files, as before.
+  it.each(["the secrets can't be read", "too large for the tool", "empty", "quarantined", "in a planning task", "for an agent without a work folder", "in a review"])(
+    "automatic steer: a follow-up whose file the live turn can't take keeps its queued wake: %s", async why => {
+      const f = await chat({ file: { byteSize: why === "too large for the tool" ? 10 * 1024 * 1024 + 1 : why === "empty" ? 0 : 3 } });
+      if (why === "the secrets can't be read") await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"paperclipSecretRedactions":"not a registry"}'::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+      if (why === "quarantined") await db.update(issueComments).set({ sourceTrust: buildLowTrustSourceTrust({ issueId: f.issueId }) }).where(eq(issueComments.id, f.followUpId));
+      if (why === "in a planning task") await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, f.issueId));
+      if (why === "for an agent without a work folder") await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind: "cursor_cloud" } } } }).where(eq(heartbeatRuns.id, f.runId));
+      if (why === "in a review") await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"nativeReviewInteractionId":"review"}'::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+      await attempt(f.scope);
+      expect({ sent: sent.length, wake: await f.wakeStatus() }).toEqual({ sent: 0, wake: "deferred_issue_execution" });
+    });
 
   it("the funnel itself: deliverSteeredMessage masks with the run's issue registry, or refuses without sending", async () => {
     const f = await chat();

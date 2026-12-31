@@ -53,6 +53,7 @@ import {
   getAccessibleResource,
   getActorInfo,
 } from "./authz.js";
+import { readableTaskIds } from "./task-reader-gate.fork.js";
 import {
   badRequest,
   conflict,
@@ -612,7 +613,9 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   router.get("/chat-endpoints/:endpointId/conversations", managementGuard("connections:read", "GET /chat-endpoints/:endpointId/conversations"), async (req, res) => {
     if (!(await assertEndpointAccess(req, res, service))) return;
-    res.json(await filterConnectionManagementRows(db, req, "connections:read", await service.listConversations(endpointId(req)), row => ({ issueId: row.issueId })));
+    const conversations = await filterConnectionManagementRows(db, req, "connections:read", await service.listConversations(endpointId(req)), row => ({ issueId: row.issueId }));
+    const readable = await readableTaskIds(db, req, conversations.map(row => row.issueId)); // Fork: a task's title is for its readers.
+    res.json(conversations.map(row => readable.has(row.issueId) ? row : { ...row, issueIdentifier: null, issueTitle: null }));
   });
 
   router.get("/chat-endpoints/:endpointId/activity", managementGuard("connections:audit", "GET /chat-endpoints/:endpointId/activity"), async (req, res) => {

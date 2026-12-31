@@ -390,19 +390,20 @@ describe("IssueThreadInteractionCard", () => {
       ),
     );
     // setupOptions being called precedes React Query publishing its result.
-    // Wait for the real setup flow, not just the dialog's loading shell.
+    // Wait for the real setup flow, not just the dialog's loading shell. The flow
+    // is its own chunk, so the bounds here only stop a hung test.
     await vi.waitFor(async () => {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
       const setupDialog = document.body.querySelector('[role="dialog"]');
       expect(setupDialog).toBeTruthy();
       expect(setupDialog?.textContent).not.toContain("Loading connection options");
       expect(routerMocks.readSearchParams).toHaveBeenCalled();
-    });
+    }, { timeout: 30_000 });
     const dialog = document.body.querySelector('[role="dialog"]');
     expect(dialog).toBeTruthy();
     expect(dialog?.textContent).toContain("Connect Notion");
     expect(dialog?.textContent).toContain("Complete connection setup without leaving this task.");
-  });
+  }, 60_000);
 
   ;
 

@@ -9,9 +9,11 @@ import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { agentInstructionWorkingCopies, agents, authUsers, companyMemberships, companySkills, companySkillSources, companySkillVersions, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
-  heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, projectAccessMembers, projects, projectSkillSources,
-  projectWorkspaces, recordDatabases, recordRequirements, records, requirements, responsibilities, workspaceOperations } from "@paperclipai/db";
+  heartbeatRuns, issueRequirementLinks, issues, nativeRunFinalizations, nativeRunResults, projectAccessMembers, projects, projectSkillSources,
+  projectWorkspaces, recordDatabases, recordRequirements, records, requirements, responsibilities, responsibilityPermissions, routineEventTriggers,
+  routines, routineTriggerEventBuffer, workspaceOperations } from "@paperclipai/db";
 import { hasDatabaseRequestFence } from "@paperclipai/db/request-fence";
+import { upsertRequirementSchema, type CoordinationPredicate } from "@paperclipai/shared";
 import { describeEmbeddedPostgres, nativeRestartFixture, remotePreparedWorkspace, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { startSecondController } from "../../__tests__/helpers/second-controller.fork.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
@@ -24,13 +26,16 @@ import { agentInstructionWorkingCopyService } from "../agent-instruction-working
 import { resolveManagedInstructionsRoot } from "../agent-instructions.js";
 import { holdOwnControllerInstanceForClaim } from "../controller-instance-lease.js";
 import { inspectWorkFrontier } from "../coordination/frontier.js";
-import { listRecordRequirements } from "../coordination/record-requirements.js";
+import { listRecordRequirements, setRecordRequirements } from "../coordination/record-requirements.js";
+import { updateRequirement, upsertRequirement } from "../coordination/requirements.js";
+import { decideRecordReview } from "../coordination/reviews.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import type { EnvironmentRuntimeService } from "../environment-runtime.js";
 import { heartbeatService } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { currentPluginActingUser, currentPluginInteractionOrigin, withPluginActingUser, withPluginInteractionOrigin } from "../plugin-interaction-context.js";
+import { updateRecord } from "../records/records-crud.js";
 import { createRunStartHandover, registerRunStartHandover } from "../run-start-handover.js";
 import { currentSkillActor, withSkillActor } from "../skill-access.js";
 import { currentWorkspaceSourceScope, withWorkspaceSourceLocks } from "../workspace-source-lock.js";
@@ -486,7 +491,7 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     const second = await requirement(1, { ownerDatabaseId: database!.id, predicate: { kind: "requirement", recordRequirementId: first.id } });
     const saved = async (from = db) => (await from.select({ outcome: recordRequirements.cachedOutcome }).from(recordRequirements)
       .where(eq(recordRequirements.recordId, record!.id)).orderBy(recordRequirements.position)).map(({ outcome }) => outcome);
-    return { companyId, recordId: record!.id, second, saved };
+    return { companyId, recordId: record!.id, second, saved, requirement };
   }
 
   /** The agent's own instructions, kept as files, with one save in its history. */
@@ -521,15 +526,26 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     expect({ row, renewed: moved > 0 }).toEqual({ row: "free", renewed: true });
   }, 60_000);
 
-  it("keeps what a person decided about a requirement while the call evaluated it", async () => {
-    const run = await liveRun(), item = await recordWithRequirements(run), table = await holdTable(run, "responsibility_permissions");
-    const answer = run.call(() => listRecordRequirements(run.db, item.companyId, item.recordId));
+  it.each(["one day", "one microsecond"])("keeps an override %s later in both the reply and the dependent cache", async gap => {
+    const run = await liveRun(), item = await recordWithRequirements(run);
+    // Initially the second would resolve now, leaving the third waiting. The override predates its delay.
+    await item.requirement(2, { predicate: { kind: "time", afterRequirement: { recordRequirementId: item.second.id, delaySeconds: 7200 } } });
+    const row = eq(recordRequirements.id, item.second.id);
+    await run.outside.update(recordRequirements).set({ updatedAt: sql`'2020-01-01 00:00:00.000123Z'::timestamptz` }).where(row);
+    const table = await holdTable(run, "responsibility_permissions");
+    let reply: string[] = [];
+    const answer = run.call(async () => {
+      reply = (await listRecordRequirements(run.db, item.companyId, item.recordId)).map(({ outcome }) => outcome);
+    });
     await table.waitedFor(answer);
-    await run.outside.update(recordRequirements).set({ overrideOutcome: "not_applicable", cachedOutcome: "not_applicable", updatedAt: new Date() })
-      .where(eq(recordRequirements.id, item.second.id));
+    await run.outside.update(recordRequirements).set({
+      overrideOutcome: "not_applicable", cachedOutcome: "not_applicable", resolvedAt: new Date("2020-01-01T00:00:00Z"),
+      updatedAt: sql`${recordRequirements.updatedAt} + ${gap === "one day" ? "1 day" : "1 microsecond"}::interval`,
+    }).where(row);
     await table.letGo();
     expect(await answer).toBe("done");
-    expect(await item.saved()).toEqual(["met", "not_applicable"]);
+    const expected = ["met", "not_applicable", "met"];
+    expect({ reply, saved: await item.saved(run.outside) }).toEqual({ reply: expected, saved: expected });
   }, 60_000);
 
   it("saves no outcome for a call whose run was taken over while it evaluated", async () => {
@@ -543,6 +559,231 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     expect(await answer).toBe("native_run_call_lease_lost");
     expect(await item.saved(run.outside)).toEqual(["unmet", "unmet"]);
   }, 60_000);
+
+  const titleIs = (title: string): CoordinationPredicate => ({ kind: "record", recordId: "self", cel: `r.title == '${title}'` });
+
+  /** A record that waits for its title, made and changed the way a person does it: the second requirement asks for the first. */
+  async function titledRecord({ outside: db }: Run) {
+    const { companyId } = fixture.current, name = `titled${++runs}`;
+    const [database] = await db.insert(recordDatabases).values({ companyId, path: name, name }).returning();
+    const [record] = await db.insert(records).values({ companyId, databaseId: database!.id, title: "Waiting" }).returning();
+    const recordId = record!.id;
+    const change = (item: Partial<Parameters<typeof setRecordRequirements>[3]["items"][number]> & { requirementId: string }) =>
+      setRecordRequirements(db, companyId, recordId, { mode: "merge", items: [item] });
+    const attach = async (position: number, predicate: CoordinationPredicate) => {
+      const made = await upsertRequirement(db, companyId, upsertRequirementSchema.parse({ key: `${name}_${position}`, title: `Requirement ${position}`,
+        kind: "state", ownerDatabaseId: database!.id, predicate }));
+      return (await change({ requirementId: made.id, position })).find(({ requirementId }) => requirementId === made.id)!;
+    };
+    const first = await attach(0, titleIs("Ready"));
+    const second = await attach(1, { kind: "requirement", recordRequirementId: first.id });
+    const stored = async () => (await db.select({ outcome: recordRequirements.cachedOutcome }).from(recordRequirements)
+      .where(eq(recordRequirements.recordId, recordId)).orderBy(recordRequirements.position)).map(({ outcome }) => outcome);
+    return { db, companyId, databaseId: database!.id, recordId, first, second, attach, change, stored,
+      retitle: (title: string) => updateRecord(db, companyId, recordId, { title }),
+      /** An input that changes without anybody evaluating what depends on it, as a permission or the time does. */
+      retitleUnseen: (title: string) => db.update(records).set({ title }).where(eq(records.id, recordId)) };
+  }
+
+  const frontierOf = (db: Run["db"], companyId: string, of: { recordId: string } | { database: string }) => inspectWorkFrontier(db, companyId, { ...of, depth: "all" });
+
+  /** The list and the frontier of one record, each a call of the run; resolves with what both answered. */
+  function bothAnswers(run: Run, { companyId, recordId }: { companyId: string; recordId: string }) {
+    let list: string[] | undefined, frontier: { total: number; unmet: number } | undefined;
+    const calls = [run.call(async () => { list = (await listRecordRequirements(run.db, companyId, recordId)).map(({ outcome }) => outcome); }),
+      run.call(async () => {
+        const { planChecklistSummary: { totalRequirements: total, unmetRequirements: unmet } } = await frontierOf(run.db, companyId, { recordId });
+        frontier = { total, unmet };
+      })];
+    return Object.assign(Promise.all(calls).then(ended => ({ ended, list, frontier })), { calls });
+  }
+
+  /** Holds one row, as somebody's open transaction does. */
+  async function holdRow(run: Run, row: ReturnType<typeof sql>) {
+    const letGo = deferred(), held = deferred();
+    const done = run.outside.transaction(async tx => {
+      await tx.execute(sql`${row} for update`);
+      held.resolve();
+      await letGo.promise;
+    });
+    closing.push(async () => { letGo.resolve(); await done; });
+    await Promise.race([held.promise, done]);
+    return async () => { letGo.resolve(); await done; };
+  }
+
+  /** Stops the calls right between their evaluation and their save: an evaluation only reads and gets by, while the save asks for
+   * the row of the run's lease first, and that's held here, as a renewal holds it for a moment. */
+  async function beforeTheSave(run: Run, answers: { calls: Array<Promise<string>> }, letGoTheLease: () => Promise<void>, change: () => Promise<unknown>) {
+    await Promise.race([
+      waitForCondition("the saves to wait", async () => Number((await run.outside.execute(sql`select count(*) as n from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock' and query like '%native_run_finalizations%for share%'`))[0]!.n) === answers.calls.length),
+      ...answers.calls.map(call => call.then(text => { throw new Error(`the call ended first: ${text}`); }))]);
+    await change();
+    await letGoTheLease();
+  }
+  const leaseRow = (run: Run) => sql`select 1 from native_run_finalizations where run_id = ${run.runId}`;
+
+  type Item = Awaited<ReturnType<typeof titledRecord>>;
+  const redefine = (item: Item, input: Parameters<typeof updateRequirement>[3]) => updateRequirement(item.db, item.companyId, item.first.requirementId, input);
+  it.each<[string, (item: Item) => Promise<unknown>, { list: string[]; stored?: string[] }]>([
+    ["the record itself, and with it both results", item => item.retitle("Ready"), { list: ["met", "met"] }],
+    ["what a person decided", item => item.change({ requirementId: item.first.requirementId, overrideOutcome: "waived", resolutionReason: "Not this time" }),
+      { list: ["waived", "met"] }],
+    ["the definition", item => redefine(item, { predicate: titleIs("Waiting") }), { list: ["met", "met"] }],
+    ["that the first is asked for at all", item => item.change({ requirementId: item.first.requirementId, detach: true }), { list: ["unmet"] }],
+    ["that anything is asked for at all", async item => { for (const { requirementId } of [item.first, item.second]) await item.change({ requirementId, detach: true }); },
+      { list: [] }],
+    ["that the first is in use", item => redefine(item, { archived: true }), { list: ["met"], stored: ["not_applicable", "met"] }],
+  ])("answers with the newer state and keeps it when somebody changes %s between the evaluation and the save", async (_what, change, expected) => {
+    const run = await liveRun(), item = await titledRecord(run);
+    const letGo = await holdRow(run, leaseRow(run)), answers = bothAnswers(run, item);
+    await beforeTheSave(run, answers, letGo, () => change(item));
+    expect(await answers).toEqual({ ended: ["done", "done"], list: expected.list,
+      frontier: { total: expected.list.length, unmet: expected.list.filter(outcome => outcome === "unmet").length } });
+    expect(await item.stored()).toEqual(expected.stored ?? expected.list);
+  }, 60_000);
+  it("doesn't put an older result over a newer one that came out as it was stored already", async () => {
+    const run = await liveRun(), item = await titledRecord(run);
+    await item.retitle("Ready");
+    await item.retitleUnseen("Waiting");
+    const letGo = await holdRow(run, leaseRow(run)), answers = bothAnswers(run, item);
+    // The calls found both unmet. By their save the title is back, and somebody else has found both met, as they stand.
+    await beforeTheSave(run, answers, letGo, async () => {
+      await item.retitleUnseen("Ready");
+      expect((await listRecordRequirements(run.outside, item.companyId, item.recordId)).map(({ outcome }) => outcome)).toEqual(["met", "met"]);
+    });
+    expect(await answers).toEqual({ ended: ["done", "done"], list: ["met", "met"], frontier: { total: 2, unmet: 0 } });
+    expect(await item.stored()).toEqual(["met", "met"]);
+  }, 60_000);
+
+  it("saves what it found although somebody else has read and stamped what that was built on", async () => {
+    const run = await liveRun(), item = await titledRecord(run);
+    await item.attach(2, { kind: "all", predicates: [{ kind: "requirement", recordRequirementId: item.first.id }, { kind: "not", predicate: titleIs("Later") }] });
+    await item.change({ requirementId: item.first.requirementId, overrideOutcome: "waived", resolutionReason: "Not this time" });
+    expect(await item.stored()).toEqual(["waived", "met", "met"]);
+    await item.retitleUnseen("Later");
+    const letGo = await holdRow(run, leaseRow(run)), answers = bothAnswers(run, item);
+    await beforeTheSave(run, answers, letGo, () => run.outside.update(recordRequirements)
+      .set({ lastEvaluatedAt: new Date(), updatedAt: new Date() }).where(eq(recordRequirements.id, item.first.id)));
+    expect(await answers).toEqual({ ended: ["done", "done"], list: ["waived", "met", "unmet"], frontier: { total: 3, unmet: 1 } });
+    expect(await item.stored()).toEqual(["waived", "met", "unmet"]);
+  }, 60_000);
+
+  it("ends with its second evaluation when the rows change again, right for that moment, and leaves the lease free all along", async () => {
+    const run = await liveRun(), item = await recordWithRequirements(run);
+    const third = await item.requirement(2, { predicate: titleIs("Ready") });
+    const change = (input: Partial<Parameters<typeof setRecordRequirements>[3]["items"][number]>) => setRecordRequirements(run.outside, item.companyId, item.recordId,
+      { mode: "merge", items: [{ requirementId: third.requirementId, ...input }] });
+    const lease = async () => ({ row: await run.rowIs(), renewed: await run.renewed() > 0 });
+    const table = await holdTable(run, "responsibility_permissions");
+    let reply: string[] = [];
+    const answer = run.call(async () => { reply = (await listRecordRequirements(run.db, item.companyId, item.recordId)).map(({ outcome }) => outcome); });
+    await table.waitedFor(answer);
+    const inTheFirst = await lease();
+    await change({ scopeFinalized: false });
+    await run.outside.update(records).set({ title: "Ready" }).where(eq(records.id, item.recordId));
+    // Queued behind the first evaluation, so that the second one waits in its turn.
+    const queued = holdTable(run, "responsibility_permissions");
+    await waitForCondition("the second hold to queue", async () => (await run.outside.execute(sql`select 1 from pg_locks
+      where relation = 'responsibility_permissions'::regclass and mode = 'AccessExclusiveLock' and not granted`)).length > 0);
+    await table.letGo();
+    const again = await queued;
+    await again.waitedFor(answer);
+    const inTheSecond = await lease();
+    await change({ overrideOutcome: "not_applicable", resolutionReason: "Decided" });
+    await again.letGo();
+    expect(await answer).toBe("done");
+    // The first two were evaluated and saved. The third is answered as the second evaluation found it, and stays as it was decided after that.
+    expect({ reply, stored: await item.saved(run.outside) }).toEqual({ reply: ["met", "met", "met"], stored: ["met", "met", "not_applicable"] });
+    expect({ inTheFirst, inTheSecond }).toEqual({ inTheFirst: { row: "free", renewed: true }, inTheSecond: { row: "free", renewed: true } });
+  }, 60_000);
+
+  it("answers while somebody else has one of the rows in hand, and saves neither it nor what was built on it", async () => {
+    const run = await liveRun(), item = await titledRecord(run), { companyId } = item;
+    await item.attach(2, titleIs("Ready"));
+    const [task] = await run.outside.insert(issues).values({ companyId, identifier: `NRR-NEEDS${++runs}`, title: "Needs the first", status: "todo" }).returning();
+    await run.outside.insert(issueRequirementLinks).values({ companyId, issueId: task!.id, recordRequirementId: item.first.id, role: "blocked_by" });
+    await item.retitleUnseen("Ready");
+    const letGo = await holdRow(run, sql`select 1 from record_requirements where id = ${item.first.id}`);
+    let work: { active: string[]; blocked: string[] } | undefined;
+    const answers = bothAnswers(run, item), third = run.call(async () => {
+      const { activeWork, blockedWork } = await frontierOf(run.db, companyId, { recordId: item.recordId });
+      work = { active: activeWork.map(({ title }) => title), blocked: blockedWork.map(({ title }) => title) };
+    });
+    expect({ ...await answers, third: await third }).toEqual({ ended: ["done", "done"], list: ["met", "met", "met"], frontier: { total: 3, unmet: 0 }, third: "done" });
+    // One answer: a task isn't said to wait for what the same answer calls met.
+    expect(work).toEqual({ active: ["Needs the first"], blocked: [] });
+    expect({ row: await run.rowIs(), stored: await item.stored() }).toEqual({ row: "free", stored: ["unmet", "unmet", "met"] });
+    await letGo();
+    expect(await bothAnswers(run, item)).toMatchObject({ ended: ["done", "done"] });
+    expect(await item.stored()).toEqual(["met", "met", "met"]);
+  }, 90_000);
+
+  it("answers while somebody else has the trigger of a review event in hand, and the next reader sends the event, once", async () => {
+    const run = await liveRun(), item = await titledRecord(run), { companyId } = item, db = run.outside;
+    const quality = await upsertRequirement(db, companyId, upsertRequirementSchema.parse({ key: `signed${++runs}`, title: "Signed", kind: "quality",
+      ownerDatabaseId: item.databaseId, reviewConfig: { reviewerKind: "agent", invalidateOnChange: { columns: ["title"] } } }));
+    const signed = (await item.change({ requirementId: quality.id, position: 2 })).find(({ requirementId }) => requirementId === quality.id)!;
+    await decideRecordReview(db, companyId, signed.id, { decision: "approved" });
+    const [routine] = await db.insert(routines).values({ companyId, title: "Look at it again" }).returning();
+    const [trigger] = await db.insert(routineEventTriggers).values({ companyId, routineId: routine!.id, kind: "review_event",
+      watchDatabaseId: item.databaseId, eventTypes: ["stale"] }).returning();
+    const events = () => db.select({ type: routineTriggerEventBuffer.eventType, payload: routineTriggerEventBuffer.payload }).from(routineTriggerEventBuffer)
+      .where(eq(routineTriggerEventBuffer.triggerId, trigger!.id));
+    await item.retitleUnseen("Changed after the signature");
+    const letGo = await holdRow(run, sql`select 1 from routine_event_triggers where id = ${trigger!.id}`);
+    expect(await bothAnswers(run, item)).toEqual({ ended: ["done", "done"], list: ["unmet", "unmet", "unmet"], frontier: { total: 3, unmet: 3 } });
+    expect({ row: await run.rowIs(), events: await events(), stored: await item.stored() }).toEqual({ row: "free", events: [], stored: ["unmet", "unmet", "met"] });
+    await letGo();
+    for (let reads = 0; reads < 2; reads += 1) expect(await bothAnswers(run, item)).toMatchObject({ ended: ["done", "done"] });
+    expect(await events()).toMatchObject([{ type: "stale", payload: { recordRequirementId: signed.id, _seq: 1 } }]);
+    expect(await item.stored()).toEqual(["unmet", "unmet", "unmet"]);
+    // A deadline below the half minute that a run's call waits for a lock otherwise, with the lease's row in hand.
+  }, 25_000);
+
+  /** A hundred records with four requirements each: one that asks for the title, and three that are met. */
+  async function manyRecords({ outside: db }: Run) {
+    const { companyId } = fixture.current, name = `many${++runs}`;
+    const [database] = await db.insert(recordDatabases).values({ companyId, path: name, name }).returning();
+    const made = await db.insert(records).values(Array.from({ length: 100 }, (_, n) => ({ companyId, databaseId: database!.id, title: `Item ${n}` }))).returning();
+    const defined = await db.insert(requirements).values(made.flatMap((_, n) => [0, 1, 2, 3].map(position => ({ companyId, key: `${name}_${n}_${position}`,
+      title: "Requirement", kind: "state" as const, strength: "required" as const, scope: "reusable" as const, ownerDatabaseId: database!.id,
+      predicate: position === 0 ? titleIs("Ready") : null })))).returning();
+    await db.insert(recordRequirements).values(defined.map(({ id }, n) => ({ companyId, recordId: made[Math.floor(n / 4)]!.id, requirementId: id, position: n % 4,
+      cachedOutcome: "unmet" as const })));
+    /** The records whose stored outcome isn't what their title says. */
+    const wrong = async () => (await db.execute(sql`select r.title, rr.cached_outcome from record_requirements rr join records r on r.id = rr.record_id
+      where r.database_id = ${database!.id} and rr.position = 0 and rr.cached_outcome <> case when r.title = 'Ready' then 'met' else 'unmet' end`)).map(row => ({ ...row }));
+    return { companyId, database: name, recordIds: made.map(({ id }) => id), wrong };
+  }
+
+  // `rest` is part of the load: how long the other one pauses between two rounds. Nothing here waits for a time to pass.
+  it.each([["reads", 0, 800], ["reads", 200, 60], ["writes", 0, 800], ["writes", 200, 60]] as const)(
+    "answers a frontier of 400 requirements while somebody %s beside it without an end, resting %i ms, and renews the lease", async (does, rest, limit) => {
+    const run = await liveRun(), { companyId, database, recordIds, wrong } = await manyRecords(run);
+    const begun = deferred();
+    let going = true, rounds = 0;
+    const other = (async () => {
+      for (; going && rounds < limit; rounds += 1) {
+        // A writer turns the same ten records over and over, so each of his rounds changes an outcome that the frontier reads.
+        if (does === "reads") await listRecordRequirements(run.outside, companyId, recordIds[rounds % recordIds.length]!);
+        else await updateRecord(run.outside, companyId, recordIds[rounds % 10]!, { title: Math.floor(rounds / 10) % 2 ? "Waiting" : "Ready" });
+        begun.resolve();
+        if (rest) await new Promise(resolve => setTimeout(resolve, rest));
+      }
+    })();
+    closing.push(async () => { going = false; await other; });
+    await Promise.race([begun.promise, other]);
+    for (let time = 0; time < 5; time += 1) {
+      let total: number | undefined;
+      const answer = run.call(async () => { total = (await frontierOf(run.db, companyId, { database })).planChecklistSummary.totalRequirements; });
+      expect(await run.renewed()).toBeGreaterThan(0);
+      expect({ answer: await answer, total, othersStillGoing: rounds < limit }).toEqual({ answer: "done", total: 400, othersStillGoing: true });
+    }
+    going = false;
+    await other;
+    expect(await wrong()).toEqual([]);
+  }, 180_000);
 
   it.each([["the history", "agent_instruction_revisions"], ["one revision", "agent_instruction_revisions"], ["the current version", "activity_log"]] as const)(
     "renews the lease while the call reads %s of the agent's instructions", async (part, name) => {

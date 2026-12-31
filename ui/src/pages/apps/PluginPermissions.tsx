@@ -21,6 +21,7 @@ import { cn } from "@/lib/utils";
 import { actionLabel, actionPermissionMutation } from "./app-detail/action-permissions";
 import { accessFrom, askFirstCatalogIds, connectionRequiresInstall, enabledCatalogIds, formattedExtraApprovalsByCatalogId, type FormattedActionExtraApproval } from "./app-detail/saved-permissions";
 import { useConnectionPermissionSave } from "./app-detail/useConnectionPermissionSave";
+import { AccessTakenAwayNote, appAccessRules } from "./app-detail/AccessTakenAwayNote.fork";
 
 export type ActionPolicy = "allowed" | "ask" | "off";
 
@@ -166,7 +167,7 @@ function ConnectionPermissions({ companyId, connection }: { companyId: string; c
     const active = (catalogQuery.data?.catalog ?? []).filter((entry) => entry.status === "active");
     return { active, reads: active.filter((entry) => entry.isReadOnly).sort(byName), writes: active.filter((entry) => !entry.isReadOnly).sort(byName) };
   }, [catalogQuery.data]);
-  const profile = useMemo(() => (profilesQuery.data?.profiles ?? []).find((entry) => entry.profileKey === `app:${connectionId}`), [profilesQuery.data, connectionId]);
+  const { inForce: profile, missing: missingAccessRules } = useMemo(() => appAccessRules(profilesQuery.data?.profiles, connectionId), [profilesQuery.data, connectionId]);
   const savedEnabled = useMemo(() => enabledCatalogIds(profile), [profile]);
   const savedAskFirst = useMemo(() => askFirstCatalogIds(policiesQuery.data?.policies ?? [], connectionId), [policiesQuery.data, connectionId]);
   const extraApprovalById = useMemo(
@@ -211,6 +212,7 @@ function ConnectionPermissions({ companyId, connection }: { companyId: string; c
   };
   return (
     <>
+      <AccessTakenAwayNote missing={missingAccessRules} canConfigure={grantsQuery.data?.capabilities?.canConfigure === true} />
       {reads.length > 0 ? <ActionBlock title="Reads" entries={reads} enabledIds={enabledIds} askFirstIds={askFirstIds} extraApprovalById={extraApprovalById} disabled={!canConfigure || pending} onChange={change} /> : null}
       {writes.length > 0 ? <ActionBlock title="Writes" entries={writes} enabledIds={enabledIds} askFirstIds={askFirstIds} extraApprovalById={extraApprovalById} disabled={!canConfigure || pending} onChange={change} /> : null}
       {stale.length > 0 ? (

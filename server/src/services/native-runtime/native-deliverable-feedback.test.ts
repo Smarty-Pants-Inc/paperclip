@@ -266,4 +266,20 @@ describe("deliverable labels that name files", () => {
   ])("does not treat this as a labelled file output: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
   });
+  const ASK = "Please send me the file plans.pdf.";
+  it.each([
+    ["a forwarded mail", `Answer this for me.\n\n---------- Forwarded message ---------\nFrom: Sam <sam@example.test>\n\n${ASK}`],
+    ["a mail sent on by a phone", `What do you think?\n\nBegin forwarded message:\n\n${ASK}`],
+    ["an original message", `See below.\n\n-----Original Message-----\n${ASK}`],
+    ["a quoted mail", `Tell Sam that I'm away.\n\nOn Tue, Dec 29, 2026 at 9:14 AM Sam <sam@example.test> wrote:\n${ASK}`],
+    ["quoted lines", `Tell Sam that I'm away.\n> ${ASK}\n> Create a task document with the plan.`],
+    ["the head of an older mail", `Is this urgent?\n\n**From:** Sam\n**Sent:** Tuesday\n**To:** Kim\n**Subject:** Plans\n\n${ASK}`],
+  ])("does not take an order from somebody else's words in %s", (_where, objective) => {
+    expect(explicitlyRequestsFileOutput(ASK)).toBe(true);
+    expect([explicitlyRequestsFileOutput(objective), explicitlyRequestsTaskDocumentOutput(objective)]).toEqual([false, false]);
+  });
+  it("still takes the person's own order above a forwarded mail", () => {
+    expect(explicitlyRequestsFileOutput(`Create summary.pdf from this.\n\n---------- Forwarded message ---------\n${ASK}`)).toBe(true);
+    expect(explicitlyRequestsFileOutput(`From: the sales list.\n${ASK}`)).toBe(true);
+  });
 });

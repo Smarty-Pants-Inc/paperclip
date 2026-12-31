@@ -193,6 +193,7 @@ import { createRunSecretRedactionRegistry } from "../services/run-secret-redacti
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, assertMaySetReservedRuns, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer, maySetReservedRuns } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
+import { unreadableTaskIds, withoutUnreadableGoals } from "./task-reader-gate.fork.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -5422,7 +5423,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent || !(await canReadAgentSessions(req, res, agent))) return;
 
-    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent, closedTasks: (ids) => closedLinkThreads(req.actor, agent.companyId, ids) });
+    const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent, closedTasks: (ids) => unreadableTaskIds(db, req, ids) });
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, req.actor.type === "agent" ? {
       ...state, lastError: null, stateJson: redactEventPayload(state.stateJson),
       sessionParamsJson: redactEventPayload(state.sessionParamsJson),
@@ -5439,12 +5440,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const closed = await closedLinkThreads(req.actor, agent.companyId, listed.map((session) => session.taskKey));
     const sessions = listed.filter((session) => !closed.has(session.taskKey)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
     res.json(
-      sessions.map((session) => ({
+      await withoutUnreadableGoals(db, req, sessions.map((session) => ({
         ...session,
         ...(req.actor.type === "agent" ? { lastError: null, goalJson: redactEventPayload(session.goalJson),
           goalCapabilityJson: redactEventPayload(session.goalCapabilityJson) } : {}),
         sessionParamsJson: redactEventPayload(session.sessionParamsJson ?? null),
-      })),
+      }))),
     );
   });
 
@@ -5462,7 +5463,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Fork: what is left of the agent's last run is not told when that run was on a link thread the caller may not read.
     const [lastRun] = reset?.lastRunId ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, reset.lastRunId), eq(heartbeatRuns.companyId, agent.companyId))) : [];
-    const state = reset && (await closedLinkThreads(req.actor, agent.companyId, [lastRun?.issueId])).size > 0
+    const state = reset && (await unreadableTaskIds(db, req, [lastRun?.issueId])).size > 0 // Nor on any other task he may not read.
       ? { ...reset, lastRunId: null, lastRunStatus: null, stateJson: {} } : reset;
 
     res.json(state && withoutSavedRunTextForSupportSession(req.actor, state));
@@ -8829,7 +8830,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
               ? sql`(${ownClaim} or (${heartbeatRuns.resultJson}->'personStop' is not null and ${heartbeatRuns.resultJson}#>'{personStop,pending}' is null))`
               : ownClaim)).returning();
           if (owed?.deferred && released) replay = released;
-          if (receipt && released) await tx.insert(personStopReceipts).values({ runId: released.id })
+          // Fork: the turn's end was saved while this press waited for the run, and the run carries no mark of it. The receipt says that a person pressed.
+          const [late] = settlement === "release" || (confirmed && released) ? [] : await tx.select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "cancelled")));
+          if (late || (receipt && released)) await tx.insert(personStopReceipts).values({ runId })
             .onConflictDoNothing({ target: personStopReceipts.runId });
         });
         if (replay) await heartbeat.handleIssueReviewPathDisposition(replay)
@@ -9009,6 +9013,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         "Heartbeat run not found",
       );
       if (!existing) return;
+      if (!(await assertRunReadAllowed(req, res, existing))) return; // Fork: as Stop asks.
       if (existing.runtimeMode !== "native" || existing.status !== "running") {
         throw conflict(
           "This runner session is no longer accepting runtime responses.",

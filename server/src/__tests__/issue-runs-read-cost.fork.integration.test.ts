@@ -8,6 +8,7 @@ import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { activityRoutes } from "../routes/activity.js";
 import { activityService } from "../services/activity.js";
+import { queryWorkPreviewsForRuns } from "../services/heartbeat/run-work-preview.js";
 import { readQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { captureClientQueries, flattenRawPlan } from "./helpers/query-plan.js";
 
@@ -86,6 +87,47 @@ it("keeps the whole chat run list but only reads work for the recent window or e
       expect((await request(app).get(url).query(query).expect(200)).body)
         .toEqual(rows.slice(-3).map((row: object) => ({ ...row, workPreview: preview })));
     }
+  } finally {
+    await db.$client.end();
+    await postgres.cleanup();
+  }
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+it("only looks up provider activity definitions for possible activity receipts", async () => {
+  const postgres = await startEmbeddedPostgresTestDatabase("preview-activity-");
+  const db = createDb(postgres.connectionString);
+  try {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Preview", issuePrefix: "PRE" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, runtimeMode: "native" });
+    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload)
+      select ${companyId}, ${runId}, ${agentId}, n, kind, jsonb_build_object('prpEvent', jsonb_build_object(
+        'schema', 'paperclip.prp.event.v1', 'schemaVersion', 1, 'runId', ${runId}::text, 'eventType', kind,
+        'payload', case when n = 1 then '{"schema":"paperclip.research.v1","researchId":"r"}'::jsonb
+          else jsonb_build_object('name', 'check', 'id', n) end))
+      from (select n, case when n = 1 then 'research.completed' else 'verification.recorded' end kind
+        from generate_series(1, 101) n) receipts`);
+    const queries: { query: string; parameters: unknown[] }[] = [];
+    db.$client.options.debug = (_, query, parameters) => {
+      if (query.includes("from heartbeat_run_events e")) queries.push({ query, parameters: [...parameters] });
+    };
+    const marks = (await queryWorkPreviewsForRuns(db, companyId, [runId])).get(runId)!;
+    expect(marks.filter(mark => mark.kind === "check")).toHaveLength(100);
+    expect(marks.filter(mark => mark.name === "research")).toHaveLength(1);
+    const [statement] = queries;
+    // Reproduce the nested loop on a busy history even when a small fixture gets a hash join.
+    const explain = await db.$client.begin(async tx => {
+      await tx`set local enable_hashjoin = off`;
+      await tx`set local enable_mergejoin = off`;
+      const [row] = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement!.query}`, statement!.parameters as never[]);
+      return row!["QUERY PLAN"] as { Plan: Record<string, unknown> }[];
+    });
+    const nodes = flattenRawPlan(explain[0]!.Plan);
+    // PostgreSQL can materialize the small values table once and still compare every
+    // check with every activity definition. Count rejected pairs, not table scans.
+    const rejected = nodes.reduce((sum, node) => sum + Number(node["Rows Removed by Join Filter"] ?? 0) * Number(node["Actual Loops"]), 0);
+    expect(rejected).toBeLessThan(100);
   } finally {
     await db.$client.end();
     await postgres.cleanup();
