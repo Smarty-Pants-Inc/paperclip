@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   chatConversations,
@@ -127,9 +127,7 @@ export const candidateRecoveryActionsStatements = preparedStatements((db: Db, sh
   const isSingle = shape === "single_all" || shape === "single_restore";
   const restoreOnly = shape === "single_restore" || shape === "multi_restore";
   return db
-    // Fork: also whether any board pause is active in the company, so a read without one asks nothing more about it.
-    .select({ ...getTableColumns(issueRecoveryActions), anyActivePauseHold: sql<boolean>`exists (select 1 from issue_tree_holds hold
-      where hold.company_id = ${sql.placeholder("companyId")} and hold.status = 'active' and hold.mode = 'pause')` })
+    .select()
     .from(issueRecoveryActions)
     .where(and(
       eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
