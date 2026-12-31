@@ -1,12 +1,13 @@
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { UPLOAD_FAILED } from "./native-harness-backup-storage.js";
 
 type Candidate = Pick<typeof nativeHarnessBackups.$inferSelect, "companyId" | "scopeDigest" | "runId" | "status" | "updatedAt" | "manifestSha256">;
 
 /** For reporting only: an unused backup may still contain the only copy of a turn. */
 export async function isObsoleteNativeHarnessBackup(db: Db, candidate: Candidate, closedBefore: Date): Promise<boolean> {
   if (candidate.updatedAt >= closedBefore) return false;
-  if (candidate.status === "superseded") {
+  if (candidate.status === "superseded" || candidate.status === UPLOAD_FAILED) {
     const [current] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
       eq(nativeHarnessBackups.companyId, candidate.companyId), eq(nativeHarnessBackups.scopeDigest, candidate.scopeDigest),
       eq(nativeHarnessBackups.status, "current"))).limit(1);

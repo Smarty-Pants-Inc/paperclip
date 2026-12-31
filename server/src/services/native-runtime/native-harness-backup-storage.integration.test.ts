@@ -622,7 +622,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     });
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("harness upload reply lost"); interrupted.mockRestore();
     const [interruptedBackup] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    expect(interruptedBackup.status).toBe("superseded");
+    expect(interruptedBackup.status).toBe("upload_failed");
     const receipt = interruptedBackup.reference.providerArtifacts as NonNullable<Parameters<typeof restoreNativeProviderArtifacts>[0]["receipt"]>;
     const identity = { runnerInstanceId: f.native.runnerInstanceId, environmentLeaseId: f.native.environmentLeaseId,
       runId: f.runId, normalizedSessionId: f.identity.normalizedSessionId, turnId: f.native.turnId, itemId: f.native.itemId };
@@ -881,7 +881,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     await expect(persistNativeHarnessBackup(f)).rejects.toThrow("storage unavailable"); put.mockRestore();
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     expect(rows.filter(row => row.status === "current").map(row => row.id)).toEqual([before.id]);
-    expect(rows.map(row => row.status).sort()).toEqual(["current", "superseded"]);
+    expect(rows.map(row => row.status).sort()).toEqual(["current", "upload_failed"]);
     expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("native-harness-backup");
   });
   async function commitWarmRun(f: Awaited<ReturnType<typeof fixture>>) {
@@ -1061,7 +1061,7 @@ describeEmbeddedPostgres("durable native provider backups", () => {
       : change === "queued_turn" ? "native_harness_storage_prestage_source_active" : "native_harness_storage_prestage_source_changed");
     const rows = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
     expect(rows.filter(row => row.status === "current").map(row => row.id)).toEqual([before.id]);
-    expect(rows.map(row => row.status).sort()).toEqual(["current", "superseded"]);
+    expect(rows.map(row => row.status).sort()).toEqual(["current", "upload_failed"]);
     expect(await readFile(join(f.root, "manifest.json"), "utf8")).toContain("paperclip.native-harness-backup.v1");
   });
   it("publishes with the captured provider owner while an accepted result is still saving its workspace", async () => {
