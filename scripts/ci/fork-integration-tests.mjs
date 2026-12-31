@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-// Inspect only newly added JS/TS integration tests. Run from a checkout with full history.
-// node fork-integration-tests.mjs --base <merge-base> --head <sha> [--upstream-ref <ref>]
-// The workflow uses the base tip's copy, including these settings. --now and --partial exercise them locally.
+// A new integration test runs the fork's real parts. This check reads only the JS/TS integration tests that a pull
+// request adds, and refuses two kinds: one that puts a stand-in in place of a module of ours, and one that needs the
+// native Runner but is on neither list that gives it one, because it would be skipped without a word.
+//
+// node scripts/ci/fork-integration-tests.mjs --base <merge base> --head <sha> [--upstream-ref <ref>]
+// Needs a checkout with full history and the package oxc-parser. Prints one line for each added test, and exits
+// with 1 when one is refused. The workflow runs the copy on the base's tip.
 import { spawnSync } from "node:child_process";
 import { posix } from "node:path";
 import { parseArgs } from "node:util";
+import { parseSync } from "oxc-parser";
 
 // The log is public, and an error can quote the file it came from: git's output, an argument, a pattern.
 // So print an error's code or kind, never the error. On standard output, because the step summary takes only that.
@@ -14,194 +19,75 @@ function stop(what, why) {
 }
 process.on("uncaughtException", (error) => stop("the check", error?.code ?? error?.name));
 
-const FIX_STRICT_FROM = "2027-01-08T12:00:00Z";
-const PARTIAL = "name"; // "refuse" to treat partial replacements like whole ones.
 // Only these two lists give a test the Runner. The .mjs file holds other lists too, which don't.
 const FORK_LIST = "scripts/run-vitest-stable-fork-native-suites.json";
 const STABLE_LIST = { file: "scripts/run-vitest-stable.mjs", name: "nativeRunnerSuites" };
-const SKIPS_WITHOUT_RUNNER = /\b(?:realProcessIt|boxSupported|binariesAvailable)\b/;
+const SKIPS_WITHOUT_RUNNER = new Set(["realProcessIt", "boxSupported", "binariesAvailable"]);
 // Helpers can hide the real work. This is a prompt for review, not a reason to refuse.
 const SHOWS_SOMETHING_REAL =
   /postgres|createDb|supertest|\bfetch\(|createServer|\.listen\(|\b(?:spawn|spawnSync|fork|exec|execFile|execFileSync|execSync)\(|https?:\/\/|WebSocket|new Worker\(|S3Client|realProcess|mkdtemp|writeFile/i;
+const OUR_MODULE = /^(?:\.{1,2}(?:\/|$)|@\/|@paperclipai\/)/;
 
-// Two views of a JS/TS file, both as long as the file itself, so that a place in one is the same place in the other:
-//   code: comments and the insides of strings and regular expressions are blank;  text: only comments are blank.
-function views(src) {
-  const code = src.split(""),
-    text = src.split("");
-  const blank = (arr, i) => {
-    if (arr[i] !== "\n") arr[i] = " ";
-  };
-  const n = src.length;
-  const stack = [];
-  let i = 0,
-    last = "",
-    word = "";
-  const quote = (q) => {
-    i++;
-    while (i < n && src[i] !== q && src[i] !== "\n") {
-      if (src[i] === "\\") {
-        blank(code, i);
-        i++;
-      }
-      if (i < n) {
-        blank(code, i);
-        i++;
-      }
+// ---- Reading a file: its syntax tree, never its text ----
+
+function read(path, source) {
+  const { program, comments, errors } = parseSync(path, source, { preserveParens: false });
+  const parents = new Map();
+  const nodes = [];
+  const open = [[program, undefined]];
+  while (open.length) {
+    const [node, parent] = open.pop();
+    if (Array.isArray(node)) for (const child of node) open.push([child, parent]);
+    else if (node && typeof node.type === "string") {
+      parents.set(node, parent);
+      nodes.push(node);
+      for (const child of Object.values(node)) if (child && typeof child === "object") open.push([child, node]);
     }
-    if (src[i] === q) i++;
-    last = q;
-    word = "";
-  };
-  const template = () => {
-    while (i < n) {
-      if (src[i] === "\\") {
-        blank(code, i);
-        if (i + 1 < n) blank(code, i + 1);
-        i += 2;
-        continue;
-      }
-      if (src[i] === "`") {
-        i++;
-        last = "`";
-        word = "";
-        return;
-      }
-      if (src[i] === "$" && src[i + 1] === "{") {
-        stack.push("${");
-        i += 2;
-        last = "{";
-        word = "";
-        return;
-      }
-      blank(code, i);
-      i++;
-    }
-  };
-  while (i < n) {
-    const c = src[i],
-      d = src[i + 1];
-    if (c === "/" && d === "/") {
-      while (i < n && src[i] !== "\n") {
-        blank(code, i);
-        blank(text, i);
-        i++;
-      }
-      continue;
-    }
-    if (c === "/" && d === "*") {
-      const e = src.indexOf("*/", i + 2),
-        end = e < 0 ? n : e + 2;
-      while (i < end) {
-        blank(code, i);
-        blank(text, i);
-        i++;
-      }
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      quote(c);
-      continue;
-    }
-    if (c === "`") {
-      i++;
-      template();
-      continue;
-    }
-    if (
-      c === "/" &&
-      // A JSX closing tag (including </>) or a self-close after a prop, as in <Icon size={12} />.
-      !(src[i - 1] === "<" && /^\/[\w$.:-]*\s*>/.test(src.slice(i))) &&
-      !(last === "}" && d === ">") &&
-      (last === "" ||
-        "(,=:[!&|?{};+-*%<>~^".includes(last) ||
-        /^(?:return|typeof|case|in|of|do|else|await|void|delete|throw|new|yield)$/.test(word))
-    ) {
-      let j = i + 1,
-        cls = false,
-        ok = false;
-      for (; j < n && src[j] !== "\n"; j++) {
-        if (src[j] === "\\") {
-          j++;
-          continue;
-        }
-        if (src[j] === "[") cls = true;
-        else if (src[j] === "]") cls = false;
-        else if (src[j] === "/" && !cls) {
-          ok = true;
-          break;
-        }
-      }
-      if (ok) {
-        for (let k = i + 1; k < j; k++) blank(code, k);
-        i = j + 1;
-        last = ")";
-        word = "";
-        continue;
-      }
-    }
-    if (c === "{") stack.push("{");
-    if (c === "}") {
-      const top = stack.pop();
-      if (top === "${") {
-        i++;
-        template();
-        continue;
-      }
-    }
-    if (/\s/.test(c)) {
-      i++;
-      continue;
-    }
-    if (/[\w$]/.test(c)) {
-      let j = i;
-      while (j < n && /[\w$]/.test(src[j])) j++;
-      word = src.slice(i, j);
-      last = "a";
-      i = j;
-      continue;
-    }
-    last = c;
-    word = "";
-    i++;
   }
-  return { code: code.join(""), text: text.join("") };
-}
-
-const MOCK = /\bvi\s*\.\s*(?:mock|doMock)\s*(?:<[^()]*>)?\(\s*(?:import\s*\(\s*)?(["'\x60])/g;
-
-// The place after the bracket that closes the one at `open`, counted on the code view. -1 if it never closes.
-function afterBracket(code, open) {
-  const close = { "(": ")", "[": "]", "<": ">" }[code[open]];
-  for (let i = open, depth = 0; i < code.length; i++) {
-    if (code[i] === code[open]) depth++;
-    else if (code[i] === close && !(close === ">" && code[i - 1] === "=") && --depth === 0) return i + 1;
+  let withoutComments = "";
+  let at = 0;
+  for (const { start, end } of comments) {
+    withoutComments += source.slice(at, start);
+    at = end;
   }
-  return -1;
+  return { nodes, parents, withoutComments: withoutComments + source.slice(at), broken: errors.length > 0 };
 }
 
-// The arguments of a call whose name ends at `at`: name<Type>(...). Undefined if this is no call.
-function callArguments(code, at) {
-  const next = (i) => i + /^\s*/.exec(code.slice(i))[0].length;
-  let open = next(at);
-  if (code[open] === "<") {
-    open = afterBracket(code, open);
-    if (open < 0) return undefined;
-    open = next(open);
-  }
-  if (code[open] !== "(") return undefined;
-  const end = afterBracket(code, open);
-  return end < 0 ? undefined : { open, end };
+const TYPE_ONLY = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion", "ChainExpression"]);
+const bare = (node) => {
+  while (TYPE_ONLY.has(node?.type)) node = node.expression;
+  return node;
+};
+// What a plain string says. Undefined for anything that is only known when the test runs.
+function string(node) {
+  node = bare(node);
+  if (node?.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node?.type === "TemplateLiteral" && node.quasis.length === 1) return node.quasis[0].value.cooked;
+  if (node?.type === "ImportExpression") return string(node.source); // vi.mock(import("./store"))
+}
+const property = (node) =>
+  node?.type === "MemberExpression" && (node.computed ? string(node.property) : node.property.name);
+// The name a call hangs on: vi in vi.mock(...), and in vi.mock(...).mock(...).
+function calledOn(node) {
+  node = bare(node.object);
+  while (node?.type === "CallExpression") node = bare(bare(node.callee).object);
+  return node?.name;
+}
+const isFunction = (node) => node?.type === "ArrowFunctionExpression" || /^Function/.test(node?.type);
+
+// The places that read the name, not those where it only labels a property or a type.
+function readers({ nodes, parents }, name, inside) {
+  return nodes.filter((node) => {
+    if (!["Identifier", "JSXIdentifier"].includes(node.type)) return false;
+    if (!(name instanceof Set ? name.has(node.name) : node.name === name)) return false;
+    if (inside && (node.start < inside.start || node.end > inside.end)) return false;
+    const parent = parents.get(node);
+    if (/^(?:TS|Import|Export|Labeled|Break|Continue|JSXAttribute)/.test(parent.type) && !TYPE_ONLY.has(parent.type)) return false;
+    return !(["property", "key"].some((role) => parent[role] === node) && !parent.computed && parent.value !== node);
+  });
 }
 
-// The module a call names, if its first argument is one plain string.
-function moduleName({ code, text }, { open }) {
-  const m = /^\(\s*(?:import\s*\(\s*)?((["'\x60])[^"'\x60]*\2)\s*[,)]/.exec(code.slice(open));
-  if (!m) return undefined;
-  const at = open + m[0].indexOf(m[2]) + 1;
-  const name = text.slice(at, at + m[1].length - 2);
-  return name.includes("${") ? undefined : name;
-}
+// ---- Stand-ins for our own modules ----
 
 const packages = new Map();
 function packageOf(dir) {
@@ -219,7 +105,7 @@ function packageOf(dir) {
 // Can two names in this test stand for one module? In doubt yes: the review then looks at a named file,
 // but a good test is never refused for its spelling.
 function maybeSame(test, one, other) {
-  const read = (name) => {
+  const place = (name) => {
     const stem = (path) =>
       path
         .replace(/\/+$/, "")
@@ -230,7 +116,7 @@ function maybeSame(test, one, other) {
     if (/^(?:@|file:\/)?\//.test(plain)) return { kind: "alias", at: stem(plain.replace(/^[^/]*\/+/, "")) };
     return { kind: "package", at: stem(plain) };
   };
-  const [a, b] = [read(one), read(other)].sort((x, y) => x.kind.localeCompare(y.kind)); // alias, package, path
+  const [a, b] = [place(one), place(other)].sort((x, y) => x.kind.localeCompare(y.kind)); // alias, package, path
   if (a.at === b.at) return true;
   // What "@/" stands for is configured elsewhere, so compare the part after it.
   if (a.kind === "alias") return !a.at || ("/" + b.at).endsWith("/" + a.at) || ("/" + a.at).endsWith("/" + b.at);
@@ -241,74 +127,78 @@ function maybeSame(test, one, other) {
   return copy || packageOf(b.at) === name;
 }
 
-// Is the result of the call from `start` to `end` thrown away? Only two plain forms count, the bare statement
-// and a constant that nothing reads. Everything else may use it.
-function thrownAway(body, start, end) {
-  if (!/^\s*(?:[;}]|$)|^[^\S\n]*\n\s*[\w$]/.test(body.slice(end))) return false;
-  const before = body.slice(0, start).replace(/\b(?:await|void)\s*$/, "");
-  if (/(?:^|[^$])\{\s*$|[;})]\s*$/.test(before)) return true;
-  const constant = /\b(?:const|let|var)\s+(\w+)\s*=\s*$/.exec(before)?.[1];
-  return Boolean(constant) && body.match(new RegExp("\\b" + constant + "\\b", "g")).length === 1;
+// Is the value thrown away? Only two plain forms count, the bare statement and a constant that nothing reads.
+function thrownAway(file, node, factory) {
+  let parent = file.parents.get(node);
+  while (TYPE_ONLY.has(parent.type) || parent.type === "AwaitExpression" || parent.operator === "void") {
+    node = parent;
+    parent = file.parents.get(node);
+  }
+  if (parent.type === "ExpressionStatement") return true;
+  return parent.type === "VariableDeclarator" && parent.id.type === "Identifier" &&
+    readers(file, parent.id.name, factory).length === 1;
 }
 
-function mocks({ code, text }, test) {
-  const found = [];
-  for (const m of code.matchAll(MOCK)) {
-    const at = m.index + m[0].length;
-    const end = code.indexOf(m[1], at);
-    if (end < 0) continue;
-    const name = text.slice(at, end);
-    if (!/^(?:\.{1,2}\/|@\/|@paperclipai\/)/.test(name) || name.includes("${")) continue;
-
-    // Look only inside this call, not at a neighbouring mock's factory.
-    const close = afterBracket(code, code.indexOf("(", m.index));
-    const from = end + 1,
-      rest = code.slice(from, close < 0 ? code.length : close - 1);
-    // A bare parameter must be followed by =>. In async () => ..., "async" isn't a parameter.
-    const factory = /^\s*\)?\s*,\s*(?:async\s*)?(?:function\s*\w*\s*)?(?:<[^>]*>)?\s*(?:\(\s*(\w+)|(\w+)\s*=>)/.exec(
-      rest,
-    );
-    const parameter = factory && (factory[1] ?? factory[2]);
-    // A part is changed only if the factory loads the module it replaces, and does something with it.
-    const uses = (pattern, skip, isSame) =>
-      [...rest.slice(skip).matchAll(pattern)].some((load) => {
-        const start = skip + load.index;
-        const call = callArguments(rest, start + load[0].length);
-        return call && isSame(call) && !thrownAway(rest, start, call.end);
-      });
-    const usesOriginal = parameter && uses(new RegExp("\\b" + parameter + "\\b", "g"), factory[0].length, () => true);
-    const view = { code: rest, text: text.slice(from, from + rest.length) };
-    const usesActual = uses(/\bvi\s*\.\s*importActual\b/g, 0, (call) => {
-      const actual = moduleName(view, call);
-      return actual === undefined || maybeSame(test, name, actual);
-    });
+// What a mock puts in the module's place: "whole" when nothing of the real one is left, "partial" when the factory
+// loads the module it replaces and does something with it, "unread" when that can't be told from this file.
+function standIn(file, test, vi, name, factory) {
+  factory = bare(factory);
+  if (factory?.type === "Identifier") {
+    const made = file.nodes.find((node) => node.id?.name === factory.name && (isFunction(node) || node.type === "VariableDeclarator"));
+    factory = made?.type === "VariableDeclarator" ? bare(made.init) : made;
+    if (!factory) return "unread";
+  }
+  if (!factory) return "whole";
+  if (factory.type === "ObjectExpression")
     // With { spy: true } Vitest keeps the real module and only records its calls.
-    const spies = /^\s*\)?\s*,\s*\{\s*spy\s*:\s*true\s*,?\s*\}/.test(rest);
-    const keeps = Boolean(usesOriginal || usesActual || spies);
-    found.push({ name, keeps });
+    return factory.properties.some((p) => (p.key?.name ?? string(p.key)) === "spy" && bare(p.value)?.value === true) ? "partial" : "whole";
+  if (!isFunction(factory)) return "unread";
+
+  const loads = file.nodes.filter((node) => {
+    if (node.type !== "CallExpression" || node.start < factory.start || node.end > factory.end) return false;
+    const callee = bare(node.callee);
+    // Also after const { importActual } = vi.
+    if (callee.name !== "importActual" && !(property(callee) === "importActual" && vi.has(calledOn(callee)))) return false;
+    const actual = string(node.arguments[0]);
+    return actual === undefined || maybeSame(test, name, actual);
+  });
+  const [parameter] = factory.params;
+  if (parameter?.type === "Identifier")
+    for (const node of readers(file, parameter.name, factory)) {
+      if (node === parameter) continue;
+      let used = node;
+      while (TYPE_ONLY.has(file.parents.get(used).type)) used = file.parents.get(used);
+      const parent = file.parents.get(used);
+      loads.push(parent.type === "CallExpression" && parent.callee === used ? parent : used);
+    }
+  return loads.some((load) => !thrownAway(file, load, factory)) ? "partial" : "whole";
+}
+
+function standIns(file, test) {
+  const vi = new Set(["vi", "vitest"]);
+  for (const node of file.nodes)
+    if (node.type === "ImportSpecifier" && vi.has(node.imported.name) && file.parents.get(node).source.value === "vitest") vi.add(node.local.name);
+  const found = new Set();
+  for (const node of file.nodes) {
+    if (node.type !== "CallExpression") continue;
+    const callee = bare(node.callee);
+    if (!["mock", "doMock"].includes(property(callee)) || !vi.has(calledOn(callee))) continue;
+    const name = string(node.arguments[0]);
+    if (name === undefined) found.add("unread");
+    else if (OUR_MODULE.test(name)) found.add(standIn(file, test, vi, name, node.arguments[1]));
   }
   return found;
 }
 
+// ---- Git ----
+
 const {
-  values: { base, head, "upstream-ref": upstream, now, partial },
-} = parseArgs({
-  options: {
-    base: { type: "string" },
-    head: { type: "string" },
-    "upstream-ref": { type: "string" },
-    now: { type: "string" },
-    partial: { type: "string", default: PARTIAL },
-  },
-});
-const time = now === undefined ? Date.now() : Date.parse(now);
-if (!base || !head || !Number.isFinite(time) || !["name", "refuse"].includes(partial)) {
-  console.error(
-    "usage: fork-integration-tests.mjs --base <merge-base> --head <sha> [--upstream-ref <ref>] [--now <time>] [--partial name|refuse]",
-  );
+  values: { base, head, "upstream-ref": upstream },
+} = parseArgs({ options: { base: { type: "string" }, head: { type: "string" }, "upstream-ref": { type: "string" } } });
+if (!base || !head) {
+  console.error("usage: fork-integration-tests.mjs --base <merge base> --head <sha> [--upstream-ref <ref>]");
   process.exit(2);
 }
-const reportOnly = process.env.GITHUB_BASE_REF === "fix-line" && time < Date.parse(FIX_STRICT_FROM);
 // `answers` are the exit codes that answer the question. Anything else ends the check, and git's own words stay unsaid.
 function runGit(args, answers = [0]) {
   const run = spawnSync("git", ["--literal-pathspecs", ...args], {
@@ -321,62 +211,38 @@ function runGit(args, answers = [0]) {
   return run;
 }
 const git = (...args) => runGit(args).stdout;
+const show = (file) => (git("ls-tree", head, "--", file) ? git("show", head + ":" + file) : "");
 
 function fromUpstream(path) {
   if (!upstream) return false;
-  // As in fork-test-layout, check the first commit that added this path.
-  const first = git("log", "--diff-filter=A", "--format=%H", base + ".." + head, "--", path)
-    .trim()
-    .split("\n")
-    .at(-1);
+  // Upstream's own commit added this path,
+  const first = git("log", "--diff-filter=A", "--format=%H", base + ".." + head, "--", path).trim().split("\n").at(-1);
   if (first && runGit(["merge-base", "--is-ancestor", first, upstream], [0, 1]).status === 0) return true;
-  // A local commit may copy an earlier upstream version. Require identical bytes at this exact path.
+  // or a commit of the fork's copied a version that upstream has had there, byte for byte.
   const blob = git("rev-parse", head + ":" + path).trim();
-  return Boolean(
-    git(
-      "log",
-      "-1",
-      "--full-history",
-      "-m",
-      "--no-renames",
-      "--format=%H",
-      "--find-object=" + blob,
-      upstream,
-      "--",
-      path,
-    ).trim(),
-  );
+  const copied = ["log", "-1", "--full-history", "-m", "--no-renames", "--format=%H", "--find-object=" + blob];
+  return Boolean(git(...copied, upstream, "--", path).trim());
 }
 
-const show = (file) => (git("ls-tree", head, "--", file) ? git("show", head + ":" + file) : "");
+// ---- The two lists of tests that get the Runner. `whole` is false when a list can't be read in full. ----
 
 function forkList() {
-  const source = show(FORK_LIST);
   try {
-    const paths = JSON.parse(source);
-    if (Array.isArray(paths)) return { paths, whole: true };
+    const list = JSON.parse(show(FORK_LIST));
+    if (Array.isArray(list)) return { paths: list, whole: list.every((path) => typeof path === "string") };
   } catch {
     // Missing or broken: said below, like a list that was renamed.
   }
   return { paths: [], whole: false };
 }
-
-// The strings in the one array that gives a test the Runner. `whole` is false if the array isn't there,
-// or holds something besides strings.
 function stableList() {
-  const { code, text } = views(show(STABLE_LIST.file));
-  const start = new RegExp("\\b(?:const|let|var)\\s+" + STABLE_LIST.name + "\\s*=\\s*(?=\\[)").exec(code);
-  const open = start ? start.index + start[0].length : -1;
-  const end = start ? afterBracket(code, open) : -1;
-  if (end < 0) return { paths: [], whole: false };
-  const paths = [];
-  const others = code.slice(open + 1, end - 1).replace(/(["'\x60]) *\1/g, (quoted, _, at) => {
-    paths.push(text.slice(open + 2 + at, open + at + quoted.length));
-    return "";
-  });
-  return { paths, whole: !/[^\s,]/.test(others) };
+  const { nodes } = read(STABLE_LIST.file, show(STABLE_LIST.file));
+  const made = nodes.find((node) => node.type === "VariableDeclarator" && node.id.name === STABLE_LIST.name);
+  const list = bare(made?.init);
+  if (list?.type !== "ArrayExpression") return { paths: [], whole: false };
+  const paths = list.elements.map(string);
+  return { paths, whole: !paths.includes(undefined) };
 }
-
 let lists;
 function runnerList(path) {
   lists ??= [forkList(), stableList()];
@@ -384,76 +250,57 @@ function runnerList(path) {
   return lists.every((list) => list.whole) ? "unlisted" : "unread";
 }
 
+// ---- The verdicts ----
+
+const REFUSED = {
+  "replaces-own-module": "Run the real module. A stand-in is for an outside service or the clock.",
+  "needs-runner-but-unlisted": "Without the Runner this test is skipped. Add it to " + FORK_LIST + ".",
+};
+const NAMED = {
+  partial: "This test changes part of a module of ours. The reviewer decides: only the way to an outside service or the clock may change.",
+  "unread-mock": "The check can't tell what this mock replaces. Look at it.",
+  "runner-list-unread": () =>
+    "Could not read a Runner list in full: " +
+    [FORK_LIST, STABLE_LIST.name + " in " + STABLE_LIST.file].filter((_, i) => !lists[i].whole).join(", ") +
+    ". Check by hand that these tests get the Runner.",
+  "nothing-real": "No database, server, process, request or file of its own in sight. Look whether the test uses something real.",
+  link: "A test that is a link isn't read. Look at the file it points to.",
+  "syntax-error": "The file can't be parsed. Look at it.",
+};
+const PASSED = { upstream: "", ok: "" };
+const counts = Object.fromEntries(Object.keys({ ...PASSED, ...REFUSED, ...NAMED }).map((reason) => [reason, 0]));
+
+function reasonsFor(path) {
+  if (fromUpstream(path)) return ["upstream"];
+  if (git("ls-tree", head, "--", path).startsWith("120000 ")) return ["link"];
+  const file = read(path, git("show", head + ":" + path));
+  if (file.broken) return ["syntax-error"];
+  const mocks = standIns(file, path);
+  const list = readers(file, SKIPS_WITHOUT_RUNNER).length ? runnerList(path) : "not needed";
+  const reasons = [
+    mocks.has("whole") && "replaces-own-module",
+    list === "unlisted" && "needs-runner-but-unlisted",
+    mocks.has("partial") && "partial",
+    mocks.has("unread") && "unread-mock",
+    list === "unread" && "runner-list-unread",
+    !SHOWS_SOMETHING_REAL.test(file.withoutComments) && "nothing-real",
+  ].filter(Boolean);
+  return reasons.length ? reasons : ["ok"];
+}
+
 // Diff the whole tree so that renames from outside the test pattern still count as moves.
 const added = git("diff", "--diff-filter=A", "-M", "--name-only", "-z", base, head)
   .split("\0")
   .filter((path) => /\.integration\.test\.[cm]?[jt]sx?$/.test(path));
-const counts = {
-  added: added.length,
-  upstream: 0,
-  ok: 0,
-  "replaces-own-module": 0,
-  partial: 0,
-  "needs-runner-but-unlisted": 0,
-  "runner-list-unread": 0,
-  "nothing-real": 0,
-  link: 0,
-  named: 0,
-  reported: 0,
-  refused: 0,
-};
+const verdicts = { PASS: 0, NAMED: 0, REFUSED: 0 };
 for (const path of added) {
-  const reasons = [];
-  let fault = false;
-  if (fromUpstream(path)) {
-    reasons.push("upstream");
-  } else if (git("ls-tree", head, "--", path).startsWith("120000 ")) {
-    reasons.push("link");
-  } else {
-    const source = views(git("show", head + ":" + path));
-    const calls = mocks(source, path);
-    if (calls.some((call) => !call.keeps)) {
-      reasons.push("replaces-own-module");
-      fault = true;
-    } else if (calls.length) {
-      reasons.push("partial");
-      fault = partial === "refuse";
-    }
-    // A fixture that only quotes the helper's name does not need the Runner.
-    const list = SKIPS_WITHOUT_RUNNER.test(source.code) ? runnerList(path) : "not needed";
-    if (list === "unlisted") {
-      reasons.push("needs-runner-but-unlisted");
-      fault = true;
-    }
-    if (list === "unread") reasons.push("runner-list-unread");
-    if (!SHOWS_SOMETHING_REAL.test(source.text)) reasons.push("nothing-real");
-    if (!reasons.length) reasons.push("ok");
-  }
+  const reasons = reasonsFor(path);
+  const verdict = reasons.some((r) => r in REFUSED) ? "REFUSED" : reasons[0] in PASSED ? "PASS" : "NAMED";
+  verdicts[verdict]++;
   for (const reason of reasons) counts[reason]++;
-  const verdict = fault
-    ? reportOnly
-      ? "reported"
-      : "refused"
-    : ["upstream", "ok"].includes(reasons[0])
-      ? "pass"
-      : "named";
-  if (verdict !== "pass") counts[verdict]++;
-  console.log([verdict.toUpperCase(), JSON.stringify(path), reasons.join(",")].join("\t"));
+  console.log([verdict, JSON.stringify(path), reasons.join(",")].join("\t"));
 }
-if (counts["replaces-own-module"]) console.log("Run the real module; use stand-ins only at an outside edge.");
-if (counts["needs-runner-but-unlisted"]) console.log("Add the test to the Runner suite: " + FORK_LIST);
-if (counts["runner-list-unread"])
-  console.log(
-    "Could not read a Runner list in full: " +
-      [FORK_LIST, STABLE_LIST.name + " in " + STABLE_LIST.file].filter((_, i) => !lists[i].whole).join(", ") +
-      ". Check by hand that these tests get the Runner.",
-  );
-if (counts.link) console.log("A test that is a link isn't read. Look at the file it points to.");
-if (reportOnly) console.log("Report only on fix-line until " + FIX_STRICT_FROM);
-console.log(
-  "RESULT " +
-    Object.entries(counts)
-      .map(([k, v]) => k + "=" + v)
-      .join(" "),
-);
-if (counts.refused) process.exitCode = 1;
+for (const [reason, words] of Object.entries({ ...REFUSED, ...NAMED }))
+  if (counts[reason]) console.log(reason + ": " + (typeof words === "function" ? words() : words));
+console.log(`RESULT added=${added.length} passed=${verdicts.PASS} named=${verdicts.NAMED} refused=${verdicts.REFUSED}`);
+if (verdicts.REFUSED) process.exitCode = 1;

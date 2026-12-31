@@ -1,6 +1,7 @@
 name: Fork integration tests
 
-# Match the events and draft exceptions of fork-migration-snapshots.yml.
+# A new integration test runs our real parts: see scripts/ci/fork-integration-tests.mjs.
+# Fork-only workflow with the events and draft exceptions of fork-migration-snapshots.yml.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
@@ -49,6 +50,14 @@ jobs:
       - name: Fetch upstream master
         run: git fetch --no-tags --quiet https://github.com/paperclipai/paperclip.git master
 
+      # The check reads a test's syntax tree. Its parser is the one in our package.json, in the base tip's version.
+      - name: Install the parser
+        env:
+          TIP_SHA: ${{ steps.base.outputs.tip }}
+        run: |
+          version=$(git show "$TIP_SHA:package.json" | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).devDependencies["oxc-parser"]')
+          npm install --prefix "$RUNNER_TEMP" --no-save --ignore-scripts --no-audit --no-fund "oxc-parser@$version"
+
       - name: Check added integration tests with the base tip
         env:
           TIP_SHA: ${{ steps.base.outputs.tip }}
@@ -85,5 +94,8 @@ jobs:
           if [ -n "$changes" ]; then
             echo "This pull request changes the check. Running the head's integration test:" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "$changes" | tee -a "$GITHUB_STEP_SUMMARY"
-            node --test scripts/ci/fork-integration-tests.integration.test.mjs
+            # Beside the parser, because this job installs nothing in the checkout.
+            mkdir "$RUNNER_TEMP/head"
+            cp scripts/ci/fork-integration-tests*.mjs "$RUNNER_TEMP/head/"
+            node --test "$RUNNER_TEMP/head/fork-integration-tests.integration.test.mjs"
           fi
