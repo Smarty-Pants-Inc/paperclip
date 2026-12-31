@@ -762,35 +762,73 @@ test("What can't be read says so, and every other way in ends at the right home"
     await choose(juniper);
     await back("Juniper");
 
-    // The answer of an earlier visit is still on its way, and names the agent from before. It's the
-    // server's own, only delivered late: nobody may land in that chat, and the sidebar may not go back to it.
-    let deliver = () => {};
-    const late = new Promise<void>(resolve => { deliver = resolve; });
-    let asked = 0;
+    // Holds the server's own answers back as long as `old` says so, then delivers them. None is made up.
+    const hold = async (url: string, old: (answer: any, count: number) => boolean) => {
+      let deliver = () => {};
+      const late = new Promise<void>(resolve => { deliver = resolve; });
+      const held: Promise<unknown>[] = [];
+      await page.route(url, async route => {
+        const response = await route.fetch();
+        if (old(await response.json(), held.length)) {
+          const delivery = late.then(() => route.fulfill({ response }));
+          held.push(delivery);
+          return delivery;
+        }
+        await route.fulfill({ response });
+      });
+      return {
+        held: () => held.length,
+        deliver: async () => {
+          deliver();
+          await Promise.all(held);
+          await page.unrouteAll({ behavior: "wait" });
+        },
+      };
+    };
     const question = `**${root(garden)}/primary-agent/me`;
-    await page.route(question, async route => {
-      if (++asked > 1) return route.continue();
-      const response = await route.fetch();
-      expect((await response.json()).primaryAgentId).toBe(juniper);
-      await late;
-      await route.fulfill({ response });
-    });
-    try {
-      await page.goto(`/${garden.issuePrefix}/issues`);
-      await expect.poll(() => asked).toBe(1);
-      await leave();
-      await choose(poppy.id);
-      await back("Poppy");
-      const delivered = page.waitForResponse(question);
-      deliver();
-      await (await delivered).finished();
-      await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-      await expect(nav(page).getByRole("link", { name: "Poppy", exact: true })).toBeVisible();
-      await expect(page).toHaveURL(`/${garden.issuePrefix}/chats/poppy`);
-    } finally {
-      deliver();
-      await page.unrouteAll({ behavior: "wait" });
-    }
+    const start = () => page.getByRole("button", { name: /organization switcher$/ }).click()
+      .then(() => page.getByRole("menuitem").filter({ hasText: "Garden Studio" }).click());
+    // Nobody may land in the chat of the agent from before, and the sidebar may not go back to that agent.
+    const opened = async (agent: string) => {
+      await expect(page).toHaveURL(`/${garden.issuePrefix}/chats/${agent.toLowerCase()}`, { timeout: 30_000 });
+      await expect(main.getByText(`Work with ${agent}`).first()).toBeVisible();
+      await expect(nav(page).getByRole("link", { name: agent, exact: true })).toBeVisible();
+    };
+
+    // The answer of an earlier visit is still on its way.
+    let answers = await hold(question, (answer, count) => answer.primaryAgentId === juniper && count === 0);
+    await page.goto(`/${garden.issuePrefix}/issues`);
+    await expect.poll(answers.held).toBe(1);
+    await leave();
+    await choose(poppy.id);
+    await back("Poppy");
+    await answers.deliver();
+    await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    await opened("Poppy");
+
+    // The list of agents is slow, and the main agent changes in the meantime.
+    await leave();
+    let released = false;
+    answers = await hold(`**${root(garden)}/agents`, () => !released);
+    await start();
+    await expect.poll(answers.held).toBeGreaterThan(0);
+    await choose(juniper);
+    await expect(nav(page).getByRole("link", { name: "Juniper", exact: true })).toBeVisible();
+    await expect(page).toHaveURL(`/${garden.issuePrefix}`);
+    released = true;
+    await answers.deliver();
+    await opened("Juniper");
+
+    // The main agent changes while the answer about it is on its way.
+    await leave();
+    answers = await hold(question, answer => answer.primaryAgentId === juniper);
+    await start();
+    await expect.poll(answers.held).toBeGreaterThan(0);
+    const heard = page.waitForResponse(`**${root(garden)}/primary-agents`); // The live event reloads this list, too.
+    await choose(poppy.id);
+    await heard;
+    await answers.deliver();
+    await opened("Poppy");
     await leave();
     await choose(juniper);
     await back("Juniper");
