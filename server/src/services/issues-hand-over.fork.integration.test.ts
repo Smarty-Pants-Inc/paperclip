@@ -19,14 +19,31 @@ import { assignTask, handoffTask } from "./headless-task-workflows.js";
 import { createReassignmentStop } from "./heartbeat/runtime-execution.js";
 import { heartbeatService } from "./heartbeat.js";
 import { issueService } from "./issues.js";
+import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.js";
 import { PaperclipRunnerToolAuthority } from "./native-runtime/paperclip-runner-tool-authority.js";
 import { questionResponseDeliveryService } from "./question-response-delivery.js";
 import { createRunStartHandover, registerRunStartHandover } from "./run-start-handover.js";
+import { requestedRunCancellation } from "./run-cancellation.js";
 import { secretService } from "./secrets.js";
 
 const MARA = "mara", BEN = "ben", CLEO = "cleo";
 /** Longer than any case needs. It ends by itself, so that a stop which falls between its preparation and its start can't leave it behind. */
 const STAYS = "setTimeout(() => {}, 20_000)", WORKS = "setTimeout(() => {}, 1_000)";
+
+it("only an acknowledged hand-over lets the next holder start without reconciling the stopped process", () => {
+  const resultJson = { reassignmentStopConfirmed: true, cancellation: requestedRunCancellation({}, "Handing over"),
+    executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString() } };
+  const run = { runtimeMode: "legacy", status: "cancelled", errorCode: "issue_reassigned", resultJson };
+  const held = (change: Record<string, unknown>) => legacyExecutionNeedsReconciliation({ ...run, resultJson: { ...resultJson, ...change } });
+  expect(held({ executionCancellation: { state: "requested" } })).toBe(true);
+  expect(held({ executionCancellation: { ...resultJson.executionCancellation, forced: true } })).toBe(true);
+  expect(held({ reassignmentStopConfirmed: false })).toBe(true);
+  expect(held({ acpPendingToolCount: 1 })).toBe(true);
+  expect(held({ cancellation: requestedRunCancellation({ cancelledByActorType: "user" }, "Stop") })).toBe(true);
+  expect(held({ workspaceRestoreFailure: "restore_failed" })).toBe(true);
+  expect(legacyExecutionNeedsReconciliation({ ...run, errorCode: "cancelled" })).toBe(true);
+  expect(legacyExecutionNeedsReconciliation(run)).toBe(false);
+});
 
 describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is handed on before a person's start began", () => {
   const open: Array<() => Promise<void>> = [];
@@ -126,17 +143,24 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
 
   const board = (s: Scene): HeadlessActorContext => ({ companyId: s.company, companyName: "Hand-over", companyPrefix: "HOV", agentIdentityPolicy: "open_local_profiles", principalType: "user",
     userId: BEN, agentId: null, agentName: null, agentRole: null, actorProfile: null, scopes: null, isInstanceAdmin: true, responsibleUserId: BEN });
+  async function throughTool(s: Scene, repairDispatch = false) {
+    const [task] = await s.db.select().from(issues).where(eq(issues.id, s.task));
+    const binding = { companyId: s.company, agentId: s.lead, issueId: s.busy[s.lead]!.task, runId: s.busy[s.lead]!.run,
+      enqueueWakeup: s.beat.wakeup as never, stopTaskForReassignment: createReassignmentStop(s.db, { getRun: s.beat.getRun, cancelRunInternal: s.beat.cancelRun } as never) };
+    const call = { tool: "reassign_task", callId: "hand-over", arguments: { taskId: s.task, assigneeActorId: s.colleague, expectedAssigneeActorId: s.clerk,
+      expectedStatusVersion: task!.statusVersion, reason: "The colleague has time.", idempotencyKey: "hand-over" } };
+    if (repairDispatch) {
+      const lost = new PaperclipRunnerToolAuthority(s.db, { ...binding, enqueueWakeup: async () => { throw new Error("dispatch unavailable"); } });
+      await expect(lost.execute(call)).rejects.toThrow("dispatch unavailable");
+      return new PaperclipRunnerToolAuthority(s.db, binding).recover(call);
+    }
+    return new PaperclipRunnerToolAuthority(s.db, binding).execute(call);
+  }
   const ways: Record<string, (s: Scene) => Promise<unknown>> = {
     "the page": s => s.page({ assigneeAgentId: s.colleague }),
     "/assign": s => assignTask(s.db, s.task, board(s), { assigneeAgentId: s.colleague }, { heartbeat: s.beat }),
     "/handoff": s => handoffTask(s.db, s.task, board(s), { assignee: "colleague" }, undefined, { heartbeat: s.beat }),
-    "an agent's tool": async s => {
-      const [task] = await s.db.select().from(issues).where(eq(issues.id, s.task));
-      return new PaperclipRunnerToolAuthority(s.db, { companyId: s.company, agentId: s.lead, issueId: s.busy[s.lead]!.task, runId: s.busy[s.lead]!.run,
-        enqueueWakeup: s.beat.wakeup as never, stopTaskForReassignment: createReassignmentStop(s.db, { getRun: s.beat.getRun, cancelRunInternal: s.beat.cancelRun } as never),
-      }).execute({ tool: "reassign_task", callId: "hand-over", arguments: { taskId: s.task, assigneeActorId: s.colleague, expectedAssigneeActorId: s.clerk,
-        expectedStatusVersion: task!.statusVersion, reason: "The colleague has time.", idempotencyKey: "hand-over" } });
-    },
+    "an agent's tool": throughTool,
   };
 
   /** She had written, the clerk's turn read it, asked her by card and ended. Now she answers, and her answer stands in line. */
@@ -192,6 +216,21 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     const back = await request(app).delete(`/api/issues/${s.task}/queued-comments/${id}`).send({ queueId: queue.queueId, revision: queue.revision });
     expect(back.status, JSON.stringify([queue, back.body])).toBe(200);
   };
+
+  it.each([false, true])("the tool alone starts the new holder with the interrupted run (repair dispatch: %s)", async repair => {
+    const s = await atWork(); // No waiting message can start the colleague instead.
+    await throughTool(s, repair);
+    const stopped = (await s.runs()).find(run => run.agentId === s.clerk)!;
+    expect(stopped).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned", resultJson: {
+      reassignmentStopConfirmed: true, executionCancellation: { state: "acknowledged" } } });
+    const assignment = (await s.wakes()).filter(wake => wake.agentId === s.colleague && wake.source === "assignment");
+    expect(assignment).toMatchObject([{ reason: "issue_assigned", runId: expect.any(String) }]);
+    await expect.poll(async () => {
+      await s.work();
+      return (await s.begun()).find(run => run.id === assignment[0]!.runId);
+    }, { timeout: 15_000 }).toMatchObject({ agentId: s.colleague, status: "succeeded", responsibleUserId: MARA,
+      contextSnapshot: { executionContinuation: { interruptedRunId: stopped.id } } });
+  }, 30_000);
 
   describe("the clerk is at work, Mara answers for the task, Cleo writes, Ben hands it on", () => {
     it.each(["the page", "an agent's tool"])("the colleague starts for Mara, then hears Cleo once on her own access, through %s", async way => {
