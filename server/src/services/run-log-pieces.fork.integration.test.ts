@@ -95,9 +95,9 @@ async function startRun(runtimeMode: "native" | "legacy" = "native") {
     controlPlaneSourceInstanceId: randomUUID(), completionContractId: randomUUID(), completionContractSha256: "fixture" };
   let sent = 0;
   /** `opening` runs while the process starts, for a test that stops it before it has its log. */
-  async function controller({ databaseUrl = database.connectionString, takeover = false, exportsEvents = true, env = inPieces as Record<string, string>, asksInsideWrite = true, endsFailedStart = false, opening = undefined as undefined | (() => Promise<void>) } = {}) {
+  async function controller({ databaseUrl = database.connectionString, takeover = false, exportsEvents = true, env = inPieces as Record<string, string>, asksInsideWrite = true, endsFailedStart = false, lease = "own" as "own" | "none", opening = undefined as undefined | (() => Promise<void>) } = {}) {
     const child = startProcess("../__tests__/fixtures/run-log-end-controller.fork.ts", { ...env,
-      RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl, runId, binding, takeover, exportsEvents, asksInsideWrite, endsFailedStart }) });
+      RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl, runId, binding, takeover, exportsEvents, asksInsideWrite, endsFailedStart, lease }) });
     const exited = once(child, "exit");
     const kill = async () => { child.kill("SIGKILL"); await exited; };
     onTestFinished(kill);
@@ -1327,4 +1327,42 @@ it.each([1, 0])("today's form: a start goes on only if the log holds what the ro
   expect((await read(run.runId)).content).toBe(content);
   const head = objects.keys().find(key => key.includes(run.runId) && key.endsWith("/head.json"))!;
   expect(JSON.parse(objects.bytes(head)!.toString("utf8"))).toMatchObject({ end: bytes, closed: false });
+}, 120_000);
+
+/** Another server's lease for this run waits, after its foreign key has locked the run's row, until the test lets it commit. */
+async function holdLeaseCommit(runId: string) {
+  const gate = Math.floor(Math.random() * 1e9), own = createDb(database.connectionString, { maxConnections: 1 });
+  await own.execute(sql.raw(`select pg_advisory_lock(${gate})`));
+  await db.execute(sql.raw(`create function hold_lease() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${gate}); return null; end $$`));
+  await db.execute(sql.raw(`create trigger zz_hold_lease after insert or update on native_run_finalizations for each row
+    when (new.run_id = '${runId}') execute function hold_lease()`));
+  let open = false;
+  const release = async () => { if (!open) { open = true; await own.execute(sql.raw(`select pg_advisory_unlock(${gate})`)); } };
+  onTestFinished(async () => { await release(); await own.$client.end({ timeout: 0 }); await db.execute(sql.raw("drop function if exists hold_lease cascade")); });
+  return release;
+}
+const waitsFor = (query: string, event: string) => expect.poll(async () => ((await db.execute(sql`select count(*)::int as n from pg_stat_activity
+  where wait_event_type = 'Lock' and wait_event = ${event} and query ilike ${query}`)) as unknown as { n: number }[])[0]!.n, { timeout: 60_000 }).toBeGreaterThan(0);
+
+it.each(bothForms.flatMap(([form, env]) => (["none", "own"] as const).map(lease => [form, lease === "none" ? "first" : "next", env, lease] as const)))(
+  "%s: a start stops when another server's %s lease of the run commits while it waits for the run's row", async (_form, _lease, env, lease) => {
+  const run = await startRun(), claim = objects.hold(firstWrite(run.runId), "answer");
+  const start = run.start({ env, lease });
+  const refused = expect.soft(start).rejects.toThrow("run_log_writer_authority_lost");
+  await claim.reached;
+  const letCommit = await holdLeaseCommit(run.runId);
+  const looks = objects.hold(req => Boolean(req.listPrefix?.includes(run.runId)) || (req.method === "GET" && req.key.includes(run.runId)));
+  const taking = run.start({ env, takeover: true });
+  await waitsFor("%native_run_finalizations%", "advisory");
+  claim.release();
+  await waitsFor(lease === "none" ? "%heartbeat_runs%" : "%native_run_finalizations%", "transactionid");
+  await letCommit();
+  await refused;
+  expect.soft(await rowNames(run.runId)).toBeNull();
+  looks.release();
+  const next = await taking;
+  await next.emit("from the server that has the run");
+  await next.end();
+  expect((await read(run.runId)).events).toEqual([1]);
+  if (env.PAPERCLIP_RUN_LOG_PIECES) await expectWholeLog(run);
 }, 120_000);

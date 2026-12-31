@@ -14,6 +14,11 @@ export class RunLogRefusedError extends Error {
   constructor(message = "run_log_writer_authority_lost") { super(message); }
 }
 
+const ownerColumns = {
+  runId: nativeRunFinalizations.runId, leaseOwner: nativeRunFinalizations.leaseOwner,
+  bootId: nativeRunFinalizations.controllerBootId, expiresAt: nativeRunFinalizations.leaseExpiresAt,
+};
+
 export function createRunLogWriterAuthority(
   db: Db,
   admitted: typeof heartbeatRuns.$inferSelect,
@@ -31,7 +36,7 @@ export function createRunLogWriterAuthority(
         logStore: heartbeatRuns.logStore,
         logRef: heartbeatRuns.logRef,
         logBytes: heartbeatRuns.logBytes, lastOutputBytes: heartbeatRuns.lastOutputBytes,
-        owner: { runId: nativeRunFinalizations.runId, leaseOwner: nativeRunFinalizations.leaseOwner, bootId: nativeRunFinalizations.controllerBootId, expiresAt: nativeRunFinalizations.leaseExpiresAt },
+        owner: ownerColumns,
       })
       .from(heartbeatRuns)
       .leftJoin(nativeRunFinalizations, lease)
@@ -54,7 +59,9 @@ export function createRunLogWriterAuthority(
         throw new RunLogRefusedError();
       return check?.(run);
     }
-    const { owner } = run;
+    // A run's first lease has no row that the lock above could hold. If another server commits it while this waits for the run's row,
+    // PostgreSQL reads only the run's row again, not the lease. So look once more, now that nobody else can add one.
+    const owner = run.owner ?? (tx && (await tx.select(ownerColumns).from(nativeRunFinalizations).where(lease))[0]);
     if (!owner && !run.logStore && !run.logRef && !admitted.logStore && !admitted.logRef) return check?.(run);
     const identity = await currentNativeControllerIdentity();
     if (

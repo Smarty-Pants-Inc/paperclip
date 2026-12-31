@@ -27,7 +27,7 @@ export type EndControllerCommand =
   | { do: "drain" }
   | { do: "event"; event: PrpEvent } | { do: "line"; text: string } | { do: "finish" | "fail" };
 
-const { databaseUrl, runId, takeover, exportsEvents, binding, asksInsideWrite = true, endsFailedStart = false } = JSON.parse(process.env.RUN_LOG_CONTROLLER!) as {
+const { databaseUrl, runId, takeover, exportsEvents, binding, asksInsideWrite = true, endsFailedStart = false, lease: takes = "own" } = JSON.parse(process.env.RUN_LOG_CONTROLLER!) as {
   databaseUrl: string; runId: string; takeover: boolean;
   /** False: the events are committed and never exported, and nothing compares them at the end. A short log is then closed, as before the fix. */
   exportsEvents: boolean;
@@ -35,6 +35,8 @@ const { databaseUrl, runId, takeover, exportsEvents, binding, asksInsideWrite = 
   asksInsideWrite?: boolean;
   /** Ends the run with failRun if its log cannot be started, as heartbeat does. */
   endsFailedStart?: boolean;
+  /** none: this controller starts its log before the run has any lease. */
+  lease?: "own" | "none";
   binding: ConstructorParameters<typeof PaperclipControlPlanePort>[1];
 };
 const db = createDb(databaseUrl);
@@ -43,7 +45,7 @@ const lease = { leaseOwner, controllerBootId: bootId, leaseExpiresAt: new Date(D
 // A legacy run keeps its lease in its own row.
 const legacy = await db.update(heartbeatRuns).set({ ...legacyControllerClaim("legacy"), controllerLeaseExpiresAt: lease.leaseExpiresAt })
   .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.runtimeMode, "legacy"))).returning({ id: heartbeatRuns.id });
-if (!legacy.length) await db.insert(nativeRunFinalizations).values({ runId, companyId: binding.companyId, issueId: binding.issueId, phase: "observed", ...lease })
+if (!legacy.length && takes === "own") await db.insert(nativeRunFinalizations).values({ runId, companyId: binding.companyId, issueId: binding.issueId, phase: "observed", ...lease })
   .onConflictDoUpdate({ target: nativeRunFinalizations.runId, set: lease });
 const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
 const [agent] = await db.select().from(agents).where(eq(agents.id, run!.agentId));
@@ -68,7 +70,7 @@ const completion = createHeartbeatRunCompletion(db, { ...state, ...lifecycle, ge
 } as unknown as HeartbeatRunCompletionDependencies);
 
 const stop = new AbortController(), identityRedactor = createAgentIdentityRedactor();
-const authority = createRunLogWriterAuthority(db, run!, leaseOwner);
+const authority = createRunLogWriterAuthority(db, run!, takes === "own" ? leaseOwner : undefined);
 const output = createHeartbeatRunOutput(db, { run: run!, runId, issueId: binding.issueId, runLogStore: store, identityRedactor, secretKeys: new Set(),
   appendRunEvent: lifecycle.appendRunEvent, getCurrentUserRedactionOptions, assertWriterAuthority: asksInsideWrite ? authority : check => authority(check),
   deferNativeLogRecovery: takeover, signal: stop.signal });
