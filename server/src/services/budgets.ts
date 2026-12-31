@@ -9,7 +9,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { addCents, compareCents, normalizeCents } from "@paperclipai/shared";
-import { and, desc, eq, inArray, sql, or, isNull, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql, or, isNull, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
 import {
@@ -214,6 +214,8 @@ export type RunAttemptRecordInput = {
   triggerKind: BudgetRunAttemptTrigger;
   outcome?: BudgetRunAttemptOutcome;
   attemptedAt?: Date;
+  /** The run was claimed and prepared before. Its task may have moved since, so its attempt may be on another project. */
+  preparedBefore?: boolean;
 };
 
 function currentUtcMonthWindow(now = new Date()) {
@@ -2283,6 +2285,14 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
     recordRunAttempt: async (companyId: string, input: RunAttemptRecordInput) => {
       const attemptTime = input.attemptedAt ?? now;
+      // A run whose task moved before it started takes its attempt slot to the new project, whose caps it must pass.
+      const moved = input.preparedBefore && input.heartbeatRunId
+        ? (await db.update(budgetRunAttempts).set({ projectId: input.projectId ?? null }).where(and(
+            eq(budgetRunAttempts.companyId, companyId), eq(budgetRunAttempts.heartbeatRunId, input.heartbeatRunId),
+            ne(budgetRunAttempts.outcome, "blocked"),
+            sql`${budgetRunAttempts.projectId} is distinct from ${input.projectId ?? null}::uuid`,
+          )).returning({ id: budgetRunAttempts.id })).length > 0
+        : false;
       // Fast-path: skip advisory lock & attempt persistence when no active
       // attempted_runs cap applies to this scope so companies without run caps
       // incur zero serialization overhead or unbounded table growth.
@@ -2313,7 +2323,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         const [recorded] = await db.select({ outcome: budgetRunAttempts.outcome }).from(budgetRunAttempts)
           .where(and(eq(budgetRunAttempts.companyId, companyId), eq(budgetRunAttempts.heartbeatRunId, input.heartbeatRunId)))
           .limit(1);
-        if (recorded && recorded.outcome !== "blocked") return { allowed: true as const, block: null };
+        if (recorded && recorded.outcome !== "blocked" && !moved) return { allowed: true as const, block: null };
       }
       const runCapPolicies = await db
         .select()
@@ -2329,7 +2339,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         );
 
       if (runCapPolicies.length > 0) {
-        const beforeObservations = await computeObservedSpends(db, runCapPolicies, attemptTime);
+        const beforeObservations = await computeObservedSpends(db, runCapPolicies, attemptTime, undefined,
+          moved ? { excludeRunId: input.heartbeatRunId } : {});
         for (const [index, policy] of runCapPolicies.entries()) {
           const observed = beforeObservations[index];
           if (hardStopReached(policy, observed)) {
@@ -2344,6 +2355,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
                 outcome: "blocked",
                 attemptedAt: attemptTime,
               }).onConflictDoNothing();
+              if (moved) await db.update(budgetRunAttempts).set({ outcome: "blocked" }).where(and(
+                eq(budgetRunAttempts.companyId, companyId), eq(budgetRunAttempts.heartbeatRunId, input.heartbeatRunId)));
             }
             await recordActivity({
               companyId,
@@ -2389,7 +2402,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         attemptedAt: attemptTime,
       }).onConflictDoNothing().returning({ id: budgetRunAttempts.id });
 
-      if (inserted && runCapPolicies.length > 0) {
+      if ((inserted || moved) && runCapPolicies.length > 0) {
         const afterObservations = await computeObservedSpends(db, runCapPolicies, attemptTime);
         for (const [index, policy] of runCapPolicies.entries()) {
           // Open soft/hard incidents immediately, but do NOT pause the scope

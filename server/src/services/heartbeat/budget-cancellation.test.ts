@@ -399,7 +399,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("scoped budget cancellatio
       ?.budgetEnforcement?.lastAttemptAt).toEqual(expect.any(String));
   });
 
-  it("limits project budget cancellation by company, effective project, and admission cutoff", async () => {
+  it("limits project budget cancellation by company, the task's current project, and admission cutoff", async () => {
     const { company, agent } = await fixture();
     const [otherCompany] = await db.insert(companies).values({ name: "Other company", issuePrefix: "OC" }).returning();
     const [otherAgent] = await db.insert(agents).values({ companyId: otherCompany.id, name: "Other company agent" }).returning();
@@ -417,7 +417,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("scoped budget cancellatio
     ]).returning();
     await createHeartbeatRunControl(db, callbacks(db)).cancelBudgetScopeWork({ companyId: company.id, scopeType: "project", scopeId: projectRows[0].id, createdBefore: cutoff });
     const persisted = await db.select().from(agentWakeupRequests);
-    expect(wakes.map(wake => persisted.find(row => row.id === wake.id)?.status)).toEqual(["cancelled", "queued", "queued", "queued"]);
+    expect(wakes.map(wake => persisted.find(row => row.id === wake.id)?.status)).toEqual(["cancelled", "cancelled", "queued", "queued"]);
   });
 
   it("fences detached browsers after their parent run finishes using admitted project scope and cutoff", async () => {
