@@ -368,7 +368,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await vi.waitFor(() => expect({ held: held() }).toEqual({ held: SAVING + 16 }), { timeout: BURST_DEADLINE_MS });
       const answers = turn(other, files314(other.read, 3), BURST_DEADLINE_MS);
       otherAnswers = await store.during(answers, async () => {
-        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: SAVING + 2 }), { timeout: BURST_DEADLINE_MS });
+        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 2 * SAVING }), { timeout: BURST_DEADLINE_MS });
         expect(held(), "the burst has kept its share meanwhile").toBe(SAVING + 16);
       });
     });
@@ -380,7 +380,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const { db, queries } = watchedDb();
     const runs = [await task({ storage: store.storage, db }), await task({ storage: store.storage, db })];
     await store.during(Promise.all(runs.map((run) => turn(run, files314(run.read, 6)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: SAVING + 2 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 2 * SAVING }), { timeout: 10_000 });
       queries.length = 0;
       await vi.waitFor(() => expect(queries.at(-1)! - queries[0]!).toBeGreaterThan(1_500), { timeout: 8_000 });
       expect(queries.length).toBeLessThanOrEqual(4);
@@ -423,7 +423,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     // The two share the places as their calls come in. What isn't being saved of this run's results waits.
     let waiting = 0;
     const [answers, otherAnswers] = await store.during(Promise.all([run, other].map((each) => turn(each, files314(each.write, 6)))), async () => {
-      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: SAVING + 2 }), { timeout: 10_000 });
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 2 * SAVING }), { timeout: 10_000 });
       waiting = 6 - store.uploads.filter((key) => key.includes(companyId)).length;
       expect(waiting).toBeGreaterThanOrEqual(2);
       if (how === "stopped by a person") {
