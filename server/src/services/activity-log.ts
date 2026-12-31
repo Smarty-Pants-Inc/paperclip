@@ -213,7 +213,10 @@ export function publishActivity(publication: ActivityPublication) {
       });
       return;
     }
-    publishLiveEvent({
+    // Fork: a refused call is recorded with the id its caller used, which can be a task's number. No page can open that
+    // task, and the check of who may see it fails for every open page, which makes each of them load everything again.
+    const { entityType, entityId } = publication.payload;
+    if (entityType !== "issue" || isReadableEventHint(`task:${entityId}`)) publishLiveEvent({
       companyId: publication.companyId,
       type: "activity.logged",
       payload: publication.payload,

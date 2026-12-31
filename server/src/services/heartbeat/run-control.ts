@@ -4,7 +4,7 @@ import { requeueNativePreDispatchInput } from "../native-runtime/native-predispa
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { unnamedExecutionWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
@@ -89,7 +89,7 @@ import {
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
-import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
+import { isTransientLockContention, postgresErrorCode, retryDeadlockVictim } from "../transient-lock-contention.js";
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
@@ -1375,7 +1375,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (!comment?.body.trim()) continue;
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
-        let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
+        let wait = unnamedExecutionWait((await getExecutionBlocker(db, run.companyId, issueId))?.recoveryActionId);
         const admitted = await admitExplicitNativeContinuation({ db, companyId: run.companyId, issueId,
           agentId: run.agentId, actorType: wake.requestedByActorType, actorId: requestedByActorId,
           reason, commentId, successorRunId: randomUUID(), dryRun: true,
@@ -1679,6 +1679,25 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
+  /**
+   * A message that joined a turn comes back when the turn fails (steered-wake-release.ts). When that run's recovery still holds the task, it gets
+   * the wait that admission writes on a message arriving now: the page shows it with a reason, and resumeExecutionWaitComments tries it again by
+   * itself. Without it only her next message would bring it along. Never after a Stop: then the next step is hers.
+   */
+  async function markGivenBackMessagesWaiting(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, issueId: string) {
+    const waiting = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' = ${run.id}`,
+      sql`${agentWakeupRequests.payload}->'executionWait' is null`,
+      sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id} and ${heartbeatRuns.status} = 'failed'
+        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancellation', 'startupCancellation', 'nativeCancellation',
+          'executionCancellation', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))`));
+    const blocker = waiting.length ? await getExecutionBlocker(db, run.companyId, issueId) : null;
+    // It doesn't name the recovery: a request that does was refused by it, and the ordinary release would then leave it until somebody settles that.
+    if (blocker) for (const { id } of waiting) await writeDeferredExecutionWait(db, { companyId: run.companyId, requestId: id },
+      unnamedExecutionWait(blocker.recoveryActionId));
+  }
+
   async function releaseIssueExecutionAndPromote(
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
     options: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; settledRecoveryHoldId?: string;
@@ -1705,6 +1724,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else {
         await applyWakeQueuePostCommitEffects(postCommitEffects);
       }
+      if (source?.issueId && isUuidLike(source.issueId) && !options.resumeStrandedQueue) await markGivenBackMessagesWaiting(run, source.issueId)
+        .catch(err => logger.warn({ err, runId: run.id }, "a message the ended run gave back waits without its reason"));
       // A completion report held while this conversation turn had not reached the provider goes now, at run end.
       const conversationId = source?.issueId;
       if (conversationId && isUuidLike(conversationId)) await (await import("../chat-completion-delivery.js"))
@@ -2229,7 +2250,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await retryDeadlockVictim(() => db.transaction(tx => fence(tx as unknown as Db)));
       } catch (error) {
         stopOwnership?.release();
         throw error;

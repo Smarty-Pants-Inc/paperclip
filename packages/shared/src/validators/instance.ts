@@ -33,6 +33,12 @@ export const instanceGeneralSettingsSchema = z.object({
   executionMode: z.enum(["kubernetes", "any"]).optional(),
   // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
   reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
+  // A patch replaces the whole map. An empty map removes all limits.
+  runSlotsByModel: z.object({
+    claude: z.number().int().nonnegative().optional(),
+    claudeHelpers: z.number().int().nonnegative().optional(),
+    gpt: z.number().int().nonnegative().optional(),
+  }).strict().optional(),
   // Kill switch for links between a person's primary agents in two companies. On: every link on this server
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.

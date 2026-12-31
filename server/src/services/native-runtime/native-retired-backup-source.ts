@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
-import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
-import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
+import { hasBoundRemoteStopReceipt, hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { hasNativeWorkspaceExportResume } from "./native-workspace-export-resume.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-workspace-finalization-state.js";
+import { readReplaceBeforeReuseMarker } from "./predecessor-retirement.js";
 
 /** Durable run events that prove a provider session did work in a run. */
 export const NATIVE_PROVIDER_DURABLE_EVENT_TYPES = new Set([
@@ -54,6 +57,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
   normalizedSessionId: string;
   manifest: { sourceProviderLeaseId: string; runnerInstanceId: string; normalizedSessionId: string };
   manifestSha256: string;
+  /** The launch now preparing the restore, not a previous launch of this run. */
+  currentLaunchRequestSeq?: number;
   /** The allocation the backup restores into. Its own missing state never proves a retired source. */
   targetProviderLeaseId?: string | null;
 }): Promise<boolean> {
@@ -201,7 +206,7 @@ async function priorRestoreClaimStillHolds(
 async function idleWarmSourceRetiresBackup(
   db: Db,
   lease: typeof environmentLeases.$inferSelect,
-  input: { currentRunId: string; targetProviderLeaseId?: string | null },
+  input: { currentRunId: string; targetProviderLeaseId?: string | null; currentLaunchRequestSeq?: number },
 ) {
   if (await priorRestoreClaimStillHolds(db, lease, input)) return false;
   const idleRetainedOrReleased = ["released", "retained"].includes(lease.status)
@@ -209,20 +214,54 @@ async function idleWarmSourceRetiresBackup(
   const stopOnlyPending = lease.status === "pending_cleanup"
     && !hasNativeWorkspaceExportResume(lease)
     && readStopOnlyCleanup(lease) !== null;
-  const recoveryDestroyPending = lease.status === "pending_cleanup"
+  const destroyPending = lease.status === "pending_cleanup"
     && !hasNativeWorkspaceExportResume(lease)
-    && lease.metadata?.pendingCleanupInFlight !== true
-    && Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup");
+    && lease.metadata?.pendingCleanupInFlight !== true;
+  const recoveryDestroyPending = destroyPending && Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup");
+  const replacement = destroyPending && !stopOnlyPending && !recoveryDestroyPending
+    ? readReplaceBeforeReuseMarker(lease.metadata) : null;
   if (lease.leasePolicy !== "reuse_by_environment"
-    || (!idleRetainedOrReleased && !stopOnlyPending && !recoveryDestroyPending)
+    || (!idleRetainedOrReleased && !stopOnlyPending && !recoveryDestroyPending && !replacement)
     || !lease.heartbeatRunId || lease.heartbeatRunId === input.currentRunId
     // A restore hold or a pending shutdown settlement still protects the files; reuse skips these too.
     || Object.hasOwn(lease.metadata ?? {}, LEGACY_WORKSPACE_RECOVERY_KEY)
     || (lease.metadata?.legacyShutdownWorkspaceSettlement as { state?: unknown } | undefined)?.state === "pending") return false;
-  const [run] = await db.select({ sourceRunStatus: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+  const [run] = await db.select({ sourceRunStatus: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId))).limit(1);
   if (!run || !TERMINAL_SOURCE_RUN_STATUSES.has(run.sourceRunStatus)) return false;
+  if (replacement) {
+    // Replacement queues destruction of a previously stopped box. Its cleanup is not finished,
+    // but a stop bound to this lease after its run ended still proves execution stopped.
+    const receipt = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
+    const stopped = typeof receipt?.confirmedAt === "string" ? Date.parse(receipt.confirmedAt) : NaN;
+    if (replacement.runId !== lease.heartbeatRunId || receipt?.state !== "stopped" || !hasBoundRemoteStopReceipt(lease)
+      || !run.finishedAt || !lease.releasedAt || !(stopped > run.finishedAt.getTime() && stopped >= lease.acquiredAt.getTime()
+        && stopped <= lease.releasedAt.getTime() && stopped <= Date.now())) return false;
+    if (!await unstartedReplacementTarget(db, lease.companyId, input, replacement.predecessorRunId)) return false;
+  }
   return !await nativeWorkspaceExportPendingForResource(db, lease, input.currentRunId);
+}
+
+// The later-work scan excludes this run. A missing file must not rewind a Runner launched
+// by an earlier controller. Only this admission's own pre-launch request is harmless.
+async function unstartedReplacementTarget(db: Db, companyId: string, input: {
+  currentRunId: string; targetProviderLeaseId?: string | null; currentLaunchRequestSeq?: number;
+}, predecessorRunId: string | null) {
+  const { currentRunId, targetProviderLeaseId, currentLaunchRequestSeq } = input;
+  if (!targetProviderLeaseId) return false;
+  const otherHolder = db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, companyId), eq(environmentLeases.providerLeaseId, targetProviderLeaseId),
+    sql`${environmentLeases.heartbeatRunId} is distinct from ${currentRunId}`));
+  const priorStart = db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, currentRunId), executionStartedEventPredicate(),
+    currentLaunchRequestSeq === undefined ? undefined : or(ne(heartbeatRunEvents.eventType, PROCESS_START_REQUESTED),
+      ne(heartbeatRunEvents.seq, currentLaunchRequestSeq))));
+  // Runtime selection can copy the stopped predecessor's identity back onto a retry.
+  const [unstarted] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, currentRunId), notExists(otherHolder), notExists(priorStart),
+    or(and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt)),
+      predecessorRunId ? sql`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' = ${predecessorRunId}` : undefined)));
+  return !!unstarted;
 }
 
 /**
