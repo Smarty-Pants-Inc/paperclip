@@ -14,7 +14,7 @@ import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../a
 
 export const WORKSPACE_SELECTION_RESET_REASON = "the task workspace selection changed";
 export const DELETED_RUN_CONTENT_RESET_REASON = "the previous run's content was deleted";
-export const PERSON_CHANGED_RESET_REASON = "this run acts for a different person than the saved conversation";
+export const PERSON_CHANGED_RESET_REASON = "the saved conversation was for a different person";
 export const CONVERSATION_PERSON_RESET_REASON = "the saved conversation also ran for a different person";
 export const CREDENTIAL_CHANGED_RESET_REASON = "the AI account's credential changed";
 

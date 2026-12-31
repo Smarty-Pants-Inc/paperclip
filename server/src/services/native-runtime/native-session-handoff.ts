@@ -108,6 +108,8 @@ export async function buildNativeSessionHandoff(input: {
   responsibleUserId?: string | null;
   /** Fork: the run that opens, and the messages it was started with, as they stand when the history is built. */
   openingRun?: { id: string; takenIn: () => string[] };
+  /** Only the server's fixed reason, never text from the request. */
+  retryReason?: string | null;
 }, recipient?: ConversationRecipient): Promise<string | null> {
   const { db, companyId, issueId, agentId, missing } = input;
   const [issue] = await db.select({
@@ -312,7 +314,9 @@ export async function buildNativeSessionHandoff(input: {
   const redacted = mask([...prioritized, ...earlier]);
   const lost = missing ? null : await lastTurnWasNotSaved(db, input);
   const why = lost ? unsavedLastTurnHandoff(lost)
-    : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
+    : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF
+    : !missing && input.retryReason ? `Why this conversation is new: ${input.retryReason}. The history below is partial.`
+    : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
   const done = missing ? undefined : conversation ?? undefined; // Fork
   return renderNativeSessionHandoff({ why, done, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),

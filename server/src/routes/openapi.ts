@@ -4891,6 +4891,27 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/agents/{id}/check-run-retry",
+  tags: ["agents"],
+  summary: "Check a failed run's Retry without starting it",
+  description:
+    "Applies the checks of a wakeup with reason retry_failed_run and failedRunId, and starts nothing. throughTask says that the run belongs to payload.issueId and that the task's own Retry can be used. It grants nothing: the Retry itself is authorized anew.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(wakeAgentSchema),
+  },
+  responses: {
+    200: r.ok(z.object({ throughTask: z.boolean() })),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+  },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/agents/{id}/lifecycle/retry",
   tags: ["agents"],
   summary: "Retry an incomplete agent lifecycle step",

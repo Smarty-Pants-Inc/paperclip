@@ -163,6 +163,7 @@ import {
   isRetainedWorkspaceExportCause,
   readRecoveryReconcileWorkspaceId,
 } from "../lib/recovery-reconcile";
+import { retryRunThroughTask } from "../lib/retry-conversation.fork";
 import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
@@ -2135,13 +2136,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     mutationFn: async (runId: string) => {
       const failedRun = resolvedLinkedRuns.find((run) => run.runId === runId);
       if (!failedRun) throw new Error("Failed run is no longer available.");
-      return agentsApi.retryFailedRun(
-        failedRun.agentId,
-        failedRun.runId,
-        companyId,
-      );
+      return retryRunThroughTask(failedRun.agentId, failedRun.runId, companyId, issueId);
     },
     onSuccess: (result) => {
+      if (!result) return;
       if (!result.runId) {
         pushToast({
           title: "Retry queued",
@@ -3469,7 +3467,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             feedbackDataSharingPreference={feedbackDataSharingPreference}
             feedbackTermsUrl={feedbackTermsUrl}
             linkedRuns={welcomeRunId ? timelineRuns.filter(run => run.runId !== welcomeRunId) : timelineRuns}
-            // The task chat offers only the task's own Retry (R-23124); the classic thread keeps stock's run Retry.
+            // The classic thread also checks the run's own permissions before a task Retry.
             onRetryFailedRun={classicTaskInterfaceEnabled && canReadConversationDetails ? (runId: string) =>
               retryFailedRun.mutateAsync(runId).then(() => undefined) : undefined}
             retryFailedRunId={
@@ -4934,14 +4932,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const inlineRetryEnabled = verifiedRetry.state === "enabled" && !inlineRetryPending && !observedRunPending;
   const retryRunRef = useRef(taskRetry.retryRun);
   useEffect(() => { retryRunRef.current = taskRetry.retryRun; });
-  const taskRetryControl = useMemo(() => inlineRetryRunId ? { runId: inlineRetryRunId, enabled: inlineRetryEnabled,
+  const retryWarning = issue?.interruption?.retryConversation?.message;
+  const taskRetryControl = useMemo(() => inlineRetryRunId ? { runId: inlineRetryRunId, warning: retryWarning, enabled: inlineRetryEnabled,
     pending: inlineRetryPending, onRetry: () => retryRunRef.current(inlineRetryRunId), onDrawn: verifiedRetry.onDrawn } : null,
-  [inlineRetryRunId, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
+  [inlineRetryRunId, retryWarning, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
   const modelRetryControl = useMemo<NonNullable<TaskChatThreadProps["modelRetryControl"]> | null>(() => modelRetryRunId && rejectedChatModel ? {
-    runId: modelRetryRunId, rejectedModel: rejectedChatModel, enabled: inlineRetryEnabled,
+    runId: modelRetryRunId, warning: retryWarning, rejectedModel: rejectedChatModel, enabled: inlineRetryEnabled,
     pending: inlineRetryPending, onDrawn: verifiedRetry.onDrawn,
     onRetry: (choice) => retryRunRef.current(modelRetryRunId, choice),
-  } : null, [modelRetryRunId, rejectedChatModel, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
+  } : null, [modelRetryRunId, retryWarning, rejectedChatModel, inlineRetryEnabled, inlineRetryPending, verifiedRetry.onDrawn]);
   // The break-glass override reconcile is `runtime:manage`-gated server-side, not gated on the
   // recovery-resolution permission — so hide its affordance behind the matching client check.
   const canManageBoardRuntime = canBoardManageRuntime(
