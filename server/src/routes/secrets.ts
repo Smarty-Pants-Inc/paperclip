@@ -218,7 +218,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
             configPath: body.configPath, justification: body.justification, bindingTargetPolicy: "self_and_reports",
           })
         : (() => { throw unprocessable("kind must be secret or binding"); })();
-    res.status(201).json(agentProposalView(await proposals.view(proposal)));
+    res.status(201).json(await withoutUnreadableTasks(db, req, agentProposalView(await proposals.view(proposal))));
   });
 
   router.get("/agents/me/secret-proposals", async (req, res) => {
@@ -231,7 +231,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     const hasMore = rows.length > page.limit;
     setProposalPaginationHeaders(res, page, hasMore);
     res.json({
-      proposals: rows.slice(0, page.limit).map(agentProposalView),
+      proposals: await withoutUnreadableTasks(db, req, rows.slice(0, page.limit).map(agentProposalView)),
       nextOffset: hasMore ? page.offset + page.limit : null,
     });
   });
@@ -239,7 +239,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
   router.delete("/agents/me/secret-proposals/:id", async (req, res) => {
     const context = await proposalAgentContext(req);
     const proposal = await proposals.transition(context.companyId, req.params.id as string, "withdrawn", { proposerAgentId: context.agentId });
-    res.json(agentProposalView(await proposals.view(proposal)));
+    res.json(await withoutUnreadableTasks(db, req, agentProposalView(await proposals.view(proposal))));
   });
 
   router.get("/companies/:companyId/secret-proposals", async (req, res) => {
@@ -287,7 +287,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       }),
     });
     await notifySecretProposalResolution({ proposal, status: "approved", userId: resolvedByUserId, issues, heartbeat });
-    res.json(await boardProposalView(req, await proposals.view(approved)));
+    res.json(await withoutUnreadableTasks(db, req, await boardProposalView(req, await proposals.view(approved))));
   });
 
   router.post("/companies/:companyId/secret-proposals/:id/reject", async (req, res) => {
@@ -317,7 +317,7 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       issues,
       heartbeat,
     });
-    res.json(await boardProposalView(req, await proposals.view(proposal)));
+    res.json(await withoutUnreadableTasks(db, req, await boardProposalView(req, await proposals.view(proposal))));
   });
 
   // The company's agent secret binding policy: whether an agent's binding of a
