@@ -1514,6 +1514,7 @@ export interface ConversationTaskHandoffPage {
 export interface AskUserQuestionsQuestionOption {
   id: string;
   label: string;
+  recommended?: boolean;
   description?: string | null;
   /**
    * When true, selecting this option reveals an inline free-text field instead

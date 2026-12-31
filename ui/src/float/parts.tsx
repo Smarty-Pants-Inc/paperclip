@@ -328,13 +328,14 @@ export function FloatMenu({ trigger, head, items, side = "bottom", align = "end"
 }
 
 /** Says at the bottom what was just done. It leaves by itself, but not while a pointer or the focus is on it. */
-export function UndoNote({ text, eventId, onUndo, onClose, seconds = 6 }: {
+export function UndoNote({ text, eventId, onUndo, onClose, seconds = 6, className = "" }: {
   text: string | null;
   /** Change this for every announcement, even if its wording is unchanged. */
   eventId?: string | number;
   onUndo?: () => void;
   onClose: () => void;
   seconds?: number;
+  className?: string;
 }) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -371,7 +372,7 @@ export function UndoNote({ text, eventId, onUndo, onClose, seconds = 6 }: {
       {text ? (
         <div
           ref={note}
-          className="fl-undo"
+          className={`fl-undo ${className}`}
           onPointerEnter={(event) => { if (event.pointerType === "mouse") setHovered(true); }}
           onPointerLeave={(event) => { if (event.pointerType === "mouse") setHovered(false); }}
           onFocus={(event) => {
