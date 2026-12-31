@@ -2311,6 +2311,7 @@ function resolveRequestItemVerdictSubmissions(args: {
 function normalizeQuestionAnswers(args: {
   questions: AskUserQuestionsInteraction["payload"]["questions"];
   textQuestionIds?: ReadonlySet<string>;
+  answeredByUser: boolean;
   answers: RespondIssueThreadInteraction["answers"];
 }) {
   const questionById = new Map(
@@ -2345,11 +2346,12 @@ function normalizeQuestionAnswers(args: {
       );
     }
 
-    // Canonical text fields may contain code or intentional whitespace. The
-    // legacy custom-answer path keeps its historical newline/trim behavior.
+    // Free text keeps all whitespace. In Other, only non-user callers
+    // use the legacy convention of encoding line breaks with backslashes.
+    const rawText = answer.otherText ?? "";
     const otherText = args.textQuestionIds?.has(answer.questionId)
-      ? answer.otherText ?? ""
-      : normalizeEscapedLineBreaks(answer.otherText ?? "").trim();
+      ? rawText
+      : (args.answeredByUser ? rawText : normalizeEscapedLineBreaks(rawText)).trim();
     if (otherText && question.allowOther === false && !question.options.some(option => option.freeText)) {
       throw unprocessable(`Question ${answer.questionId} only allows listed options`);
     }
@@ -7870,6 +7872,7 @@ export function issueThreadInteractionService(
       );
       const normalizedAnswers = normalizeQuestionAnswers({
         questions: payload.questions,
+        answeredByUser: Boolean(actor.userId) && !actor.agentId,
         textQuestionIds: new Set((payload.questionSet?.questions ?? [])
           .filter((question) => question.answerMode === "text")
           .map((question) => question.id)),
