@@ -3520,14 +3520,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
         // Refusal is a saved head, never permission to launch a later receipt.
         await db.transaction(async tx => {
-          const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
+          const [issue] = await tx.select({ id: issues.id, conversationAgentId: issues.conversationAgentId }).from(issues).where(and(
             eq(issues.companyId, hinted.companyId), eq(issues.id, issueId))).for("update");
           if (!issue) return;
           const [current] = await tx.select().from(issueRecoveryActions).where(and(
             eq(issueRecoveryActions.companyId, hinted.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
             eq(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.status, "resolved"))).for("update");
-          if (!current || current.evidence.savedPersonWakeNoticeCommentId ||
-              !await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId)) return;
+          if (!current || current.evidence.savedPersonWakeNoticeCommentId) return;
+          const blocker = await getExecutionBlocker(tx as unknown as Db, hinted.companyId, issueId);
+          if (!blocker) return;
           // A message a Pause saved is sent once its hold clears. While this hold's saved-work
           // recovery may still clear it, the person is not told to press Retry until it settles.
           if (parseObject(wake.payload?.executionWait).savedAtPauseStop === true && holdRecoveryInFlight(current)) return;
@@ -3535,8 +3536,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, hinted.companyId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
           if (!pending) return;
+          const retryRefused = issue.conversationAgentId && blocker.recoveryActionId === current.id && blocker.runStatus === "cancelled"
+            && blocker.workspaceRecovery?.status === "recovered" && !blocker.workspaceRepairRequired && blocker.canRetry === false;
           const [notice] = await insertIssueComment(tx, { companyId: hinted.companyId, issueId,
-            body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved; press Retry to continue.",
+            body: "Couldn't answer your message because execution recovery is still holding this task. Your message is saved"
+              + (retryRefused ? "." : "; press Retry to continue."),
             presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
           await tx.update(issueRecoveryActions).set({ evidence: {
             ...current.evidence, savedPersonWakeNoticeCommentId: notice!.id,

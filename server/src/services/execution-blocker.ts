@@ -51,7 +51,7 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-loc
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
-import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
+import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON, isCompanyEmergencyStop, isManualOnlyPauseStop, isRunCutByPause } from "./governance-pause-stop.js";
 import { withoutSupersededLostFilesHolds } from "./superseded-lost-files-hold.js";
 
 const sqlStringList = (values: readonly string[]) =>
@@ -1041,8 +1041,15 @@ export async function listExecutionBlockersForIssues(
     if (restoreHold && !withoutWorkspace && run) runsNeedingRepairMap.set(run.id, run);
     if (exportSource && isGuid(exportSource.leaseId)) exportLeaseIdSet.add(exportSource.leaseId);
     const ownerCanRetry = Boolean(run && conversation?.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(conversation.status));
-    if (ownerCanRetry && run && (!restoreHold || (workspaceRecoveryState != null && (run.status === "failed" || run.status === "timed_out")))) {
-      retryableRunCandidatesMap.set(run.id, run);
+    // The chat owner's task Retry asks for a new turn with the parked input, not a replay of the cancelled run.
+    // Keep the ordinary refusal checks below and require the same verified file repair as a recovered failure.
+    const pausedChat = Boolean(restoreHold && action.status === "resolved" && action.outcome === "blocked"
+      && workspaceRecoveryState?.status === "recovered" && run?.runtimeMode === "native" && run.startedAt && run.finishedAt
+      && run.nativeIssueId === issueId && conversation?.conversationAgentId === run.agentId && !withoutWorkspace
+      && run.errorCode !== NATIVE_SESSION_CLEANUP_QUARANTINED && isManualOnlyPauseStop(run) && isRunCutByPause(run) && !isCompanyEmergencyStop(run)
+      && savedIdsByIssue.has(issueId));
+    if (ownerCanRetry && run && (!restoreHold || pausedChat || (workspaceRecoveryState != null && (run.status === "failed" || run.status === "timed_out")))) {
+      if (!pausedChat) retryableRunCandidatesMap.set(run.id, run);
       if (run.errorCode !== "native_session_cleanup_quarantined") {
         let latest: (typeof wakeupRows)[number] | undefined;
         for (const wake of wakeupsByIssue.get(issueId) ?? []) {
@@ -1054,7 +1061,7 @@ export async function listExecutionBlockersForIssues(
         }
       }
     }
-    return { issueId, action, restoreHold, conversation, runId, run, withoutWorkspace, exportSource, workspaceRecoveryState };
+    return { issueId, action, restoreHold, conversation, runId, run, withoutWorkspace, exportSource, workspaceRecoveryState, pausedChat };
   });
 
   const exportLeaseIds = [...exportLeaseIdSet];
@@ -1126,12 +1133,14 @@ export async function listExecutionBlockersForIssues(
       && ctx.action.evidence.continuationDelivery === "pending");
     const eligibleContinuation = Boolean(!ctx.restoreHold && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
-    const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(ctx.workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
+    const retryPausedChat = ctx.pausedChat && !workspaceRepairRequired && (savedCountByIssue.has(ctx.issueId)
+      || isGuid(ctx.action.evidence.savedPersonWakeNoticeCommentId));
+    const recoveredFailure = retryPausedChat || Boolean(ctx.restoreHold && savedWorkOffersRetry(ctx.workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
     const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && !heldIssueIds.has(ctx.issueId)
       // R53: after a refused Git-state Retry restored the saved files, only a message continues.
       && ctx.action.evidence.gitStateRestored === undefined);
-    const canRetry = canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
+    const canRetry = canRetryCandidate && (retryPausedChat || Boolean(ctx.run && retryableRunIds.has(ctx.run.id)));
     const heldRefusal = canRetry ? heldRefusalByIssue.get(ctx.issueId) : undefined;
     result.set(ctx.issueId, projectExecutionBlocker({
       action: ctx.action, restoreHold: ctx.restoreHold, conversation: ctx.conversation, run: ctx.run, runId: ctx.runId,
