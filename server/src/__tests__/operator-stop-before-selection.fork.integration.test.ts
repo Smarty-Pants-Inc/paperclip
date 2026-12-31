@@ -122,17 +122,19 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
     expect(await wakes()).toEqual([]);
   }, 60_000);
 
-  it.each(["settles", "hangs", "hangs without an instigator"] as const)("keeps a live preparer's Stop off the board until it %s", async outcome => {
+  it.each(["settles", "hangs", "hangs without an instigator", "hangs with only a responsible person"] as const)("keeps a live preparer's Stop off the board until it %s", async outcome => {
     const { companyId, workerId, issueId, userId, holds, app } = await child(false);
     const hangs = outcome !== "settles";
     const escalation = outcome === "hangs without an instigator";
+    // An agent's own task asks the person responsible for it first, and the company's decision owner only without one.
+    const agentsOwn = escalation || outcome === "hangs with only a responsible person";
     const recipient = escalation ? randomUUID() : userId;
     if (escalation) {
       await h.db.insert(authUsers).values({ id: recipient, name: "Decision owner", email: `${recipient}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
       await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: recipient, status: "active", membershipRole: "owner" });
       await h.db.update(companies).set({ defaultDecisionOwnerUserId: recipient }).where(eq(companies.id, companyId));
     }
-    await h.db.update(issues).set({ parentId: null, ...(escalation ? { createdByUserId: null, createdByAgentId: workerId } : {}) })
+    await h.db.update(issues).set({ parentId: null, ...(agentsOwn ? { createdByUserId: null, createdByAgentId: workerId } : {}) })
       .where(eq(issues.id, issueId));
     const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const heartbeat = heartbeatService(h.db, { beforeNativeRuntimeSelection: async () => {
@@ -150,6 +152,8 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
     try {
       await Promise.race([ready.promise, heartbeat.drainActiveRunExecutions()]);
       await request(app).post(`/api/heartbeat-runs/${run!.id}/cancel`).send({}).expect(200);
+      // The start names a responsible person by itself, so the case without one takes that away afterwards.
+      if (escalation) await h.db.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, issueId));
       const stopped = await read();
       expect(stopped).toMatchObject({ status: "cancelled", executionStage: "preparing", controllerBootId: legacyControllerBootId,
         resultJson: { executionCancellation: { state: "requested" } } });
@@ -175,7 +179,7 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
           eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.execution_recovery_handed_off")))).toHaveLength(1);
         expect.soft(await task()).toMatchObject({ status: "blocked", blockedTransitionAt: limit, blockedOwnerNotifiedAt: null });
         expect(await cards()).toMatchObject([{ sourceKind: "blocker_attention",
-          audience: { kind: "user", userId: recipient, reason: escalation ? "escalation_owner" : "instigator" } }]);
+          audience: { kind: "user", userId: recipient, reason: escalation ? "escalation_owner" : agentsOwn ? "responsible" : "instigator" } }]);
         if (escalation) expect(await cards(userId)).toEqual([]);
         expect((await read()).resultJson?.executionCancellation).toMatchObject({ state: "requested" });
       }
