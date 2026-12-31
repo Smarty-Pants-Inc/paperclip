@@ -1,7 +1,7 @@
 import { writeSetupFailure } from "./setup-failure-write.fork.js";
 import { NativeTurnPromptExceedsCommandBoundError, nativePromptCauseFromError } from "../native-runtime/native-turn-budget.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../../adapters/pi-model-selection.js";
-import { ensurePiModelSelectionFailureNotice } from "../pi-model-selection-failure.js";
+import { ensureModelSelectionFailureNotice, isModelSelectionFailureCode } from "../model-selection-failure.js";
 import { preserveAcceptedRunUsageProjectionSql, runUsageAccountingFields } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { NativeProviderStateIncompatibleError, providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -45,7 +45,7 @@ import { measureRunTransaction } from "../execution-transaction-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "../native-runtime/native-turn-start-refusal.js";
-import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
+import { ANTIGRAVITY_MODEL_NOT_GEMINI, PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
@@ -345,8 +345,9 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
   const gitAuthCode = findGitAuthenticationFailureCode(error);
   if (gitAuthCode) return gitAuthCode;
   return mapErrorInCauseChain(error, (cause) => {
-    if (cause instanceof PaperclipRunnerProviderProfileError && cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE) {
-      return ANTIGRAVITY_SWARM_UNAVAILABLE;
+    if (cause instanceof PaperclipRunnerProviderProfileError &&
+        (cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE || cause.code === ANTIGRAVITY_MODEL_NOT_GEMINI)) {
+      return cause.code;
     }
     if (cause instanceof ChatControlRecoveryUnresolvedError) {
       return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
@@ -673,6 +674,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     processRunCancellationSettlements,
     failedProcessRunCancellations,
   } = dependencies;
+
+  // Pi can refuse during setup; Antigravity checks the effective model later, at runtime selection.
+  // The terminal failure is durable. A missed notice can be repaired without replaying the turn.
+  async function settleModelSelectionFailure(run: Run) {
+    await ensureModelSelectionFailureNotice(db, run, issuesSvc.addComment)
+      .catch((err) => logger.warn({ err, runId: run.id }, "Model selection notice deferred to recovery"));
+    await settleConversationTurn(db, run);
+  }
 
   // Both terminal paths persist server-prepared authority, never adapter-supplied
   // receipts. Completion also publishes legacy session state; a throw cannot do
@@ -2284,6 +2293,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         });
         const livenessRun =
           (await measureRunPhase("completion.liveness", () => classifyAndPersistRunLiveness(failedRun))) ?? failedRun;
+        if (isModelSelectionFailureCode(livenessRun.errorCode)) {
+          await settleModelSelectionFailure(livenessRun);
+        }
         try {
           await completeSkillTestRunForHeartbeatOutcome({
             run: livenessRun,
@@ -2882,12 +2894,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).issueId,
       );
       if (setupFailureIssueId) {
-        if (livenessRun.errorCode === PI_MODEL_PROVIDER_REQUIRED) {
-          // The terminal failure is durable authority to park the turn. Notice
-          // publication is repairable and must never prevent settle/release.
-          await ensurePiModelSelectionFailureNotice(db, livenessRun, issuesSvc.addComment)
-            .catch((noticeError) => logger.warn({ err: noticeError, runId }, "Pi selection notice deferred to recovery"));
-          await settleConversationTurn(db, livenessRun);
+        if (isModelSelectionFailureCode(livenessRun.errorCode)) {
+          await settleModelSelectionFailure(livenessRun);
         }
         await completeSkillTestRunForHeartbeatOutcome({
           run: livenessRun,

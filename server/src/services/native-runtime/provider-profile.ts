@@ -258,13 +258,16 @@ export function validatePaperclipRunnerGrokConfig(config: Record<string, unknown
   return bindingId;
 }
 
+export const ANTIGRAVITY_MODEL_NOT_GEMINI = "paperclip_runner_antigravity_model_not_gemini";
 const ANTIGRAVITY_GEMINI_MODEL_PATTERN = /^gemini-[a-z0-9][a-z0-9._-]*$/;
 
 function assertAntigravityGeminiModel(model: string): void {
   if (model.length > 512 || !ANTIGRAVITY_GEMINI_MODEL_PATTERN.test(model)) {
+    // The refusal is also a system comment. Don't publish arbitrary task text as Markdown.
+    const label = /^[a-zA-Z0-9._/-]{1,512}$/.test(model) ? `"${model}"` : "the supplied model ID";
     throw new PaperclipRunnerProviderProfileError(
-      "paperclip_runner_antigravity_model_not_gemini",
-      `Google Antigravity only accepts Gemini models (starting with "gemini-"); refused "${model}".`,
+      ANTIGRAVITY_MODEL_NOT_GEMINI,
+      `Google Antigravity only accepts Gemini models (starting with "gemini-"); refused ${label}.`,
     );
   }
 }
@@ -283,7 +286,7 @@ export function projectPaperclipRunnerTaskConfig(
   const antigravity = backend === "acpx_runtime" && base.acpxAgent === "antigravity";
   if (antigravity && task.model !== undefined && task.model !== null && typeof task.model !== "string") {
     throw new PaperclipRunnerProviderProfileError(
-      "paperclip_runner_antigravity_model_not_gemini",
+      ANTIGRAVITY_MODEL_NOT_GEMINI,
       "Google Antigravity task model override must be a Gemini model ID string.",
     );
   }

@@ -819,7 +819,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       agent: input.agent, issue, target: null, workspaceId: null,
     });
     const attribution = { connectionId: randomUUID(), grantId: randomUUID(), provider: "google" as const, method: "subscription" as const,
-      mode: "fixed" as const, responsibleUserId: "task-owner" };
+      mode: "responsible_user" as const, responsibleUserId: "task-owner" };
     input.config.managedAiRuntime = {
       sessionIdentity: "google-grant:epoch-1", identity: "google-grant:generation-1",
       config: { env: {}, managedAiConnection: { ...attribution, identity: "google-grant:generation-1", sessionIdentity: "google-grant:epoch-1" } },
