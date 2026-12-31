@@ -1024,6 +1024,7 @@ async function finishPendingRemoval(
   db: Db,
   workers: WorkspaceWorkers | undefined,
   workspace: Workspace,
+  assertHeld?: () => Promise<void>,
 ): Promise<Workspace> {
   if (workspace.metadata?.workspaceProviderRemoved === true) return workspace;
   const pending = workspace.metadata?.workspaceProviderRemoval as
@@ -1044,6 +1045,7 @@ async function finishPendingRemoval(
   if (pending.operationId !== undefined && pending.operationId !== operationId)
     throw conflict("Workspace removal identity does not match its recorded payload");
   const owner = workspace.metadata?.workspaceProviderOwner;
+  await assertHeld?.();
   const result = await callWorkspaceProvider(db, workers, {
     workspace,
     pluginId: typeof owner === "string" ? owner : undefined,
@@ -1052,8 +1054,11 @@ async function finishPendingRemoval(
   });
   if (result.kind !== "removed")
     throw conflict("Workspace removal is incomplete");
-  if (workspace.metadata?.workspaceProviderFresh)
+  if (workspace.metadata?.workspaceProviderFresh) {
+    await assertHeld?.();
     await releaseProviderRecoveryTransfers(workspace.companyId, workspace.metadata.workspaceProviderFresh as PluginFreshWorkspace);
+  }
+  await assertHeld?.();
   const [updated] = await db.transaction(async (tx) => {
     await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
     return tx
@@ -1092,8 +1097,11 @@ export async function removePluginWorkspace(
   expectedHeadSha: string | null,
   recoveryPullRequest?: PluginWorkspaceRecoveryPullRequest,
   beforeRemove?: () => Promise<void>,
+  assertHeld?: () => Promise<void>,
 ) {
+  await assertHeld?.();
   workspace = await reconcilePluginWorkspaceReservation(db, workers, workspace);
+  await assertHeld?.();
   if (workspace.metadata?.workspaceProviderRestoration)
     throw conflict("Workspace restoration must be reconciled before removal");
   if (workspace.metadata?.workspaceProviderRemoved === true) {
@@ -1102,7 +1110,7 @@ export async function removePluginWorkspace(
     return;
   }
   if (workspace.metadata?.workspaceProviderRemoval) {
-    await finishPendingRemoval(db, workers, workspace);
+    await finishPendingRemoval(db, workers, workspace, assertHeld);
     return;
   }
   const binding = readWorkspaceProviderBinding(workspace.metadata);
@@ -1125,6 +1133,7 @@ export async function removePluginWorkspace(
   const selectedProvider = await requireWorkspaceProviderWorker(db, workers, workspace.companyId, binding.pluginId);
   const operation = workspaceProviderOperationSchema.parse({ kind: "remove", binding, expectedHeadSha,
     ...(recoveryPullRequest && selectedProvider.manifestJson.workspaceProvider?.recoveryPullRequestVersion === 1 ? { recoveryPullRequest } : {}) });
+  await assertHeld?.();
   const operationId = createHash("sha256").update(JSON.stringify([workspace.id, generation, operation])).digest("hex");
   const [pending] = await db.transaction(async (tx) => {
     await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
@@ -1149,7 +1158,7 @@ export async function removePluginWorkspace(
   });
   if (!pending)
     throw conflict("Workspace changed before removal could be recorded");
-  await finishPendingRemoval(db, workers, pending);
+  await finishPendingRemoval(db, workers, pending, assertHeld);
 }
 
 /** An authorized storage edit atomically retires closed, removed dependencies under the reopen fence. */
