@@ -17,7 +17,7 @@ import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
-import { checkRemoteWorkspaceDelta, rebuildRemoteWorkspaceArchive, restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { checkRemoteWorkspaceDelta, compareRemoteWorkspaceArchives, rebuildRemoteWorkspaceArchive, restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
   COMPRESSED_ARCHIVE_ROW_BYTES, COMPRESSED_ARCHIVE_TOTAL_BYTES, COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, DELTA_WORKSPACE_ARCHIVE_FORMAT,
   WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_HEAD_BYTES, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
@@ -948,18 +948,21 @@ async function assertDeltaOf(input: Pick<WorkspaceSnapshotUpload, "storage" | "a
 }
 
 /** What a whole save's row says of the trial delta that lies beside it. It isn't a save: no row names its base, and nothing keeps that. */
-export type BesideDelta = UploadAttempt & { schema: "paperclip.workspace-snapshot-beside.v1"; id: string; base: { snapshotId: string; manifestDigest: string }; uploadedAt: string };
+export type BesideDelta = UploadAttempt & { schema: "paperclip.workspace-snapshot-beside.v1"; id: string; base: { snapshotId: string; manifestDigest: string }; uploadedAt: string;
+  /** What the server found when it compared the two (remote-workspace-delta-compare.fork.ts). Absent until then. */
+  compared?: Record<string, unknown> };
+export function wholeReference(row: SnapshotRow): WorkspaceSnapshotRef { return reference(row); }
 export function besideReference(row: SnapshotRow): WorkspaceSnapshotRef | null {
   const beside = row.metadata?.beside as BesideDelta | undefined;
   if (beside?.schema !== "paperclip.workspace-snapshot-beside.v1") return null;
-  const { base: _base, uploadedAt: _at, ...own } = beside;
+  const { base: _base, uploadedAt: _at, compared: _compared, ...own } = beside;
   return { ...own, schema: SCHEMA, companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation, beside: true };
 }
 
 /** Checks, encrypts and stores a delta as a save's is, but beside its whole save. Only the last step writes to that save's row. */
 export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "storage" | "archivePath" | "manifestDigest" | "expectedArchive"> & {
   db: Db; row: SnapshotRow; base: WorkspaceSnapshotRef; before: WorkspaceSnapshotRef | null; signal: AbortSignal;
-}): Promise<void> {
+}): Promise<string> {
   await assertDeltaOf(input, input.base, input.before);
   const { row, storage, signal } = input, identity = { id: randomUUID(), companyId: row.companyId, workspaceId: row.executionWorkspaceId, generation: row.generation, beside: true as const };
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-encrypt-")), encrypted = path.join(scratch, "archive.encrypted");
@@ -972,7 +975,20 @@ export async function uploadBesideDelta(input: Pick<WorkspaceSnapshotUpload, "st
       base: { snapshotId: input.base.id, manifestDigest: input.base.manifestDigest }, uploadedAt: new Date().toISOString() };
     await input.db.update(executionWorkspaceSnapshots).set({ metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ beside })}::jsonb` })
       .where(and(scope({ ...identity, snapshotId: row.id }), inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"])));
+    return identity.id;
   } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+/** Reads a whole save, the delta beside it and that delta's base from the store itself, into `scratch`, and compares them. It names the part that is damaged or doesn't match. */
+export async function compareBesideDelta(input: { storage: StorageService; whole: WorkspaceSnapshotRef; beside: WorkspaceSnapshotRef; base: WorkspaceSnapshotRef; scratch: string }) {
+  const { storage, scratch, base, whole } = input, part = async (name: "base" | "delta" | "whole", reference: WorkspaceSnapshotRef) => {
+    const targetPath = path.join(scratch, name);
+    await unlessDamaged(`remote_workspace_snapshot_${name}_invalid`, reference, () => loadWorkspaceSnapshotArchiveTimed({ storage, reference, targetPath, temporaryParent: scratch, bypassCache: true }));
+    return targetPath;
+  };
+  // One after the other: each needs its room twice while it is decrypted.
+  const basePath = await part("base", base), archivePath = await part("delta", input.beside), wholePath = await part("whole", whole);
+  return compareRemoteWorkspaceArchives({ archivePath, basePath, wholePath, expectedManifestDigest: whole.manifestDigest, baseSnapshotId: base.id });
 }
 
 /**

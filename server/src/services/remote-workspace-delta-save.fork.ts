@@ -7,6 +7,7 @@ import { logger } from "../middleware/logger.js";
 import { loadRemoteWorkspaceSnapshotRetention, loadWorkspaceDeltaSaves, type WorkspaceDeltaSaveConfig } from "../storage/config.js";
 import type { StorageService } from "../storage/types.js";
 import { DELTA_OVER_BYTES } from "./remote-workspace-transport.js";
+import { compareLater } from "./remote-workspace-delta-compare.fork.js";
 import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { baseReference, besideReference, isStoredWhole, uploadBesideDelta, type BesideDelta, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
 
@@ -116,8 +117,9 @@ export async function layDeltaBeside(input: Folder & { db: Db; storage: StorageS
     const got = await input.fetch();
     try {
       const [row, parent] = [await read(db, input, input.saveId), await read(db, input, input.parentId)];
-      await uploadBesideDelta({ db, storage, row: row!, base, before: parent!.id === base.id ? null : besideReference(parent!),
+      const besideId = await uploadBesideDelta({ db, storage, row: row!, base, before: parent!.id === base.id ? null : besideReference(parent!),
         archivePath: got.archivePath, manifestDigest: got.manifestDigest, expectedArchive: { sha256: got.sha256, byteSize: got.byteSize }, signal });
+      if (loadWorkspaceDeltaSaves().compares) compareLater(db, { companyId: input.companyId, workspaceId: input.workspaceId, saveId: input.saveId, besideId });
     } finally { await got.cleanup(); }
   };
   await Promise.race([lay(), new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))])
