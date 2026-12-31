@@ -122,6 +122,8 @@ type Loss = {
   ways?: Way[];
   /** It takes effect this long after it was done. */
   after?: number;
+  /** Refused as long as somebody types: smart-versions.integration.test.ts looks at that. */
+  notWhileTyping?: Way;
 };
 const NO_ACCESS = { code: 4403, reason: "You can no longer open this task." };
 const at = (way: Way, p = ada) => p.at(way === "at the other server" ? first : second);
@@ -245,6 +247,7 @@ const LOSSES: Record<string, Loss> = {
   },
   "the document is locked": {
     ends: { may: "locked" },
+    notWhileTyping: "at the other server", // it has no process that could finish what is typed
     ready: async () => {
       const { id, key } = await newSmart();
       return { id, lose: (way) => way === "in the database" ? sql("update documents set locked_at = now() where id = $1", [id]) : at(way).ok("POST", `/api/issues/${task}/documents/${key}/lock`) };
@@ -265,7 +268,7 @@ const LOSSES: Record<string, Loss> = {
 const ended = (w: Window, ends: Loss["ends"]) => ("may" in ends ? w.heard.some((m) => m.t === "may" && m.write === false && m.why?.code === ends.may) : w.closed !== null);
 
 describe("somebody loses a right while the document is open", () => {
-  for (const [name, { ends, ready, after = 0, ways = EVERY_WAY }] of Object.entries(LOSSES)) for (const way of ways) {
+  for (const [name, { ends, ready, after = 0, ways = EVERY_WAY, notWhileTyping }] of Object.entries(LOSSES)) for (const way of ways) {
     it(`${name}, ${way}: a page on which nothing happens hears it within a second`, async () => {
       const p = await newMember("Cleo");
       const { id, lose } = await ready(p);
@@ -284,7 +287,7 @@ describe("somebody loses a right while the document is open", () => {
       expect(ms).toBeLessThan(1_000);
     }, 60_000);
 
-    it(`${name}, ${way}: nothing typed afterwards is saved`, async () => {
+    if (way !== notWhileTyping) it(`${name}, ${way}: nothing typed afterwards is saved`, async () => {
       const p = await newMember("Theo");
       const { id, lose } = await ready(p);
       const w = await p.open(id);
