@@ -4,6 +4,7 @@ import { conflict, unprocessable } from "../errors.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { readInstanceAdmin } from "./authorization.js";
+import { lockTasksWithOtherSettings, settingsForNewMainAgent } from "./main-agent-task-settings.fork.js";
 import { LOCAL_BOARD_USER_ID, retireOtherBindings } from "./primary-agent.js";
 
 /**
@@ -190,6 +191,7 @@ export async function bindInvitedPrimaryAgent(db: Db, input: {
   const result = await db.transaction(async tx => {
     const txDb = tx as unknown as Db;
     const publications: ActivityPublication[] = [];
+    if (agentId) await lockTasksWithOtherSettings(txDb, companyId, agentId);
     const agent = agentId ? await lockAgent(txDb, companyId, agentId) : null;
     await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
     const [preference] = await tx.select().from(userCompanyPreferences).where(and(
@@ -234,6 +236,7 @@ export async function bindInvitedPrimaryAgent(db: Db, input: {
       .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
         // Written only while the person has none, or this one already (the lock above holds it).
         or(isNull(userCompanyPreferences.primaryAgentId), eq(userCompanyPreferences.primaryAgentId, agentId))));
+    if (current !== agentId) await settingsForNewMainAgent(txDb, companyId, agentId);
     const { publication } = await persistActivity(txDb, {
       companyId, actorType: "user", actorId: userId, action: "primary_agent.bound_from_invite",
       entityType: "user_preference", entityId: userId, details: { inviteId, namedByUserId: input.namedByUserId },
