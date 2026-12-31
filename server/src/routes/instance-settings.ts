@@ -23,7 +23,7 @@ import {
   getCloudStackContext,
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
-import { getHiddenSettings } from "../services/settings-visibility.js";
+import { getHiddenSettings, updatesFollowSettings } from "../services/settings-visibility.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -271,6 +271,10 @@ export function instanceSettingsRoutes(
     validate(patchInstanceGeneralSettingsSchema),
     async (req, res) => {
       assertCanManageInstanceSettings(req);
+      const writesUpdates = Object.hasOwn(req.body, "automaticUpdates") || Object.hasOwn(req.body, "updateChannel");
+      if (writesUpdates && !updatesFollowSettings()) {
+        throw forbidden("This server does not use these settings to install updates.");
+      }
       // Floor: on cloud-managed instances the execution mode is pinned by the
       // platform (the execution-policy bootstrap writes it at boot). No
       // instance admin — including a computed owner-admin — may change it: a
@@ -302,7 +306,7 @@ export function instanceSettingsRoutes(
           code: "instance_admin_required",
         });
       }
-      if (Object.hasOwn(req.body, "runSlotsByModel") || Object.hasOwn(req.body, "automaticUpdates") || Object.hasOwn(req.body, "updateChannel")) {
+      if (Object.hasOwn(req.body, "runSlotsByModel") || writesUpdates) {
         const updated = await saveAuditedGeneral(req, svc, req.body);
         res.json(updated.general);
         return;
