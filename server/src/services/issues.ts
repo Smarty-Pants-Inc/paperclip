@@ -9934,17 +9934,19 @@ export function issueService(db: Db) {
         afterId: filters.afterId ?? undefined,
         readCondition: filters.readCondition,
       });
-      // PostgreSQL's C collation can fold ASCII. Keep non-ASCII rows as
-      // candidates so the caller can apply the existing JavaScript case fold.
+      // For an ASCII needle only two non-ASCII characters can contribute ASCII under
+      // JS toLowerCase: Kelvin sign and capital dotted I. Fold those before C lower
+      // instead of shipping every multilingual row. The caller still checks the match.
       const asciiQuery = /^[\x01-\x7f]+$/.test(filters.query);
-      const text = sql`(coalesce(${issues.identifier}, 'null') || ' ' || ${issues.title} || ' ' ||
+      let text = sql`(coalesce(${issues.identifier}, 'null') || ' ' || ${issues.title} || ' ' ||
         coalesce(left(${issues.description}, ${ISSUE_LIST_DESCRIPTION_MAX_CHARS}), ''))`;
+      if (filters.query.includes("k")) text = sql`replace(${text}, 'K', 'k')`;
+      if (filters.query.includes("i")) text = sql`replace(${text}, 'İ', 'i\u0307')`;
       const rows = await db.select(nativeSearchTaskSelect).from(issues).where(and(
         ...conditions,
         // Native status inputs are exact values. List query strings support commas and trimming.
         filters.statuses.length ? inArray(issues.status, filters.statuses) : undefined,
-        asciiQuery ? sql`(octet_length(convert_to(${text}, 'UTF8')) <> char_length(${text})
-          OR strpos(lower(${text} COLLATE "C"), ${filters.query}) > 0)` : undefined,
+        asciiQuery ? sql`strpos(lower(${text} COLLATE "C"), ${filters.query}) > 0` : undefined,
       )).orderBy(asc(issues.id)).limit(filters.limit);
       return rows.map(row => ({
         ...row,
