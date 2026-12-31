@@ -151,6 +151,7 @@ import {
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { cancelPrograms } from "./sandbox-program-stop.fork.js";
 import {
   activityLog,
   chatActions,
@@ -14448,6 +14449,10 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (updated.hiddenAt || !["in_progress", "in_review"].includes(updated.status) ||
+            updated.assigneeAgentId !== receiptExisting.assigneeAgentId || updated.assigneeUserId) {
+          await cancelPrograms(tx as unknown as Db, updated.companyId, { issueId: updated.id });
+        }
         // The old path may become private after detachment. The new task alone cannot prove who may still read it.
         // Fork: a replaced title is withdrawn too.
         if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||

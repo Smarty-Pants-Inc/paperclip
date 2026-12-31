@@ -340,6 +340,14 @@ An agent can call this endpoint only when a board user granted it `tasks:retry` 
 
 The Retry then runs as the user who granted it, with that user's access and Retry checks. Chat tasks give `403`. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
 
+## Let a sandbox program finish between turns
+
+This is an opt-in use of the native `set_task_monitor` tool, not a command endpoint. It requires a standard task on a reusable **warm** Pi sandbox, its saved remote workspace and a provider worker supporting the detached program deadline. Per-turn, local, review-only and low-trust sessions cannot use it. Leave `PAPERCLIP_STILL_RUNNING` unset for ordinary monitors only. With the additive migration and worker installed, set it on every server to `on` (three outstanding programs per agent, 1 MiB per result) or `COUNT:BYTES` (1–3 and 1–1048576). Drain outstanding programs before disabling or downgrading. An older server can still stop a box at its usual warm expiry.
+
+Put `smoke.sh` in the task folder, then call `set_task_monitor` with a fresh `idempotencyKey` and `monitor: { serviceName: "still-running", notes: "smoke", nextCheckAt: "<future UTC timestamp>" }`. Names start with an ASCII letter and contain up to 48 letters, digits, `_` or `-`. Use a distinct name for each test. Check `programStarted` and `programDeadline` (capped at three hours). A false or missing start confirmation is not permission to start a second copy. The schedule shown by the ordinary monitor is a fallback, not the program deadline. Report `yielded` with `continuation.kind` set to `monitor`.
+
+The provider runs the script with `/bin/sh` outside the Runner. It starts in scratch, with `TASK_FOLDER` pointing to the task. Print the result: only the bounded tail of combined output is renamed to `smoke.log` in the task folder before the wrapper records exit. Scratch is not part of the task save. Do not use the script to edit shared files during another turn. The ordinary cleanup worker checks at most once a minute for each outstanding program. After the turn's save it saves the folder again without advancing the conversation, then queues the result as `issue_monitor_due`. Loss and timeout also produce a notice. Stop, pause, closure or archive revoke the outstanding request.
+
 ## Check Now
 
 ```

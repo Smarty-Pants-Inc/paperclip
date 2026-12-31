@@ -3,6 +3,8 @@ import { environmentLeases, sandboxCreationOperations, type Db } from "@papercli
 import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextReplacedSandboxCleanupAt } from "./replaced-sandbox-cleanup.js";
+import { programLimits } from "./sandbox-program.fork.js";
+import { nextProgramAt } from "./sandbox-program-stop.fork.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
 import { STOPPED_FOR_HOLDER_KEY } from "./sandbox-stop-and-retain.js";
 
@@ -84,7 +86,8 @@ export function recoverableSandboxCreationCondition() {
 export function recoveredCleanupFirstAttemptSql() {
   return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
-    or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
+    or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'${programLimits()
+      ? sql` or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'sandboxProgramCancelled' = 'true'` : sql``}
     or ${environmentLeases.metadata}->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = ${environmentLeases.id}::text
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0'
@@ -161,7 +164,7 @@ export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_C
   const warmStop = await nextWarmSandboxStopAt(db);
   const replaced = await nextReplacedSandboxCleanupAt(db, backoffMs);
   const buffered = hasDeferredEnvironmentCleanup(db) ? Date.now() + backoffMs : null;
-  const deadlines = [creation?.next, expiry, warmStop, replaced, buffered]
+  const deadlines = [creation?.next, expiry, warmStop, replaced, buffered, await nextProgramAt(db)]
     .filter((value): value is string | number => value != null).map(value => Math.max(earliest, Number(value)));
   if (row?.next != null) deadlines.push(Number(row.next));
   return deadlines.length ? Math.min(...deadlines) : null;

@@ -1,5 +1,6 @@
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
+import { programLimits } from "./sandbox-program.fork.js";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
@@ -2828,6 +2829,8 @@ function createSandboxEnvironmentDriver(
                 nativeWorkspaceSync: reusableLease.metadata.nativeWorkspaceSync,
               }
             : {}),
+          ...(providerLease && reusableLease?.metadata?.sandboxProgramUntil && programLimits()
+            ? { sandboxProgramUntil: reusableLease.metadata.sandboxProgramUntil } : {}),
           ...(providerLease && reusableLease?.metadata?.hindsightPages ? { hindsightPages: reusableLease.metadata.hindsightPages } : {}),
           ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
           ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),

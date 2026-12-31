@@ -46,6 +46,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
+import { programLimits } from "../sandbox-program.fork.js";
 import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
 import { registerEmergencySandboxStops } from "../own-sandbox-stop.fork.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
@@ -2092,6 +2093,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (!manualRetry) await expireAbandonedWorkspaceFileHoldsWhenDue(db).catch(() => {
       logger.warn({ errorKind: "abandoned_workspace_files_expiry_failed" }, "abandoned workspace file expiry failed; a later sweep retries");
     });
+    if (!manualRetry && programLimits()) {
+      const { checkSandboxPrograms, programAccess } = await import("../sandbox-program-checks.fork.js");
+      await checkSandboxPrograms(db, programAccess(db, environmentRuntime)).catch(() => {
+        logger.warn({ errorKind: "sandbox_program_check_failed" }, "A later cleanup sweep checks sandbox programs");
+      });
+    }
     // A warm sandbox whose warm window ended is handed to the stop-only cleanup
     // here, so the rows read below already include its first stop.
     if (!manualRetry) await stopWarmSandboxesPastWindowWhenDue(db).catch(() => {
