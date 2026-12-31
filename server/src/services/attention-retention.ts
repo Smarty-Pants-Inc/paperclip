@@ -5,15 +5,18 @@ import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { HUMAN_RECOVERY_OWNER_TYPES, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, listFailedRunsWithNewerRun, loadNewestSettledConfirmationAt, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { decisionRetentionService, DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
+import { createRecoverableScanLease, SCAN_ROW_IDLE_MS, ScanMovedError, sharedAttentionRetentionEnabled, type RecoverableScanLease } from "./instance-scan-lease.js";
+import { openChildBlockerCondition } from "./issue-blocker-attention-probe.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 import { RETRY_EXHAUSTION_MESSAGE_PREFIX } from "./heartbeat-run-events.js";
-import { issueService } from "./issues.js";
+import { isDoneBlockerPendingFinalizeSql, issueService } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 import type { AttentionRetentionScope } from "./retention-work-notifications.js";
+import { limitTransaction } from "./transaction-limits.js";
 
 const archiveDelay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
 const kinds = ["decision", "issue_thread_interaction", "recovery_action", "blocker_attention", "review",
@@ -88,6 +91,8 @@ const sources: Record<Kind, Source> = {
 };
 
 const CANDIDATE_PAGE_SIZE = 100;
+// Tasks one page of blocked roots may reach before its dates are left to the full blocker graph.
+const BLOCKER_DATE_WALK_LIMIT = 2_000;
 // PostgreSQL prints a uuid only in this form, so no other text equals a source_id.
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // The keyset orders by (source_kind, source_id). Each kind name differs from the
@@ -154,6 +159,68 @@ export async function listAttentionRetentionCandidates(database: Db, scope: Scop
 export function attentionRetentionService(db: Db) {
   const cursors = new Map<string, Cursor>();
   const candidates = listAttentionRetentionCandidates;
+  const scanLease = sharedAttentionRetentionEnabled() ? createRecoverableScanLease(db, "attention_retention") : undefined;
+
+  /** The earliest date each blocked task's two notices can come due, or null for a notice that cannot.
+   * A blocker notice belongs to the task itself or to one its blocker graph reaches. This walk follows the
+   * same edges and reads only dates, so it never names a later date than the graph would. Tasks outside a
+   * root's graph don't count, however old, nor does a notice that is kept or already put away.
+   * A root is missing from the result when its page reaches too many tasks to say. */
+  async function blockerDates(rows: Candidate[]) {
+    const byCompany = new Map<string, string[]>();
+    for (const row of rows) if (row.sourceKind === "blocker_attention") {
+      byCompany.set(row.companyId, [...byCompany.get(row.companyId) ?? [], row.sourceId]);
+    }
+    const dates = new Map<string, { owner: number | null; terminal: number | null }>();
+    const due = (at: SQL) => sql`ceil(extract(epoch from ${at}) * 1000 + ${archiveDelay})`;
+    for (const [companyId, roots] of byCompany) {
+      const found = await db.execute<{ root: string; owner: string | null; terminal: string | null; partial: boolean }>(sql`
+        with recursive reached(root, id) as (
+          select root, root from unnest(${sql.param(roots)}::uuid[]) as root
+          union
+          select reached.root, next.id from reached cross join lateral (
+            select blocker.id from issue_relations edge
+              inner join issues blocker on blocker.id = edge.issue_id and blocker.company_id = ${companyId}::uuid
+              where edge.company_id = ${companyId}::uuid and edge.type = 'blocks' and edge.related_issue_id = reached.id
+                and (blocker.status <> 'done'
+                  or ${isDoneBlockerPendingFinalizeSql(companyId, sql`blocker.id`, sql`blocker.execution_workspace_id`)})
+            union all
+            select child.id from issues child
+              where child.company_id = ${companyId}::uuid and child.parent_id = reached.id and ${openChildBlockerCondition("child")}
+          ) next
+        ), page as materialized (select root, id from reached limit ${BLOCKER_DATE_WALK_LIMIT + 1})
+        select page.root::text as root, (select count(*) > ${BLOCKER_DATE_WALK_LIMIT} from page) as partial,
+          ${due(sql`min(item.blocked_transition_at) filter (where item.id = page.root and item.unblock_descriptor->>'owner' = 'board')`)} as owner,
+          ${due(sql`min(item.updated_at)`)} as terminal
+        from page inner join issues item on item.id = page.id and item.company_id = ${companyId}::uuid
+        where not exists (select 1 from decision_retention settled where settled.company_id = ${companyId}::uuid
+          and settled.source_kind = 'blocker_attention' and settled.source_id = page.id::text
+          and (settled.keep or settled.archived_at is not null))
+        group by page.root`);
+      if (found.some(row => row.partial)) continue;
+      const at = (value: string | null) => value === null ? null : Number(value);
+      for (const root of roots) dates.set(root, { owner: null, terminal: null });
+      for (const row of found) dates.set(row.root, { owner: at(row.owner), terminal: at(row.terminal) });
+    }
+    return dates;
+  }
+
+  /** A page's entries whose notices all come due later, from their dates alone, and the rows that need the
+   * full reading. A date is not a permission: check() reads everything again under the source's lock. */
+  async function planByDate(rows: Candidate[]) {
+    const later: Entry[] = [], now: Candidate[] = [];
+    const dates = await blockerDates(rows);
+    for (const row of rows) {
+      const blocker = row.sourceKind === "blocker_attention" ? dates.get(row.sourceId) : undefined;
+      const planned: Array<[Entry["variant"], number | null]> | null = row.sourceKind !== "blocker_attention" ? [[undefined, row.deadlineAt]]
+        : blocker ? [["owner", blocker.owner], ["terminal", blocker.terminal]] : null;
+      if (!planned || planned.some(([, at]) => at !== null && !(at > Date.now()))) { now.push(row); continue; }
+      for (const [variant, at] of planned) if (at !== null) {
+        later.push({ ...row, variant, rootId: row.sourceId, dueAt: at, id: `${row.sourceKind}:${row.sourceId}:${variant ?? "source"}` });
+      }
+    }
+    return { later, now };
+  }
 
   async function visibleIssue(database: Db, companyId: string, issueId: string, conversations = false) {
     const [row] = await database.select(pageIssueColumns).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId),
@@ -357,11 +424,11 @@ export function attentionRetentionService(db: Db) {
   async function load(scope?: Scope, signal?: AbortSignal) {
     const key = JSON.stringify(scope ?? {});
     const rows = await candidates(db, scope, cursors.get(key));
-    const entries: Entry[] = [];
-    const reviews = await reviewEligibility(db, rows);
-    const interactions = await interactionEligibility(db, rows);
-    const evidence = await pageEvidence(db, rows);
-    for (const row of rows) {
+    const { later: entries, now } = scanLease ? await planByDate(rows) : { later: [] as Entry[], now: rows };
+    const reviews = await reviewEligibility(db, now);
+    const interactions = await interactionEligibility(db, now);
+    const evidence = await pageEvidence(db, now);
+    for (const row of now) {
       if (signal?.aborted) return { rows: null, complete: true };
       for (const variant of row.sourceKind === "blocker_attention" ? ["owner", "terminal"] as const : [undefined]) {
         const entry = await eligible(db, row, variant, false, reviews, interactions, evidence.get(row.companyId));
@@ -375,9 +442,10 @@ export function attentionRetentionService(db: Db) {
     return { rows: entries, complete: rows.length < CANDIDATE_PAGE_SIZE };
   }
 
-  async function check(entry: Entry) {
+  async function check(entry: Entry, _signal?: AbortSignal, scan?: ReturnType<RecoverableScanLease["pageGuard"]>) {
     return db.transaction(async transaction => {
       const database = transaction as unknown as Db;
+      if (scan) await limitTransaction(database, { idleMs: SCAN_ROW_IDLE_MS, lockMs: 2_000 });
       await database.execute(sql`select id from ${sourceTables[entry.sourceKind]}
         where company_id = ${entry.companyId}::uuid and id = ${entry.rootId}::uuid for update`);
       const [candidate] = await candidates(database, { companyId: entry.companyId, sourceKind: entry.sourceKind }, undefined, entry.rootId);
@@ -389,16 +457,20 @@ export function attentionRetentionService(db: Db) {
       const state = (await retention.syncItems(current.companyId, [item])).get(`${current.sourceKind}:${current.sourceId}`)!;
       await retention.autoArchive({ companyId: current.companyId, items: [{ ...item,
         keep: state.keep, archivedAt: state.archivedAt?.toISOString() ?? null, retentionVersion: state.version }] });
+      // This process may have been paused since its grant. Then the item belongs to the controller that has the scan now.
+      await scan?.confirm(database);
       return null;
-    });
+    }).catch(error => { if (error instanceof ScanMovedError) return entry; throw error; });
   }
-  return { load, check };
+  return { load, check, scanLease, resetScan: () => cursors.clear() };
 }
 
 export function registerAttentionRetentionWork(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   service: ReturnType<typeof attentionRetentionService>, canRun: () => boolean) {
   return registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.attentionRetention,
+    scanLease: service.scanLease,
+    resetScan: service.resetScan,
     decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as Scope,
     matches: (entry, scope) => (!scope?.companyId || scope.companyId === entry.companyId)
       && (!scope?.sourceKind || scope.sourceKind === entry.sourceKind)

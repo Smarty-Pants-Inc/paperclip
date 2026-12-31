@@ -1,5 +1,5 @@
 import { beforeAll, expect, it } from "vitest";
-import { companies, createDb, executionWorkspaces, issues } from "@paperclipai/db";
+import { agents, companies, createDb, executionWorkspaces, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
 import { startMaintenanceServer } from "./helpers/maintenance/server-harness.js";
@@ -147,6 +147,63 @@ it("rebuilds each idle scan once after an unseen controller has come and gone", 
     expect(inventory(a, start)).toEqual(once);
     expect(await terms(a.pid!, 3)).toEqual(kinds);
     expect(a.proxy.errors).toEqual([]);
+  } finally {
+    if (frozen?.pid && frozen.signalCode === null) process.kill(frozen.pid, "SIGCONT");
+    try { await Promise.all(controllers.map(server => server.stop())); }
+    finally { await pg.cleanup(); }
+  }
+}, 360_000);
+
+it("recovers silent attention items even if the returning scanner had no timers", async () => {
+  const pg = await startEmbeddedPostgresTestDatabase("attention-handoff-", { localOnly: true });
+  const db = createDb(pg.connectionString, { maxConnections: 2 });
+  const controllers: Controller[] = [];
+  let frozen: Controller | undefined;
+  const boot = async () => {
+    const server = await startMaintenanceServer(pg.connectionString, {
+      serverRole: "controller",
+      childEntry: new URL("./helpers/maintenance/attention-controller.fork.ts", import.meta.url),
+    });
+    controllers.push(server);
+    await expect.poll(() => server.output.includes("startup recovery passes complete"), { timeout: 60_000 }).toBe(true);
+    return server;
+  };
+  const holds = async (pid: number, expired = false) => (await db.$client`
+    select term.holder_boot_id as generation from instance_scan_leases l
+    join controller_instances c on c.boot_id = l.holder_boot_id
+    join instance_scan_leases term on term.kind = 'generation:' || l.kind
+    where l.kind = 'attention_retention' and c.pid = ${pid}
+      and (greatest(l.expires_at, c.dispatch_lease_expires_at) <= clock_timestamp()) = ${expired}`)
+    .map(row => Number(row.generation));
+  try {
+    const [company] = await db.insert(companies).values({ name: "Silent deadlines" }).returning();
+    const companyId = company!.id;
+    const a = await boot();
+    await expect.poll(() => holds(a.pid!), { timeout: 60_000 }).toEqual([1]);
+    process.kill(a.pid!, "SIGSTOP");
+    frozen = a;
+    const rows = await db.insert(agents).values(Array.from({ length: 101 }, (_, i) =>
+      ({ companyId, name: `Fixture ${i}`, status: "error" }))).returning({ id: agents.id });
+    const b = await boot();
+    await expect.poll(() => holds(b.pid!), { timeout: 75_000 }).toEqual([2]);
+    await expect.poll(() => b.proxy.queries.filter(q => q.sql.includes("with source_candidates(")).length,
+      { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
+    process.kill(b.pid!, "SIGKILL");
+    await expect.poll(() => b.signalCode, { timeout: 30_000 }).toBe("SIGKILL");
+    // Age the sources without a notification. The most recent item must stay visible.
+    const keep = rows[0]!.id;
+    await db.$client`update agents set updated_at = now() - interval '91 days'
+      where company_id = ${companyId} and id <> ${keep}`;
+    await expect.poll(() => holds(b.pid!, true), { timeout: 75_000 }).toEqual([2]);
+    process.kill(a.pid!, "SIGCONT");
+    frozen = undefined;
+    await expect.poll(() => holds(a.pid!), { timeout: 60_000 }).toEqual([3]);
+    await expect.poll(async () => (await db.$client`select source_id from decision_retention
+      where company_id = ${companyId} and source_kind = 'agent_error_alert'
+        and archived_reason = 'idle_ttl' and archive_version = 1`).map(r => r.source_id).sort(),
+    { timeout: 60_000 }).toEqual(rows.slice(1).map(row => row.id).sort());
+    expect(await db.$client`select id from decision_retention where company_id = ${companyId}
+      and source_id = ${keep} and archived_at is not null`).toHaveLength(0);
   } finally {
     if (frozen?.pid && frozen.signalCode === null) process.kill(frozen.pid, "SIGCONT");
     try { await Promise.all(controllers.map(server => server.stop())); }

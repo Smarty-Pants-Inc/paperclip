@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, issues } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, companies, createDb, issues, issueRelations } from "@paperclipai/db";
 import { attentionRetentionService, listAttentionRetentionCandidates } from "../services/attention-retention.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -84,5 +84,59 @@ describe("attention retention reads", () => {
     });
     expect(next).toHaveLength(40);
     expect(next.map(row => row.issueId)).toContain(target);
+  });
+
+  it("defers young roots beside old unrelated tasks, but still finds an old terminal item behind a new root", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_ATTENTION_RETENTION_SCAN_LEASE", "true");
+    try {
+      const old = new Date(Date.now() - 91 * 86_400_000);
+      // A finished task and a finished blocker of the new wait: neither has a notice that could come due.
+      const [, finished] = await db.insert(issues).values(["Unrelated", "Finished dependency"].map(title =>
+        ({ companyId, title, status: "done", createdAt: old, updatedAt: old }))).returning();
+      const [root] = await db.insert(issues).values({ companyId, title: "New wait", status: "blocked" }).returning();
+      await db.insert(issueRelations).values({ companyId, issueId: finished!.id, relatedIssueId: root!.id, type: "blocks" });
+      const scope = { companyId, issueId: root!.id };
+      const retention = attentionRetentionService(db);
+      sent.length = 0;
+      const young = await retention.load(scope);
+      expect(young.rows?.some(row => row.variant === "terminal" && row.dueAt > Date.now())).toBe(true);
+      expect(sent.some(q => q.query.includes("with blocked_roots"))).toBe(false);
+
+      const [leaf] = await db.insert(issues).values({ companyId, title: "Old dependency", status: "backlog",
+        assigneeAgentId: agentId, createdAt: old, updatedAt: old }).returning();
+      await db.insert(issueRelations).values({ companyId, issueId: leaf!.id, relatedIssueId: root!.id, type: "blocks" });
+      const terminal = (await retention.load(scope)).rows?.find(row => row.variant === "terminal");
+      expect(terminal?.sourceId).toBe(leaf!.id);
+      expect(terminal!.dueAt).toBeLessThan(Date.now());
+      expect(sent.some(q => q.query.includes("with blocked_roots"))).toBe(true);
+      await retention.check(terminal!);
+      const archived = await db.$client`select source_id from decision_retention where company_id = ${companyId}
+        and source_kind = 'blocker_attention' and archived_reason = 'idle_ttl'`;
+      expect(archived.map(row => row.source_id)).toEqual([leaf!.id]);
+      // The notice that was put away does not bring the graph back, though its task stays old and in the way.
+      sent.length = 0;
+      expect((await retention.load(scope)).rows?.map(row => row.variant)).toEqual(["terminal"]);
+      expect(sent.some(q => q.query.includes("with blocked_roots"))).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("uses the earlier board transition even when every issue update is recent", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_ATTENTION_RETENTION_SCAN_LEASE", "true");
+    try {
+      const companyId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Recent issues", issuePrefix: "BRD" });
+      const [root] = await db.insert(issues).values({ companyId, title: "Waiting on board", status: "blocked",
+        blockedTransitionAt: new Date("2026-08-01T00:00:00Z"), unblockDescriptor: { owner: "board", action: "Decide" } }).returning();
+      // The task waits on another one, so its request does not share a retention row with a notice of its own.
+      const [below] = await db.insert(issues).values({ companyId, title: "In the way", status: "todo" }).returning();
+      await db.insert(issueRelations).values({ companyId, issueId: below!.id, relatedIssueId: root!.id, type: "blocks" });
+      const retention = attentionRetentionService(db);
+      const entries = await retention.load({ companyId });
+      const owner = entries.rows?.find(row => row.variant === "owner");
+      expect(owner?.rootId).toBe(root!.id);
+      expect(owner?.dueAt).toBe(Date.parse("2026-10-30T00:00:00Z"));
+    } finally { vi.unstubAllEnvs(); }
   });
 });
