@@ -113,7 +113,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
-import { createInstanceScanLease, createRecoverableScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
+import { createInstanceScanLease, createRecoverableScanLease, observeInstanceScans, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -1512,6 +1512,7 @@ async function startServerWithDatabaseTeardown(
       db: db as any,
       coordinator: deliveryWork,
       crossProcessWork: crossProcessRunStarts,
+      onScanOwners: owners => observeInstanceScans(db, owners),
       canDispatch: () => !heartbeatSchedulerStopped && !isProcessRunAdmissionClosed() && !isWarmStandby()
         && readTaskDrain(new Date()) === null,
       onResume: () => {

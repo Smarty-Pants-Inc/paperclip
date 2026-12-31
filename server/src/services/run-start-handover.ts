@@ -126,6 +126,8 @@ function stripCohortSuffix(processSpace: string): string {
 export type RunStartHandover = ReturnType<typeof createRunStartHandover>;
 export type ReadyRunController = { bootId: string; epoch: number; expiresAt: Date };
 type RunControllerReadiness = { self: ReadyRunController | null; peers: readonly ReadyRunController[] };
+/** Every row of `instance_scan_leases`: a scan's holder by its name, and its term by `generation:<name>`. */
+export type ScanOwners = Record<string, string | null>;
 type ReadinessRow = { bootId: string; epoch: number | string; expiresAt: string | Date };
 const noReadiness: RunControllerReadiness = { self: null, peers: [] };
 
@@ -140,6 +142,8 @@ export function createRunStartHandover(input: {
   /** This server may start runs now (not stopping, draining, or in standby). */
   canDispatch: () => boolean;
   crossProcessWork?: boolean;
+  /** Only configured after the instance scan table has been provisioned. */
+  onScanOwners?: (owners: ScanOwners) => void;
   /** Called when a yielding server starts runs again. */
   onResume?: () => void;
   bootId?: string;
@@ -328,7 +332,7 @@ export function createRunStartHandover(input: {
     const cohortValue = hasCohortCol ? sql`, ${cohort.cohortId}` : sql``;
     const cohortUpdate = hasCohortCol ? sql`,
         cohort_id = coalesce(${cohort.cohortId}, controller_instances.cohort_id)` : sql``;
-    const [row] = await bounded<ReadinessRow & { olderMayServe: boolean; peers?: ReadinessRow[] }>(sql`
+    const [row] = await bounded<ReadinessRow & { olderMayServe: boolean; peers?: ReadinessRow[]; scans?: ScanOwners }>(sql`
       insert into controller_instances (boot_id, process_space, pid, lease_expires_at, dispatching_at, dispatch_lease_expires_at${cohortColumn})
       values (${bootId}, ${storedProcessSpace}, ${input.pid ?? process.pid}, now(), now(),
         now() + ${interval(t.ttlMs)}${cohortValue})
@@ -347,7 +351,9 @@ export function createRunStartHandover(input: {
           'expiresAt', peer.dispatch_lease_expires_at) order by peer.epoch, peer.boot_id)
         from controller_instances peer where peer.boot_id <> ${bootId}
           and peer.dispatching_at is not null and peer.dispatch_lease_expires_at > now()
-          and peer.stopped_at is null and peer.fenced_at is null) as peers` : sql``}`, t.writeStatementTimeoutMs,
+          and peer.stopped_at is null and peer.fenced_at is null) as peers
+        ${input.onScanOwners ? sql`, (select jsonb_object_agg(kind, holder_boot_id)
+          from instance_scan_leases) as scans` : sql``}` : sql``}`, t.writeStatementTimeoutMs,
       announce);
     return row ?? null;
   }
@@ -397,6 +403,8 @@ export function createRunStartHandover(input: {
           self: row && input.canDispatch() ? readyController(row) : null,
           peers: row?.peers?.map(readyController) ?? [],
         });
+        // Even identical peer lists can hide a complete handoff during a pause.
+        if (row?.scans && readiness.self) input.onScanOwners?.(row.scans);
         if ((firstLeaseAttemptFinished || dispatchRefused) && !wasReady && isReady()) {
           dispatchRefused = false;
           input.onResume?.();
