@@ -10,7 +10,8 @@ const PATIENCE_MS = 10_000;
 export type SignIn = Record<string, string>;
 
 export type Answer =
-  | { is: "yes"; may: May; you: { id: string; name: string } }
+  /** `until`: when the sign-in runs out, if it isn't used before. */
+  | { is: "yes"; may: May; until: number; you: { id: string; name: string } }
   /** Paperclip said no: not signed in, or no access. "deleted" is told apart from that by the service itself (main.ts). */
   | { is: "no"; why: "signed-out" | "no-access" | "deleted" | "off" }
   /** It didn't answer, or not in a way that can be understood. That is never a yes, and never a no. */
@@ -31,12 +32,13 @@ export class Door {
         redirect: "error",
         signal: AbortSignal.timeout(PATIENCE_MS),
       });
-      const body = (await res.json().catch(() => null)) as { read?: unknown; write?: unknown; why?: { code?: unknown; say?: unknown }; you?: { id?: unknown; name?: unknown }; code?: unknown } | null;
-      if (res.status === 200 && body?.read === true && typeof body.write === "boolean" && typeof body.you?.id === "string" && body.you.id) {
+      const body = (await res.json().catch(() => null)) as { read?: unknown; write?: unknown; why?: { code?: unknown; say?: unknown }; until?: unknown; you?: { id?: unknown; name?: unknown }; code?: unknown } | null;
+      const until = Date.parse(String(body?.until));
+      if (res.status === 200 && body?.read === true && typeof body.write === "boolean" && typeof body.you?.id === "string" && body.you.id && !Number.isNaN(until)) {
         const you = { id: body.you.id, name: String(body.you.name ?? "") || "Someone" };
-        if (body.write) return { is: "yes", you, may: { read: true, write: true } };
+        if (body.write) return { is: "yes", you, until, may: { read: true, write: true } };
         const { code, say } = body.why ?? {};
-        return { is: "yes", you, may: { read: true, write: false, ...(typeof code === "string" && typeof say === "string" ? { why: { code, say } } : {}) } };
+        return { is: "yes", you, until, may: { read: true, write: false, ...(typeof code === "string" && typeof say === "string" ? { why: { code, say } } : {}) } };
       }
       if (res.status === 401) return { is: "no", why: "signed-out" };
       if (res.status === 409 && body?.code === "smarts-off") return { is: "no", why: "off" };

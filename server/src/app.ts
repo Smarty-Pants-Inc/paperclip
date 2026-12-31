@@ -792,8 +792,8 @@ export async function createApp(
     .getExperimental()
     .catch(() => {});
   app.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(cloudTrialInferenceController, db));
-  // Whether somebody may still be in a Smart is asked again and again: each answer comes from the database, not from a
-  // cache that may be some seconds old.
+  // Whether somebody may still be in a Smart is asked when a right has changed, and not again after that: each answer comes
+  // from the database, not from a cache that may be some seconds old.
   app.use("/api/smarts", (_req, _res, next) => void withUncachedMembershipReads(async () => next()));
   app.use(
     actorMiddleware(db, {

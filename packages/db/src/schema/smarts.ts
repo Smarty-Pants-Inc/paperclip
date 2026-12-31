@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { bigint, bigserial, check, customType, index, integer, numeric, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, bigserial, check, customType, index, integer, numeric, pgSequence, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { documentRevisions } from "./document_revisions.js";
 import { documents } from "./documents.js";
@@ -90,6 +90,12 @@ export const smartWriter = pgTable("smart_writer", {
 }, (table) => ({
   oneRow: check("smart_writer_one_row", sql`${table.id} = 1`),
 }));
+
+/**
+ * Numbers the messages that say that somebody's rights may have changed. They are sent by a trigger on each table that
+ * the answer to `GET /api/smarts/:id/may` is read from (migration "smart_rights"), so that no writer can forget to.
+ */
+export const smartRightsChanges = pgSequence("smart_rights_changes");
 
 /**
  * A finished version: the draft up to one edit, as a whole copy and as text. The

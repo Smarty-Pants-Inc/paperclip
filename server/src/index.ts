@@ -1105,8 +1105,10 @@ async function startServerWithDatabaseTeardown(
   await finishServerReplacements().catch((err) => { logger.warn({ err }, "could not complete the replacement of a Git repository"); });
   const smarts = runsSmartsHere(config.deploymentMode) ? createSmartsSupervisor({
     databaseUrl: activeDatabaseConnectionString,
+    listenUrl: process.env.PAPERCLIP_DATABASE_LISTEN_URL?.trim() || activeDatabaseConnectionString,
     paperclipUrl: resolveLocalRuntimeApiUrl,
-    isOn: async () => (await instanceSettingsService(db as any).getExperimental()).enableSmarts,
+    // Read anew: it is looked at when something has changed, and the settings kept in memory may be 2 seconds old.
+    isOn: async () => (await instanceSettingsService(db as any).getExperimentalReadOnly()).enableSmarts,
     log: logger,
   }) : undefined;
   const app = await createApp(db as any, {
