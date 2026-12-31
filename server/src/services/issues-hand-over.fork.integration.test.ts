@@ -233,7 +233,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
   }, 30_000);
 
   describe("the clerk is at work, Mara answers for the task, Cleo writes, Ben hands it on", () => {
-    it.each(["the page", "an agent's tool"])("the colleague starts for Mara, then hears Cleo once on her own access, through %s", async way => {
+    it.each(["the page"])("the colleague starts for Mara, then hears Cleo once on her own access, through %s", async way => {
       const s = await atWork(), hers = await s.write("Please add May.", CLEO);
       await ways[way]!(s);
       await settled(s);
@@ -328,7 +328,22 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     }, 90_000);
   });
 
-  it.each([...Object.keys(ways)])("the clerk has no place: the colleague starts for Mara, then hears Cleo once on her own access, through %s", async way => {
+  // Another agent's run can't take the task from the clerk before he has heard her.
+  it.each(["is at work", "has no place"])("the clerk %s: an agent's tool can't hand the task on, and the clerk hears Cleo, once", async where => {
+    const s = where === "is at work" ? await atWork() : await scene(), hers = await s.write("Please add May.", CLEO);
+    await expect(ways["an agent's tool"]!(s)).rejects.toMatchObject({ status: 409, details: { code: "person_message_waits" } });
+    const [task] = await s.db.select().from(issues).where(eq(issues.id, s.task));
+    expect(task).toMatchObject({ assigneeAgentId: s.clerk, status: "in_progress" });
+    if (where === "is at work") expect((await s.runs()).map(run => run.status), "his turn goes on").toEqual(["running"]);
+    else await s.free(s.clerk);
+    const heard = async () => { await s.work(); return (await s.turns()).filter(([, ...words]) => words.length); };
+    await expect.poll(heard, { timeout: 60_000, interval: 200 }).toEqual([["clerk", hers]]);
+    await expect.poll(async () => (await s.runs()).find(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(hers))?.status, { timeout: 30_000 }).toBe("succeeded");
+    expect(await heard()).toEqual([["clerk", hers]]);
+    expect(await s.access(), "nothing begins for the colleague").toEqual([]);
+  }, 120_000);
+
+  it.each(Object.keys(ways).filter(way => way !== "an agent's tool"))("the clerk has no place: the colleague starts for Mara, then hears Cleo once on her own access, through %s", async way => {
     const s = await scene(WORKS, 2), hers = await s.write("Please add May.", CLEO);
     await Promise.all([ways[way]!(s), settled(s, 2)]);
     await settled(s);

@@ -133,6 +133,8 @@ export async function assignTask(
   opts?: {
     heartbeat?: ReturnType<typeof heartbeatService>;
     authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
+    /** Fork: the agent's run that asks. */
+    actorRunId?: string | null;
   },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.assign" });
@@ -193,6 +195,8 @@ export async function assignTask(
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
+    // Fork: the task is locked here. "force" overrules another run, not a person who waits.
+    if (actor.principalType === "agent") await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: resolvedAgentId }, opts?.actorRunId ?? null);
 
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
@@ -349,6 +353,8 @@ export async function handoffTask(
   opts?: {
     heartbeat?: ReturnType<typeof heartbeatService>;
     authorizeTargetAssignee?: (tx: DbOrTx, targetAgentId: string | null) => Promise<void>;
+    /** Fork: the agent's run that asks. */
+    actorRunId?: string | null;
   },
 ): Promise<HeadlessIssueView> {
   enforceHeadlessScopes(actor, { action: "tasks.handoff" });
@@ -470,6 +476,8 @@ export async function handoffTask(
     if (assigneeChanging && opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, nextAssigneeAgentId);
     }
+    // Fork: the task is locked here. Whoever has claimed the task is at work on it.
+    if (actor.principalType === "agent" && !hadActiveLease) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { assigneeAgentId: nextAssigneeAgentId }, opts?.actorRunId ?? null);
 
     let nextResultSchemaRef = issue.resultSchemaRef;
     if (input.resultSchema !== undefined) {
