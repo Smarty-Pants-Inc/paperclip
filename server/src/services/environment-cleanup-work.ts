@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { ENVIRONMENT_CLEANUP_RETRY_MS, nextEnvironmentCleanupAt } from "./environment-cleanup-state.js";
+import { ENVIRONMENT_CLEANUP_RETRY_MS, nextEnvironmentCleanupAt, STOP_CHECK_DELAYS_MS } from "./environment-cleanup-state.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import {
@@ -23,13 +23,23 @@ export function registerEnvironmentCleanupWork(
   },
 ) {
   const spacing = input.minimumSpacingMs ?? 30_000;
-  function register(queue: DeliveryQueue, run: () => Promise<unknown>, deadline: () => Promise<number | null>,
+  function register(queue: DeliveryQueue, run: () => Promise<unknown>, deadline: (earliest: number) => Promise<number | null>,
     minimumSpacing = spacing, lease?: InstanceScanLease) {
     let requested = 1, reconciled = 0, next: number | null = null, earliest = 0;
     let sweepComplete = false;
     let sharedDenied = false;
     let localPending = false;
     let idleDrainNonemptyGeneration: number | null = null;
+    // Only a waiting stop can return a deadline inside the burst spacing. A
+    // missed check can bring the next pass forward too, but must not spin.
+    async function readDeadline() {
+      const due = await deadline(earliest);
+      if (due !== null && due < earliest && queue === DELIVERY_QUEUES.environmentCleanup) {
+        const now = Date.now();
+        earliest = Math.min(earliest, due > now ? due : now + STOP_CHECK_DELAYS_MS[0]);
+      }
+      return due;
+    }
     const worker = coordinator.register(queue, {
       retryMs: spacing, pausePassiveMaintenance: true,
       onSettled: () => { requested++; },
@@ -47,16 +57,16 @@ export function registerEnvironmentCleanupWork(
           }
         }
         if (Date.now() < earliest) {
-          next = earliest;
           const generation = requested;
-          if (sweepComplete && await deadline() === null) { next = null; reconciled = generation; }
+          if (sweepComplete && await readDeadline() === null) { next = null; reconciled = generation; }
+          else next = earliest;
           return;
         }
         const generation = ++requested;
         earliest = Date.now() + minimumSpacing;
         sweepComplete = false;
         await run();
-        const due = await deadline();
+        const due = await readDeadline();
         next = due === null ? null : Math.max(due, earliest);
         reconciled = generation;
         sweepComplete = true;
@@ -69,7 +79,7 @@ export function registerEnvironmentCleanupWork(
         const generation = requested;
         if (idleDrainNonemptyGeneration === generation) return true;
         if (runAllowed || lease || !isIdleTaskDrainActive() || !sweepComplete) return true;
-        const due = await deadline();
+        const due = await deadline(earliest);
         if (requested !== generation || reconciled === generation || !isIdleTaskDrainActive() || !sweepComplete) {
           return requested !== reconciled;
         }
@@ -89,7 +99,7 @@ export function registerEnvironmentCleanupWork(
   const pending = register(DELIVERY_QUEUES.environmentCleanup, async () => {
     await input.sweepPending(initial ? 0 : ENVIRONMENT_CLEANUP_RETRY_MS);
     initial = false;
-  }, () => nextEnvironmentCleanupAt(db), spacing, input.instanceScanLease);
+  }, earliest => nextEnvironmentCleanupAt(db, ENVIRONMENT_CLEANUP_RETRY_MS, earliest), spacing, input.instanceScanLease);
   const unsubscribe = subscribeDeferredEnvironmentCleanup(db, pending.wake);
   const historical = input.historical;
   if (historical) register(DELIVERY_QUEUES.historicalCleanup, historical.sweep,
