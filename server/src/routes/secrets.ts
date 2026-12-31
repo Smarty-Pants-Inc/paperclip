@@ -11,10 +11,12 @@ import {
   rotateSecretSchema,
   rotateUserSecretValueSchema,
   secretProviderConfigDiscoveryPreviewSchema,
+  updateAgentSecretBindingPolicySchema,
   updateSecretProviderConfigSchema,
   updateSecretSchema,
   updateUserSecretDefinitionSchema,
   updateUserSecretValueSchema,
+  type AgentSecretSortChoice,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource } from "./authz.js";
@@ -315,6 +317,39 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
       heartbeat,
     });
     res.json(await boardProposalView(req, await proposals.view(proposal)));
+  });
+
+  // The company's agent secret binding policy: whether an agent's binding of a
+  // company secret onto itself or a report applies at once (`automatic`, the
+  // default) or waits for a person (`approval`), and the
+  // secrets a company admin marked as holding a client's or another party's
+  // data, whose bindings always wait for a person, and the secrets that wait
+  // for an admin to sort them once (every company secret starts so, unless the
+  // admin who makes it sorts it in the same request). Company admins
+  // only, for reading, changing and sorting alike; no agent reaches either route.
+  router.get("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertSecretDefinitionAdmin(req, companyId);
+    const policy = await proposals.getBindingPolicy(companyId);
+    if (!policy) throw notFound("Company not found");
+    res.json(policy);
+  });
+
+  router.put("/companies/:companyId/agent-secret-binding-policy", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertSecretDefinitionAdmin(req, companyId);
+    const parsed = updateAgentSecretBindingPolicySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw unprocessable(parsed.error.issues.map((issue) => issue.message).join("; "));
+    }
+    const actor = userSecretDefinitionActivityActor(req);
+    res.json(await proposals.updateBindingPolicy(companyId, {
+      mode: parsed.data.mode,
+      personApprovalSecretIds: parsed.data.personApprovalSecretIds,
+      sort: parsed.data.sort,
+      expectedRevision: parsed.data.expectedRevision,
+      actor: { ...actor, userId: req.actor.userId ?? null },
+    }));
   });
 
   router.get("/agents/me/secrets", async (req, res) => {
@@ -900,6 +935,10 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     next();
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
+    // Only a company admin sorts the secret it makes, for the agent secret
+    // binding policy; anyone else's request is refused before it writes.
+    const agentSort = req.body.agentSort as AgentSecretSortChoice | undefined;
+    if (agentSort !== undefined) assertSecretDefinitionAdmin(req, companyId);
     const provider = req.body.provider ?? defaultProvider;
     const actor = { userId: req.actor.userId ?? "board", agentId: null };
 
@@ -944,6 +983,12 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
         entityId: created.id,
         details: { name: created.name, provider: created.provider },
       });
+    }
+    // For a link made again this is the secret that already links the field: it
+    // gets a first sort only, and a sort that differs from its own is refused.
+    if (agentSort !== undefined) {
+      const sorter = userSecretDefinitionActivityActor(req);
+      await proposals.sortNewSecret(companyId, created.id, agentSort, { ...sorter, userId: req.actor.userId ?? null });
     }
 
     res.status(201).json(created);
