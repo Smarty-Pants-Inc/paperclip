@@ -479,7 +479,8 @@ async function seedNext(request: APIRequestContext, dir: string) {
   };
   /** The headers of an agent's own request: its key and the run that it is working in. */
   const as = async (who: { id: string }) => {
-    const work = await create("An asker's own task", { projectId: null });
+    // A title of its own: a second task with the same title is answered with the first, and giving that one away stops its run.
+    const work = await create(`An asker's own task (${who.id})`, { projectId: null });
     await patch(work, { assigneeAgentId: who.id });
     const run = await liveRun(work);
     const key = await json(await request.post(`/api/agents/${who.id}/keys`, { data: { name: "journey" } }));
