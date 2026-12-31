@@ -10,6 +10,7 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { reconcileRetainedWorkspaces, recoverRetainedWorkspace } from "../workspace-recovery.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
+import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
@@ -61,7 +62,16 @@ describeEmbeddedPostgres("an answered turn whose files the provider won't send",
     const run = (await t.runs())[1]!;
     expect(run.errorCode).toBe(exhausted);
     await expect.poll(async () => (await recovery())?.state, { timeout: 60_000 }).toBe("scheduled");
-    return run;
+    // A due save still waits for the conversation close without spending a try.
+    // Age only this writer's clock, before any message or recovery pass.
+    const past = new Date(Date.now() - WARM_CLOSE_HOLD_MS - 1_000);
+    const marked = await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+      '{warmCloseOwed,since}', to_jsonb(${past.toISOString()}::text))` }).where(and(eq(environmentLeases.heartbeatRunId, run.id),
+      sql`${environmentLeases.metadata}#>>'{warmCloseOwed,leaseId}' = ${environmentLeases.id}::text`)).returning({ id: environmentLeases.id });
+    if (marked.length) return run;
+    // Before release writes the mark the same window runs from the run's end.
+    const [aged] = await t.db.update(heartbeatRuns).set({ finishedAt: past }).where(eq(heartbeatRuns.id, run.id)).returning();
+    return aged!;
   }
   // Advance only the recorded due time; each failure is a real refused copy.
   async function due() {
