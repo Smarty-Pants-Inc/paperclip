@@ -1,7 +1,7 @@
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.js";
-import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
+import { isModelSelectionFailureCode } from "./model-selection-failure.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
@@ -377,7 +377,7 @@ export async function settleConversationTurn(
   /** Ours: a run-end caller asks for the fixed chat line when the turn parks on its own card (chat-card-wait-notice.ts). */
   options: { cardWaitNotice?: boolean } = {},
 ) {
-  const modelSelectionFailed = run.status === "failed" && run.errorCode === PI_MODEL_PROVIDER_REQUIRED;
+  const modelSelectionFailed = run.status === "failed" && isModelSelectionFailureCode(run.errorCode);
   if (run.status !== "succeeded" && !modelSelectionFailed) return false;
   const context = run.contextSnapshot ?? {};
   const issueId = typeof context.issueId === "string" ? context.issueId : null;
