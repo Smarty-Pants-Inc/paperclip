@@ -219,6 +219,7 @@ function leaseMetadata({ creationRecoveryWarnedAtMs: _, ...metadata }: SandboxCr
 export async function queueSandboxCreationCleanup(db: Db, input: {
   id: string; companyId: string; environmentId: string; providerLeaseId: string;
   providerMetadata?: Record<string, unknown>;
+  failedCreateCleanup?: PluginEnvironmentLeaseObservation["creationCleanup"];
 }): Promise<void> {
   await db.transaction(async tx => {
     await tx.select({ id: environments.id }).from(environments).where(eq(environments.id, input.environmentId)).for("update");
@@ -230,8 +231,16 @@ export async function queueSandboxCreationCleanup(db: Db, input: {
     if (["attached", "cleanup_pending", "resolved"].includes(operation.state)) return;
     const contextId = operation.metadata.runnerTaskLease === true && typeof operation.metadata.runnerTaskCreationContextId === "string"
       ? operation.metadata.runnerTaskCreationContextId : null;
+    // Recheck the run under the attachment lock. As on a direct replacement
+    // reply, the previous task (the request key) cannot be the new allocation.
+    const cleanup = input.failedCreateCleanup;
+    if (cleanup && (!recoverableTaskCreation(operation) || cleanup.runId !== operation.runId ||
+        cleanup.providerLeaseId === operation.requestKey || cleanup.observedProviderLeaseId === operation.requestKey ||
+        operation.metadata.creationReconciliationReason === "company_deleted")) {
+      throw new Error("Sandbox creation cleanup ownership changed");
+    }
     if (operation.state !== "pending" && !(operation.state === "needs_reconciliation" && contextId &&
-        operation.metadata.creationProviderLeaseId === input.providerLeaseId)) throw new Error("Sandbox creation cleanup ownership changed");
+        (cleanup || operation.metadata.creationProviderLeaseId === input.providerLeaseId))) throw new Error("Sandbox creation cleanup ownership changed");
     // The non-null runId also correlates agentless creation attempts. Only the
     // original optional heartbeat reference belongs in the lease's foreign key.
     // Older task intents predate that explicit field; retain their relationship
@@ -252,7 +261,10 @@ export async function queueSandboxCreationCleanup(db: Db, input: {
       metadata: { ...leaseMetadata(operation.metadata), creationOperationId: operation.id, environmentId: operation.originalEnvironmentId,
         providerMetadata: input.providerMetadata ?? operation.metadata.creationProviderMetadata ?? {},
         ...(operation.metadata.runnerTaskLease === true ? { runnerTaskRetiring: true } : {}),
-        ...(contextId ? { runnerTaskStartupCleanup: { contextId, requiresPreparationStop: false } } : {}) },
+        // Without a returned task handle, send the receipt to destroy instead of
+        // asking the provider to stop a task under a provisional allocation ID.
+        ...(cleanup ? { failedCreateCleanup: cleanup, pluginLeaseCleanupMethod: "destroy" }
+          : contextId ? { runnerTaskStartupCleanup: { contextId, requiresPreparationStop: false } } : {}) },
       failureReason: operation.metadata.purpose === "login" ? "interrupted_login_creation" : "interrupted_task_creation",
     });
     await tx.update(sandboxCreationOperations).set({ state: "cleanup_pending", leaseId: lease.id, updatedAt: new Date(),
@@ -315,13 +327,19 @@ export async function recoverSandboxCreations(db: Db,
           .where(and(eq(sandboxCreationOperations.id, candidate.id), eq(sandboxCreationOperations.state, "pending"))), { companyId: candidate.companyId });
         continue;
       }
-      if (existingCompany && recoverablePluginCreation(candidate)) throw new Error("Plugin allocation creation identity is not available yet");
       const cleanup = observation?.creationCleanup ? readEnvironmentCreationCleanupError({ data: {
         schema: "paperclip/environment-creation-cleanup/v1", cleanup: observation.creationCleanup,
       } }) : null;
       if (cleanup && (cleanup.companyId !== candidate.companyId || cleanup.environmentId !== candidate.originalEnvironmentId ||
         cleanup.runId !== candidate.runId || cleanup.attemptId !== candidate.id || cleanup.providerLeaseId !== observation!.providerLeaseId)) {
         throw new Error("Sandbox creation recovery returned foreign ownership");
+      }
+      if (existingCompany && recoverablePluginCreation(candidate)) {
+        if (!cleanup || !recoverableTaskCreation(candidate)) throw new Error("Plugin allocation creation identity is not available yet");
+        await queueSandboxCreationCleanup(db, { id: candidate.id, companyId: candidate.companyId,
+          environmentId: candidate.originalEnvironmentId, providerLeaseId: cleanup.providerLeaseId, failedCreateCleanup: cleanup });
+        await onTaskRecovered?.(candidate);
+        continue;
       }
       // An early lookup after a lost creator may precede provider materialization.
       if (existingCompany && !cleanup && creationAbsenceInconclusive(candidate)) {
