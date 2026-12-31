@@ -48,4 +48,22 @@ describe("attention retention reads", () => {
     expect(rows.map(row => [row.sourceKind, row.issueId])).toEqual([["failed_run", target]]);
     expect(await blocks("source_candidates")).toBeLessThan(500);
   });
+
+  it("does not unpack failed runs pushed off the page by earlier sources", async () => {
+    const blocked = await db.insert(issues).values(Array.from({ length: 101 }, (_, n) => ({
+      companyId, title: String(n), status: "blocked",
+    }))).returning({ id: issues.id });
+    const sorted = blocked.map(row => row.id).sort();
+    sent.length = 0;
+    const rows = await listAttentionRetentionCandidates(db, { companyId }, {
+      sourceKind: "blocker_attention", sourceId: sorted[0]!,
+    });
+    expect(rows.map(row => row.sourceId)).toEqual(sorted.slice(1));
+    expect(await blocks("source_candidates")).toBeLessThan(500);
+    const next = await listAttentionRetentionCandidates(db, { companyId }, {
+      sourceKind: "blocker_attention", sourceId: sorted.at(-1)!,
+    });
+    expect(next).toHaveLength(40);
+    expect(next.map(row => row.issueId)).toContain(target);
+  });
 });
