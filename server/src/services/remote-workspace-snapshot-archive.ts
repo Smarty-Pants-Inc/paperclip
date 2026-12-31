@@ -560,7 +560,8 @@ export async function workspaceArchive(input: {
   // The index's content without the file times, file numbers, owner and size of its entries. An ordinary `git status`
   // rewrites those after a restore, and the connectivity check doesn't read them. Everything else counts, byte for
   // byte: modes, objects, flags, names, the cache tree and the resolve-undo entries. Null, and so the whole check,
-  // for a damaged index, one split over two files, and any layout this doesn't know.
+  // for a damaged index, one split over two files, and any layout this doesn't know. Git finds the end of a name by the
+  // length in its flags, so an index whose names don't have that length is one that this reads differently from Git.
   const gitIndexDigest = (bytes: Buffer, format: string) => {
     const idBytes = format === "sha1" ? 20 : 32, end = bytes.length - idBytes;
     if (end < 12 || bytes.toString("latin1", 0, 4) !== "DIRC") return null;
@@ -568,28 +569,62 @@ export async function workspaceArchive(input: {
     if (version < 2 || version > 4) return null;
     if (trailer.some(byte => byte !== 0) && !crypto.createHash(format).update(bytes.subarray(0, end)).digest().equals(trailer)) return null;
     const digest = crypto.createHash("sha256").update(bytes.subarray(0, 12));
-    let at = 12;
+    let at = 12, length = 0;
     for (let entry = 0; entry < count; entry++) {
       // Times, device and file number (24 bytes), mode (4), owner, group and size (12), object, flags, name.
       const start = at, flags = start + 40 + idBytes;
       if (flags + 2 > end) return null;
-      let name = flags + ((bytes.readUInt16BE(flags) & 0x4000) ? 4 : 2);
-      if (version === 4) { while (name < end && (bytes[name]! & 0x80)) name++; name++; }
+      const word = bytes.readUInt16BE(flags);
+      let name = flags + ((word & 0x4000) ? 4 : 2), kept = 0;
+      if (version === 4) {
+        // The name begins like the one before it, without as many bytes of its end as this number says.
+        let byte = bytes[name++]!, dropped = byte & 127;
+        while ((byte & 128) && name < end && dropped < 0x10000) { byte = bytes[name++]!; dropped = (dropped + 1) * 128 + (byte & 127); }
+        if ((byte & 128) || dropped > length) return null;
+        kept = length - dropped;
+      }
       const nul = bytes.indexOf(0, name);
       if (nul < 0 || nul >= end) return null;
+      length = kept + nul - name;
+      if (Math.min(length, 0xfff) !== (word & 0xfff)) return null;
       at = version === 4 ? nul + 1 : start + ((nul - start + 8) & ~7);
       if (at > end) return null;
       digest.update(bytes.subarray(start + 24, start + 28)).update(bytes.subarray(start + 40, at));
     }
-    while (at < end) {
+    for (const entriesEnd = at; at < end;) {
       if (at + 8 > end) return null;
       const signature = bytes.toString("latin1", at, at + 4), next = at + 8 + bytes.readUInt32BE(at + 4);
       if (next > end || signature === "link") return null;
-      // Untracked files, the file system monitor and offsets into this file: rewritten with the times, never objects.
-      if (!["UNTR", "FSMN", "EOIE", "IEOT"].includes(signature)) digest.update(bytes.subarray(at, next));
+      if (signature === "EOIE" && (next < at + 12 || bytes.readUInt32BE(at + 8) !== entriesEnd)) return null;
+      // Untracked files, the file system monitor and where the entries end: rewritten with the times, never objects.
+      if (!["UNTR", "FSMN", "EOIE"].includes(signature)) digest.update(bytes.subarray(at, next));
       at = next;
     }
     return digest.digest("hex");
+  };
+  // Every file in a copy's `.git`: the sha256 and size of its content, and where it is and when it last changed.
+  type GitFiles = Map<string, { sha256: string; size: number; identity: string }>;
+  const readGitFiles = async (repo: string) => {
+    const root = path.join(repo, ".git"), names: string[] = [], index: Buffer[] = [];
+    let regular = true;
+    const visit = async (relative: string): Promise<void> => {
+      for (const entry of (await fs.readdir(path.join(root, relative), { withFileTypes: true }))) {
+        const next = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) await visit(next); else if (entry.isFile()) names.push(next); else regular = false;
+      }
+    };
+    await visit("");
+    const files: GitFiles = new Map();
+    let nextName = 0;
+    const readers = await Promise.allSettled(Array.from({ length: Math.min(16, names.length) }, async () => {
+      while (nextName < names.length) {
+        const name = names[nextName++]!, file = path.join(root, name), stat = await fs.lstat(file, { bigint: true });
+        const { sha256, size } = await readStableFile(file, name === "index" ? async bytes => { index.push(Buffer.from(bytes)); } : undefined, false);
+        files.set(name, { sha256, size, identity: [stat.dev, stat.ino, stat.mode, stat.mtimeNs, stat.ctimeNs].join() });
+      }
+    }));
+    for (const reader of readers) if (reader.status === "rejected") throw reader.reason;
+    return { files, regular, index: files.has("index") ? Buffer.concat(index) : null };
   };
   // Names what the check below reads by content alone, never by a time or a file number. All of it is in the copy's
   // own `.git`: refs, HEAD, objects, shallow and promisor boundaries, settings and index. So every file there counts,
@@ -598,29 +633,32 @@ export async function workspaceArchive(input: {
     gitVersion ??= (await git(repo, ["version"])).trim();
     const digest = (kind: string, content: unknown) => crypto.createHash("sha256")
       .update(JSON.stringify([gitCheckSchema, gitVersion, format, kind, content])).digest("hex");
-    const root = path.join(repo, ".git"), names: string[] = [];
-    let known = true;
-    const visit = async (relative: string): Promise<void> => {
-      for (const entry of (await fs.readdir(path.join(root, relative), { withFileTypes: true }))) {
-        const next = relative ? `${relative}/${entry.name}` : entry.name;
-        if (entry.isDirectory()) await visit(next); else if (entry.isFile()) names.push(next); else known = false;
-      }
-    };
-    await visit("");
-    const files = new Map<string, { sha256: string; size: number }>();
-    let nextName = 0;
-    const readers = await Promise.allSettled(Array.from({ length: Math.min(16, names.length) }, async () => {
-      while (nextName < names.length) {
-        const name = names[nextName++]!, file = path.join(root, name), content = await readStableFile(file, undefined, false);
-        const sha256 = name === "index" ? gitIndexDigest(await fs.readFile(file), format) : content.sha256;
-        if (sha256 === null) known = false; else files.set(name, { sha256, size: content.size });
-      }
-    }));
-    for (const reader of readers) if (reader.status === "rejected") throw reader.reason;
+    const { files, regular, index } = await readGitFiles(repo), indexDigest = index && gitIndexDigest(index, format);
     const packs = new Map([...files].filter(([name]) => /^objects\/pack\/[^/]+\.pack$/u.test(name)).map(([name, pack]) =>
       [path.basename(name), { size: pack.size, digest: digest("pack", [".pack", ".idx", ".rev"]
         .map(extension => files.get(name.replace(/\.pack$/u, extension))?.sha256 ?? null)) }] as const));
-    return { state: known ? digest("repository", names.sort().map(name => [name, files.get(name)!.sha256])) : null, packs };
+    return { files, packs, state: !regular || index && !indexDigest ? null
+      : digest("repository", [...files.keys()].sort().map(name => [name, name === "index" ? indexDigest : files.get(name)!.sha256])) };
+  };
+  // What passed belongs to the bytes that Git read, and Git reads the copy by itself. So the copy is read once before the checks
+  // and once after them: with the same content, and no write to any of its files in between, these are the bytes that Git
+  // checked. The archive reads the copy by itself, too, at any time beside the checks. So its own list, made from the bytes
+  // that it holds, must name the same content (assertCheckedCopies). Otherwise nothing is saved, and no record is left.
+  const checkedCopies = new Map<string, GitFiles>();
+  const assertUnchangedCopy = async (repo: string, checked: GitFiles) => {
+    const { files } = await readGitFiles(repo);
+    // Git gives the shared part of a split index a new time whenever it reads it. No record names a repository with one.
+    if (files.size !== checked.size || [...checked].some(([name, file]) => files.get(name)?.sha256 !== file.sha256
+      || files.get(name)?.identity !== file.identity && !name.startsWith("sharedindex."))) failChanged("git_copy", "sha256");
+  };
+  const assertCheckedCopies = (tree: string, archived: Entry[]) => {
+    const saved = new Map(archived.filter(entry => /(?:^|\/)\.git\//u.test(entry.path)).map(entry => [entry.path, entry.sha256]));
+    let checked = 0;
+    for (const [repo, files] of checkedCopies) for (const [name, { sha256 }] of files) {
+      checked++;
+      if (saved.get(path.relative(tree, path.join(repo, ".git", name)).split(path.sep).join("/")) !== sha256) failChanged("git_copy", "sha256");
+    }
+    if (checked !== saved.size) failChanged("git_copy", "entry");
   };
   // The checks of `git fsck --full --no-dangling` without its single-threaded
   // re-hash of every packed object, which took ~20 s for a Paperclip-sized
@@ -670,6 +708,9 @@ export async function workspaceArchive(input: {
       }
       if (pack) gitPacks.set(pack.digest, pack.size);
     }
+    // Known content was named by the reading above and not by Git, so there is nothing to compare it with here.
+    if (!unchanged) await assertUnchangedCopy(repo, contents.files);
+    checkedCopies.set(repo, contents.files);
     if (contents.state !== null) gitStates.add(contents.state);
   };
   const gitStateHash = async (repo: string, name: string) => {
@@ -941,8 +982,9 @@ export async function workspaceArchive(input: {
           await fs.copyFile(path.join(sourceGit, name), path.join(destination, name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
         }
         for (const name of ["REBASE_HEAD", "MERGE_MODE", "AUTO_MERGE"]) await copyGitFile(path.join(sourceGit, name), path.join(destination, name));
+        let split = false;
         for (const directory of new Set([sourceGit, sourceCommon])) {
-          for (const name of await fs.readdir(directory)) if (/^sharedindex\.[a-f0-9]+$/.test(name)) await fs.copyFile(path.join(directory, name), path.join(destination, name));
+          for (const name of await fs.readdir(directory)) if (/^sharedindex\.[a-f0-9]+$/.test(name)) { await fs.copyFile(path.join(directory, name), path.join(destination, name)); split = true; }
         }
         for (const name of ["exclude", "attributes"]) {
           await fs.mkdir(path.join(destination, "info"), { recursive: true });
@@ -986,6 +1028,8 @@ export async function workspaceArchive(input: {
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
         if (!singlePass) {
           checkBeside(repo, () => verifyGitObjects(restoredRepo));
+          // Then the archive must not read that shared part while a check gives it a new time.
+          if (split) { await gitChecks; check(); }
           if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
         }
       }
@@ -1115,6 +1159,7 @@ export async function workspaceArchive(input: {
       }
       const content = await hashFile(input.archivePath);
       await gitChecks; check();
+      if (!singlePass) assertCheckedCopies(tree, fileEntries);
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       // The receipt that carries this record holds 16 KiB. What doesn't fit is left out, smallest packs first, and is
       // checked again at the next save. Without the source checks of a full capture there is no record.

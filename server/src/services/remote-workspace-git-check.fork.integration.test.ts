@@ -366,6 +366,75 @@ exec "${realGit}" "$@"
     expect(await capture(3)).toEqual({ outcome: "remote_workspace_archive_git_repository_unreadable: repo=.", archived: false, scratch: [] });
   }, 120_000);
 
+  it("hold only for the bytes that the archive got, whenever the capture's copy changes", async () => {
+    const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
+    await fs.mkdir(root); await fs.mkdir(scratch); await repository(root);
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    // The last bytes of an old file in the pack. The history check doesn't read them, only the pack check does.
+    const pack = await only(path.join(root, ".git/objects/pack"), ".pack"), old = await git(root, "rev-parse", "HEAD~4:work.txt");
+    const [, , , size, offset] = (await git(root, "verify-pack", "-v", pack)).split("\n").find(line => line.startsWith(old))!.split(/ +/u);
+    // Real Git, and beside it something that writes to the copy: right before the capture first reads it, until the archive
+    // has it; the same, and once more after the pack check; or after the capture has recognized the copy as known.
+    const realGit = (await exec("which", ["git"])).stdout.trim();
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+copy=$(echo "$TMPDIR"/pc-workspace-capture-*/tree); pack=$(echo "$copy"/.git/objects/pack/*.pack)
+write() { chmod u+w "$pack"; cat "$1" > "$pack"; touch -r "$STATE/good" "$pack"; chmod u-w "$pack"; }
+damage() { cp -p "$pack" "$STATE/good"; cp "$pack" "$STATE/bad"; chmod u+w "$STATE/bad"
+  printf '\\377\\377' | dd of="$STATE/bad" bs=1 seek="$AT" conv=notrunc 2>/dev/null; write "$STATE/bad"; }
+until_there() { tries=0; while [ ! -s "$1" ]; do tries=$((tries + 1)); [ "$tries" -gt 600 ] && exit 99; sleep 0.1; done; }
+case "$WHEN:$*" in
+  "until archived:"*" version"|"twice:"*" version") damage ;;
+  "until archived:"*" index-pack "*) until_there "$ARCHIVE"; write "$STATE/good" ;;
+  "twice:"*" index-pack "*) until_there "$ARCHIVE"; write "$STATE/good"; "${realGit}" "$@"; code=$?; write "$STATE/bad"; exit "$code" ;;
+  "once known:"*"-C $copy rev-parse"*"--git-path objects") damage ;;
+  "once known:"*" symbolic-ref "*) [ ! -e "$copy/.git/packed-refs" ] || until_there "$STATE/bad" ;;
+esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    const capture = async (when: string, checked?: unknown) => {
+      const archive = path.join(directory, `${randomUUID()}.pcws`), state = await fs.mkdtemp(path.join(directory, "state-"));
+      const outcome = await exec(process.execPath, [helper, "capture", root, archive, ...(checked ? ["0", "0", JSON.stringify(checked)] : [])], {
+        env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch, ARCHIVE: archive, STATE: state, WHEN: when, AT: String(Number(offset) + Number(size) - 2) },
+      }).then(({ stdout }) => JSON.parse(stdout), (error: { stderr: string }) => error.stderr);
+      return { outcome, archived: await fs.access(archive).then(() => true, () => false), scratch: await fs.readdir(scratch),
+        wrote: await fs.access(path.join(state, "bad")).then(() => true, () => false) };
+    };
+    const { outcome: { gitCheck } } = await capture("never");
+    expect(await capture("never", gitCheck)).toMatchObject({ outcome: { gitCheckRuns: NOTHING }, archived: true, wrote: false });
+    const refused = { outcome: "remote_workspace_archive_changed: check=git_copy key=sha256", archived: false, scratch: [], wrote: true };
+    expect(await capture("until archived")).toEqual(refused);
+    expect(await capture("twice")).toEqual(refused);
+    expect(await capture("once known", gitCheck)).toEqual(refused);
+  }, 120_000);
+
+  it("name the damaged repository, although the capture was reading another one when they failed", async () => {
+    const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
+    const first = path.join(root, "first"), second = path.join(root, "second"), failed = path.join(directory, randomUUID());
+    await fs.mkdir(first, { recursive: true }); await fs.mkdir(second); await fs.mkdir(scratch); await repository(first); await repository(second);
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    await fs.rm(loosePath(first, await git(first, "rev-parse", "HEAD:work.txt")));
+    // The second one has a merge that only waits for its commit, which a save keeps.
+    await git(second, "checkout", "--quiet", "-b", "other"); await fs.writeFile(path.join(second, "other.txt"), "other\n");
+    await git(second, "add", "other.txt"); await git(second, "commit", "--quiet", "-m", "Other"); await git(second, "checkout", "--quiet", "main");
+    await git(second, "merge", "--quiet", "--no-commit", "--no-ff", "other");
+    // The capture looks at that merge while the check of the first repository fails.
+    const realGit = (await exec("which", ["git"])).stdout.trim();
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+until_there() { tries=0; while [ ! -s "$1" ]; do tries=$((tries + 1)); [ "$tries" -gt 600 ] && exit 99; sleep 0.1; done; }
+case "$*" in
+  *paperclip-save*" fsck "*) until_there "$FAILED.reading"; "${realGit}" "$@"; code=$?; echo "$code" > "$FAILED"; exit "$code" ;;
+  *"/second rev-parse --verify "*) echo reading > "$FAILED.reading"; until_there "$FAILED"; sleep 1 ;;
+esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    const archive = path.join(directory, `${randomUUID()}.pcws`);
+    await expect(exec(process.execPath, [helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch, FAILED: failed } }))
+      .rejects.toMatchObject({ stderr: "remote_workspace_archive_git_object_missing: repo=first" });
+    expect(await fs.readFile(failed, "utf8")).toBe("2\n");
+    expect(await fs.readdir(scratch)).toEqual([]);
+    await expect(fs.access(archive)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 120_000);
+
   it("know an index in every form that Git writes, and check one split over two files each time", async () => {
     const helper = path.join(directory, `${randomUUID()}.cjs`);
     await fs.writeFile(helper, remoteWorkspaceArchiveScript());
@@ -382,6 +451,15 @@ exec "${realGit}" "$@"
       }, NOTHING],
       ["version 4", async root => git(root, "update-index", "--index-version", "4"), NOTHING],
       ["untracked files", async root => git(root, "update-index", "--force-untracked-cache"), NOTHING],
+      ["offsets for several threads", async root => {
+        await git(root, "config", "index.threads", "2"); await git(root, "update-index", "--force-write-index");
+        const index = await fs.readFile(path.join(root, ".git/index"));
+        expect([index.includes("IEOT"), index.includes("EOIE")]).toEqual([true, true]);
+      }, NOTHING],
+      ["version 4 with offsets", async root => {
+        await git(root, "config", "index.threads", "2"); await git(root, "update-index", "--index-version", "4");
+        expect((await fs.readFile(path.join(root, ".git/index"))).includes("IEOT")).toBe(true);
+      }, NOTHING],
       ["split", async root => git(root, "update-index", "--split-index"), { repositories: 1, histories: 1, packs: 0 }],
     ];
     for (const [name, change, expected] of forms) {
@@ -400,5 +478,22 @@ exec "${realGit}" "$@"
       await git(root, "rm", "--quiet", "--cached", "a");
       expect((await capture(root, checked)).gitCheckRuns, name).toEqual({ repositories: 1, histories: 1, packs: 0 });
     }
+
+    // An index that Git never writes: by the length in its flags, the first name runs on to the second entry that Git reads.
+    // Whoever ends the name at its first zero byte finds another second entry, so this one is known to nobody.
+    const root = path.join(directory, randomUUID());
+    await fs.mkdir(root); await repository(root);
+    const blob = Buffer.from(await git(root, "rev-parse", "HEAD:work.txt"), "hex");
+    const entry = (length: number, name: string) => {
+      const head = Buffer.alloc(62); head.writeUInt32BE(0o100644, 24); blob.copy(head, 40); head.writeUInt16BE(length, 60);
+      return Buffer.concat([head, Buffer.from(name), Buffer.alloc(8 - (62 + name.length) % 8)]);
+    };
+    const start = Buffer.alloc(12), seen = entry(1, "b"), hidden = entry(2, "zz"), extension = Buffer.alloc(8);
+    start.write("DIRC"); start.writeUInt32BE(2, 4); start.writeUInt32BE(2, 8);
+    extension.write("UNTR"); extension.writeUInt32BE(hidden.length, 4);
+    const body = Buffer.concat([start, entry(2 + seen.length, "a"), seen, extension, hidden]);
+    await fs.writeFile(path.join(root, ".git/index"), Buffer.concat([body, createHash("sha1").update(body).digest()]));
+    expect(await git(root, "ls-files", "--stage")).toMatch(/\tzz$/u);
+    expect(await capture(root)).toMatchObject({ gitCheckRuns: EVERYTHING, gitCheck: { states: [], packs: [expect.any(String)] } });
   }, 120_000);
 });
