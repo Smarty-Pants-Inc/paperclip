@@ -1,4 +1,4 @@
-// Saves a run's folder as a server process of its own, and stops for good at the named step of the box, so that a test can kill it there.
+// Saves a run's folder as a server process of its own, and stops for good at the named step of the box, or after the save ("saved"), so that a test can kill it there.
 import { eq } from "drizzle-orm";
 import { createDb, environmentLeases, executionWorkspaces } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
@@ -21,4 +21,6 @@ await saveRemoteWorkspace({ db, storage, workspace: workspace!, runId: runId!, l
     process.kill(process.pid, "SIGKILL");
   } }) });
 process.stdout.write("saved\n");
+// It lives on as a server does after a save, until its test ends it.
+while (stopAt === "saved" && process.ppid === Number(test)) await new Promise(resolve => setTimeout(resolve, 250));
 process.exit(0);
