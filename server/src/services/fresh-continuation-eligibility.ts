@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, approvals, chatActions, chatConversations, chatDeliveries, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
   type Db } from "@paperclipai/db";
-import { preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
+import { preDispatchResourceWaitSql, refusedWorkspaceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES } from "./system-recovery-state.js";
 import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutomaticallySql,
@@ -48,8 +48,9 @@ export const cancelledAtDispatch = (alias: HeartbeatRunSqlAlias) => sql.raw(`coa
   and ${alias}.error_code = 'execution_reconciliation_required', false)`);
 
 /** Runs that were cancelled before starting provider work (dispatch refusal or pre-dispatch resource wait). */
-export const endedBeforeStartingWorkSql = (alias: HeartbeatRunSqlAlias): SQL =>
-  sql`(${cancelledAtDispatch(alias)} or ${preDispatchResourceWaitSql(alias)})`;
+export const endedBeforeStartingWorkSql = (alias: HeartbeatRunSqlAlias, writerId?: SQL): SQL =>
+  sql`(${cancelledAtDispatch(alias)} or ${preDispatchResourceWaitSql(alias)}
+    ${writerId ? sql`or ${refusedWorkspaceWaitSql(alias, writerId)}` : sql``})`;
 // The issue id is a uuid (a column or a task's id), so each link is compared on
 // its own indexed column; a cast of the column would scan every run's context.
 export const runOfTask = (alias: "newer" | "held", issueId: SQL) => sql`(${sql.raw(alias)}.native_issue_id = ${issueId}::uuid
@@ -265,7 +266,7 @@ export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
         and source.agent_id = ${issues.assigneeAgentId}
         and not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = source.company_id and newer.id <> source.id
           and (newer.native_issue_id = ${issues.id} or newer.issue_id = ${issues.id} or newer.context_snapshot->>'issueId' = ${issues.id}::text)
-          and not ${endedBeforeStartingWorkSql("newer")}
+          and not ${endedBeforeStartingWorkSql("newer", sql`source.id`)}
           and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id))))`,
   )!;
 }

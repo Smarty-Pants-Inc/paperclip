@@ -41,6 +41,7 @@ import {
   environmentLeases,
   heartbeatRunEvents,
   heartbeatRuns,
+  executionWorkspaces,
   issues,
   issueRecoveryActions,
   nativeRunFinalizations,
@@ -49,6 +50,7 @@ import {
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
+import { noRetainedExecutionPredicate, waitsBeforeNativeRetrySql } from "../pre-dispatch-execution-evidence.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
@@ -1803,7 +1805,7 @@ export async function claimNativeRestartRecoveries(input: {
       // Defer that concrete recovery obligation instead of failing startup
       // or waiting while holding a lock the serving controller needs.
       const [issue] = await tx
-        .select({ id: issues.id, companyId: issues.companyId, status: issues.status,
+        .select({ id: issues.id, companyId: issues.companyId, status: issues.status, executionWorkspaceId: issues.executionWorkspaceId,
           executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
           assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId })
         .from(issues)
@@ -1908,7 +1910,20 @@ export async function claimNativeRestartRecoveries(input: {
       // settle, and keep its sandbox lease from the orphan-lease sweep.
       const lockLostBootstrapRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.failureDetail?.recoveryMode === "bootstrap_retry" && row.issueExecutionRunId !== row.run.id;
-      const releasedRemoteRetry = failedRemoteRetry && row.issueExecutionRunId === null;
+      const wait = failedRemoteRetry ? waitsBeforeNativeRetrySql(row.run, issue.id, issue.executionRunId) : null;
+      // Lock in dispatch order: issue, then waiter. Leave the message parked on its own
+      // run, with its original authority. Never take a lock from a controller preparing it.
+      const waiterId = wait && issue.executionRunId && issue.executionRunId !== row.run.id
+        && issue.executionWorkspaceId && issue.executionWorkspaceId === remoteWorkspace?.workspaceId
+        ? (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, row.run.companyId), eq(heartbeatRuns.id, issue.executionRunId),
+          eq(heartbeatRuns.status, "scheduled_retry"), noRetainedExecutionPredicate(), wait,
+          exists(tx.select({ id: executionWorkspaces.id }).from(executionWorkspaces).where(and(
+            eq(executionWorkspaces.companyId, row.run.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId),
+            sql`${executionWorkspaces.metadata}#>>'{remoteWorkspace,writerRunId}' = ${row.run.id}`,
+          ))),
+        )).for("update", { skipLocked: true }))[0]?.id ?? null : null;
+      const releasedRemoteRetry = failedRemoteRetry && (row.issueExecutionRunId === null || waiterId !== null);
       const unansweredRunnerReplacement = row.coordinator.failureDetail?.adoptedRunnerUnanswered === true
         && row.coordinator.attempt === NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT;
       const exhaustedRemoteRetry = failedRemoteRetry && row.coordinator.attempt >= 3 && !unansweredRunnerReplacement;
@@ -1973,7 +1988,8 @@ export async function claimNativeRestartRecoveries(input: {
             )),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-            sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
+            sql`not ${endedBeforeStartingWorkSql("heartbeat_runs", failedRemoteRetry ? sql`${row.run.id}` : undefined)}`,
+            wait ? sql`not ${wait}` : undefined,
           )).limit(1);
         if (newer) {
           if (lockLostBootstrapRetry) {
@@ -2000,7 +2016,10 @@ export async function claimNativeRestartRecoveries(input: {
         }
       }
       const resumptionAgent = needsResumptionAdmission
-        ? await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })
+        ? await readNativeSessionResumptionAgent(tx as unknown as Db, {
+            issue, run: row.run, coordinator: row.coordinator, waiterId,
+            retryingRemoteWriter: releasedRemoteRetry && !supersededByRunId,
+          })
         : null;
       if (needsResumptionAdmission && !resumptionAgent && !admission.exhausted) {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
@@ -2999,7 +3018,7 @@ export async function claimNativeRestartRecoveries(input: {
         .where(and(eq(heartbeatRuns.companyId, row.run.companyId), eq(heartbeatRuns.id, row.run.id)));
 
       if (releasedRemoteRetry && resumptionAgent) {
-        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now });
+        await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now, waiterId });
       }
 
       claimScope = { companyId: row.run.companyId, issueId: row.coordinator.issueId, controller, remote: Boolean(durableAuthority || portablePreparation) };

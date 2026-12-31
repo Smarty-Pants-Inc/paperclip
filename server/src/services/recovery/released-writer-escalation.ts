@@ -3,6 +3,7 @@ import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statu
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
+import { refusedWorkspaceWaitSql } from "../pre-dispatch-execution-evidence.js";
 import { issueService } from "../issues.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -76,7 +77,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
   return { continued, nextWakeRetryAt };
 }
 
-async function continueOne(tx: Db, input: { actionId: string; companyId: string; issueId: string }) {
+async function blockedWriterWait(tx: Db, input: { actionId: string; companyId: string; issueId: string }) {
   // Lock order: task, then recovery action.
   const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
   const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
@@ -117,10 +118,37 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
   // The shared dependency rule: any blocker that still forbids work keeps the task blocked.
   const readiness = await issueService(tx).listDependencyReadiness(input.companyId, [issue.id], tx);
   if (readiness.get(issue.id)?.isDependencyReady !== true) return null;
+  return { issue, action, run, workspaceId: issue.executionWorkspaceId };
+}
+
+/** If the workspace cutoff won the race, the board escalation must still be visible.
+ * It blocks new work, not the exact writer whose recovery can settle it. */
+export async function blockedByOwnWorkspaceWait(tx: Db, companyId: string, issueId: string, writerId: string) {
+  const [candidate] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    eq(issueRecoveryActions.kind, STRANDED_KIND), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+  )).limit(1);
+  if (!candidate) return false;
+  const held = await blockedWriterWait(tx, { companyId, issueId, actionId: candidate.id });
+  if (!held) return false;
+  const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, held.run.id),
+    refusedWorkspaceWaitSql("heartbeat_runs", sql`${writerId}`),
+  )).for("update", { skipLocked: true });
+  if (!refused) return false;
+  const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, held.workspaceId))).for("share");
+  return readRemoteWorkspaceAuthority(workspace?.metadata)?.writerRunId === writerId;
+}
+
+async function continueOne(tx: Db, input: { actionId: string; companyId: string; issueId: string }) {
+  const held = await blockedWriterWait(tx, input);
+  if (!held) return null;
+  const { issue, action, run, workspaceId } = held;
   // The hold that refused the run has settled: workspace reservation would now
   // admit a new writer. A writer still saving or running keeps the task as it is.
   const [workspace] = await tx.select().from(executionWorkspaces)
-    .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId))).for("update");
+    .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, workspaceId))).for("update");
   let authority = workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null;
   if (workspace && authority?.dirty && authority.writerRunId) {
     const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority });

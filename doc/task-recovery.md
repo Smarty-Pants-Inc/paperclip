@@ -185,6 +185,16 @@ for a new prerequisite. Saving files alone does not resolve a reconciliation hol
 
 ## Files, ownership and effects
 
+If a board edit releases the task lock while a failed remote writer still owns
+the workspace, a later message can park behind that writer with the task lock.
+On an exact checkpoint retry, recovery locks the task and the parked run,
+checks the workspace owner and the wait's origin, and reclaims only the task
+lock. The parked message keeps its own run and dispatch checks. A queued or
+preparing waiter cannot lend its lock, but it does not supersede the writer.
+If workspace setup already refused the waiter at the holder cutoff, only a
+verified pre-dispatch refusal linked to this writer can be crossed. The block
+remains visible until the workspace settles.
+
 The source recovery action holds a validated `systemRecovery` record. Its
 revision and generation fence late bookkeeping writes. Physical exports still
 use the existing workspace ownership lock and controller stop receipts.

@@ -1,3 +1,5 @@
+import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "./remote-workspace-writer-pending.js";
+export { REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "./remote-workspace-writer-pending.js";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
   workspaceOperations, type Db } from "@paperclipai/db";
@@ -84,10 +86,6 @@ export function runOwnerFenceHeldSql() {
     select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
       and ${nativeRunFinalizations.leaseOwner} is not null and ${nativeRunFinalizations.leaseExpiresAt} > now()))`;
 }
-
-/** The setup error a run gets when reservation refuses a remote workspace hold. */
-export const REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE = "The workspace still has an unfinished writer or save operation.";
-export const REMOTE_WORKSPACE_WRITER_PENDING_CODE = "remote_workspace_writer_pending";
 
 type RemoteWorkspaceWriterHold = Awaited<ReturnType<typeof readRemoteWorkspaceWriterHold>>;
 

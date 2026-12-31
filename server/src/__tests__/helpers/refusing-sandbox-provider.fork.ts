@@ -575,7 +575,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
     });
-    const request = (action: { wake: Parameters<typeof heartbeat.wakeup> } | { stopCompany: string; owner: string }) =>
+    const request = (action: { wake: Parameters<typeof heartbeat.wakeup> } | { takesOver: true } | { stopCompany: string; owner: string }) =>
       new Promise<void>((resolve, reject) => {
         asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
         child.send({ ask, ...action });
@@ -583,6 +583,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     return {
       child,
       emergencyStop: () => request({ stopCompany: companyId, owner }),
+      takesOver: () => request({ takesOver: true }),
       /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
       wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => request({ wake }),
     };

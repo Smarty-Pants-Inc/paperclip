@@ -44,7 +44,7 @@ if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await shareWork(db, pro
   registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready, registerBoardQueuedCommentSteering(db, work).ready]));
 
 process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }
-  | { ask: number; stopCompany: string; owner: string }) => {
+  | { ask: number; takesOver: true } | { ask: number; stopCompany: string; owner: string }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
@@ -55,7 +55,8 @@ process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof h
       const { emergencyButton } = await import("../helpers/emergency-stop-board.fork.js");
       return emergencyButton(db, message.stopCompany, message.owner)("emergency-stop");
     }
-    await heartbeat.wakeup(...message.wake);
+    if ("takesOver" in message) await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    else await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
   })().then(() => process.send!({ asked: message.ask }), error => process.send!({ asked: message.ask, error: String(error?.stack ?? error) }));
