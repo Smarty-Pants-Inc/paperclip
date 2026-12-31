@@ -1709,6 +1709,150 @@
    "since": "2026-12-24",
    "by": "6ece0c0fceda4636c1924178d1818d9773417cd8: a task given back to its agent goes on in the same conversation",
    "twin": "server/src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts > a change of settings starts the process anew, never the conversation (fork) > a task given back to its agent goes on in the same conversation, and the agent reads what was written meanwhile"
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/activity-service.test.ts > activity service > says who started each retry run: a named person's Retry or automatic recovery",
+   "file": "server/src/__tests__/activity-service.test.ts",
+   "error": "AssertionError: expected { kind: 'earlier_in_chain', …(#) } to deeply equal { kind: 'person', …(2) }",
+   "at": "expect(byId.get(memberRetryId)).toEqual({ kind: \"person\", personNa…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T17",
+   "since": "2026-12-31",
+   "why": "Upstream's test makes a Retry with no record of who pressed it. Such a Retry no longer counts as the person's own press."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/issue-scheduled-retry-routes.test.ts > issue scheduled retry routes > starts the scheduled retry when a saved task Retry is replayed after its promotion was lost",
+   "file": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+   "error": "AssertionError: expected { …(#) } to match object { accepted: true, …(2) }",
+   "at": "expect(replay.body).toMatchObject({ accepted: true, requestId: fir…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T8",
+   "since": "2026-12-31",
+   "why": "A replay of the same request returns the first answer and brings nothing forward again; upstream's test expects that it does."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/issue-scheduled-retry-routes.test.ts > issue scheduled retry routes > agent Retry with a board user's tasks:retry grant > presses Retry as the granting person and logs the agent and the person",
+   "file": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+   "error": "AssertionError: {\"error\":\"This run is a scheduled retry. Only a person can bring it forward. Leave the Retry and say why on the task.\",\"code\":\"retry_scheduled_not_delegable\",\"details\":{\"code\":\"retry_scheduled_not_delegable\"}}: expected # to be # // Object.is equality",
+   "at": "expect(res.status, JSON.stringify(res.body)).toBe(202);",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T11(3a, 3b) on the grant path",
+   "since": "2026-12-31",
+   "why": "A Retry that the server has scheduled is no agent's to bring forward, with or without a grant; upstream's test expects that it is."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/issue-scheduled-retry-routes.test.ts > issue scheduled retry routes > agent Retry with a board user's tasks:retry grant > admits a granted agent authenticated through actorMiddleware with normalized standard keyScope",
+   "file": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+   "error": "AssertionError: {\"error\":\"This run is a scheduled retry. Only a person can bring it forward. Leave the Retry and say why on the task.\",\"code\":\"retry_scheduled_not_delegable\",\"details\":{\"code\":\"retry_scheduled_not_delegable\"}}: expected # to be # // Object.is equality",
+   "at": "expect(res.status, JSON.stringify(res.body)).toBe(202);",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T11(3a, 3b) on the grant path",
+   "since": "2026-12-31",
+   "why": "A Retry that the server has scheduled is no agent's to bring forward, with or without a grant; upstream's test expects that it is."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/issue-scheduled-retry-routes.test.ts > issue scheduled retry routes > agent Retry with a board user's tasks:retry grant > preserves pause gates when a granted agent presses Retry on a paused assignee",
+   "file": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+   "error": "AssertionError: {\"error\":\"This run is a scheduled retry. Only a person can bring it forward. Leave the Retry and say why on the task.\",\"code\":\"retry_scheduled_not_delegable\",\"details\":{\"code\":\"retry_scheduled_not_delegable\"}}: expected # to be # // Object.is equality",
+   "at": "expect(res.status, JSON.stringify(res.body)).toBe(202);",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T11(3a, 3b) on the grant path",
+   "since": "2026-12-31",
+   "why": "A Retry that the server has scheduled is no agent's to bring forward, with or without a grant; upstream's test expects that it is."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/issue-scheduled-retry-routes.test.ts > issue scheduled retry routes > agent Retry with a board user's tasks:retry grant > caps an agent's Retries on one task per day",
+   "file": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+   "error": "AssertionError: {\"error\":\"This run is a scheduled retry. Only a person can bring it forward. Leave the Retry and say why on the task.\",\"code\":\"retry_scheduled_not_delegable\",\"details\":{\"code\":\"retry_scheduled_not_delegable\"}}: expected # to be # // Object.is equality",
+   "at": "expect(res.status, JSON.stringify(res.body)).toBe(429);",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T11(3a, 3b) on the grant path",
+   "since": "2026-12-31",
+   "why": "A Retry that the server has scheduled is no agent's to bring forward, with or without a grant; upstream's test expects that it is."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/issue-scheduled-retry-routes.test.ts > issue scheduled retry routes > agent Retry with a board user's tasks:retry grant > counts a replayed request once toward the cap",
+   "file": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+   "error": "AssertionError: expected # to be 202 // Object.is equality",
+   "at": "for (let i = 0; i < 4; i += 1) expect((await retry(f, { idempote…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T11(3a, 3b) on the grant path",
+   "since": "2026-12-31",
+   "why": "A Retry that the server has scheduled is no agent's to bring forward, with or without a grant; upstream's test expects that it is."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/issue-scheduled-retry-routes.test.ts > issue scheduled retry routes > agent Retry with a board user's tasks:retry grant > does not let an old unsaved idempotency key from yesterday bypass today's daily cap",
+   "file": "server/src/__tests__/issue-scheduled-retry-routes.test.ts",
+   "error": "AssertionError: {\"error\":\"This run is a scheduled retry. Only a person can bring it forward. Leave the Retry and say why on the task.\",\"code\":\"retry_scheduled_not_delegable\",\"details\":{\"code\":\"retry_scheduled_not_delegable\"}}: expected # to be # // Object.is equality",
+   "at": "expect(res.status, JSON.stringify(res.body)).toBe(429);",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > T11(3a, 3b) on the grant path",
+   "since": "2026-12-31",
+   "why": "A Retry that the server has scheduled is no agent's to bring forward, with or without a grant; upstream's test expects that it is."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/owner-chat-instruction-authority.test.ts > owner-chat instruction authority > accepts a coalesced owner message only when it is the active instruction",
+   "file": "server/src/__tests__/owner-chat-instruction-authority.test.ts",
+   "error": "AssertionError: promise rejected \"Error: This low-trust run cannot change p… { …(#) }\" instead of resolving",
+   "at": "await expect(authorize(f)).resolves.toMatchObject({ agentId: f.age…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > a low-trust agent's instruction edit in the person's chat turn",
+   "since": "2026-12-31",
+   "why": "The edit asks whether the run was started by the person's own message; in upstream's test the start names none."
+  },
+  {
+   "title": "@paperclipai/server src/__tests__/owner-chat-instruction-authority.test.ts > owner-chat instruction authority > continues the same request on a server-linked retry but cannot revive a cancelled request",
+   "file": "server/src/__tests__/owner-chat-instruction-authority.test.ts",
+   "error": "AssertionError: promise rejected \"Error: This low-trust run cannot change p… { …(#) }\" instead of resolving",
+   "at": "await expect(authorizeInstructionCommit(db, actor, f.target)).reso…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > person-directed work after a delegated Retry",
+   "since": "2026-12-31",
+   "why": "No Retry carries the person's message on: after it an agent may not edit its own instructions until the person writes again."
+  },
+  {
+   "title": "@paperclipai/server src/services/antigravity-swarm.db.test.ts > trusted /swarm run selection (database) > never starts another swarm automatically after the route failed one; the person's Retry starts it",
+   "file": "server/src/services/antigravity-swarm.db.test.ts",
+   "error": "PaperclipRunnerProviderProfileError: The swarm for this request did not finish. Send /swarm again, or use Retry, to start it again.",
+   "at": "if (decision && \"refusal\" in decision) throw new PaperclipRunnerProv…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > a stopped swarm",
+   "since": "2026-12-31",
+   "why": "Upstream's test makes a Retry with no record of who pressed it. Such a Retry no longer counts as the person's own press."
+  },
+  {
+   "title": "@paperclipai/server src/services/antigravity-swarm.db.test.ts > trusted /swarm run selection (database) > after Stop, automatic wakes refuse plainly and a manual Retry runs the swarm again",
+   "file": "server/src/services/antigravity-swarm.db.test.ts",
+   "error": "PaperclipRunnerProviderProfileError: The swarm for this request was stopped. Send /swarm again, or use Retry, to start it again.",
+   "at": "if (decision && \"refusal\" in decision) throw new PaperclipRunnerProv…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > a stopped swarm",
+   "since": "2026-12-31",
+   "why": "Upstream's test makes a Retry with no record of who pressed it. Such a Retry no longer counts as the person's own press."
+  },
+  {
+   "title": "@paperclipai/server src/services/antigravity-swarm.db.test.ts > trusted /swarm run selection (database) > caps automatic attempts even when a recovery copies the request marker or names a retry",
+   "file": "server/src/services/antigravity-swarm.db.test.ts",
+   "error": "PaperclipRunnerProviderProfileError: The swarm did not finish after three attempts, so Paperclip stopped retrying it. Send /swarm again to start a new one.",
+   "at": "if (decision && \"refusal\" in decision) throw new PaperclipRunnerProv…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > a stopped swarm",
+   "since": "2026-12-31",
+   "why": "Upstream's test makes a Retry with no record of who pressed it. Such a Retry no longer counts as the person's own press."
+  },
+  {
+   "title": "@paperclipai/server src/services/fresh-continuation-fallback.test.ts > fresh-continuation fallback > keeps a hold a person owns blocking, behind any number of refused runs",
+   "file": "server/src/services/fresh-continuation-fallback.test.ts",
+   "error": "AssertionError: expected { Object (kind, reason, ...) } to match object { kind: 'person_owned' }",
+   "at": ".toMatchObject({ kind: \"person_owned\" });",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > a held task's waiting Retry",
+   "since": "2026-12-31",
+   "why": "Upstream's test makes a Retry with no record of who pressed it. Such a Retry no longer counts as the person's own press."
+  },
+  {
+   "title": "@paperclipai/server src/services/fresh-continuation-fallback.test.ts > fresh-continuation fallback > leaves an old hold for a person's Retry, and that Retry runs isolated (refused run)",
+   "file": "server/src/services/fresh-continuation-fallback.test.ts",
+   "error": "AssertionError: expected { …(#) } to match object { freshContinuation: { …(1) }, …(1) }",
+   "at": "expect((await holdRow(f.actionId!)).evidence).toMatchObject({",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > a held task's waiting Retry",
+   "since": "2026-12-31",
+   "why": "Upstream's test makes a Retry with no record of who pressed it. Such a Retry no longer counts as the person's own press."
+  },
+  {
+   "title": "@paperclipai/server src/services/fresh-continuation-fallback.test.ts > fresh-continuation fallback > leaves an older restart-stopped remote restore failure for a person's Retry, which then runs isolated",
+   "file": "server/src/services/fresh-continuation-fallback.test.ts",
+   "error": "AssertionError: expected { …(#) } to match object { freshContinuation: { …(1) }, …(1) }",
+   "at": "expect((await holdRow(f.actionId)).evidence).toMatchObject({ fresh…",
+   "twin": "server/src/__tests__/owner-agent-retry.fork.integration.test.ts > a held task's waiting Retry",
+   "since": "2026-12-31",
+   "why": "Upstream's test makes a Retry with no record of who pressed it. Such a Retry no longer counts as the person's own press."
   }
  ],
  "jobs": [],
