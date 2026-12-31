@@ -43,13 +43,18 @@ const heartbeat = heartbeatService(db, { pluginWorkerManager });
 if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await shareWork(db, process.env.DATABASE_URL!, heartbeat, undefined, work => Promise.all([
   registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready, registerBoardQueuedCommentSteering(db, work).ready]));
 
-process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
+process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }
+  | { ask: number; stopCompany: string; owner: string }) => {
   if ("reply" in message) {
     answers.get(message.reply)?.(message);
     answers.delete(message.reply);
     return;
   }
   void (async () => {
+    if ("stopCompany" in message) {
+      const { emergencyButton } = await import("../helpers/emergency-stop-board.fork.js");
+      return emergencyButton(db, message.stopCompany, message.owner)("emergency-stop");
+    }
     await heartbeat.wakeup(...message.wake);
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();

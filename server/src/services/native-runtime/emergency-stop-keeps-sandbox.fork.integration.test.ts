@@ -2,14 +2,17 @@
 // server holds him, and also when that server is gone: his sandbox is down within a minute and keeps its disk, nobody wakes
 // before Resume, and afterwards the task goes on in the same sandbox, for an agent that waited in the same conversation. Real PostgreSQL, routes, queue, workers,
 // executor and Runner. The provider and the model are the stand-ins of refusing-sandbox-provider.fork.ts.
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setInterval as samples } from "node:timers/promises";
 import { asc, eq } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
-import { agents, agentWakeupRequests, companies, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
+import { readSystemRecovery } from "../system-recovery-state.js";
 import { nativeRunNeverLaunchedRunner } from "../environment-lease-release-deferral.js";
 import { emergencyButton, joinSplitServers, startServerWorkers } from "../../__tests__/helpers/emergency-stop-board.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -23,8 +26,28 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
-  boxIt.each([["task", "during"], ["task", "after"], ["chat", "after"]] as const)(
-    "the first %s message is heard once when STOP comes %s the initial save", async (kind, when) => {
+  const repeats = ["same owner", "another owner", "another server"] as const;
+  type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
+  async function pressAgain(t: Task, other: Awaited<ReturnType<Task["otherServer"]>>, by: typeof repeats[number]) {
+    const before = await getCompanyStopStatus(t.db, t.companyId);
+    expect(before.emergencyStopped).toBe(true);
+    if (by === "another server") await other.emergencyStop();
+    else {
+      const owner = by === "same owner" ? t.owner : randomUUID();
+      if (owner !== t.owner) {
+        await t.db.insert(authUsers).values({ id: owner, name: "Second owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+        await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: owner, principalType: "user", membershipRole: "owner", status: "active" });
+      }
+      await emergencyButton(t.db, t.companyId, owner)("emergency-stop");
+    }
+    expect.soft((await getCompanyStopStatus(t.db, t.companyId)).stoppedAt, "the original stop deadline").toEqual(before.stoppedAt);
+  }
+
+  boxIt.each([
+    ["task", "during", "once"], ["task", "after", "once"], ["chat", "after", "once"],
+    ["task", "during", "holder still preparing"],
+    ...repeats.flatMap(by => [["task", "after", by], ["chat", "after", by]] as const),
+  ] as const)("the first %s message is heard once when STOP comes %s the initial save (%s)", async (kind, when, by) => {
     const t = await refusingSandboxTask(fixture, { ownCompany: true });
     const initialSave = process.env.PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE;
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
@@ -61,6 +84,14 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       stopWorkers = await startServerWorkers(t);
       await press("emergency-stop");
       await expect.poll(async () => (await t.runs())[0]!.status, { timeout: 60_000 }).toBe("cancelled");
+      const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, ref.leaseId)))[0]!;
+      if (by === "holder still preparing") {
+        // Don't let the preparer unwind until the emergency worker has stopped its box for it.
+        await expect.poll(lease, { timeout: 90_000, interval: 500 }).toMatchObject({ status: "released", metadata: {
+          stoppedForHolder: { leaseId: ref.leaseId }, sandboxLeaseAcquisition: { outcome: "created" },
+          remoteExecutionTermination: { state: "stopped" },
+        } });
+      }
       release();
       const comment = await working;
       await expect.poll(() => getCompanyStopStatus(t.db, t.companyId), { timeout: 90_000 }).toMatchObject({ verifiedStopped: true });
@@ -71,7 +102,38 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       expect(await nativeRunNeverLaunchedRunner(t.db, first!.id, t.companyId)).toBe(true);
       expect(await t.turns()).toEqual([]);
       expect(await t.runs()).toHaveLength(1);
+      if (by !== "once" && by !== "holder still preparing") {
+        const [saved] = await handback();
+        await pressAgain(t, other, by);
+        expect(await handback()).toMatchObject([{ id: saved!.id, status: "deferred_issue_execution", runId: null,
+          requestedByActorId: t.owner, payload: { commentId: comment.id, executionWait: { savedAtPauseStop: true } } }]);
+        expect(await t.turns()).toEqual([]);
+      }
+      const calls: string[] = [];
+      if (by === "holder still preparing") {
+        t.provider.needs = command => {
+          if (calls.at(-1) === "environmentResumeLease" && command.includes("paperclip-runner-boot-proof")) calls.push("check Runner list");
+          return 0;
+        };
+        t.provider.before = async (method, box) => {
+          // A later turn can resume the same box. Count only the save's own stop-only claim.
+          if (box === ref.providerLeaseId && ["environmentResumeLease", "environmentStopLease"].includes(method)
+            && (await lease()).metadata?.sandboxStopAndRetain) calls.push(method);
+        };
+      }
       await press("emergency-resume");
+      if (by === "holder still preparing") {
+        const recovery = async () => readSystemRecovery((await t.holds()).find(row => row.evidence.runId === first!.id
+          && row.evidence.workspaceRestoreRecovery)?.evidence);
+        await expect.poll(async () => {
+          const save = await recovery();
+          return save?.state === "complete" || (save?.state === "awaiting_evidence" && calls.filter(c => c === "environmentStopLease").length >= 2);
+        }, { timeout: 150_000, interval: 500 }).toBe(true);
+        const save = await recovery();
+        expect({ calls, state: save?.state }, save?.failure?.code).toEqual({
+          calls: ["environmentResumeLease", "check Runner list", "environmentStopLease"], state: "complete",
+        });
+      }
       if (!ref.snapshotId) {
         // Distinguish an unfinished save from a finished one that still blocks the message.
         await expect.poll(async () => (await t.holds()).find(row => row.evidence.runId === first!.id
@@ -112,6 +174,51 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
       await t.close();
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
       vi.stubEnv("PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE", initialSave);
+    }
+  }, 360_000);
+
+  boxIt.each(repeats)("STOP twice (%s): a message behind a working turn is heard once after Resume", async by => {
+    const t = await refusingSandboxTask(fixture, { ownCompany: true });
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    registerDbPluginWorkerManager(t.db, t.pluginWorkerManager);
+    const leave = await joinSplitServers(t.db, fixture.current.temporary.connectionString, t.heartbeat);
+    const press = emergencyButton(t.db, t.companyId, t.owner);
+    let stopWorkers = async () => {};
+    try {
+      const other = await t.otherServer();
+      t.provider.reopenRecordedFolder = true;
+      await t.endlessTurns(true);
+      const working = t.say("Start March.", {}, other.wakeup);
+      await expect.poll(() => t.heard("Start March."), { timeout: 60_000 }).toBe(1);
+      // A new session boundary keeps this message behind the turn, not steered into it.
+      const words = "Now check April.", comment = await t.say(words, { forceFreshSession: true });
+      const waiting = async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId)))
+        .filter(row => queuedCommentIdsFromWakePayload(row.payload).includes(comment.id));
+      expect(await waiting()).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      stopWorkers = await startServerWorkers(t);
+      await press("emergency-stop");
+      await working;
+      await t.endlessTurns(false);
+      await expect.poll(async () => (await getCompanyStopStatus(t.db, t.companyId)).verifiedStopped, { timeout: 90_000 }).toBe(true);
+      const saved = await waiting();
+      expect(saved).toMatchObject([{ status: "deferred_issue_execution", runId: null, payload: { executionWait: { savedAtPauseStop: true } } }]);
+      await pressAgain(t, other, by);
+      expect(await waiting()).toMatchObject([{ id: saved[0]!.id, status: "deferred_issue_execution", runId: null,
+        payload: { executionWait: { savedAtPauseStop: true } } }]);
+      expect(await t.heard(words)).toBe(0);
+      await press("emergency-resume");
+      await expect.poll(async () => (await t.runs()).map(run => run.status), { timeout: 180_000, interval: 500 })
+        .toEqual(["cancelled", "succeeded"]);
+      await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId, issueId: t.issueId });
+      expect(await t.drain()).toHaveLength(2);
+      expect(await t.heard(words)).toBe(1);
+      expect(await t.turns()).toHaveLength(2);
+    } finally {
+      await t.db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId));
+      await stopWorkers();
+      await leave();
+      await t.close();
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
     }
   }, 360_000);
 

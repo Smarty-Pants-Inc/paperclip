@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, environmentLeases, heartbeatRuns, sandboxCreationOperations } from "@paperclipai/db";
-import { getCompanyStopStatus } from "../services/company-emergency-stop.js";
+import { emergencyResumeCompany, emergencyStopCompany, getCompanyStopStatus } from "../services/company-emergency-stop.js";
 import { nextEnvironmentCleanupAt } from "../services/environment-cleanup-state.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { requireSandboxProvider } from "../services/sandbox-provider-runtime.js";
@@ -33,6 +33,26 @@ suite("sandbox work during Emergency STOP", () => {
     await db.delete(environmentLeases);
   });
   afterAll(async () => { await database?.cleanup(); });
+
+  it("another press retries the unconfirmed computer without moving the STOP; Resume ends that STOP", async () => {
+    const companyId = randomUUID(), stillUp = randomUUID(), down = randomUUID();
+    const actor = { actorType: "user" as const, actorId: randomUUID() };
+    await db.insert(companies).values({ id: companyId, name: "Press again", issuePrefix: "AGN" });
+    await db.insert(environmentLeases).values([stillUp, down].map(id => ({ id, companyId, status: "active", provider: "test", providerLeaseId: id })));
+    const releaseLease = vi.fn(async (id: string) => {
+      if (id === down) await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success" }).where(eq(environmentLeases.id, id));
+    });
+    const first = await emergencyStopCompany(db, companyId, { actor, reason: "First" }, { releaseLease });
+    expect(first).toMatchObject({ verifiedStopped: false, unconfirmedLeases: [{ leaseId: stillUp }] });
+    releaseLease.mockClear();
+    for (const reason of ["Again", "Still waiting"]) {
+      const next = await emergencyStopCompany(db, companyId, { actor, reason }, { releaseLease });
+      expect(next).toMatchObject({ stoppedAt: first.stoppedAt, stopReason: "First", verifiedStopped: false });
+    }
+    expect(releaseLease.mock.calls.map(([id]) => id)).toEqual([stillUp, stillUp]);
+    await emergencyResumeCompany(db, companyId, { actor });
+    expect((await emergencyStopCompany(db, companyId, { actor, reason: "New stop" }, { releaseLease })).stopReason).toBe("New stop");
+  });
 
   it("counts a recent wake alone as unconfirmed, but only for its own emergency stop", async () => {
     const id = "abcdefab-1234-4567-8901-abcdefabcdef";

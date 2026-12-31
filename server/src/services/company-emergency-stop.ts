@@ -301,9 +301,39 @@ export async function emergencyStopCompany(
     ? `${EMERGENCY_STOP_REASON}: ${normalizedReason}`
     : EMERGENCY_STOP_REASON;
 
+  // Pending cleanups already have a worker. A sandbox kept between turns is stopped by
+  // its holder or the emergency worker, never by a direct release from the button.
+  const capture = async (tx: Db, runsToCancel: { id: string }[], browserSessionsStopped: number, repeated = false) => {
+    const activeLeases = await tx.select({
+      id: environmentLeases.id,
+      providerLeaseId: environmentLeases.providerLeaseId,
+      leftToHolder: sql<boolean>`coalesce(${keptSandboxRunning()}, false)`,
+    }).from(environmentLeases).where(and(
+      unconfirmedCompanyLease(companyId), inArray(environmentLeases.status, ["active", "retained"]),
+    ));
+    await logActivity(tx, {
+      companyId,
+      actorType: input.actor.actorType,
+      actorId: input.actor.actorId,
+      agentId: input.actor.agentId ?? null,
+      runId: input.actor.runId ?? null,
+      action: "company.emergency_stopped",
+      entityType: "company",
+      entityId: companyId,
+      details: {
+        stopReason: normalizedReason,
+        ...(repeated ? { repeated: true } : {}),
+        runsTargeted: runsToCancel.length,
+        browserSessionsStopped,
+        environmentLeasesTargeted: activeLeases.length,
+      },
+    });
+    return { runsToCancel, activeLeases };
+  };
+
   const captured = await db.transaction(async (tx) => {
     const [existing] = await tx
-      .select({ id: companies.id, status: companies.status })
+      .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
       .where(eq(companies.id, companyId))
       .for("update");
@@ -313,6 +343,14 @@ export async function emergencyStopCompany(
     }
 
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.emergencyStop, companyId);
+    // Decide under the same lock as Resume, even when another server got the first press.
+    // Don't restart the holder's deadline or sweep messages handed back by that stop.
+    if (existing.status === "paused" && existing.pauseReason === "emergency_stop") {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);
+      return capture(tx as unknown as Db, [], 0, true);
+    }
     await notifyRunDispatch(tx, { companyId });
     await notifyGitHubCompanyChange(tx, companyId);
     await notifyDeferredExecutionEligibility(tx, { companyId });
@@ -431,8 +469,6 @@ export async function emergencyStopCompany(
       )
       .returning({ id: browserUseSessions.id });
 
-    const cancelledBrowserSessions = [...providerBrowserSessions, ...localOnlyBrowserSessions];
-
     await tx
       .update(browserUseRuns)
       .set({
@@ -445,46 +481,7 @@ export async function emergencyStopCompany(
         ),
       );
 
-    // Collect active and retained environment leases (Daytona sandboxes) to terminate post-commit.
-    // Fork: a sandbox kept between turns is stopped by its holder or by the cleanup worker, never from here (own-sandbox-stop.fork.ts).
-    const activeLeases = await tx
-      .select({
-        id: environmentLeases.id,
-        providerLeaseId: environmentLeases.providerLeaseId,
-        leftToHolder: sql<boolean>`coalesce(${keptSandboxRunning()}, false)`,
-      })
-      .from(environmentLeases)
-      .where(
-        and(
-          eq(environmentLeases.companyId, companyId),
-          or(
-            eq(environmentLeases.status, "active"),
-            and(
-              eq(environmentLeases.status, "retained"),
-              or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
-            ),
-          ),
-        ),
-      );
-
-    await logActivity(tx as unknown as Db, {
-      companyId,
-      actorType: input.actor.actorType,
-      actorId: input.actor.actorId,
-      agentId: input.actor.agentId ?? null,
-      runId: input.actor.runId ?? null,
-      action: "company.emergency_stopped",
-      entityType: "company",
-      entityId: companyId,
-      details: {
-        stopReason: normalizedReason,
-        runsTargeted: runsToCancel.length,
-        browserSessionsStopped: cancelledBrowserSessions.length,
-        environmentLeasesTargeted: activeLeases.length,
-      },
-    });
-
-    return { runsToCancel, activeLeases };
+    return capture(tx as unknown as Db, runsToCancel, providerBrowserSessions.length + localOnlyBrowserSessions.length);
   });
 
   // Fork: the person gets an answer after PRESS_ANSWER_MS at the latest, and it says what is not confirmed yet. A server that is

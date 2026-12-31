@@ -6,6 +6,8 @@ import { sandboxRunnerLineageEnded } from "./native-runtime/sandbox-runner-port-
 import { keepEarlierConversation } from "./native-runtime/earlier-conversation.fork.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { isCompanyEmergencyStop } from "./governance-pause-stop.js";
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization } from "./native-workspace-finalization-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -509,6 +511,14 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           lease: stoppedLease as EnvironmentLease, environmentRuntime: input.environmentRuntime });
         if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.remoteCwd !== remoteCwd)
           throw workspaceSourceBindingFailure("execution_target_invalid");
+        // Check while the original stop receipt is still in place. A new box stopped for its
+        // preparer before dispatch has no Runner to list. A borrowed box can have an older one.
+        const { run } = inspected;
+        const stoppedBeforeFirstRunner = stoppedForHolder(stoppedLease) && isCompanyEmergencyStop(run)
+          && source.firstLease && source.remoteReference?.epoch === 1 && source.remoteReference.state === "prepared"
+          && (stoppedLease.metadata?.sandboxLeaseAcquisition as { outcome?: unknown } | undefined)?.outcome === "created"
+          && run.runtimeMode === "legacy" && !run.runtimeModeResolvedAt && run.runnerProfileJson?.nativeExecutionInput == null
+          && run.resultJson?.firstTurnDispatchCommitted == null && await isCancelledNativeStartup(db, run, inspected.coordinator);
         await ownership.assertHeld();
         let cleanupLease = await db.transaction(async tx => {
           const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
@@ -547,10 +557,12 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           // new boot since they started, or, for Runners of ended runs, each one stopped and the lineage its
           // journal recorded reaped. Otherwise the hold stays, the sandbox is stopped again below, and the
           // save is tried again later. Fork: so it is with a sandbox that an Emergency STOP stopped without its holder.
-          const mustProve = reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE || stoppedForHolder(lease);
+          const unprovenPredecessor = reopened.run.resultJson?.failureCause === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
+          const mustProve = unprovenPredecessor || stoppedForHolder(lease);
           const remoteCapture = inspected.sources.length === 1 && source.remoteReference?.state === "prepared";
           const ended = (mustProve || (remoteCapture && !booked)) && await sandboxRunnerLineageEnded({
             db, companyId: input.companyId, runner: target.runner, runtimeRoot: posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner"),
+            stoppedBeforeFirstRunner: stoppedBeforeFirstRunner && !unprovenPredecessor,
             requiredRunId: mustProve ? undefined : input.runId,
           });
           if (mustProve && !ended) throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");

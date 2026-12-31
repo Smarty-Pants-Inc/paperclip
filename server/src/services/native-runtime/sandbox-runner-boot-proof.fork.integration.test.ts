@@ -333,6 +333,15 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
     } };
     const lineageEnded = (companyId: string) => sandboxRunnerLineageEnded({ db, companyId, runner: sandboxRunner, runtimeRoot });
 
+    it("only a stop before the first Runner can explain an empty list, never a broken record", async () => {
+      const companyId = randomUUID();
+      const first = { db, companyId, runner: sandboxRunner, runtimeRoot, stoppedBeforeFirstRunner: true };
+      expect(await lineageEnded(companyId)).toBe(false);
+      expect(await sandboxRunnerLineageEnded(first)).toBe(true);
+      await recordRunner({ pid: process.pid, fingerprint: null });
+      expect(await sandboxRunnerLineageEnded(first)).toBe(false);
+    });
+
     async function portHolder(status: "failed" | "succeeded" | "cancelled", mode: "idle" | "tool", leaseOwner: string | null = null) {
       const { companyId, agentId, runId } = await run(status);
       const box = await sandbox(mode);

@@ -182,7 +182,7 @@ async function currentBoot(runner: CommandManagedRuntimeRunner) {
 /**
  * Every Runner recorded under `runtimeRoot` with the boot and clock tick it started on
  * (`linux:<boot id>:<start ticks>` in its identity), and the sandbox's current boot. Null when the
- * record cannot be read whole, names no Runner, or names one whose start it does not carry.
+ * record cannot be read whole, names no Runner (unless allowed), or names one whose start it does not carry.
  */
 async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string, allowEmpty = false): Promise<{ starts: RunnerStart[]; current: string } | null> {
   const listed = await runner.execute({
@@ -314,6 +314,9 @@ export async function reapIdlePredecessor(runner: CommandManagedRuntimeRunner, i
   return await reapLineage(runner, unchanged, [binary, kept, String(pid), state]) ?? result;
 }
 
+type LineageCheck = { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
+  runtimeRoot: string; stoppedBeforeFirstRunner?: boolean; requiredRunId?: string };
+
 /**
  * Whether every Runner recorded under `runtimeRoot`, and every process it or its tools started, has ended
  * on this sandbox. A new boot since each Runner started proves it. Otherwise, when every Runner started on
@@ -324,9 +327,9 @@ export async function reapIdlePredecessor(runner: CommandManagedRuntimeRunner, i
  * same Runner, gone, on the receipt. The journal is copied beside it before the reap, so when the reply of a
  * reap is lost (no receipt), the same reap runs again on that copy and proves the lineage gone again.
  * False whenever that is not shown for every Runner: nothing else on the sandbox is stopped.
+ * Only a proven stop before the allocation's first launch permits a complete, empty list.
  */
-export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
-  runtimeRoot: string; requiredRunId?: string }): Promise<boolean> {
+export async function sandboxRunnerLineageEnded(input: LineageCheck): Promise<boolean> {
   const refusal = await sandboxRunnerLineageRefusal(input);
   // The files stay held and the save is tried again later. The log names the step that refused and, for a
   // reap, runnerd's own reason and the processes it still saw, so a refusal that repeats can be read.
@@ -337,9 +340,8 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
 /** Why the lineage proof refused: the step, the Runner and run it was on, and a reap's own report. */
 type LineageRefusal = { step: string; runnerPid?: number; runId?: string | null; reason?: string | null; remaining?: number[] };
 
-async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
-  runtimeRoot: string; requiredRunId?: string }): Promise<LineageRefusal | null> {
-  const read = await readRunnerStarts(input.runner, input.runtimeRoot);
+async function sandboxRunnerLineageRefusal(input: LineageCheck): Promise<LineageRefusal | null> {
+  const read = await readRunnerStarts(input.runner, input.runtimeRoot, input.stoppedBeforeFirstRunner);
   if (!read) return { step: "runner_record_unreadable" };
   // Old sessions alone cannot attest the writer of a particular save.
   if (input.requiredRunId && !read.starts.some(start => start.holder.runId === input.requiredRunId))
