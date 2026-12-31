@@ -1,3 +1,4 @@
+import { isFileNoteSql, isWorkspaceReadyNoteSql } from "./steered-reply-coverage.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { providerInputRedactor } from "./provider-input-redaction.js";
@@ -197,8 +198,10 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
     eq(issueComments.authorAgentId, issue.conversationAgentId),
     or(eq(issueComments.createdByRunId, input.runId), eq(issueComments.derivedCreatedByRunId, input.runId)),
     sql`btrim(${issueComments.body}) <> ''`,
-    // Nor is the note about a file prepared for the reply a reply.
-    sql`not coalesce(${issueComments.metadata} ? 'attachmentPreparation', false)`,
+    // Nor is a note the run saves itself; a prepared file can be the reply once its turn has ended.
+    sql`not ${isWorkspaceReadyNoteSql(issueComments.presentation)}`,
+    sql`not (${isFileNoteSql(issueComments.metadata)} and not exists (select 1 from heartbeat_run_events ended
+      where ended.company_id = ${input.companyId} and ended.run_id = ${input.runId} and ended.event_type = 'turn.completed'))`,
     // A progress note (the report_progress receipt names it) is a status line, not a reply to the opening.
     sql`not exists (select 1 from ${heartbeatRuns} progress_run
       cross join lateral jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'

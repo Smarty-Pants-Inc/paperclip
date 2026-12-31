@@ -1,6 +1,13 @@
 import { sql, type SQL } from "drizzle-orm";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
+/**
+ * Notes that a run saves itself. "Workspace ready" answers nobody. "Prepared <file> for this response" can be the whole answer once the
+ * provider turn that prepared the file has ended; while that turn goes on, it answers nobody yet.
+ */
+export const isWorkspaceReadyNoteSql = (presentation: unknown) => sql`coalesce(${presentation}->>'kind' = 'system_notice' and ${presentation}->>'title' like 'Workspace ready · %', false)`;
+export const isFileNoteSql = (metadata: unknown) => sql`coalesce(${metadata} ? 'attachmentPreparation', false)`;
+
 export const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 
 /**
