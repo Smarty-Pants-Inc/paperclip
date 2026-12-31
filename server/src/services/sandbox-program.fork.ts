@@ -73,20 +73,108 @@ def marker(key, data):
     os.replace(tmp,scratch/key)
 `;
 
+// The script runs behind a wall of its own: it sees no program but its own, so
+// neither another program's environment nor its memory; it can gain no rights;
+// the sockets of Docker, of the system and of the user's session, Runner's
+// folder and this receipt's control files are not there. The wrapper stays
+// outside, so Stop, the deadline and the result are out of the script's reach.
+// Every step must succeed before the script starts: no wall, no start.
+export const wall = String.raw`
+import ctypes, os, signal, stat, sys
+from pathlib import Path
+script, scratch, ready = sys.argv[1], sys.argv[2], int(sys.argv[3])
+os.set_inheritable(ready,False)
+libc = ctypes.CDLL(None,use_errno=True)
+def must(result):
+    if result != 0: raise OSError(ctypes.get_errno(),'wall')
+def mount(source,target,kind=None,flags=0,data=None):
+    must(libc.mount(*[os.fsencode(x) if x is not None else None for x in (source,target,kind)],ctypes.c_ulong(flags),data and data.encode()))
+def prctl(*args): return libc.prctl(*[ctypes.c_ulong(x) for x in (args+(0,0,0,0))[:5]])
+NOSUID,NODEV,NOEXEC,RDONLY,REMOUNT,BIND,REC,PRIVATE = 2,4,8,1,32,4096,16384,1<<18
+uid, gid, cwd = os.getuid(), os.getgid(), os.getcwd()
+if uid == 0: sys.exit(1)
+must(prctl(1,signal.SIGKILL)) # with the wrapper goes the wall
+must(libc.unshare(0x10000000|0x20000|0x20000000|0x8000000)) # user, mount, pid, ipc
+Path('/proc/self/setgroups').write_text('deny')
+Path('/proc/self/uid_map').write_text(f'{uid} {uid} 1')
+Path('/proc/self/gid_map').write_text(f'{gid} {gid} 1')
+told, tell = os.pipe()
+pid = os.fork()
+if pid:
+    os.close(ready); os.close(tell)
+    os.waitpid(pid,0)
+    status = os.read(told,16)
+    code = os.waitstatus_to_exitcode(int(status)) if status else -signal.SIGKILL
+    if code >= 0: os._exit(code)
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    signal.signal(-code,signal.SIG_DFL) if -code not in (signal.SIGKILL,signal.SIGSTOP) else None
+    os.kill(os.getpid(),-code); os._exit(128-code)
+# First program of its own list. When it ends, the kernel ends all others.
+os.close(told)
+must(prctl(1,signal.SIGKILL))
+mount(None,'/',None,REC|PRIVATE)
+def pin(path): return os.open(path,os.O_PATH|os.O_DIRECTORY)
+def cover(path,data='size=4k,mode=555',flags=RDONLY): mount('none',path,'tmpfs',NOSUID|NODEV|NOEXEC|flags,data)
+def under(path,top): return path == top or path.startswith(top+'/')
+work, tmp, task = pin(scratch+'/files'), pin(scratch+'/tmp'), pin(cwd)
+# A name server's address may live below /run. Keep the text, not the folder.
+names = os.path.realpath('/etc/resolv.conf')
+text = Path(names).read_bytes() if under(names,'/run') and os.path.isfile(names) else None
+points = [l.split() for l in Path('/proc/self/mountinfo').read_text().splitlines()]
+mount('proc','/proc','proc',NOSUID|NODEV|NOEXEC)
+for p in points: # another list of all programs, or Docker's own files
+    at, kind = p[4].encode().decode('unicode_escape'), p[p.index('-')+1]
+    if kind == 'proc' and not under(at,'/proc'): cover(at)
+cover('/run','size=1m,mode=755',0)
+if text is not None:
+    os.makedirs(os.path.dirname(names),exist_ok=True)
+    Path(names).write_bytes(text)
+mount('none','/run',None,REMOUNT|RDONLY|NOSUID|NODEV|NOEXEC)
+if not os.path.islink('/var/run') and os.path.isdir('/var/run'): cover('/var/run')
+cover('/dev/shm','mode=1777',0)
+mount(f'/proc/self/fd/{tmp}','/tmp',None,BIND)
+for fd, path in ((task,cwd),(work,scratch)): # they may lie below /tmp
+    if under(path,'/tmp'): os.makedirs(path,exist_ok=True)
+    if path != cwd or under(path,'/tmp'): mount(f'/proc/self/fd/{fd}',path,None,BIND)
+seen = {os.path.realpath(p) for base in {os.path.expanduser('~'),cwd,*map(str,Path(cwd).parents)}
+        for p in (base+'/.paperclip-runtime',base+'/.paperclip',base+'/.docker/run') if os.path.isdir(p)}
+for path in seen: cover(path)
+os.chdir(scratch)
+for fd in (work,tmp,task): os.close(fd)
+for cap in range(64): prctl(24,cap) # nothing executed later can regain one
+must(prctl(38,1)) # nor sudo, nor any other program with rights of its own
+header = (ctypes.c_uint32*2)(0x20080522,0)
+must(libc.capset(header,(ctypes.c_uint32*6)()))
+lines = Path('/proc/self/status').read_text().splitlines()
+if [l.split()[1].strip('0') for l in lines if l.startswith(('CapPrm','CapEff','CapBnd','CapInh','CapAmb'))] != ['']*5: sys.exit(1)
+os.write(ready,b'1'); os.close(ready)
+pid = os.fork()
+if not pid:
+    os.close(tell); os.setsid()
+    os.execv('/bin/sh',['/bin/sh',script])
+while True:
+    ended, status = os.wait()
+    if ended == pid: os.write(tell,str(status).encode()); os._exit(0)
+`;
+
 // Consume the pipe continuously but retain only a bounded tail in scratch.
 // Adopt double-forked daemons too. Only signal our own unreaped children,
 // never Runner, a group chosen by the script or a PID from scratch.
 const launch = guest + String.raw`
 import ctypes, selectors, signal, subprocess, tempfile
+wall = ${JSON.stringify(wall)}
 script = str(Path.cwd() / (name+'.sh'))
 try:
     if not stat.S_ISREG(os.lstat(script).st_mode) or time.time() >= end: raise ValueError()
     scratch.mkdir(mode=0o700,parents=True)
+    for folder in ('files','tmp'): (scratch/folder).mkdir(mode=0o700)
 except (OSError,ValueError): print('refused'); sys.exit(0)
 pid = os.fork()
 if pid:
-    for i in range(200):
+    for i in range(800):
         if (scratch/'pid').exists(): print('started'); sys.exit(0)
+        if (scratch/'no-wall').exists(): print('no wall'); sys.exit(0)
         time.sleep(.01)
     sys.exit(3)
 os.setsid()
@@ -125,8 +213,15 @@ def append(block):
     log.seek(offset); log.write(block[:limit-offset])
     log.seek(0); log.write(block[limit-offset:])
 try:
-    p = subprocess.Popen(['/bin/sh',script],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-        cwd=scratch, env=env, start_new_session=True)
+    up, ready = os.pipe()
+    p = subprocess.Popen(['/usr/bin/python3','-I','-S','-c',wall,script,str(scratch),str(ready)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+        env=env, start_new_session=True, pass_fds=(ready,))
+    os.close(ready)
+    s.register(up,selectors.EVENT_READ)
+    walled = bool(s.select(5)) and os.read(up,1) == b'1'
+    s.unregister(up); os.close(up)
+    if not walled:
+        reap(); marker('exit','lost'); marker('no-wall',token); sys.exit(0)
     s.register(p.stdout,selectors.EVENT_READ)
     marker('pid',identity(os.getpid()))
     while True:
@@ -283,6 +378,8 @@ export async function guestProgram(runner: Pick<CommandManagedRuntimeRunner, "ex
   const line = result.stdout.trim();
   if (action === "launch" && !result.timedOut && ((result.exitCode === 125 && result.stderr === "paperclip_program_refused") ||
       (result.exitCode === 0 && line === "refused"))) return "refused";
+  // The script never ran: its first program ended before the wall stood.
+  if (action === "launch" && !result.timedOut && result.exitCode === 0 && line === "no wall") return "no wall";
   const expected = { launch: /^started$/, yield: /^(ended|lost)$/, disable: /^(ended|lost)$/, check: /^(running|lost|missing|timeout|changed|(?:alternate:)?-?\d{1,3})$/ };
   if (result.timedOut || result.exitCode !== 0 || !expected[action].test(line)) {
     throw new Error("Sandbox program did not confirm the operation");

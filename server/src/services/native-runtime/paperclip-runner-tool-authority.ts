@@ -4398,6 +4398,7 @@ export class PaperclipRunnerToolAuthority {
     // by the durable monitor, never by starting the script a second time.
     const reply = launch && !replayed ? await launch().catch(() => "unknown") : undefined;
     if (reply === "refused") return programRefused("The sandbox refused the background start");
+    if (reply === "no wall") return programRefused("This sandbox can't keep a background test apart from its other programs");
     const confirmation = reply === undefined ? {} : reply === "started" ? { programStarted: true } : {
       programStarted: false, message: "The sandbox did not confirm the start; do not start another copy while the monitor checks it.",
     };

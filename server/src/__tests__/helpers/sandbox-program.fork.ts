@@ -8,6 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { environmentRuntimeService, type EnvironmentDriverExecuteInput, type EnvironmentRuntimeService } from "../../services/environment-runtime.js";
 import { programAccess } from "../../services/sandbox-program-checks.fork.js";
+import { wall } from "../../services/sandbox-program.fork.js";
 import { agents, authUsers, companies, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, plugins, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { createStorageService } from "../../storage/service.js";
@@ -23,6 +24,7 @@ import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "../../servic
 import { restoreRemoteWorkspaceArchive } from "../../services/remote-workspace-snapshot-archive.js";
 
 const exec = promisify(execFile);
+const noWall = "import os,sys\nos.chdir(sys.argv[2]); os.write(int(sys.argv[3]),b'1'); os.close(int(sys.argv[3])); os.execv('/bin/sh',['/bin/sh',sys.argv[1]])";
 export type Box = { companyId: string; agentId: string; issueId: string; environmentId: string; providerLeaseId: string };
 type Lease = typeof environmentLeases.$inferSelect;
 
@@ -44,6 +46,10 @@ export function fixtureAccess(db: Db, root: string, onLook?: (id: string) => Pro
         if (!input.bypassSession || input.sandboxProgramDeadline === undefined || !input.cwd?.startsWith(home + "/")) throw new Error("program not bound");
         onDeadline?.(input.sandboxProgramDeadline);
         args = args.slice(1);
+        // Not every host lets an ordinary user build the wall. It has a play of
+        // its own on a real sandbox; everything else is tested without it.
+        if (process.env.SANDBOX_PROGRAM_WALL !== "real") args = args.map(arg => arg.replace(JSON.stringify(wall),
+          JSON.stringify(process.env.SANDBOX_PROGRAM_WALL === "impossible" ? "import sys; sys.exit(1)" : noWall)));
         if (args[3]?.includes("def read(key")) await onLook?.(row.providerLeaseId!);
       }
       // A provider returns nonzero command results to the workspace transport;

@@ -249,6 +249,21 @@ describe.skipIf(process.platform !== "linux")("detached task monitor", () => {
     await t.finish(); await sweep(); await deliver();
     expect(await calls(t.box.agentId)).toMatchObject([{ payload: { monitorNotes: expect.stringContaining("exit code 7") } }]);
   });
+  it("starts nothing in a sandbox that can't keep the test apart, and leaves no monitor", async () => {
+    const t = await startTurn(db, root);
+    await fs.writeFile(path.join(t.workspaceRoot, "apart.sh"), "echo ran > ran");
+    process.env.SANDBOX_PROGRAM_WALL = "impossible";
+    try {
+      await expect(t.declare("apart")).resolves.toMatchObject({ programStarted: false, message: expect.stringMatching(/apart.*ordinary command/) });
+    } finally { delete process.env.SANDBOX_PROGRAM_WALL; }
+    expect(await jobs(t.box.issueId)).toHaveLength(0);
+    const [job] = await db.select().from(sandboxPrograms).where(eq(sandboxPrograms.issueId, t.box.issueId));
+    expect(job).toMatchObject({ outcome: "refused" });
+    await expect(fs.stat(path.join(root, t.box.providerLeaseId, "scratch/apart", job!.id, "ran"))).rejects.toMatchObject({ code: "ENOENT" });
+    const [task] = await db.select().from(issues).where(eq(issues.id, t.box.issueId));
+    expect(task!.monitorNextCheckAt).toBeNull();
+    await t.finish();
+  });
   it("rejects per-turn, bad names, other tasks and deadlines in the past without registering a program", async () => {
     const cold = await startTurn(db, root, undefined, false);
     await expect(cold.declare("test")).resolves.toMatchObject({ programStarted: false, message: expect.stringMatching(/warm sandbox.*ordinary command/) });

@@ -98,12 +98,12 @@ export async function reserveProgram(tx: Db, binding: ProgramBinding, task: type
       .where(and(eq(sandboxPrograms.companyId, companyId), eq(sandboxPrograms.id, job!.id), sql`${sandboxPrograms.outcome} is null`));
     if (!live || (await programTask(db, job!))?.executionRunId !== runId) throw new Error("Sandbox program cancelled");
     const reply = await guestProgram(binding.programRunner!, binding.workspaceRoot!, job!, "launch");
-    if (reply === "refused") await undoRefusedLaunch(db, job!, l.id);
+    if (reply === "refused" || reply === "no wall") await undoRefusedLaunch(db, job!, l.id);
     return reply;
   } };
 }
 
-/** Only an explicit refusal before fork can release the reservation. A lost
+/** Only an explicit refusal before the script runs can release the reservation. A lost
  * reply leaves its monitor intact. Keep the receipt so replay cannot fork. */
 async function undoRefusedLaunch(db: Db, job: Program, leaseId: string) {
   await db.transaction(async tx => {
