@@ -840,8 +840,9 @@ export async function workspaceArchive(input: {
           const [object, ref] = row.split(" "); return `update ${ref} ${object}\n`;
         }).join("");
         if (updates) await git(restoredRepo, ["update-ref", "--stdin"], updates).catch(async (error: { code?: unknown }) => {
-          // Git also rejects a reference whose object it cannot read. Then the objects are the reason, and they say so.
-          if (typeof error?.code === "number") await verifyGitObjects(restoredRepo);
+          // Git also rejects a reference whose object it cannot read. Then the objects are the reason, and they say so. Where the
+          // reference never came into being, only the source still tells what it names.
+          if (typeof error?.code === "number") { await verifyGitObjects(restoredRepo); await verifyGitConnectivity(repo); }
           throw error;
         });
         const operation = await assertGitOperationComplete(repo);

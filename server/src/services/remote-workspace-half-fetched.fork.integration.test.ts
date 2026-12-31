@@ -141,6 +141,12 @@ describe.skipIf(process.platform === "win32")("saving a task's folder with a rep
     const object = await git(repository, "rev-parse", "HEAD:own.txt");
     await fs.rm(path.join(repository, ".git/objects", object.slice(0, 2), object.slice(2)));
   };
+  /** The newest commit of another branch is gone from this folder. It was made here, too. */
+  const otherBranchLost: Make = async repository => {
+    await git(repository, "switch", "--quiet", "-c", "side"); await ownWork(repository);
+    const tip = await git(repository, "rev-parse", "side"); await git(repository, "switch", "--quiet", "main");
+    await fs.rm(path.join(repository, ".git/objects", tip.slice(0, 2), tip.slice(2)));
+  };
   /** One changed byte in the middle of every pack. */
   const packDamaged: Make = async repository => {
     const packs = path.join(repository, ".git/objects/pack");
@@ -240,6 +246,10 @@ describe.skipIf(process.platform === "win32")("saving a task's folder with a rep
   it.each<[string, Make, string]>([
     ["a complete clone that lost an object", cloned([], ownWork, ownObjectLost), "git_object_missing"],
     ["a partial clone without its source that lost an object of its own", cloned(BLOBLESS, ownWork, sourceRemoved, ownObjectLost), "git_object_missing"],
+    ["a complete clone that lost another branch's commit", cloned([], otherBranchLost), "git_object_missing"],
+    ["a clone of only the newest commit that lost another branch's commit", cloned(["--depth=1"], otherBranchLost), "git_object_missing"],
+    ["a partial clone with its source that lost another branch's commit", cloned(BLOBLESS, otherBranchLost), "git_object_missing"],
+    ["a partial clone without its source that lost another branch's commit", cloned(BLOBLESS, otherBranchLost, sourceRemoved), "git_object_missing"],
     ["a clone with a damaged pack", cloned([], packDamaged), "git_repository_unreadable"],
     ["a clone whose pack has a wrong checksum", cloned([], async repository => {
       const packs = path.join(repository, ".git/objects/pack"), name = (await fs.readdir(packs)).find(name => name.endsWith(".pack"))!;
