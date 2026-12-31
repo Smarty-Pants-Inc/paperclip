@@ -17,6 +17,8 @@ import { InlineBanner } from "@/components/InlineBanner";
 import { IssuePullRequestLinks } from "@/components/IssuePullRequestLinks";
 import { getIssuePullRequests, pullRequestNeedsReview } from "@/lib/issue-pull-requests";
 import { cn } from "@/lib/utils";
+import { CONTINUATION_WAIT_LABEL, isContinuationReason } from "@/lib/runRetryState";
+import { useContinuationPlacement } from "./task-chat/TaskChatStatusContext";
 import {
   areAutomaticMonitorChecksPaused,
   canCheckIssueMonitorNow,
@@ -70,9 +72,16 @@ export function buildMonitorSurfaceCopy(
   pendingPullRequestReviews = 0,
   issueStatus?: string,
   hasActiveRun = false,
+  continuation = isContinuationReason(scheduledRetryReason),
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
   if (derived.source === "monitor" && hasActiveRun) return null;
+  if (derived.source === "scheduled-retry" && continuation) {
+    return {
+      bannerTitle: CONTINUATION_WAIT_LABEL, stripTitle: CONTINUATION_WAIT_LABEL,
+      bannerMeta: [], stripMeta: [], tone: "info", suppressPinnedBanner: true, checkUnavailable: true,
+    };
+  }
 
   if (derived.source === "monitor" && areAutomaticMonitorChecksPaused({ status: issueStatus })) {
     const canCheckNow = canCheckIssueMonitorNow({ status: issueStatus }, derived.serviceName);
@@ -278,15 +287,19 @@ export function buildMonitorSurfaceCopy(
 }
 
 function useMonitorSurfaceCopy(issue: Issue, pendingPullRequestReviews: number, hasActiveRun: boolean): MonitorSurfaceCopy | null {
-  // `nextCheckAt` is stable for a given issue; derive once to seed the ticking
-  // countdown cadence, then re-derive against the live clock so the surfaces
-  // roll scheduled → due → overdue on their own.
+  const scheduled = issue.scheduledRetry;
+  const placement = useContinuationPlacement(scheduled?.runId, scheduled, issue.interruption);
   const nextCheckAt = useMemo(() => {
     const derived = deriveMonitorState(issue);
+    if (derived.source === "scheduled-retry" && placement) return null;
     return derived.source === "monitor" && areAutomaticMonitorChecksPaused(issue) ? null : derived.nextCheckAt;
-  }, [issue]);
+  }, [issue, placement]);
   const now = useMonitorCountdown(nextCheckAt);
-  return useMemo(() => buildMonitorSurfaceCopy(deriveMonitorState(issue, now), now, issue.scheduledRetry?.scheduledRetryReason, pendingPullRequestReviews, issue.status, hasActiveRun), [issue, now, pendingPullRequestReviews, hasActiveRun]);
+  return useMemo(() => {
+    const derived = deriveMonitorState(issue, now);
+    if (derived.source === "scheduled-retry" && placement && placement !== "strip") return null;
+    return buildMonitorSurfaceCopy(derived, now, scheduled?.scheduledRetryReason, pendingPullRequestReviews, issue.status, hasActiveRun, placement === "strip");
+  }, [issue, now, scheduled, pendingPullRequestReviews, hasActiveRun, placement]);
 }
 
 function CheckNowButton({
