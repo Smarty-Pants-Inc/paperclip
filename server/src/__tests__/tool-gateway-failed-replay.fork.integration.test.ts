@@ -190,7 +190,7 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     const { company, agent } = await createRunFixture(db);
     const { connection } = await createRemoteMcpToolFixture(db, company.id);
     const [endpoint] = await db.insert(chatEndpoints).values({ companyId: company.id, connectionId: connection.id, provider: "slack", publicId: randomUUID(),
-      assignedAgentId: agent.id, providerAppId: "A1", providerAccountId: "T1", botExternalId: "B1" }).returning();
+      assignedAgentId: agent.id, providerAccountId: "T1", botExternalId: "B1" }).returning();
     const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
     const answer = async (status: string, result: Record<string, unknown> | null) => {
       const id = randomUUID();
