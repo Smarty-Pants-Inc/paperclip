@@ -865,8 +865,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
   const isDedicatedAcpxRunner = isAntigravityRunner || isCopilotRunner;
-  const isExternalRunner = isDotRunner || isGrokBotRunner || isMuseRunner || isAzureFoundryRunner;
-  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isAzureFoundryRunner && (props.showAdapterTestEnvironmentButton ?? true);
+  const isOwnComputerRunner = runnerProvider === "own_computer";
+  const isExternalRunner = isDotRunner || isGrokBotRunner || isMuseRunner || isAzureFoundryRunner || isOwnComputerRunner;
+  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isAzureFoundryRunner && !isOwnComputerRunner && (props.showAdapterTestEnvironmentButton ?? true);
   const showInlineAdapterTestEnvironmentButton =
     showAdapterTestEnvironmentButton && !props.onTestActionChange && !props.compactTestFeedback;
   const isLocal = !isExternalRunner && (adapterCaps.supportsInstructionsBundle || adapterCaps.supportsSkills || adapterCaps.supportsLocalAgentJwt);
@@ -2345,7 +2346,16 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               </div>
             </Field>
           )}
-          {showAdapterTypeField && !isGrokBotRunner && !isAzureFoundryRunner && (() => {
+          {showAdapterTypeField && isOwnComputerRunner && (
+            <Field label="Harness" hint={help.adapterType}>
+              <div className="inline-flex items-center gap-1.5">
+                <AdapterMark type="own_computer" className="size-4" />
+                <span>{getAdapterLabel("own_computer")}</span>
+                <ExperimentalBadge />
+              </div>
+            </Field>
+          )}
+          {showAdapterTypeField && !isGrokBotRunner && !isAzureFoundryRunner && !isOwnComputerRunner && (() => {
             const currentHarnessChoice = activeManagedHarness
               ? activeManagedHarness.choiceId
               : isDotRunner
@@ -2714,7 +2724,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       </div>
 
       {/* ---- Configuration ---- */}
-      {(!isAzureFoundryRunner || (!isCreate && typeof config.bootstrapPromptTemplate === "string" && Boolean(config.bootstrapPromptTemplate)) || hasConfigurationAdvancedFields) && (
+      {!isOwnComputerRunner && (!isAzureFoundryRunner || (!isCreate && typeof config.bootstrapPromptTemplate === "string" && Boolean(config.bootstrapPromptTemplate)) || hasConfigurationAdvancedFields) && (
         <div data-config-section="configuration" className={cn(!cards && "border-b border-border")}>
           {cards
             ? (untitled("configuration") ? null : <h3 className="text-sm font-medium mb-3">Configuration</h3>)

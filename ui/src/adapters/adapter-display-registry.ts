@@ -152,6 +152,12 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     icon: Bot,
     experimental: true,
   },
+  own_computer: {
+    label: "A person's own computer",
+    description: "Claude Code or Codex on one person's computer. It works only for that person.",
+    icon: Bot,
+    experimental: true,
+  },
   cursor_cloud: {
     label: "Cursor Cloud",
     description: "Managed remote Cursor agent",
@@ -234,7 +240,8 @@ export function agentDisplayAdapterType(agent: { adapterType: string; adapterCon
     config.provider === "openai_dot" ||
     config.provider === "grok_bot" ||
     config.provider === "muse" ||
-    config.provider === "azure_foundry"
+    config.provider === "azure_foundry" ||
+    config.provider === "own_computer"
   ) {
     return config.provider;
   }

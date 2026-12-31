@@ -34,6 +34,7 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableMuse",
   "enableNativeRunner",
   "enableOpenAiDot",
+  "enableOwnComputer",
   "enablePaperclipDeveloperMode",
   "enableRecords",
   "enableResponsibilities",

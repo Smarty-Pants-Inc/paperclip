@@ -2723,6 +2723,7 @@ export {
   type BoardCliAuthAccessLevel,
   type CreateCliAuthChallenge,
   type ResolveCliAuthChallenge,
+  type OwnComputerTarget,
   type CreateBoardApiKey,
   type CurrentUserProfile,
   type AuthSession,

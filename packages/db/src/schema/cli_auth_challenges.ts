@@ -12,7 +12,7 @@ export const cliAuthChallenges = pgTable(
     command: text("command").notNull(),
     clientName: text("client_name"),
     requestedAccess: text("requested_access").notNull().default("board"),
-    challengeKind: text("challenge_kind").$type<"board" | "agent_key">().notNull().default("board"),
+    challengeKind: text("challenge_kind").$type<"board" | "agent_key" | "own_computer">().notNull().default("board"),
     requestedAgentName: text("requested_agent_name"),
     requestedAgentRole: text("requested_agent_role"),
     requestedCompanyId: uuid("requested_company_id").references(() => companies.id, { onDelete: "set null" }),

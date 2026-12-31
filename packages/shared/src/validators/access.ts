@@ -88,7 +88,25 @@ export type CreateCliAuthChallenge = z.infer<typeof createCliAuthChallengeSchema
 
 export const resolveCliAuthChallengeSchema = z.object({
   token: z.string().min(16).max(256),
+  ownComputer: z.object({
+    // The approval service returns the same organization-required error for an absent or empty choice.
+    companyId: z.string().guid().nullish(),
+    agentId: z.string().guid().nullable(),
+    replacesBindingId: z.string().guid().nullable(),
+    replacesRevision: z.number().int().positive().optional(),
+    /** The person's own yes to paid extra usage on their account. Only `true` is a yes; without the field it is a no. */
+    paidUsageAllowed: z.boolean().optional(),
+  }).optional(),
 });
+
+export type OwnComputerTarget = {
+  companyId: string;
+  companyName: string;
+  agentId: string | null;
+  agentName: string | null;
+  connected: { bindingId: string; name: string; revision: number } | null;
+  unavailable: string | null;
+};
 
 export type ResolveCliAuthChallenge = z.infer<typeof resolveCliAuthChallengeSchema>;
 

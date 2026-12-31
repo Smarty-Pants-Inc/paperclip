@@ -2787,15 +2787,15 @@ export function accessRoutes(
 
   const createCliAuthChallengeBodySchema = createCliAuthChallengeSchema
     .extend({
-      challengeKind: z.enum(["board", "agent_key"]).optional().default("board"),
+      challengeKind: z.enum(["board", "agent_key", "own_computer"]).optional().default("board"),
       agentName: z.string().trim().min(1).max(120).optional().nullable(),
       agentRole: z.string().trim().min(1).max(60).optional().nullable(),
     })
     .superRefine((value, ctx) => {
-      if (value.challengeKind === "agent_key" && !value.agentName?.trim()) {
+      if (value.challengeKind !== "board" && !value.agentName?.trim()) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: "agentName is required when challengeKind is 'agent_key'",
+          message: `agentName is required when challengeKind is '${value.challengeKind}'`,
           path: ["agentName"],
         });
       }
@@ -2837,15 +2837,15 @@ export function accessRoutes(
       typeof req.query.token === "string" ? req.query.token.trim() : "";
     if (!id || !token) throw notFound("CLI auth challenge not found");
     if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
-    const challenge = await boardAuth.describeCliAuthChallenge(id, token, {
-      viewerUserId: req.actor.type === "board" ? req.actor.userId : undefined,
-    });
-    if (!challenge) throw notFound("CLI auth challenge not found");
-
     const isSignedInBoardUser =
       req.actor.type === "board" &&
       (req.actor.source === "session" || req.actor.source === "cloud_tenant" || isLocalImplicit(req)) &&
       Boolean(req.actor.userId);
+    const challenge = await boardAuth.describeCliAuthChallenge(id, token, {
+      viewerUserId: req.actor.type === "board" ? req.actor.userId : undefined,
+      interactive: isSignedInBoardUser,
+    });
+    if (!challenge) throw notFound("CLI auth challenge not found");
     const canApprove =
       isSignedInBoardUser &&
       (!challenge.requestedCompanyId || Boolean(req.actor.isInstanceAdmin) || isLocalImplicit(req)
@@ -2925,9 +2925,7 @@ export function accessRoutes(
 
       const userId = req.actor.userId ?? "local-board";
       const approved = await boardAuth.approveCliAuthChallenge(
-        id,
-        req.body.token,
-        userId,
+        id, req.body.token, userId, ...(req.body.ownComputer ? [req.body.ownComputer] as const : []),
       );
 
       res.json({

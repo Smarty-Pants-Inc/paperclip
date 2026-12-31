@@ -76,7 +76,15 @@ function historicalQuestionExpr(alias: string, byAddresseeOnly = false): string 
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
       ${byAddresseeOnly ? `and historical_comment.author_user_id = ${a}.addressee_user_id` : ""}
+      and not ${anothersCommentOnComputerQuestionExpr(a, "historical_comment")}
   )))`;
+}
+
+/** A question from a person's own computer is answered by that person alone, so somebody else's comment leaves it current. */
+function anothersCommentOnComputerQuestionExpr(question: string, comment: string): string {
+  return `(${question}.addressee_user_id is not null and ${comment}.author_user_id <> ${question}.addressee_user_id
+      and exists (select 1 from muse_agent_bindings computer where computer.company_id = ${question}.company_id
+        and computer.agent_id = ${question}.created_by_agent_id and computer.kind = 'own_computer'))`;
 }
 
 /**

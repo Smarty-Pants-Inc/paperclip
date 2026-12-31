@@ -17,6 +17,30 @@ export async function withExternalExecutionAdmission<T>(tx:ExternalAdmissionTran
   if(locked?.issueId!==run.issueId)throw conflict("Native run task changed during admission.");
   return withExternalAdmissionGuard(tx,companyId,agentId,action);
 }
+/** A turn started while its agent was about to change. Nothing is written yet: the caller runs its whole transaction again. */
+export class AgentTurnStarted extends Error {
+  constructor() { super("A turn of this agent started while the agent was about to change."); }
+}
+/**
+ * For a change to the agent itself while its turns may be reporting. Takes the locks of every running turn in the order
+ * in which a turn's own reports take them: task, run, guard. Only then may the change lock the agent, its connection or
+ * anything else that a report needs. NO KEY UPDATE lets the foreign key checks of a report pass.
+ */
+export async function withRunningTurnsHeld<T>(tx: ExternalAdmissionTransaction, companyId: string, agentId: string, action: () => Promise<T>): Promise<T> {
+  const running = () => tx.select({ id: heartbeatRuns.id, issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
+  const turns = await running();
+  const runIds = turns.map(turn => turn.id), issueIds = turns.flatMap(turn => turn.issueId ?? []);
+  if (issueIds.length) await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds))).orderBy(issues.id).for("no key update");
+  if (runIds.length) await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds))).orderBy(heartbeatRuns.id).for("no key update");
+  return withExternalAdmissionGuard(tx, companyId, agentId, async () => {
+    // Queued runs are claimed under this guard, so no turn starts from here on. One that started before it is not locked yet.
+    if ((await running()).some(turn => !runIds.includes(turn.id) || (turn.issueId && !issueIds.includes(turn.issueId)))) throw new AgentTurnStarted();
+    return action();
+  });
+}
 export function externalOverlapSubqueriesSql(companyId: string, agentId: string) {
   return sql`
     EXISTS (
@@ -50,7 +74,7 @@ export function externalOverlapSubqueriesSql(companyId: string, agentId: string)
             SELECT 1 FROM ${agents}
             WHERE ${agents.id} = ${agentId}::uuid
               AND ${agents.companyId} = ${companyId}::uuid
-              AND ${agents.adapterConfig}->>'provider' IN ('openai_dot', 'grok_bot', 'muse')
+              AND ${agents.adapterConfig}->>'provider' IN ('openai_dot', 'grok_bot', 'muse', 'own_computer')
           )
         )
     ) AS "hasClaimed"

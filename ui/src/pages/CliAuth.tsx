@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import type { OwnComputerTarget } from "@paperclipai/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,7 @@ import { authApi } from "../api/auth";
 import { describeError } from "../api/errors";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { queryKeys } from "../lib/queryKeys";
+import { OwnComputerAnswered, OwnComputerApproval } from "./OwnComputerApproval";
 
 function cliAuthRetryDelay(error: unknown): number {
   const body = error instanceof ApiError && error.body && typeof error.body === "object"
@@ -52,11 +54,20 @@ export function CliAuthPage() {
       return Date.now() + cliAuthRetryDelay(error) < deadline;
     },
     retryDelay: (_failureCount, error) => cliAuthRetryDelay(error),
+    // Do not swap in a different agent or replacement while the person is deciding.
+    refetchOnWindowFocus: query => query.state.data?.challengeKind !== "own_computer",
+    refetchOnReconnect: query => query.state.data?.challengeKind !== "own_computer",
   });
   const challengeView = useQueryView(challengeQuery);
 
   const approveMutation = useMutation({
-    mutationFn: () => accessApi.approveCliAuthChallenge(challengeId, token),
+    mutationFn: (answer?: { target: OwnComputerTarget; paidUsageAllowed: boolean }) => accessApi.approveCliAuthChallenge(challengeId, token, answer && {
+      companyId: answer.target.companyId, agentId: answer.target.agentId, replacesBindingId: answer.target.connected?.bindingId ?? null,
+      replacesRevision: answer.target.connected?.revision, paidUsageAllowed: answer.paidUsageAllowed,
+    }),
+    onError: async (error, answer) => {
+      if (answer && error instanceof ApiError && error.status === 409) await challengeQuery.refetch();
+    },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await challengeQuery.refetch();
@@ -100,6 +111,12 @@ export function CliAuthPage() {
   const challenge = challengeQuery.data;
   if (!challenge) {
     return <div className="mx-auto max-w-xl py-10 text-sm text-destructive">CLI auth challenge unavailable.</div>;
+  }
+
+  const ownComputer = challenge.challengeKind === "own_computer";
+  const computerName = challenge.clientName ?? "This computer";
+  if (ownComputer && (challenge.status === "approved" || challenge.status === "cancelled")) {
+    return <OwnComputerAnswered computerName={computerName} allowed={challenge.status === "approved"} />;
   }
 
   if (challenge.status === "approved") {
@@ -149,6 +166,17 @@ export function CliAuthPage() {
     );
   }
 
+  if (ownComputer) {
+    const failure = approveMutation.error ?? cancelMutation.error;
+    return <OwnComputerApproval key={challenge.id} computerName={computerName}
+      targets={challenge.ownComputerTargets ?? []} requestedCompanyId={challenge.requestedCompanyId}
+      command={challenge.command} canApprove={challenge.canApprove && !challengeQuery.isRefetchError}
+      busy={approveMutation.isPending ? "allow" : cancelMutation.isPending ? "refuse" : null}
+      error={failure instanceof ApiError && failure.status === 409 ? "Something changed since this page was opened. Review the details again."
+        : failure ? describeError(failure as unknown).body : undefined}
+      onAllow={(target, paidUsageAllowed) => approveMutation.mutate({ target, paidUsageAllowed })} onRefuse={() => cancelMutation.mutate()} />;
+  }
+
   return (
     <div className="mx-auto max-w-xl py-10">
       <Card className="block p-6">
@@ -194,7 +222,7 @@ export function CliAuthPage() {
 
         <div className="mt-5 flex gap-3">
           <Button
-            onClick={() => approveMutation.mutate()}
+            onClick={() => approveMutation.mutate(undefined)}
             disabled={!challenge.canApprove || approveMutation.isPending || cancelMutation.isPending}
           >
             {approveMutation.isPending ? "Approving..." : "Approve CLI access"}
