@@ -5,6 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { createDb, environmentLeases, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { waitForReal } from "../__tests__/helpers/deferred-execution-receipt-harness.js";
 import { getStorageService } from "../storage/index.js";
 import { acceptedRemoteExport, action, connectionString, db, run, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -90,7 +91,8 @@ describe("a saved remote workspace waiting only for its stop", () => {
       await worker.ready;
       vi.setSystemTime(f.now + 17_000);
       await f.confirm();
-      await expect.poll(async () => (await f.finalizer()).phase, { timeout: 4_000 }).toBe("workspace_finalizing");
+      // Waiting for the worker's transaction must not advance the receipt clock as expect.poll does.
+      await waitForReal(async () => expect((await f.finalizer()).phase).toBe("workspace_finalizing"), { timeout: 4_000 });
       expect(errors).toEqual([]);
     } finally { await coordinator.stop(); await worker.stop(); }
     expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0,
