@@ -209,7 +209,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..771209b77b8482a6ba1ae4fbb5efbb52
      rows = 0
  
 diff --git a/cjs/src/index.js b/cjs/src/index.js
-index f09c61c7e998f411560b95c9a8e1ed6a97972c11..749590461cbbe3cc3efe59724793e79bbf6e7127 100644
+index f09c61c7e998f411560b95c9a8e1ed6a97972c11..14a3768b71b7cd55caed37de541987510e47f8da 100644
 --- a/cjs/src/index.js
 +++ b/cjs/src/index.js
 @@ -48,6 +48,7 @@ module.exports = Postgres
@@ -237,9 +237,12 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..749590461cbbe3cc3efe59724793e79b
  
      Object.entries(options.types).reduce((acc, [name, type]) => {
        acc[name] = (x) => new Parameter(x, type.to)
-@@ -205,7 +207,7 @@ function Postgres(a, b) {
+@@ -203,9 +205,9 @@ function Postgres(a, b) {
+   async function reserve() {
+     const queue = Queue()
      const c = open.length
-       ? open.shift()
+-      ? open.shift()
++      ? take()
        : await new Promise((resolve, reject) => {
 -        const query = { reserve: resolve, reject }
 +        const query = { reserve: resolve, reject: options.admission ? error => (queries.remove(query), reject(error)) : reject }
@@ -305,12 +308,33 @@ index f09c61c7e998f411560b95c9a8e1ed6a97972c11..749590461cbbe3cc3efe59724793e79b
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -493,6 +516,8 @@ function parseOptions(a, b) {
+@@ -326,12 +349,18 @@ function Postgres(a, b) {
+     return new Parameter(x, type || (x.length ? inferType(x) || 25 : 0), options.shared.typeArrayMap)
+   }
+ 
++  // In turn by default. With reuse_last the connection used last goes on, and
++  // those the pool does not need rest until idle_timeout closes them.
++  function take() {
++    return options.reuse_last ? open.pop() : open.shift()
++  }
++
+   function handler(query) {
+     if (ending)
+       return query.reject(Errors.connection('CONNECTION_ENDED', options, options))
+ 
+     if (open.length)
+-      return go(open.shift(), query)
++      return go(take(), query)
+ 
+     if (closed.length)
+       return connect(closed.shift(), query)
+@@ -493,6 +522,9 @@ function parseOptions(a, b) {
      onclose         : o.onclose,
      onparameter     : o.onparameter,
      socket          : o.socket,
 +    auto_select_family_attempt_timeout: o.auto_select_family_attempt_timeout,
 +    admission       : o.admission,
++    reuse_last      : o.reuse_last,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
@@ -384,10 +408,10 @@ index 45327f2fabcdbf8f8ec5020675012c310c04fee6..f226aaedf67c806f85a1e89af87c9012
  
    execute() {
 diff --git a/cjs/src/queue.js b/cjs/src/queue.js
-index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630feadbda2 100644
+index 8438f5da92cf7637d98a33491d75c75b1c817c25..5dd1f3b18b43e0a93e190d3c4cc4639f25463530 100644
 --- a/cjs/src/queue.js
 +++ b/cjs/src/queue.js
-@@ -9,10 +9,10 @@ function Queue(initial = []) {
+@@ -9,18 +9,29 @@ function Queue(initial = []) {
        return xs.length - index
      },
      remove: (x) => {
@@ -400,8 +424,17 @@ index 8438f5da92cf7637d98a33491d75c75b1c817c25..1c9a330fa173ecae84219055368cf630
 +        : (xs.splice(at, 1), x)
      },
      push: (x) => (xs.push(x), x),
++    pop: () => {
++      const out = xs.pop()
++      if (index === xs.length) {
++        index = 0
++        xs = []
++      }
++      return out
++    },
      shift: () => {
-@@ -21,6 +21,9 @@ function Queue(initial = []) {
+       const out = xs[index++]
+ 
        if (index === xs.length) {
          index = 0
          xs = []
@@ -622,7 +655,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..a5de1593794523a7fa5fa2154eebda4d
      rows = 0
  
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..0f12aa4a93b50f90ab864e26c70df32c738c4341 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..67e2bb9f434a2d6149083611d42c960d663e910f 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -48,6 +48,7 @@ export default Postgres
@@ -650,9 +683,12 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..0f12aa4a93b50f90ab864e26c70df32c
  
      Object.entries(options.types).reduce((acc, [name, type]) => {
        acc[name] = (x) => new Parameter(x, type.to)
-@@ -205,7 +207,7 @@ function Postgres(a, b) {
+@@ -203,9 +205,9 @@ function Postgres(a, b) {
+   async function reserve() {
+     const queue = Queue()
      const c = open.length
-       ? open.shift()
+-      ? open.shift()
++      ? take()
        : await new Promise((resolve, reject) => {
 -        const query = { reserve: resolve, reject }
 +        const query = { reserve: resolve, reject: options.admission ? error => (queries.remove(query), reject(error)) : reject }
@@ -718,12 +754,33 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..0f12aa4a93b50f90ab864e26c70df32c
          c.queue === full
            ? queries.push(q)
            : c.execute(q) || move(c, full)
-@@ -493,6 +516,8 @@ function parseOptions(a, b) {
+@@ -326,12 +349,18 @@ function Postgres(a, b) {
+     return new Parameter(x, type || (x.length ? inferType(x) || 25 : 0), options.shared.typeArrayMap)
+   }
+ 
++  // In turn by default. With reuse_last the connection used last goes on, and
++  // those the pool does not need rest until idle_timeout closes them.
++  function take() {
++    return options.reuse_last ? open.pop() : open.shift()
++  }
++
+   function handler(query) {
+     if (ending)
+       return query.reject(Errors.connection('CONNECTION_ENDED', options, options))
+ 
+     if (open.length)
+-      return go(open.shift(), query)
++      return go(take(), query)
+ 
+     if (closed.length)
+       return connect(closed.shift(), query)
+@@ -493,6 +522,9 @@ function parseOptions(a, b) {
      onclose         : o.onclose,
      onparameter     : o.onparameter,
      socket          : o.socket,
 +    auto_select_family_attempt_timeout: o.auto_select_family_attempt_timeout,
 +    admission       : o.admission,
++    reuse_last      : o.reuse_last,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
      shared          : { retries: 0, typeArrayMap: {} },
@@ -797,10 +854,10 @@ index 0d44a15cd9e42beaf11d4be6ccde60223e09508a..999424d6ed8c0d61ae5fb0c1478638a3
  
    execute() {
 diff --git a/src/queue.js b/src/queue.js
-index c4ef97164f057db99dce1b9af3401dbb1af37e31..46e7ade55c0a3250137a21117c03ce9166b40bc2 100644
+index c4ef97164f057db99dce1b9af3401dbb1af37e31..8491fc5718bb7bf0e2416668c362d1506d286ccb 100644
 --- a/src/queue.js
 +++ b/src/queue.js
-@@ -9,10 +9,10 @@ function Queue(initial = []) {
+@@ -9,18 +9,29 @@ function Queue(initial = []) {
        return xs.length - index
      },
      remove: (x) => {
@@ -813,8 +870,17 @@ index c4ef97164f057db99dce1b9af3401dbb1af37e31..46e7ade55c0a3250137a21117c03ce91
 +        : (xs.splice(at, 1), x)
      },
      push: (x) => (xs.push(x), x),
++    pop: () => {
++      const out = xs.pop()
++      if (index === xs.length) {
++        index = 0
++        xs = []
++      }
++      return out
++    },
      shift: () => {
-@@ -21,6 +21,9 @@ function Queue(initial = []) {
+       const out = xs[index++]
+ 
        if (index === xs.length) {
          index = 0
          xs = []
