@@ -56,7 +56,7 @@ async function carriers(db: Db, task: Task, asking: string | null): Promise<Carr
     retry: sql<boolean>`exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
       and (${agentWakeupRequests.id} = ${heartbeatRuns.wakeupRequestId} or ${agentWakeupRequests.runId} = ${heartbeatRuns.id}) and ${personsRetry})`,
     stop: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${result}->'cancellation', 'personStop', ${result}->'personStop')`,
-  }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, open.map(run => run.id))) : []).map(run => [run.id, run]));
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, open.map(run => run.id)))) : []).map(run => [run.id, run]));
   const wakes = await db.select({ agentId: agentWakeupRequests.agentId, reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload, retry: personsRetry })
     .from(agentWakeupRequests).innerJoin(agents, eq(agents.id, agentWakeupRequests.agentId)).where(and(
       eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
@@ -110,7 +110,7 @@ async function justSent(db: Db, task: Task): Promise<"answer" | "message" | null
   const unnamed = (id: SQL) => sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
     and ${agentWakeupRequests.payload}->>'issueId' = ${issueId} and strpos(${agentWakeupRequests.payload}::text, ${id}::text) > 0)`;
   // The answer to a question is delivered by a record of its own. Another card's answer has none.
-  const delivery = (status: SQL) => sql`exists (select 1 from ${issueQuestionResponseDeliveries} sent where sent.interaction_id = ${card.id} and ${status})`;
+  const delivery = (status: SQL) => sql`exists (select 1 from ${issueQuestionResponseDeliveries} sent where sent.company_id = ${companyId} and sent.interaction_id = ${card.id} and ${status})`;
   const [answer] = await db.select({ by: card.resolvedByUserId }).from(card).where(and(eq(card.companyId, companyId), eq(card.issueId, issueId), isNotNull(card.resolvedByUserId),
     or(delivery(sql`sent.status in ('pending', 'delivering')`),
       and(sql`not ${delivery(sql`true`)}`, gt(card.resolvedAt, JUST_NOW), unnamed(sql`${card.id}`),
@@ -156,6 +156,9 @@ async function whatWaits(db: Db, task: Task, asking: string | null): Promise<"an
   return justSent(db, task);
 }
 
+/** A person's message, as it was saved on a task that was done by then, and when that task was completed. */
+export const savedOnDoneTask = new WeakMap<object, { completedAt: Date | null }>();
+
 type Change = { status?: unknown; assigneeAgentId?: string | null; blockedByIssueIds?: string[]; /** The task is given back: it has no agent any more. */ givenBack?: boolean };
 /**
  * Whether a change ends the start that is to bring what waits. Nothing starts on a closed task. A task that is put aside, or gets a new blocker, throws
@@ -182,7 +185,7 @@ function endsHerStart(task: Task, { status, assigneeAgentId, blockedByIssueIds, 
 export async function assertNoPersonMessageWaits(db: Db, task: Task, change: Change, runId: string | null) {
   // Nothing is read for a change that is always allowed.
   if (!endsHerStart(task, change, false, "answer")) return;
-  const [run] = runId ? await db.select({ worksOn: boundRunIssueIdSql() }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
+  const [run] = runId ? await db.select({ worksOn: boundRunIssueIdSql() }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, runId))) : [];
   const ownRun = run?.worksOn === task.id;
   if (ownRun && !endsHerStart(task, change, true, "answer")) return;
   const waits = await whatWaits(db, task, runId);
@@ -214,7 +217,7 @@ export async function giveTaskBack(db: Db, { companyId, issueId, runId }: { comp
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->'executionWait' is null`)).orderBy(asc(agentWakeupRequests.id)).for("update");
     for (const { id } of waiting) {
       await tx.update(agentWakeupRequests).set({ updatedAt: new Date(), payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ executionWait })}::jsonb` })
-        .where(eq(agentWakeupRequests.id, id));
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, id)));
       await notifyDeferredExecutionWork(tx, { companyId, requestId: id, immediate: true });
     }
   });

@@ -17,7 +17,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyMergeConfirmationWork } from "./merged-pr-confirmation-notifications.js";
-import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
+import { assertNoPersonMessageWaits, savedOnDoneTask } from "./person-message-waits.fork.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyNativeHarnessBackupExpiration } from "./native-harness-backup-expiration-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
@@ -15887,8 +15887,8 @@ export function issueService(db: Db) {
               ownership: {
                 ...adopted,
                 adoptedFromRunId: null as string | null,
-                // Fork: this very call has taken the task for the run.
-                taken: adopted.checkoutRunId === actorRunId,
+                // Fork: this very call has taken the free task for the run. A run that the queue had entered there before keeps the task.
+                taken: adopted.checkoutRunId === actorRunId && candidate.executionRunId == null,
               },
               latest: null,
             };
@@ -16721,6 +16721,8 @@ export function issueService(db: Db) {
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
           conversationAgentId: issues.conversationAgentId,
+          status: issues.status,
+          completedAt: issues.completedAt,
         })
         .from(issues)
         .where(eq(issues.id, issueId));
@@ -16732,6 +16734,8 @@ export function issueService(db: Db) {
           projectId: string | null;
           executionPolicy: unknown;
           conversationAgentId: string | null;
+          status: string;
+          completedAt: Date | null;
         }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
@@ -17502,7 +17506,10 @@ export function issueService(db: Db) {
         }
       }
 
-      return redactIssueComment(comment, currentUserRedactionOptions.enabled);
+      const saved = redactIssueComment(comment, currentUserRedactionOptions.enabled);
+      // Fork: this write holds the task's lock, so the close came before the message.
+      if (actor.userId && issue.status === "done") savedOnDoneTask.set(saved, { completedAt: issue.completedAt });
+      return saved;
     },
 
     createAttachment: async (input: {
