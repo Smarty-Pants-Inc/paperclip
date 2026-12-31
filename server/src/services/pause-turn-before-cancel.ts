@@ -310,9 +310,14 @@ export async function saveCompanyStopMessages(tx: Db, companyId: string, request
     .where(inArray(agentWakeupRequests.id, rows.map(row => row.id)));
 }
 
-/** A person's request the company's STOP leaves waiting (saveCompanyStopMessages, and the two that come back by their own way). */
-export const keptByCompanyStopSql = sql`coalesce(${personWaitingWakeSql} and (${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
-  or ${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%' or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null), false)`;
+/** A person's request the company's STOP leaves waiting (saveCompanyStopMessages, and the two that come back by their own way). So does a
+ * message that a stopped start handed back for the Resume (native-predispatch-input.ts): it keeps the hour it was sent, before the STOP,
+ * and a second press must not take it for something that still waited. */
+export const keptByCompanyStopSql = sql`coalesce((${personWaitingWakeSql} and (${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
+  or ${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%' or ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null))
+  or (${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null and ${agentWakeupRequests.requestedByActorType} = 'user'
+    and ${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'
+    and ${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb), false)`;
 
 type PausingAgent = Pick<typeof agents.$inferSelect, "lifecycleState" | "lifecycleHolds" | "lifecycleOperation">;
 type QueuedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "status" | "startedAt" | "controllerBootId"
