@@ -297,6 +297,34 @@ const TRANSACTIONAL_RECOVERY_REFUSALS = new Set([
   "paperclip_runner_tool_idempotency_conflict", "paperclip_runner_tool_input_invalid",
   "paperclip_runner_tool_mode_denied",
 ]);
+
+// Only these handlers do all their writing inside the receipt transaction.
+// In particular, reassignment may already have stopped work, and file and
+// instruction tools may already have changed storage. This is NOT a replay list.
+const ROLLBACK_ONLY_WRITES = new Set([
+  ...TRANSACTIONAL_RECEIPT_OPERATIONS, "request_human_input", "report_progress",
+  "create_task", "set_dependencies", "set_task_monitor",
+]);
+
+function transactionalRefusal(error: unknown): error is Error {
+  return error instanceof HttpError ? error.status >= 400 && error.status < 500
+    : error instanceof Error && TRANSACTIONAL_RECOVERY_REFUSALS.has(error.message);
+}
+
+// Preserve the original exception for tracing and other drivers. Only the
+// external handler converts a proven refusal to the existing failed outcome.
+const refusal = Symbol("toolRefusal");
+function refused<T extends Error>(tool: string, error: T) {
+  return Object.assign(error, { [refusal]: tool });
+}
+
+export function externalToolRefusal(tool: string, error: unknown) {
+  // A nested call's refusal says nothing about its enclosing script.
+  if (!(error instanceof Error) || !(refusal in error) || error[refusal] !== tool
+    || ("code" in error && error.code === "semantic_tool_outcome_unknown")) throw error;
+  return { outcome: "failed", error: error.message.slice(0, 4_096) };
+}
+
 // Closed vocabulary for run-log and OpenTelemetry `operation` attributes. It is
 // derived from the same definition lists this authority dispatches, so a new
 // first-party tool is attributed without a second list. App and assigned MCP
@@ -335,6 +363,10 @@ const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
   "paperclip_runner_read_result_too_large",
 ]);
+function readRefusal(error: unknown): error is Error {
+  return error instanceof Error && (RECOVERABLE_READ_ERRORS.has(error.message.split(":")[0]!)
+    || (error instanceof HttpError && [400, 404, 422].includes(error.status)));
+}
 // A tool result travels as one durable PRP command. A document read larger than
 // that bound cannot be journaled: it would disconnect the run, and restart
 // recovery would read it again and fail the run. Return a small named error.
@@ -1043,11 +1075,9 @@ export class PaperclipRunnerToolAuthority {
     } catch (error) {
       // Each of these is raised before the transaction commits, so it rolls the
       // write back: the call's outcome is this refusal, not an unknown one.
-      const definite = error instanceof HttpError ? error.status >= 400 && error.status < 500
-        : error instanceof Error && TRANSACTIONAL_RECOVERY_REFUSALS.has(error.message);
-      if (!definite) throw error;
+      if (!transactionalRefusal(error)) throw error;
       return { isError: true, result: {
-        success: false, contentItems: [{ type: "inputText", text: (error as Error).message }],
+        success: false, contentItems: [{ type: "inputText", text: error.message }],
       } };
     }
   }
@@ -1062,8 +1092,7 @@ export class PaperclipRunnerToolAuthority {
     } catch (error) {
       // A known read failure is a tool outcome, not a failed transport. Keep
       // authorization, uncertain effects, and unexpected storage errors fatal.
-      if (!(error instanceof Error && (RECOVERABLE_READ_ERRORS.has(error.message.split(":")[0]!)
-        || (error instanceof HttpError && [400, 404, 422].includes(error.status))))) throw error;
+      if (!readRefusal(error)) throw error;
       await this.binding.assertBridgeAuthority?.();
       await this.#boundContext();
       return { isError: true, result: {
@@ -1108,14 +1137,14 @@ export class PaperclipRunnerToolAuthority {
 
   async #assertToolScopeUntimed(tool: string): Promise<void> {
     // Not advertised while switched off, so never authorized either: a forged call is refused, not run.
-    if (tool === RUN_PAPERCLIP_SCRIPT && !runPaperclipScriptEnabled()) throw forbidden("Tool is not available to this run");
+    if (tool === RUN_PAPERCLIP_SCRIPT && !runPaperclipScriptEnabled()) throw refused(tool, forbidden("Tool is not available to this run"));
     if (this.binding.museRuntime) {
       await this.binding.assertBridgeAuthority?.();
-      if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw forbidden("This operation is outside the Muse first-party runtime profile");
+      if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw refused(tool, forbidden("This operation is outside the Muse first-party runtime profile"));
     }
-    if (this.binding.firstPartyOnly && (EXTERNAL_WORKSPACE_OPERATIONS.has(tool) || tool.startsWith("workspace_"))) throw forbidden("Paperclip workspace access is unavailable to this Grok Bot session.");
+    if (this.binding.firstPartyOnly && (EXTERNAL_WORKSPACE_OPERATIONS.has(tool) || tool.startsWith("workspace_"))) throw refused(tool, forbidden("Paperclip workspace access is unavailable to this Grok Bot session."));
     if (this.binding.nativeReview && tool !== "resolve_review" && !NATIVE_REVIEW_READ_TOOLS.has(tool)) {
-      throw forbidden("This review run may only inspect the assigned task and resolve its review.");
+      throw refused(tool, forbidden("This review run may only inspect the assigned task and resolve its review."));
     }
   }
 
@@ -1124,7 +1153,13 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
-    return asAgentCall(() => this.#execute(call));
+    try {
+      return await asAgentCall(() => this.#execute(call));
+    } catch (error) {
+      if (RECOVERABLE_READ_OPERATIONS.has(call.tool) && !this.binding.assignedMcpTools?.has(call.tool)
+        && !isConnectorTool(call.tool) && readRefusal(error)) throw refused(call.tool, error);
+      throw error;
+    }
   }
 
   async #grokAttachmentResult<T>(
@@ -1148,7 +1183,7 @@ export class PaperclipRunnerToolAuthority {
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
       const variantError = toolInputVariantError(call.tool, call.arguments);
-      if (variantError) throw unprocessable(variantError);
+      if (variantError) throw refused(call.tool, unprocessable(variantError));
     }
     await this.#assertToolScope(call.tool);
     if (call.tool !== "get_task_context" || this.binding.assignedMcpTools?.has(call.tool)) {
@@ -1424,7 +1459,7 @@ export class PaperclipRunnerToolAuthority {
         context.issue.workMode as "standard" | "planning" | "ask",
       )
     ) {
-      throw new Error("paperclip_runner_tool_mode_denied");
+      throw refused(call.tool, new Error("paperclip_runner_tool_mode_denied"));
     }
     // Fork: Plan mode writes the plan and nothing else.
     const planRefusal = planModeToolRefusal(context.issue.workMode, call.tool, input);
@@ -5228,6 +5263,11 @@ export class PaperclipRunnerToolAuthority {
         return result;
       } catch (error) {
         await options.onDefinitePreCommitFailure?.().catch(() => undefined);
+        // Inside the callback: the transaction must roll back. Neither a
+        // failed COMMIT nor a later publish/wake passes through this catch.
+        if (effect && !options.receiptOnly && ROLLBACK_ONLY_WRITES.has(operationId) && transactionalRefusal(error)) {
+          throw refused(operationId, error);
+        }
         throw error;
       }
     };
@@ -5841,7 +5881,8 @@ function withAddresseeRefusalCode(error: unknown): unknown {
   if (!(error instanceof HttpError)) return error;
   const { code } = record(error.details);
   if (typeof code !== "string" || !ADDRESSEE_REFUSAL_CODES.has(code)) return error;
-  return new HttpError(error.status, `${code}: ${error.message}`, error.details);
+  const coded = new HttpError(error.status, `${code}: ${error.message}`, error.details);
+  return refusal in error && typeof error[refusal] === "string" ? refused(error[refusal], coded) : coded;
 }
 
 function requiredString(value: unknown): string {

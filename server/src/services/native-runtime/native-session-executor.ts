@@ -444,7 +444,7 @@ import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { inspectPriorRemoteSandboxLeases, nativeRunNeverOpened, nativeRunStartNeverReachedRunner } from "./native-never-opened-run.js";
-import { nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { externalToolRefusal, nativeToolTelemetryOperation, PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { traceSearchReady } from "./trace-search-tool.js";
 import {
   dispatchToolCallback, interruptedToolCallbackOutcome, recoverToolCallback, toolCallbackRunningInThisProcess,
@@ -27434,7 +27434,8 @@ async function createRunnerdBackendWithinSessionClaim(
     const backendOptions = {
       onSpawn: input.onSpawn, dynamicTools,
       dynamicToolHandler: async (call: Parameters<SessionAuthorityEpoch["execute"]>[0]) => {
-        await assertExternalNativeRunAuthority(input.db, externalExecution); return authorityEpoch.execute(call);
+        await assertExternalNativeRunAuthority(input.db, externalExecution);
+        return authorityEpoch.execute(call).catch(error => externalToolRefusal(call.tool, error));
       },
       completionFeedback: async (result: PrpStructuredRunResult) => {
         await assertExternalNativeRunAuthority(input.db, externalExecution); await timeController("tool_authority", () => authorityEpoch.definitions());
