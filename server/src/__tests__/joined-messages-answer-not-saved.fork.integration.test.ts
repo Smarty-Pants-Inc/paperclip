@@ -9,6 +9,7 @@ import { recordRunPresentationDecision } from "../services/heartbeat/run-complet
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { ensureSteeredWakeRelease } from "../services/pending-steered-wake-release.js";
 import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -264,6 +265,27 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await turn.pass();
     expect(await turn.done()).toEqual(answered ? ["roses"] : ["leeks", "roses"]);
     if (answered) expect((await turn.leeks()).status).toBe("cancelled");
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+  }, 60_000);
+
+  it("the turn's own end starts what waits although the worker writes the note again in between", async () => {
+    const turn = await turnEnded();
+    await turn.saves(["peas", "leeks"]);
+    let own!: ReturnType<typeof turn.ownEnd>;
+    await other.transaction(async tx => {
+      // The handback goes past this lock and clears the note. Only the drain behind it has to wait.
+      await tx.select().from(issues).where(eq(issues.id, turn.issueId)).for("key share");
+      own = turn.ownEnd();
+      await vi.waitFor(async () => expect(Number((await other.execute(sql`select count(*) as n from pg_locks where not granted`))[0]!.n)).toBe(1), { timeout: 5_000 });
+      expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+      // The worker had picked the turn up while the note was still there.
+      await ensureSteeredWakeRelease(other, turn);
+    });
+    await own;
+    expect((await turn.result()).steeredWakeReleasePending).toBe(true);
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, turn.companyId), eq(heartbeatRuns.status, "queued"))), "roses must not depend on the worker").toHaveLength(1);
+    await turn.pass();
+    expect(await turn.done(), "once").toEqual(["roses"]);
     expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
   }, 60_000);
 
