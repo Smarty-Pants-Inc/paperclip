@@ -1,6 +1,7 @@
 import { hasMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
+import { liesInside, neverHadTurn } from "./earlier-start-without-turn.fork.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
@@ -112,11 +113,33 @@ export async function ownedWorkspaceRecoveryLease(db: Db, input: WorkspaceRecove
   const source = inspected.sources.find(item => item.lease.id === input.leaseId);
   if (!source) throw workspaceSourceBindingFailure("recovery_lease_not_selected");
   if (source.environment.id !== input.environmentId) throw workspaceSourceBindingFailure("recovery_environment_mismatch");
-  if (source.lease.status !== "pending_cleanup" || source.lease.metadata?.pendingCleanupInFlight !== true)
+  assertRecoveryLeaseClaimed(source.lease, input.ownership);
+  await input.ownership.assertHeld();
+  return source;
+}
+
+function assertRecoveryLeaseClaimed(lease: typeof environmentLeases.$inferSelect, ownership: NativeWorkspaceFinalizationOwnership) {
+  if (lease.status !== "pending_cleanup" || lease.metadata?.pendingCleanupInFlight !== true)
     throw workspaceSourceBindingFailure("recovery_lease_not_claimed");
-  if (source.lease.metadata?.pendingCleanupAttemptId !== input.ownership.token)
+  if (lease.metadata?.pendingCleanupAttemptId !== ownership.token)
     throw workspaceSourceBindingFailure("recovery_owner_mismatch");
-  if (!readStopOnlyCleanup(source.lease)) throw workspaceSourceBindingFailure("recovery_stop_intent_missing");
+  if (!readStopOnlyCleanup(lease)) throw workspaceSourceBindingFailure("recovery_stop_intent_missing");
+}
+
+/** Fork: the same for a source that could not be verified. Its files are only copied, never applied, so the claim on the lease is enough.
+ * Only for a hold that has given up (workspace-recovery-fallback.ts): an attempt that saves files never gets past the source check. */
+export async function claimedWorkspaceRecoveryLease(db: Db, input: WorkspaceRecoverySourceIdentity & {
+  leaseId: string; environmentId: string; ownership: NativeWorkspaceFinalizationOwnership;
+}) {
+  const [source] = await db.select({ lease: environmentLeases, environment: environments }).from(environmentLeases)
+    .innerJoin(environments, eq(environments.id, environmentLeases.environmentId)).where(and(eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.id, input.leaseId), eq(environmentLeases.heartbeatRunId, input.runId), eq(environments.id, input.environmentId)));
+  if (!source) throw workspaceSourceBindingFailure("source_lease_not_bound");
+  const [hold] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.id, input.actionId)));
+  const recovery = readSystemRecovery(hold?.evidence);
+  if (recovery?.state !== "exhausted" || recovery.sourceRunId !== input.runId) throw workspaceSourceBindingFailure("recovery_lease_not_selected");
+  assertRecoveryLeaseClaimed(source.lease, input.ownership);
   await input.ownership.assertHeld();
   return source;
 }
@@ -263,6 +286,9 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
       const priorSaved = priorReference ? priorReference.state === "finalized" && Boolean(priorReference.finalHostSha256)
         : priorRemote?.state === "saved" && Boolean(priorRemote.snapshotId) && Boolean(remoteDescriptor)
           && priorRemote.epoch < remoteDescriptor!.epoch;
+      // Fork: once a folder was given up, the next start got a new one in the same sandbox. An earlier run needs no equal path then: it ended,
+      // its own folder was saved, and today's was only made afterwards, for a later epoch. Only an earlier folder inside today's is still refused.
+      const priorElsewhere = priorRemote !== null && remoteDescriptor !== null && !liesInside(priorRemote.remoteCwd, remoteCwd);
       const priorOwner = priorOwners.find(item => item.runId === predecessor.heartbeatRunId);
       if (!prior || prior.runtimeMode !== "native" || prior.agentId !== run.agentId ||
           !predecessor.issueId || prior.nativeIssueId !== predecessor.issueId || priorOwner?.issueId !== predecessor.issueId ||
@@ -270,8 +296,18 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
           (prior.controllerLeaseExpiresAt && prior.controllerLeaseExpiresAt > new Date()) ||
           !priorOwner || priorOwner.leaseOwner || !["committed", "terminal_failure", "applied"].includes(priorOwner.phase) ||
           !priorDescriptor || !priorSaved || priorDescriptor.leaseId !== predecessor.id || priorDescriptor.providerLeaseId !== lease.providerLeaseId ||
-          priorDescriptor.workspaceId !== descriptor!.workspaceId || priorDescriptor.remoteCwd !== remoteCwd)
+          priorDescriptor.workspaceId !== descriptor!.workspaceId || (priorDescriptor.remoteCwd !== remoteCwd && !priorElsewhere)) {
+        // Fork: an earlier start that provably never had a turn left nothing to save, so it needs neither a save nor, before it was
+        // claimed, a coordinator. Everything that says whose it is and that it is over is asked of it all the same.
+        const rawPrior = prior?.runnerProfileJson;
+        const priorBound = priorDescriptor ? priorDescriptor.leaseId === predecessor.id && priorDescriptor.providerLeaseId === lease.providerLeaseId
+          && priorDescriptor.workspaceId === descriptor!.workspaceId && (!priorRemote || !remoteDescriptor || priorRemote.epoch < remoteDescriptor.epoch)
+          : rawPrior?.nativeWorkspaceSync == null && rawPrior?.remoteWorkspace == null;
+        if (prior && predecessor.issueId && priorBound && prior.agentId === run.agentId && terminalWorkspaceRunStates.includes(prior.status)
+          && !adapterExecutionControls.has(prior.id) && !(prior.controllerLeaseExpiresAt && prior.controllerLeaseExpiresAt > new Date())
+          && await neverHadTurn(db, prior, predecessor)) continue;
         throw new SystemRecoveryFailure("allocation_ownership_ambiguous", "service_required");
+      }
     }
     // Snapshot export writes only a new staging directory. A native baseline
     // merge additionally needs exclusive ownership of its host destination.

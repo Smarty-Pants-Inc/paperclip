@@ -62,6 +62,12 @@ describe.skipIf(!support.supported)("an Agent Chat paused before its first messa
       !["cancelled", "skipped", "completed", "failed"].includes(wake.status)
       && (queuedCommentIdsFromWakePayload(wake.payload).includes(commentId) || (wake.payload as { commentId?: string } | null)?.commentId === commentId));
   }
+  async function queuedRun(f: Chat) {
+    const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")));
+    expect(runs).toHaveLength(1);
+    return runs[0]!;
+  }
   async function report(label: string, f: Chat, nextId?: string) {
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
@@ -141,9 +147,29 @@ describe.skipIf(!support.supported)("an Agent Chat paused before its first messa
   }, 60_000);
 
   // A boundary that names a comment no longer present cannot show the session is older than the run: no hand-back.
+  // The queued run is a legacy one without a session stamp, so the Pause uses the boundary fallback.
   it("does not hand ORIGINAL back when the chat's boundary comment cannot be read", async () => {
     const f = await seed();
+    const run = await queuedRun(f);
+    const legacyContext = { ...(run.contextSnapshot as Record<string, unknown>) };
+    delete legacyContext.conversationSessionGeneration;
+    await db.update(heartbeatRuns).set({ contextSnapshot: legacyContext }).where(eq(heartbeatRuns.id, run.id));
     await db.update(issues).set({ conversationBoundaryCommentId: randomUUID() }).where(eq(issues.id, f.issueId));
+    await pause(f);
+    expect((await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+      sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`)))).toEqual([]);
+  }, 60_000);
+
+  // A real /new after the run was queued moves the issue's generation ahead of the run's stamp: no hand-back.
+  it("does not hand ORIGINAL back when a stamped run's generation is behind the issue's", async () => {
+    const f = await seed();
+    const run = await queuedRun(f);
+    expect((run.contextSnapshot as { conversationSessionGeneration?: unknown }).conversationSessionGeneration).toBe(0);
+    const [boundary] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: f.userId, body: "/new", clientRequestId: randomUUID(), createdAt: new Date(Date.now() + 1_000) }).returning();
+    await db.update(issues).set({ conversationSessionGeneration: 1, conversationBoundaryCommentId: boundary!.id })
+      .where(eq(issues.id, f.issueId));
+    await db.update(issueComments).set({ conversationSessionGeneration: 1 }).where(eq(issueComments.id, boundary!.id));
     await pause(f);
     expect((await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
       sql`${agentWakeupRequests.idempotencyKey} like 'continuous-unanswered:%'`)))).toEqual([]);

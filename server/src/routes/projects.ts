@@ -1,9 +1,11 @@
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertAgentActorHoldsAddedEnvSecretRefs } from "../services/agent-held-secrets.js";
 import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessRequestContext } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -201,7 +203,10 @@ export function projectRoutes(db: Db) {
     if (actor.type === "board" && actor.userId) {
       if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
       if (actor.userId === project.privacyOwnerUserId || actor.userId === project.personalOwnerUserId) return true;
-      const instanceAdmin = actor.source !== "cloud_tenant" && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
+      const instanceAdmin = actor.source !== "cloud_tenant"
+        && !actor.ignoreInstanceAdmin
+        && actor.isInstanceAdmin !== false
+        && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
         .where(and(eq(instanceUserRoles.userId, actor.userId), eq(instanceUserRoles.role, "instance_admin"))).limit(1).then(rows => rows.length > 0);
       if (instanceAdmin) return true;
       const membership = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
@@ -379,7 +384,7 @@ export function projectRoutes(db: Db) {
         limit: req.query.limit, cursor: req.query.cursor,
       });
       const candidateIds = await access.projectDiscoveryCandidateIds(req.actor, companyId);
-      const visible: ProjectDiscoveryPage["projects"] = [];
+      const visible: Array<Omit<ProjectDiscoveryPage["projects"][number], "taskCount">> = [];
       let cursor = page.cursor;
       // Scan bounded projections; authorization runs before selecting the public
       // page/cursor so denied projects neither fill pages nor leak their IDs.
@@ -391,12 +396,19 @@ export function projectRoutes(db: Db) {
         cursor = batch.at(-1)!.id;
       }
       const selected = visible.slice(0, page.limit);
-      res.json({ projects: selected, nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null } satisfies ProjectDiscoveryPage);
+      // One count for the page's own ids, after authorization. It counts only the
+      // tasks this caller may read, the same predicate as the task list.
+      const taskCounts = await svc.taskCountsByProjectId(companyId, selected.map(project => project.id),
+        await issueReadSqlCondition(db, req.actor));
+      res.json({
+        projects: selected.map(project => ({ ...project, taskCount: taskCounts.get(project.id) ?? 0 })),
+        nextCursor: visible.length > page.limit ? selected.at(-1)!.id : null,
+      } satisfies ProjectDiscoveryPage);
       return;
     }
     if (req.actor.type === "board") {
       const [listedProjects, boardReadDecision] = await Promise.all([
-        svc.list(companyId, { includeArchived }),
+        issueReadSqlCondition(db, req.actor).then((readCondition) => svc.list(companyId, { includeArchived, readCondition })),
         access.decide({
           actor: req.actor,
           action: "project:read",
@@ -431,7 +443,7 @@ export function projectRoutes(db: Db) {
       res.json(await filterProjectsForActor(req, listedProjects));
       return;
     }
-    const result = await svc.list(companyId, { includeArchived });
+    const result = await svc.list(companyId, { includeArchived, readCondition: await issueReadSqlCondition(db, req.actor) });
     res.json(await filterProjectsForActor(req, result));
   });
 
@@ -500,6 +512,9 @@ export function projectRoutes(db: Db) {
         projectData.env,
         { strictMode: strictSecretsMode, fieldPath: "env" },
       );
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId, nextEnv: projectData.env, previousEnv: null, target: "project",
+      });
     }
     const configurationWarnings = projectData.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
@@ -632,6 +647,9 @@ export function projectRoutes(db: Db) {
       body.env = await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, body.env, {
         strictMode: strictSecretsMode,
         fieldPath: "env",
+      });
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId: existing.companyId, nextEnv: body.env, previousEnv: existing.env, target: "project",
       });
     }
     const configurationWarnings = body.env !== undefined

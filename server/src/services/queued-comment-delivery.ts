@@ -19,8 +19,11 @@ export const RUN_END_CLOCK_DIFFERENCE = sql`interval '2 hours'`;
  * Call again under the task lock before adopting IDs into a new run.
  */
 export async function undeliveredLegacyUserCommentIds(
-  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
+  db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[], authorUserId?: string,
 ): Promise<string[]> {
+  if (authorUserId) {
+    return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, and(signedInAuthorSql(), eq(issueComments.authorUserId, authorUserId))!);
+  }
   // Fork: a comment by which another agent broke this one's turn off is owed as a person's message is.
   return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, signedInAuthorSql(),
     others => agentDirectionCommentIds(db, { companyId, issueId, agentId, commentIds: others }));
@@ -82,6 +85,8 @@ async function undeliveredCommentIds(
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
       and not coalesce(${agentDirectoryPreparationWaitPredicate()}, false)
+      -- Fork: a start that fell before its turn began gave its messages back (native-runtime/crash-start-returned.fork.ts).
+      and not coalesce(${heartbeatRuns.resultJson}->'crashInputReturned' = 'true'::jsonb, false)
       -- A run a manual Pause stopped before provider work sent no prompt: its input waits on the
       -- Pause's own handback receipt (native-predispatch-input.ts), which a Resume sends. Match the
       -- receipt by its identity, not its wait reason: a later admission may rewrite the reason.
@@ -481,7 +486,7 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * (chat-completion-delivery.ts acknowledgeChatCompletionReply), posted by the
  * run in the same chat and session after it took the message. That reply
  * answers the run's opening, and nothing is steered into a report run that
- * took a message (queued-comment-board-postgres.ts waitsForCarriedOpening).
+ * took a message (queued-comment-board-postgres.ts heldFromRun).
  * A progress note (report_progress) and a failed run's result summary are
  * never an answer (conversation-owed-input.ts). A report run that fails, or
  * ends with its final reply refused (a superseded report saves none), leaves

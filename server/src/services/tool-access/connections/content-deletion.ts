@@ -632,7 +632,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       await store.remove(handle, signal);
       const updated = await db
         .update(heartbeatRuns)
-        .set({ logStore: null, logRef: null, logExcerptRef: null })
+        .set({ logStore: null, logRef: null })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.logStore, run.logStore), eq(heartbeatRuns.logRef, run.logRef)))
         .returning({ id: heartbeatRuns.id });
       removedAny = true;

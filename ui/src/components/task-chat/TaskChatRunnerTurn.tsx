@@ -26,6 +26,7 @@ import type {
 import { TaskChatAgentIdentity, TaskChatAnswerIdentity, TaskChatBubble } from "./TaskChatBubble";
 import { pendingRunWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerFooter, TaskChatSealedAnswerFooter, answerEndState, answerCopyText, formatAnswerDuration as formatCompactDuration, type TaskChatAnswerNotice, type TaskChatRunClock } from "./TaskChatAnswerFooter";
+import { taskChatLiveElapsed } from "./answer-clock";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
@@ -99,6 +100,7 @@ function RunnerTurnStatus({
   finishedAtMs,
   continuedAfterSteering = false,
   waitingLabel,
+  waitingForProvider,
   working = false,
   personStopped = false,
 }: {
@@ -108,6 +110,7 @@ function RunnerTurnStatus({
   finishedAtMs?: number | null;
   continuedAfterSteering?: boolean;
   waitingLabel?: string | null;
+  waitingForProvider: boolean;
   working?: boolean;
   personStopped?: boolean;
 }) {
@@ -117,13 +120,11 @@ function RunnerTurnStatus({
   const currentRunId = useTaskChatSessionRun();
   const clockInDock = !terminal && !!runId && clockRunId === runId;
   useSecondTick(!terminal && !clockInDock && startedAtMs != null);
+  // A running clock trails the browser (answer-clock.ts), so its end never steps back.
   const elapsedMs =
     startedAtMs == null
       ? null
-      : Math.max(
-          0,
-          (terminal ? (finishedAtMs ?? Date.now()) : Date.now()) - startedAtMs,
-        );
+      : terminal ? Math.max(0, (finishedAtMs ?? Date.now()) - startedAtMs) : taskChatLiveElapsed(startedAtMs);
   const elapsed = formatCompactDuration(elapsedMs);
 
   const failed = terminalStatusFailed(status);
@@ -131,6 +132,7 @@ function RunnerTurnStatus({
   const suffix = waitingLabel || clockInDock ? "" : terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
+  const statusVisibility = waitingForProvider ? undefined : "group-has-[[data-work-disclosure]]/runner:hidden";
 
   if (currentRunId && currentRunId === runId && !failed) return null;
   return (
@@ -141,8 +143,8 @@ function RunnerTurnStatus({
       aria-live="polite"
       aria-atomic="true"
     >
-      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className="group-has-[[data-work-disclosure]]/runner:hidden"> · </span></span> : null}
-      <span className="group-has-[[data-work-disclosure]]/runner:hidden">{label}<span data-conversation-meta="">{suffix}</span></span>
+      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
+      <span className={statusVisibility}>{label}<span data-conversation-meta="">{suffix}</span></span>
     </span>
   );
 }
@@ -218,6 +220,7 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
     : statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null)
       ?? <RunnerTurnStatus runId={props.runId} status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
         continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)}
+        waitingForProvider={props.status === "running" && props.execution?.phase === "waiting_for_provider"}
         working={props.working === true} personStopped={props.personStopped} />;
   // Standalone startup feedback is not an identity or a reserved header box.
   if (!props.hasContent) return feedback;
@@ -238,13 +241,20 @@ function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, befor
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
+  // How many of this answer's words have faded in. A word's span can mount again (its Markdown is rebuilt when a
+  // renderer input changes); a word already shown keeps full ink, and only words past this count fade.
+  const shownWords = useRef({ id: item.id, count: 0 });
   useLayoutEffect(() => {
+    if (shownWords.current.id !== item.id) shownWords.current = { id: item.id, count: 0 };
     if (!streaming) {
       nextWordAt.current = 0;
       return;
     }
-    const words = reply.current?.querySelectorAll<HTMLElement>(".conversation-stream-word:not([data-revealed])");
-    if (!words?.length) return;
+    const all = reply.current?.querySelectorAll<HTMLElement>(".conversation-stream-word");
+    if (!all) return;
+    const words = [...all].slice(Math.min(shownWords.current.count, all.length));
+    shownWords.current.count = all.length;
+    if (!words.length) return;
 
     // Continue across transport batches, compressing a burst into at most one fade of queued starts.
     const now = performance.now();
@@ -256,14 +266,14 @@ function TaskChatRunnerReply({ item, anchorId, commentAnchorId, streaming, befor
       word.style.animationDelay = `${delay + index * step}ms`;
     });
     nextWordAt.current = now + delay + words.length * step;
-  }, [streaming, item.text]);
+  }, [streaming, item.id, item.text]);
   if (hideBubble) return <>{before}</>;
   return (
     // The answer's own anchor keeps the reader's line when work is drawn above
     // it or the reply moves into another segment of the same turn.
     <div className="w-full" data-testid="task-chat-final-response" data-thread-anchor={anchorId} data-thread-anchor-moves="">
       {before}
-      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined}>
+      <div ref={reply} id={commentAnchorId ? `comment-${commentAnchorId}` : undefined} data-stream-words="counted">
         <MarkdownWordStreaming.Provider value={streaming}>
           <TaskChatBubble
             item={{ ...item, timestamp: item.timestamp ?? formatTaskChatTimestamp(item.atMs) }}
@@ -290,6 +300,7 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  unsavedNativeFinalIds,
   savedStopMarkerId,
   finalCommentAnchorId,
   savedResponseAnchorIds,
@@ -336,6 +347,8 @@ function RunnerTurnContent({
   savedFinalIsStopMarker?: boolean;
   /** The exact native and saved copies may also be present outside the final slot. */
   nativeStopMarkerId?: string;
+  /** Native finals that no saved comment of the run carries (the thread's answer matcher). */
+  unsavedNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -461,6 +474,16 @@ function RunnerTurnContent({
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
+  // A turn can write several answers, and each was readable. An earlier one
+  // that no saved comment carries stays as prose when the turn settles,
+  // instead of being skipped as the answer and drawn nowhere. It changes
+  // channel only in the settled rows, after the prose dedupe: that dedupe is
+  // for progress that repeats the answer, never for an answer the agent wrote.
+  const unsavedFinals = new Set(terminal ? unsavedNativeFinalIds : undefined);
+  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
+  const unsavedFinalsAsProse = (items: readonly TaskChatItem[]) => unsavedFinals.size === 0 ? items : items.map(item =>
+    item.kind === "message" && item.channel === "final" && unsavedFinals.has(item.id) &&
+      turnItems.findIndex(candidate => candidate.id === item.id) < answerPosition ? { ...item, channel: "progress" as const } : item);
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
   const latestItem = timelineItems.at(-1);
@@ -486,7 +509,7 @@ function RunnerTurnContent({
   const replacesSavedStopMarker = showFooter && personStopped && duration != null && pendingWait == null && !footerNotice;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text),
+    unsavedFinalsAsProse(omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text)),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
@@ -688,6 +711,9 @@ function RunnerTurnContent({
       ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
+    // A person's Stop ends at the press, but its reply is authored after it: placed by the press time, the line
+    // would sort above the reply it ends. It stays under its own reply; its time and length still come from the press.
+    placedWithAnswer={personStopped && Boolean(response)}
     timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
   if (response) {
@@ -706,7 +732,7 @@ function RunnerTurnContent({
     /> });
   }
   // The header owns named waits, including submission delays before a run ID exists.
-  if (dockRunId === undefined && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
+  if (dockRunId === undefined && execution?.phase !== "waiting_for_provider" && (!final || final.streaming) && currentActivityItems.length === 0 && !waitingLabel && !agentQueueWaitFor({ status, execution }) && !terminal)
     parts.push({ key: "current-activity", content: <>
       {!final ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}
       <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}

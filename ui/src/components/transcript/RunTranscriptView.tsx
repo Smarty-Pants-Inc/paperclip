@@ -559,6 +559,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
   for (const entry of entries) {
     const previous = blocks[blocks.length - 1];
 
+    if (entry.kind === "assistant" && !entry.text) continue;
     if (entry.kind === "assistant" || entry.kind === "user") {
       const isStreaming = streaming && entry.kind === "assistant" && entry.delta === true;
       if (previous?.type === "message" && previous.role === entry.kind) {
