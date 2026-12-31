@@ -3164,6 +3164,8 @@ export async function buildPaperclipWakePayload(input: {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
+    ...(input.contextSnapshot.source === "issue.monitor" && input.contextSnapshot.monitorEvent
+      ? { monitorEvent: input.contextSnapshot.monitorEvent } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,

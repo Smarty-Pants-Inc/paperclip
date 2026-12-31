@@ -372,6 +372,7 @@ import {
 } from "./issue-visibility.js";
 export { parseScopeFilter };
 import { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
+import { advanceTaskMonitors } from "./issue-monitor-wake-when.fork.js";
 import { finalizeSummarySlotsForTerminalIssue } from "./summary-slot-finalization.js";
 import {
   logActivity,
@@ -14570,6 +14571,7 @@ export function issueService(db: Db) {
             }
           }
           if (updated.status === "done" || updated.status === "cancelled") {
+            if (receiptExisting.status !== updated.status) await advanceTaskMonitors(tx, updated);
             await finalizeSummarySlotsForTerminalIssue(tx, updated);
             // Every terminal transition funnels through here, including direct
             // service callers (tree control, recovery, status cards)
