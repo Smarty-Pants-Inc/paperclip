@@ -93,6 +93,10 @@ export const activityLog = pgTable(
       .on(table.companyId, table.entityId, table.createdAt.desc().nullsFirst())
       .where(sql`${table.entityType} = 'issue' AND ${table.action} = 'attention.transferred'`)
       .concurrently(),
+    companyTreeHoldDeferredIdx: index("activity_log_company_tree_hold_deferred_idx")
+      .on(table.companyId, table.createdAt.desc().nullsFirst())
+      .where(sql`${table.action} = 'issue.tree_hold_wakeup_deferred'`)
+      .concurrently(),
     companySourceIssueCreatedIdx: index("activity_log_company_source_issue_created_idx")
       .on(
         table.companyId,

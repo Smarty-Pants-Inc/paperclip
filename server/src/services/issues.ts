@@ -426,9 +426,9 @@ const ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_MS =
   ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const ISSUE_CREATE_IDEMPOTENCY_KEY_CLEANUP_BATCH_SIZE = 500;
 const DELETED_ISSUE_COMMENT_BODY = "";
-const ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS = [
-  "issue.tree_hold_wakeup_deferred",
-] as const;
+/** The one action that wake diagnostics show. A literal, so that a generic plan can use
+ * activity_log_company_tree_hold_deferred_idx; another action needs another index. */
+const wakeDiagnosticActivityAction = (action: SQL) => sql`${action} = 'issue.tree_hold_wakeup_deferred'`;
 
 export type IssuePostCommitAction =
   | {
@@ -488,16 +488,28 @@ export async function executeIssuePostCommitActions(
   }
 }
 
-function wakeRequestTargetsIssue(issueId: string) {
-  // Fork: the empty path returns the whole JSON value. Keep it below OFFSET 0 so all four
-  // independent matches share one decompression, without losing the ordered scan's early exit.
-  return sql`(select
-    wake.body ->> 'issueId' = ${issueId}
-    or wake.body ->> 'taskId' = ${issueId}
-    or wake.body -> '_paperclipWakeContext' ->> 'issueId' = ${issueId}
-    or wake.body -> '_paperclipWakeContext' ->> 'taskId' = ${issueId}
-    from (select ${agentWakeupRequests.payload} #> '{}' as body offset 0) wake
-  )`;
+/** The requests since `since` that name this task in one of the payload's four fields.
+ * Fork: each half has its own index, so the search opens this task's requests and not every request of the
+ * company. The second half repeats the condition of agent_wakeup_requests_other_task_idx word for word, as
+ * literals: under a generic plan a parameter can't prove a partial index's condition. */
+function wakeRequestTargetsIssue(companyId: string, issueId: string, since: Date) {
+  const at = since.toISOString();
+  return sql`${agentWakeupRequests.id} = any(array(
+    select named.id from agent_wakeup_requests named
+    where named.company_id = ${companyId} and named.requested_at >= ${at}::timestamptz
+      and (named.payload ->> 'issueId') = ${issueId}
+    union all
+    select other.id from agent_wakeup_requests other
+    where other.company_id = ${companyId} and other.requested_at >= ${at}::timestamptz
+      and ((other.payload ->> 'taskId') <> coalesce(other.payload ->> 'issueId', '')
+        or (other.payload -> '_paperclipWakeContext' ->> 'issueId') <> coalesce(other.payload ->> 'issueId', '')
+        or (other.payload -> '_paperclipWakeContext' ->> 'taskId') <> coalesce(other.payload ->> 'issueId', ''))
+      and (array[left(other.payload ->> 'taskId', 36), left(other.payload -> '_paperclipWakeContext' ->> 'issueId', 36),
+        left(other.payload -> '_paperclipWakeContext' ->> 'taskId', 36)]) @> array[left(${issueId}::text, 36)]
+      and (other.payload ->> 'issueId') is distinct from ${issueId}
+      and (other.payload ->> 'taskId' = ${issueId}
+        or other.payload -> '_paperclipWakeContext' ->> 'issueId' = ${issueId}
+        or other.payload -> '_paperclipWakeContext' ->> 'taskId' = ${issueId})))`;
 }
 
 function wakeDiagnosticActivityTargetsIssue(issueId: string) {
@@ -11060,8 +11072,7 @@ export function issueService(db: Db) {
         .where(
           and(
             eq(agentWakeupRequests.companyId, issue.companyId),
-            gte(agentWakeupRequests.requestedAt, since),
-            wakeRequestTargetsIssue(issue.id),
+            wakeRequestTargetsIssue(issue.companyId, issue.id, since),
           ),
         )
         .orderBy(
@@ -11085,9 +11096,7 @@ export function issueService(db: Db) {
           and(
             eq(activityLog.companyId, issue.companyId),
             gte(activityLog.createdAt, since),
-            inArray(activityLog.action, [
-              ...ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS,
-            ]),
+            wakeDiagnosticActivityAction(sql`${activityLog.action}`),
             wakeDiagnosticActivityTargetsIssue(issue.id),
           ),
         )
@@ -11387,12 +11396,6 @@ export function issueService(db: Db) {
             activity.details ->> 'rootIssueId'
           )
         `;
-        const activityActionValues = sql.join(
-          ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS.map(
-            (action) => sql`${action}`,
-          ),
-          sql`, `,
-        );
         const rawActivityRows = Array.from(
           await db.execute(sql`
           WITH activity_rows AS (
@@ -11412,7 +11415,7 @@ export function issueService(db: Db) {
             FROM activity_log activity
             WHERE activity.company_id = ${issue.companyId}
               AND activity.created_at >= ${sinceIso}::timestamptz
-              AND activity.action IN (${activityActionValues})
+              AND ${wakeDiagnosticActivityAction(sql`activity.action`)}
               AND ${activityTargetIssueIdSql} IN (${nodeIdValues})
           )
           SELECT *
