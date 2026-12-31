@@ -10,7 +10,7 @@ import {
 } from "../plugin-environment-driver.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { abandonedWorkspaceFilesParked } from "../remote-workspace-abandoned-files-hold.js";
-import { resolveRunnerEnvironmentForRun } from "../runner-environment-lifecycle.js";
+import { resolveRunnerEnvironmentForRun, runnerIdleTimeoutOverrideMs } from "../runner-environment-lifecycle.js";
 import {
   defaultPluginTaskDescribeCache,
   type PluginTaskDescribeCache,
@@ -90,7 +90,9 @@ export async function prewarmPluginEnvironment(input: PrewarmPluginEnvironmentIn
     hasManagedAiBinding ? "prewarm-managed" : undefined,
     { reusableLeaseSupported: true },
   );
-  const standbyEnvConfig = resolvedEnvForStandby.config as unknown as PluginEnvironmentConfig;
+  const resolved = resolvedEnvForStandby.config as unknown as PluginEnvironmentConfig;
+  const override = resolved.runnerLifecycleMode === "warm" ? runnerIdleTimeoutOverrideMs(sourceAdapterConfig) : undefined;
+  const standbyEnvConfig = override === undefined ? resolved : { ...resolved, runnerIdleTimeoutMs: override };
 
   const acquireStandby = async () => {
     if (
