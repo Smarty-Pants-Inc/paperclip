@@ -206,7 +206,7 @@ describe.skipIf(!support.supported)("what the server does not do of its own acco
 
     it.each([["an empty list", []], ["a list without an entry for the model", [{ from: OPUS, to: SOL }]], ["an entry that leads to the same model", [{ from: SOL, to: SOL }]]] as const)(
       "gets one more turn on the same model and never a third, with %s", async (_name, entries) => {
-        await expectHeld(await flagged(entries), [SOL, SOL, SOL], /refused the task's text/);
+        await expectHeld(await flagged(entries), [SOL, SOL, SOL], /refused the task's text|refused this work/);
       }, 120_000);
   });
 

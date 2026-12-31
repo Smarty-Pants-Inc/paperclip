@@ -113,7 +113,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       expect((await t.runs()).find(run => run.status === "failed")!.resultJson?.providerFailure).toMatchObject({ message: FLAGGED, category: "invalid_request",
         providerCode: "provider_policy_refusal", retryability: "requires_action" });
-      if (!entries.length) return expectHeld(t, [SOL, SOL], /flagged for possible cybersecurity risk|refused the task's text/);
+      if (!entries.length) return expectHeld(t, [SOL, SOL], /flagged for possible cybersecurity risk|refused this work/);
       expect(models(t)).toEqual([SOL, SOL, OPUS]);
       await expectOneConversation(t);
       expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
@@ -155,7 +155,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     it.each([["an empty list", []], ["a list that names only who reviews", { models: [], reviewers: { taskLabel: { key: "work", value: "review" } } }]] as const)("the first flag before any work, and %s: held at once, as before", async (_name, entries) => {
       const t = await begin(SOL, [SOL], entries as unknown as []);
       await t.run();
-      await expectHeld(t, [SOL, SOL], /^The provider refused the task's text\. Change the text or the model/);
+      await expectHeld(t, [SOL, SOL], /^The AI provider refused this work\. Write on the task what to change, or choose another model/);
     }, 120_000);
   });
 
@@ -243,7 +243,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await begin(OPUS, [OPUS], []);
       await t.run();
       expect(models(t)).toEqual([OPUS, OPUS]);
-      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^The provider refused the task's text\. Change the text or the model/) } });
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^The AI provider refused this work\. Write on the task what to change, or choose another model/) } });
     }, 120_000);
   });
 
@@ -429,7 +429,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await asReview(only, "github:example/repository:issue:419"); // GitHub's thread of an issue is no review.
       await only.run();
       expect(models(only)).toEqual([OPUS, OPUS]);
-      expect(await task(only)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^The provider refused the task's text\. Change the text or the model/) } });
+      expect(await task(only)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringMatching(/^The AI provider refused this work\. Write on the task what to change, or choose another model/) } });
     }, 120_000);
   });
 
@@ -950,7 +950,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await begin(SOL, [SOL], []), peer = randomUUID(), other = randomUUID();
       t.gate.speaksFirst = "I looked at the files.";
       await t.run();
-      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringContaining("start a fresh session") } });
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { action: expect.stringContaining("refused this work") } });
       await t.db.insert(agents).values({ id: peer, companyId: t.companyId, name: "Peer", role: "engineer", adapterType: "process", status: "idle" });
       await t.db.insert(issues).values({ id: other, companyId: t.companyId, title: "Report", status: "in_progress", assigneeAgentId: peer, responsibleUserId: t.owner });
       await issueService(t.db).update(t.issueId, { status: "blocked", actorAgentId: peer, blockedByIssueIds: [other], unblockDescriptor: null });
@@ -1013,7 +1013,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       expect(await cards(t)).toEqual(held);
     }, 120_000);
 
-    it.each(["in one batch", "one after the other"])("the end of a blocker and the report of a child that is done wait together, %s: a turn of the task has the report", async together => {
+    it.each(["in one batch", "one after the other"])("the end of a blocker and the report of a child that is done wait together, %s: neither starts the refused text, and the person's turn has the report", async together => {
       const { t, peer, other } = await heldWithBlocker(), child = randomUUID(), report = "A violet pond has 789 frogs.";
       t.gate.refuses = undefined;
       await issueService(t.db).update(other, { status: "done", actorAgentId: peer });
@@ -1028,11 +1028,13 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const decision = randomUUID(), done = await saves("issue_children_completed", `${child}:${decision}`, { completedChildIssueId: child, nativeChildCompletionDecisionId: decision,
         childIssueIds: parent.childIssueIds, childIssueSummaries: parent.childIssueSummaries, childIssueSummaryTruncated: false, onboardingCompletion: false });
       await dispatch();
-      expect(models(t), "one turn, for the report").toEqual([SOL, SOL, SOL, SOL]);
+      expect(models(t), "only a person goes on after a refusal").toEqual([SOL, SOL, SOL]);
+      await t.message("Please go on.");
+      expect(models(t), "one turn, the person's, with the report").toEqual([SOL, SOL, SOL, SOL]);
       expect(t.turns.at(-1)!.message).toContain(report);
       const saved = async (id: string) => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
       expect(await saved(ended)).toMatchObject({ status: "skipped", runId: null });
-      expect((await saved(done)).runId).toBe((await t.runs()).at(-1)!.id);
+      expect((await saved(done)).status, "the report waits for no other turn").not.toBe("deferred_issue_execution");
       await dispatch();
       expect(models(t)).toHaveLength(4);
     }, 120_000);

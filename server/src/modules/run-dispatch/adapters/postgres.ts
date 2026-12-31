@@ -1431,12 +1431,9 @@ export function createPostgresRunDispatchAdapter(
     }));
     if (commentIds.some(id => !recordedCommentIds.has(id))) return null;
     await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: wake.id });
-    // Fork: the permission to go on after a stopped run names the run that was admitted with it. Saved here, the next run would look for it
-    // under its own number, and fail its setup once the hold is closed. The next admission decides that anew.
-    const { explicitUserContinuation: _spent, ...savedContext } = context;
     const [deferred] = await tx.update(agentWakeupRequests).set({
       status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
-      payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: savedContext,
+      payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
         executionWait: { ...parseObject(run.resultJson?.executionWait),
           ...unnamedExecutionWait(parseObject(run.resultJson?.executionWait).recoveryActionId) } }, commentIds), updatedAt: now,
     }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
