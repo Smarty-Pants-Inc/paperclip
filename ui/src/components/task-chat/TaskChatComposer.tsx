@@ -35,6 +35,7 @@ import {
   loadDraftAttachments,
   saveDraft,
   saveRestoredDraft,
+  holdsOnlyStoppedComments,
   restoreStoppedCommentDrafts,
   retireResubmittedDrafts,
   discardStoppedCommentDrafts,
@@ -624,8 +625,9 @@ export function TaskChatComposer({
   }
   useImperativeHandle(composerRef, () => ({
     focus: () => editorRef.current?.focus(),
-    restoreStoppedMessages: (comments, orderedIds) => {
+    restoreStoppedMessages: (comments, orderedIds, joinTyped = true) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
+      if (!joinTyped && (attachmentsRef.current.length > 0 || !holdsOnlyStoppedComments(draftKey, bodyRef.current))) return [];
       const pending = comments.filter(comment => !resubmittedCommentIds?.has(comment.id));
       if (!pending.length) return [];
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, pending, orderedIds);

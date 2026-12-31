@@ -810,7 +810,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   /** Reported by the drawn control while it is on screen; the page then drops its own copy. */
   onRetryPlacementChange?: (runId: string | null) => void;
   /** A person's Stop hands back the messages the agent hadn't taken (resultJson.personStop.returned). */
-  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[]) => Promise<boolean>;
+  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], joinTyped?: boolean) => Promise<boolean>;
   onInterruptQueued?: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
@@ -2103,7 +2103,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         keys.forEach(key => restoredStopCommentIds.current.delete(key));
         setRestoredHere(current => new Set([...current].filter(id => !returned.includes(id))));
       };
-      void onRestoreStoppedMessages(returned, orderedIds).then(done => { if (!done) forget(); }, forget);
+      // An answered chat shows before this receipt is read, so the person may have typed by then, or left and come
+      // back to a saved draft. Words of a turn that this screen never showed at work don't join theirs: they stay in
+      // the thread, marked as not read.
+      void onRestoreStoppedMessages(returned, orderedIds, shownLiveRunIds.current.has(runId)).then(done => { if (!done) forget(); }, forget);
     }
   }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);
   // The one line that says so, for the person they went back to. It is drawn in the same paint as

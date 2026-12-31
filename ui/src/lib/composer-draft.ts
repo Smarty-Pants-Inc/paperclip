@@ -107,6 +107,15 @@ export function hasStoppedCommentDraft(draftKey: string, id: string): boolean {
   try { return readStoppedBody(draftKey, id) !== undefined; } catch { return false; }
 }
 
+/** True when the box is empty or holds nothing but returned messages: no words the person typed, now or on an earlier visit. */
+export function holdsOnlyStoppedComments(draftKey: string, body: string): boolean {
+  if (!body.trim()) return true;
+  try {
+    const copies = (includedComments.get(draftKey) ?? []).map(id => readStoppedBody(draftKey, id));
+    return copies.length > 0 && copies.every(Boolean) && body.trim() === copies.join("\n\n").trim();
+  } catch { return false; }
+}
+
 function readStoppedBody(draftKey: string, id: string): string | undefined {
   if (heldElsewhere(localStorage, stoppedKey(draftKey, id))) return undefined;
   const row = JSON.parse(localStorage.getItem(stoppedKey(draftKey, id)) ?? "null");
