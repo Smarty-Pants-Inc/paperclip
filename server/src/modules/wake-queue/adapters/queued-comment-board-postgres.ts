@@ -410,35 +410,43 @@ async function heldFromRun(executor: IssueQueueDb, run: Pick<IssueQueueRun, "id"
   return several && !several.name ? "The agent is answering a batch of messages." : null;
 }
 
-/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
- * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, an automatic wake-up without a message
- * (a finished task's report, a monitor), or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
+/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run, if a message did. What the queue passes over
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, a wake-up without a message (a finished
+ * task's report, a monitor, an answered card, which goes next), or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
+  // Messages given back together share one wake-up, whether it has opened this reply or still waits: it names the last one and lists
+  // all that are left. Its key is the first one's, which can be gone since: discarded, or answered after all.
+  const inGroup = sql`(${w.runId} = ${activeRun.id} or (${w.status} = 'deferred_issue_execution' and ${w.payload} ? 'steeredWakeReleasedFromRun'
+    and ${w.idempotencyKey} like 'conversation-comment:%')) and coalesce(${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${c.id}::text, false)`;
   const all = await executor.select({ id: c.id, at: c.createdAt, user: c.authorUserId, run: w.runId,
     filed: sql<boolean>`${w.status} = 'deferred_issue_execution' and exists (select 1 from ${issueAttachments}
       where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})`,
     changed: sql<boolean>`${c.updatedAt} <> ${c.createdAt} or ${c.chatDeliveryIntent} is not null
       or ${w.payload} ?| array['_paperclipDispatchSlot', 'queuedCommentInterrupt']`,
-    ordinary: sql<boolean>`${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text and ${c.authorType} = 'user'
+    ordinary: sql<boolean>`(${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text or (${inGroup})) and ${c.authorType} = 'user'
       and ${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${c.authorUserId}
-      and (${w.runId} is not null or ${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' = jsonb_build_array(${c.id}))`,
+      and (${w.runId} is not null or (${inGroup}) or ${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' = jsonb_build_array(${c.id}))`,
     held: sql<boolean>`${w.status} = 'deferred_issue_execution' and ${c.createdAt} < ${activeRun.createdAt.toISOString()}::timestamptz`,
   }).from(w).leftJoin(c, and(eq(c.companyId, issue.companyId), eq(c.issueId, issue.id), isNull(c.deletedAt),
-    sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
+    sql`(${c.id}::text = ${w.payload}->>'commentId' or (${inGroup}))`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
         and case when ${c.id} is not null then ${currentConversationCommentCondition()}
-          else ${w.requestedByActorType} = 'user' or ${w.payload} ?| array['commentId', 'interactionId'] end))`)).orderBy(c.createdAt, c.id);
+          else ${w.payload} ? 'commentId' end))`)).orderBy(c.createdAt, c.id);
   const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
   const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
   // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
   // A text put aside or changed only after this reply began moves nobody else's line: the older ones still join in their order.
   const counted = rows.filter(row => !row.changed || row.held || row.run === activeRun.id), [opening] = counted;
   if (counted.some(row => row.changed)) return counted.some(row => row.held) ? Infinity : created;
-  return opening?.user && opening.at && opening.run === activeRun.id && opening.id === activeRun.contextSnapshot?.wakeCommentId &&
-    counted.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
+  const oneOwner = !!opening?.user && counted.every(row => row.ordinary && row.user === opening.user);
+  // No message opened this reply, a monitor's wake-up did: the oldest waiting text goes in first, or a later one would pass it.
+  const openedWith = new Set([activeRun.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(activeRun.contextSnapshot)].filter(Boolean));
+  if (!openedWith.size) return oneOwner && opening!.at ? opening!.at.getTime() : created;
+  return oneOwner && opening!.at && opening!.run === activeRun.id && openedWith.has(opening!.id) &&
+    counted.every(row => row.run === activeRun.id || !openedWith.has(row.id)) ? opening!.at.getTime() : created;
 }
 
 // The messages whose files the live turn can't take, by steerableCopy's own check. Read the attachment registry
@@ -566,6 +574,12 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
+  // What opened this reply or joined it is in it already. An answered card's wake-up names the text it was asked about once more, and must not stand
+  // before the texts written since. Only such a wake-up looks at what joined from another queue: a text that waits in a queue of its own hasn't joined from there.
+  const opened = new Set([activeRun.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(activeRun.contextSnapshot)]);
+  const joined = parseObject(activeRun.resultJson?.queuedSteeringAcknowledgements);
+  const isIn = (id: string, wake: IssueQueueWake) => opened.has(id) || (parseObject(joined[id]).status === "acknowledged" &&
+    (isInteractionWake(wake) || parseObject(joined[id]).queueId === wake.id));
   // A chat's saved card answer closes the live turn at its next idle and runs as the next turn. Another agent's message is not steered into the turn that is to close: the reply publisher attributes only
   // a person's messages, so it waits for the next turn with the answer.
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
@@ -595,7 +609,7 @@ export async function findAutomaticSteeringHead(
       }
       continue;
     }
-    const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id) && !skip?.has(id));
+    const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id) && !isIn(id, wake) && !skip?.has(id));
     if (!ids.length) continue;
     const comments = await executor.select().from(issueComments).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),

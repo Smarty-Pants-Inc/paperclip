@@ -48,7 +48,8 @@ describeEmbeddedPostgres("execution projection finalization reads", () => {
       executionProjectionsForRuns(ctx.db, companyId, runIds, now));
 
     const coordinatorQuery = queries.find((entry) => entry.query.includes("from \"native_run_finalizations\""))!;
-    expect(coordinatorQuery.query).not.toContain("recovery_history");
+    // Fork: attemptStart looks the newest claim up inside the database (unquoted name). The history itself is not selected.
+    expect(coordinatorQuery.query).not.toContain("\"recovery_history\"");
     expect(coordinatorQuery.query).not.toContain("lease_holder");
     const recoveryQuery = queries.find((entry) => entry.query.includes("from \"issue_recovery_actions\""))!;
     expect(recoveryQuery.query).toContain("->>'runId'");
