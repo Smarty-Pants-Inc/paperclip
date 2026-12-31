@@ -208,28 +208,37 @@ async function noteNothingTakenOver(db: Pick<Db, "update">, { companyId, runId }
     eq(nativeRunFinalizations.attempt, 0), sql`${nativeRunFinalizations.resultId} is null`));
 }
 
-/** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. Throws while nobody knows whether the folder of
- * this start's own session is in its place: a start that went on would take the Runner's files for lost. A new conversation doesn't wait for the old one's. */
-export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start: Start,
-  { sandbox, session, runner }: { sandbox: string | null; session: string; runner: CommandManagedRuntimeRunner }): Promise<void> {
-  const left = (await saveUploads(db, start)).filter(upload => upload.lies && upload.sandbox === sandbox && (upload.runId === start.runId || !["queued", "running"].includes(upload.status)));
-  if (!left.length) return;
-  const folders = left.map(({ folder }) => folder);
+/** Undoes what was cut of these uploads, and clears them away. False when the sandbox didn't answer: then nobody knows whether their session's folder is in its place. */
+async function settleSaveUploads(db: Pick<Db, "update">, start: Start, runner: CommandManagedRuntimeRunner, uploads: Awaited<ReturnType<typeof saveUploads>>, mostTries: number): Promise<boolean> {
+  if (!uploads.length) return true;
+  const folders = uploads.map(({ folder }) => folder);
   for (let tries = 1; ; tries += 1) {
     const undone = await runner.execute({ command: "sh", args: ["-c", `exec node -e '${UNDO_CUT_SAVE}' "$@"`, "paperclip-runner-undo-cut-save", ...folders],
       bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
     if (undone?.exitCode === 0 && !undone.timedOut) break;
-    if (tries === 3) {
-      const own = `/${createHash("sha256").update(session).digest("hex")}.save-for-`;
-      if (!folders.some(folder => folder.includes(own))) return logger.warn({ runId: start.runId, folders: left.length }, "could not ask the sandbox about an upload of a save for an earlier conversation; the next start tries again");
-      if (!left.some(upload => upload.silent)) {
-        await noteNothingTakenOver(db, start);
-        for (const { runId, status: _status, ...upload } of left) await noteSaveUpload(db, { companyId: start.companyId, runId }, { ...upload, silent: true });
-      }
-      throw new Error(`runner_remote_state_unavailable: exit=${undone?.exitCode ?? null} timedOut=${undone?.timedOut ?? true} step=undo_cut_save`);
-    }
+    if (tries === mostTries) return false;
     await delay(tries * 1_000);
   }
-  if (!await removeSaveUploads(runner, folders)) return logger.warn({ runId: start.runId, folders: left.length }, "could not clear what an upload of a save had left in the sandbox; the next start tries again");
-  for (const { runId, status: _status, ...upload } of left) await noteSaveUpload(db, { companyId: start.companyId, runId }, { ...upload, lies: false });
+  if (await removeSaveUploads(runner, folders)) {
+    for (const { runId, status: _status, ...upload } of uploads) await noteSaveUpload(db, { companyId: start.companyId, runId }, { ...upload, lies: false });
+  } else logger.warn({ runId: start.runId, folders: folders.length }, "could not clear what an upload of a save had left in the sandbox; the next start tries again");
+  return true;
+}
+
+/** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. Throws while nobody knows whether the folder of
+ * this start's own session is in its place: a start that went on would take the Runner's files for lost. An older conversation's holds nobody up. */
+export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start: Start,
+  { sandbox, session, runner }: { sandbox: string | null; session: string; runner: CommandManagedRuntimeRunner }): Promise<void> {
+  const left = (await saveUploads(db, start)).filter(upload => upload.lies && upload.sandbox === sandbox && (upload.runId === start.runId || !["queued", "running"].includes(upload.status)));
+  const folder = `/${createHash("sha256").update(session).digest("hex")}.save-for-`, own = left.filter(upload => upload.folder.includes(folder));
+  if (!await settleSaveUploads(db, start, runner, own, 3)) {
+    if (own.some(upload => !upload.silent)) {
+      await noteNothingTakenOver(db, start);
+      for (const { runId, status: _status, ...upload } of own) await noteSaveUpload(db, { companyId: start.companyId, runId }, { ...upload, silent: true });
+    }
+    throw new Error("runner_remote_state_unavailable: the sandbox didn't say whether a cut move of the saved turn was undone");
+  }
+  if (!await settleSaveUploads(db, start, runner, left.filter(upload => !own.includes(upload)), 1)) {
+    logger.warn({ runId: start.runId }, "could not ask the sandbox about the uploads of an earlier conversation; the next start tries again");
+  }
 }

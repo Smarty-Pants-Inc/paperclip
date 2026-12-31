@@ -5,7 +5,7 @@
 //
 // The save takes the place of what the Runner left only when nothing in the sandbox is newer than it. Each question about that has a case of
 // its own below, which goes on in the old conversation when the question isn't asked.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
@@ -17,6 +17,7 @@ import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests_
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
+import { noteSaveUpload } from "./ended-turn-unsaved.fork.js";
 import { MAX_NATIVE_HARNESS_BYTES } from "./native-harness-backup-archive.js";
 
 const WORDS = "Yes, it may delete them.";
@@ -348,10 +349,14 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
   // paused there goes on when it is woken. The next start can also find a sandbox that doesn't answer yet.
   boxIt.each([["never goes on", 2], ["goes on just before the next start undoes it", 2], ["goes on while the next start is at work", 2],
     ["the sandbox leaves the next start's first command without an answer", 2], ["the sandbox answers nothing of it in the whole next start", 3],
-    ["the sandbox never answers it", 4]] as const)(
+    ["the sandbox answers nothing of it in the whole next start, and never says anything about an older conversation's upload", 3], ["the sandbox never answers it", 4]] as const)(
     "goes on in the same conversation when the last step is cut between its two moves: %s", async (then, starts) => {
     const first = await leftBehind();
     let cut: string[] | undefined, late: { stdout: string } | undefined, silent = then.includes("never answers") ? Infinity : then.includes("whole next start") ? 3 : then.includes("without an answer") ? 1 : 0;
+    // The task's older conversation has already had its one start that nobody answered.
+    const older = createHash("sha256").update("an older conversation").digest("hex");
+    if (then.includes("older")) await noteSaveUpload(t.db, { companyId: first.companyId, runId: first.id }, { folder: join(dirname(dirname((await inSandbox("/runner/runner-state.json"))[0]!)), `../${older}.save-for-${randomUUID()}-0123abcd`),
+      sandbox: [...t.boxes.keys()][0]!, save: "older", lies: true, silent: true });
     const rest = async () => { late ??= await inBox({ command: "sh", args: ["-c", 'mv -T -- "$2" "$1" 2>&1 || mv -T -- "$3" "$1" 2>&1 || true', "test", ...cut!.slice(3)] }); };
     t.provider.around = async (args, run) => {
       if (args[2] === "paperclip-runner-save-in-place" && !cut) {
@@ -359,6 +364,7 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
         await inBox({ command: "sh", args: ["-c", 'mv -- "$1" "$3"', "test", ...args.slice(3)] });
         return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
       }
+      if (args.some(arg => arg.includes(older))) return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
       const undoes = cut && /^paperclip-runner-(?:undo-cut|clear)-save$/.test(args[2] ?? "");
       if (undoes && silent-- > 0) return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
       if (undoes && then.includes("just before")) await rest();
