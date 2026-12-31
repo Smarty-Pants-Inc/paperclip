@@ -18,7 +18,7 @@ import { persistActivity } from "../activity-log.js";
 import { QUEUED_RUN_NOT_DISPATCHED, QUEUED_RUN_REDRIVE_AFTER_MS, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
-import { readOwnerChatRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
+import { readRunIdsPassingServerLimit, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -159,6 +159,21 @@ const MAX_RECORDS_PER_KIND = 2_000;
 const MAX_WRITE_ATTEMPTS = 5;
 /** First I4 scan after boot looks back this far. */
 const INTENT_LOOKBACK_MS = 60 * 60_000;
+/** Overlap window retained when advancing empty keyset cursors so late-committing
+ * transactions with slightly earlier updated_at timestamps are never skipped. */
+const CURSOR_OVERLAP_MS = 60_000;
+
+function advanceCursorFloor(
+  position: { at: string; id: string },
+  now: Date,
+): { at: string; id: string } {
+  const floorMs = now.getTime() - CURSOR_OVERLAP_MS;
+  const posMs = Date.parse(position.at);
+  if (!Number.isFinite(posMs) || posMs < floorMs) {
+    return { at: new Date(floorMs).toISOString(), id: "00000000-0000-0000-0000-000000000000" };
+  }
+  return position;
+}
 
 type Classification = { verdict: OwnerProof["verdict"]; reason: string; legacyHostFallback?: true; localExecutionsKnown?: true };
 
@@ -347,38 +362,42 @@ async function checkAdmissionIndependence(db: Db, state: OwnershipReportState, n
   const violations: InvariantViolation[] = [];
   // Each table pages by (updated_at, id) from its own cursor, as rule I4
   // does, so a busy window is read in full across passes.
-  let backlog = false;
+  let wakeBacklog = false;
   let position = state.admissionWakeCursor ?? start;
   for (let page = 0; page < 10; page++) {
     const rows = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId, runId: agentWakeupRequests.runId,
       issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`, updatedAt: sql<string>`${agentWakeupRequests.updatedAt}::text` })
       .from(agentWakeupRequests).where(and(
         sql`(${agentWakeupRequests.updatedAt}, ${agentWakeupRequests.id}) > (${position.at}::timestamptz, ${position.id}::uuid)`,
+        sql`(${agentWakeupRequests.error} IS NOT NULL OR (${agentWakeupRequests.payload}->'executionWait'->>'message') IS NOT NULL)`,
         sql`${wakeText} ~* ${ACCOUNTING_HOLD_PATTERN}`))
       .orderBy(asc(agentWakeupRequests.updatedAt), asc(agentWakeupRequests.id)).limit(limit);
     for (const row of rows) violations.push({ rule: "I3_admission_independent", kind: "wake_request", recordId: row.id,
       companyId: row.companyId, runId: row.runId, issueId: row.issueId, reason: "refused_for_accounting_hold" });
     if (rows.length > 0) position = { at: rows[rows.length - 1]!.updatedAt, id: rows[rows.length - 1]!.id };
     if (rows.length < limit) break;
-    if (page === 9) backlog = true;
+    if (page === 9) wakeBacklog = true;
   }
-  state.admissionWakeCursor = position;
+  state.admissionWakeCursor = wakeBacklog ? position : advanceCursorFloor(position, now);
+  let runBacklog = false;
   position = state.admissionRunCursor ?? start;
   for (let page = 0; page < 10; page++) {
     const rows = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.issueId,
       updatedAt: sql<string>`${heartbeatRuns.updatedAt}::text` })
       .from(heartbeatRuns).where(and(
         sql`(${heartbeatRuns.updatedAt}, ${heartbeatRuns.id}) > (${position.at}::timestamptz, ${position.id}::uuid)`,
-        inArray(heartbeatRuns.status, ["cancelled", "failed"]), sql`${runText} ~* ${ACCOUNTING_HOLD_PATTERN}`))
+        sql`${heartbeatRuns.status} IN ('cancelled', 'failed')`,
+        sql`(${heartbeatRuns.error} IS NOT NULL OR (${heartbeatRuns.resultJson}->>'admissionBlockReason') IS NOT NULL)`,
+        sql`${runText} ~* ${ACCOUNTING_HOLD_PATTERN}`))
       .orderBy(asc(heartbeatRuns.updatedAt), asc(heartbeatRuns.id)).limit(limit);
     for (const row of rows) violations.push({ rule: "I3_admission_independent", kind: "queued_run", recordId: row.id,
       companyId: row.companyId, runId: row.id, issueId: row.issueId, reason: "refused_for_accounting_hold" });
     if (rows.length > 0) position = { at: rows[rows.length - 1]!.updatedAt, id: rows[rows.length - 1]!.id };
     if (rows.length < limit) break;
-    if (page === 9) backlog = true;
+    if (page === 9) runBacklog = true;
   }
-  state.admissionRunCursor = position;
-  state.admissionBacklog = backlog;
+  state.admissionRunCursor = runBacklog ? position : advanceCursorFloor(position, now);
+  state.admissionBacklog = wakeBacklog || runBacklog;
   return violations;
 }
 
@@ -540,10 +559,6 @@ export async function checkUserCommentsWithoutWake(db: Db, now: Date, limit: num
           and steer_event.event_type in ('item.started', 'item.completed')
           and steer_event.created_at >= c.created_at
           and strpos(steer_event.payload::text, c.id::text) > 0 offset 0)`)}
-      -- Seam 0260: the note of a hand-over its source run's person Stop cancelled (0233) is history, not a message owed.
-      and not exists (select 1 from case_handoffs h join heartbeat_runs s on s.id = h.source_run_id and s.company_id = h.company_id
-        where h.company_id = c.company_id and h.issue_id = c.issue_id and h.comment_id = c.id and h.state = 'cancelled'
-          and h.cancelled_at >= (s.result_json#>>'{personStop,requestedAt}')::timestamptz)
     order by c.created_at limit ${Math.min(limit, MAX_RECORDS_PER_KIND)}`);
   // A comment inside the grace may still get its normal wake: check it again
   // when the grace ends (a saved deadline), and report only older ones. This
@@ -575,7 +590,7 @@ async function checkExactlyOnceIntents(db: Db, state: OwnershipReportState, now:
   for (let page = 0; page < 10; page++) {
     const rows = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
       runId: agentWakeupRequests.runId, updatedAt: sql<string>`${agentWakeupRequests.updatedAt}::text` })
-      .from(agentWakeupRequests).where(and(inArray(agentWakeupRequests.status, ["skipped", "failed"]),
+      .from(agentWakeupRequests).where(and(sql`${agentWakeupRequests.status} IN ('skipped', 'failed')`,
         sql`(${agentWakeupRequests.updatedAt}, ${agentWakeupRequests.id}) > (${position.at}::timestamptz, ${position.id}::uuid)`,
         inArray(agentWakeupRequests.reason, Object.keys(TEMPORARY_REFUSAL_TRIGGERS)),
         // A reached hard stop is a terminal outcome that shares the budget code.
@@ -594,7 +609,7 @@ async function checkExactlyOnceIntents(db: Db, state: OwnershipReportState, now:
     // Ten full pages: the rest of a busy window waits for the next pass.
     state.intentBacklog = page === 9;
   }
-  state.intentCursor = position;
+  state.intentCursor = state.intentBacklog ? position : advanceCursorFloor(position, now);
   return violations;
 }
 
@@ -675,11 +690,13 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   // for the whole re-drive interval: it was never full in it, whatever the turnover.
   // A finish is stamped shortly before it commits; the margin keeps such a run in the window.
   const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS + 5_000;
-  const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
+  const settledSince = new Date(now.getTime() - settleMs);
+  const slots = aged.length > 0 ? await readServerRunSlots(db, settledSince) : null;
   const waiting = slots !== null && (slots.atCapacity || slots.contended);
-  const ownerChatRunIds = waiting ? await readOwnerChatRunIds(db, aged.map(run => run.runId)) : null;
+  // Fork: a reserved place that a finished run gave back within the interval is not a lost signal yet either.
+  const reservedRunIds = waiting ? await readRunIdsPassingServerLimit(db, aged.map(run => run.runId), settledSince) : null;
   // With room now, read again once dispatch has had the interval to use it.
-  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !ownerChatRunIds?.has(run.runId))
+  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !reservedRunIds?.has(run.runId))
     ? new Date(now.getTime() + settleMs) : null;
   if (state.queuedRunSettleDueAt && (!settleDueAt || state.queuedRunSettleDueAt < settleDueAt)) settleDueAt = state.queuedRunSettleDueAt;
   state.queuedRunSettleDueAt = next ? settleDueAt : null;
@@ -689,7 +706,7 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
-      if (waiting && !ownerChatRunIds?.has(run.runId)) continue;
+      if (waiting && !reservedRunIds?.has(run.runId)) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {

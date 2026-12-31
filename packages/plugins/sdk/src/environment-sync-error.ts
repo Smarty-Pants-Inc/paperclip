@@ -4,6 +4,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export interface PluginEnvironmentSyncErrorDiagnostic {
   errorCode: string;
   httpStatus?: number;
+  /** Fork: minimum delay for an independently authorized retry, never permission to retry. */
+  retryAfterMs?: number;
   exitCode?: number;
   transferStep?: EnvironmentSyncTransferStep;
   transferFailureKind?: EnvironmentSyncTransferFailureKind;
@@ -83,17 +85,24 @@ function integer(value: unknown, minimum: number, maximum: number): number | und
     ? value : undefined;
 }
 
+// Fork: accept only milliseconds supplied as a bounded integer, on both sides of the RPC.
+function retryDelay(value: unknown) {
+  return integer(field(value, "retryAfterMs"), 0, 600_000);
+}
+
 function sanitize(value: unknown): PluginEnvironmentSyncErrorDiagnostic | undefined {
   const code = field(value, "errorCode");
   const errorCode = typeof code === "string" && ERROR_CODES.has(code) ? code : "unknown";
   const httpStatus = integer(field(value, "httpStatus"), 400, 599);
+  const retryAfterMs = retryDelay(value);
   const exitCode = integer(field(value, "exitCode"), 1, 255);
   const step = field(value, "transferStep");
   const kind = field(value, "transferFailureKind");
   const transferStep = typeof step === "string" && TRANSFER_STEPS.has(step as EnvironmentSyncTransferStep) ? step as EnvironmentSyncTransferStep : undefined;
   const transferFailureKind = typeof kind === "string" && TRANSFER_FAILURE_KINDS.has(kind as EnvironmentSyncTransferFailureKind) ? kind as EnvironmentSyncTransferFailureKind : undefined;
-  if (errorCode === "unknown" && httpStatus === undefined && exitCode === undefined && !transferStep && !transferFailureKind) return undefined;
+  if (errorCode === "unknown" && httpStatus === undefined && retryAfterMs === undefined && exitCode === undefined && !transferStep && !transferFailureKind) return undefined;
   return { errorCode, ...(httpStatus !== undefined ? { httpStatus } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(transferStep ? { transferStep } : {}), ...(transferFailureKind ? { transferFailureKind } : {}),
   };
 }
@@ -113,10 +122,20 @@ function captureDiagnostic(error: unknown): PluginEnvironmentSyncErrorDiagnostic
     diagnostic.httpStatus ??= integer(field(current, "status"), 400, 599)
       ?? integer(field(current, "statusCode"), 400, 599)
       ?? integer(field(field(current, "response"), "status"), 400, 599);
+    diagnostic.retryAfterMs ??= retryDelay(current);
     diagnostic.exitCode ??= integer(field(current, "exitCode"), 1, 255) ?? integer(code, 1, 255);
     current = field(current, "cause");
   }
   return sanitize(diagnostic);
+}
+
+// Fork: uploads previously sent no diagnostic. Only forward evidence the plug-in
+// recorded for this call, never fields inferred from a raw upload error.
+export function environmentSyncInErrorData(error: unknown): unknown {
+  const scope = capture.getStore();
+  if (!scope?.active || !error || typeof error !== "object") return undefined;
+  const diagnostic = sanitize(scope.errors.get(error)?.diagnostic);
+  return diagnostic ? { schema: SCHEMA, diagnostic } : undefined;
 }
 
 export function environmentSyncErrorData(error: unknown): unknown {

@@ -271,6 +271,12 @@ const ARCHIVE_DENIED_NAMES = new Set([".git", ".paperclip", ".paperclip-runtime"
   ".turbo", ".next", ".vite", ".vercel", "dist", "build", "coverage", "runtime-services", ".runtime"]);
 const ARCHIVE_LIST_SKIPPED = new Set(["ENOENT", "ENOTDIR", "denied_path", "symlink_denied", "not_regular_file"]);
 const archiveFail = (code: string): never => { throw new ArchiveReadFailure(code); };
+/** A compressed file that does not expand to its listed bytes gets the answer of every other damaged file. */
+const damagedArchiveFile = (error: unknown) => error instanceof Error
+  && ["remote_workspace_archive_file_hash_mismatch", "remote_workspace_archive_file_size_exceeded"].includes(error.message);
+const readArchiveFile = <T>(work: Promise<T>) => work.catch((error: unknown) => {
+  throw damagedArchiveFile(error) ? fileFailure("file_changed") : error;
+});
 
 function archiveDeniedPath(relative: string) {
   const parts = relative.toLowerCase().split("/");
@@ -538,7 +544,9 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
             value = action === "stat"
               ? await archiveEntry(archive, args.relativePath, "stat", args.withHash === true, input.signal)
               : archiveList(archive, args.options as RemoteWorkspaceFileListInput);
-          } catch (error) { throw fileFailure(error instanceof ArchiveReadFailure ? error.code : "workspace_unavailable"); }
+          } catch (error) {
+            throw fileFailure(error instanceof ArchiveReadFailure ? error.code : damagedArchiveFile(error) ? "file_changed" : "workspace_unavailable");
+          }
           await checkCurrent();
           try { return parseHelperResult(action, value, args.withHash === true) as T; }
           catch { throw fileFailure("workspace_unavailable"); }
@@ -570,8 +578,8 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
       const download = async (relativePath: string): Promise<RemoteWorkspaceDownload> => {
         const expected = await execute<RemoteWorkspaceFileEntry>("stat", { relativePath, withHash: true });
         if (expected.kind !== "file") throw fileFailure("not_regular_file");
-        if (archive) return archiveDownload(archive, relativePath, expected, checkCurrent,
-          { ...SAVED_FILE_DOWNLOAD_LIMITS, ...options.savedFileDownloadLimits }, input.signal);
+        if (archive) return readArchiveFile(archiveDownload(archive, relativePath, expected, checkCurrent,
+          { ...SAVED_FILE_DOWNLOAD_LIMITS, ...options.savedFileDownloadLimits }, input.signal));
         if (saved) {
           await checkCurrent();
           const file = path.join(root, ...relativePath.split("/"));
@@ -597,7 +605,7 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
           if (expected.kind !== "file") throw fileFailure("not_regular_file");
           if (expected.byteSize! > readOptions.maxBytes) throw fileFailure("too_large");
           if (archive) {
-            const bytes = await archiveRead(archive, relativePath, expected, readOptions.maxBytes, input.signal);
+            const bytes = await readArchiveFile(archiveRead(archive, relativePath, expected, readOptions.maxBytes, input.signal));
             await checkCurrent();
             return bytes;
           }

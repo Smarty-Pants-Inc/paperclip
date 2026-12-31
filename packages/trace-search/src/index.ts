@@ -14,6 +14,9 @@
  * - ingestPassagesAllOrNothing(open, options) -> IngestReport: passage NDJSON -> batched PutVectors, all or
  *   nothing: every line is checked first and one refusal stops the whole input before any write.
  * - provisionTraceSearch(...): bucket and per-company index creation (dry run by default).
+ * - buildRegisteredExport / parseRegisteredExport / registeredValueRefusal: the company's registered secret values,
+ *   as an authenticated, fresh, complete export (registered-values.ts; the exporter is server/scripts/
+ *   trace-search-registered-export.ts).
  */
 export * from "./spec.js";
 export * from "./passage.js";
@@ -22,4 +25,5 @@ export * from "./ingest.js";
 export * from "./search.js";
 export * from "./tool.js";
 export * from "./provision.js";
+export * from "./registered-values.js";
 export { assumeRoleCredentials } from "./credentials.js";

@@ -37,8 +37,13 @@ import type { StorageService } from "../../storage/types.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { readLimitFromEnv } from "../env-limits.js";
 import { issueService } from "../issues.js";
+import { directHumanCommentCondition } from "../issue-participation.js";
 import { isLowTrustQuarantined } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-staged-attachment-diagnostics.js";
 
 export type RemoteWorkspaceFileReader = (input: Pick<NativeRunnerFileHandoffInput, "contentRef" | "byteSize" | "sha256">) => Promise<Buffer>;
 
@@ -73,6 +78,14 @@ export interface NativeRunnerFileHandoffResult {
   readonly attachmentId: string;
   readonly contentPath: string;
   readonly downloadPath: string;
+}
+
+export interface StagedNativeRunnerFileUpload {
+  readonly stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  readonly verifiedSha256: string;
+  readonly verifiedByteSize: number;
+  readonly verifiedContentType: string;
+  readonly cleanup: () => Promise<void>;
 }
 
 export interface PreparedNativeRunnerFileHandoff {
@@ -321,6 +334,19 @@ function sameFileIdentity(left: Stats, right: Stats): boolean {
   );
 }
 
+/**
+ * Execution hosts report refused or failed reads in their own words, which
+ * the agent never sees. Give every such failure a stable code it can act on.
+ * Hosts may refuse paths through hidden directories, the common failure.
+ */
+function remoteReadFailure(error: unknown, contentRef: string): Error {
+  if (error instanceof Error && /^paperclip_runner_file_handoff_[a-z_]+(?::|$)/u.test(error.message)) return error;
+  if (path.posix.normalize(contentRef).split("/").some(segment => segment.length > 1 && segment.startsWith(".") && segment !== "..")) {
+    return new Error("paperclip_runner_file_handoff_hidden_path_unreadable: The execution host could not read this file. Its path includes a hidden directory or file name starting with '.'. Copy the file to a visible workspace directory, for example deliverables/, and retry with that contentRef.", { cause: error });
+  }
+  return new Error("paperclip_runner_file_handoff_remote_read_failed: The execution host could not read this file. Check that contentRef names an existing regular file in the task workspace, then retry.", { cause: error });
+}
+
 export async function readVerifiedWorkspaceFile(
   binding: NativeRunnerFileHandoffBinding,
   input: NativeRunnerFileHandoffInput,
@@ -359,7 +385,8 @@ export async function readVerifiedWorkspaceFile(
       || path.posix.normalize(contentRef).startsWith("../")) {
       throw new Error("paperclip_runner_file_handoff_path_denied");
     }
-    const body = await readFile({ contentRef, byteSize: input.byteSize, sha256: expectedSha256 });
+    const body = await readFile({ contentRef, byteSize: input.byteSize, sha256: expectedSha256 })
+      .catch((error: unknown) => { throw remoteReadFailure(error, contentRef); });
     if (body.length !== input.byteSize) throw new Error("paperclip_runner_file_handoff_size_denied");
     if (createHash("sha256").update(body).digest("hex") !== expectedSha256) throw new Error("paperclip_runner_file_handoff_hash_mismatch");
     return { body, contentType, filename, sha256: expectedSha256, title };
@@ -833,14 +860,65 @@ export async function stageNativeRunnerAttachmentBytes(input: {
   }
 }
 
+/** A stopped start can leave a message in the continuation, not in the new wake. A stopped
+ * turn can instead stay in the same session, but its old staged paths were cleaned up. */
+async function continuedMessageFiles(db: Db, binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "agentId">,
+  context: Record<string, unknown> | null, sessionId: string | null, limit: number) {
+  const wake = record(context?.paperclipWake), envelope = record(context?.executionContinuation);
+  const delta = record(envelope.resumeDelta), currentId = context?.wakeCommentId;
+  const uuid = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+  if (envelope.companyId !== binding.companyId || envelope.issueId !== binding.issueId || !uuid(currentId)
+    || !uuid(delta.baseRunId) || !Array.isArray(delta.messages) || !Array.isArray(wake.comments)
+    || wake.externalChatProvider || wake.externalChatExecutionBound) return [];
+  const current = new Set(wake.comments.map(comment => record(comment).id));
+  const messages = delta.messages.map(record).filter(message => message.authorType === "user" && !message.createdByRunId
+    && message.deleted === false && message.sourceTrust == null && uuid(message.id));
+  const writer = messages.find(message => message.id === currentId)?.authorId;
+  if (!current.has(currentId) || typeof writer !== "string" || !writer) return [];
+  const owed = new Set([delta.owedMessageIds, delta.cutTurnMessageIds, delta.stoppedTurnMessageIds]
+    .flatMap(ids => Array.isArray(ids) ? ids : []));
+  const earlier = messages.filter(message => message.authorId === writer && !current.has(message.id) && owed.has(message.id))
+    .map(message => String(message.id));
+  const direct = and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
+    eq(issueComments.authorUserId, writer), directHumanCommentCondition(), isNull(issueComments.onBehalfOfUserId),
+    isNull(issueComments.deletedAt), isNull(issueComments.sourceTrust));
+  // Recheck the current author too. Only the immediately preceding, confirmed Stop in this very
+  // session can supply files without repeating the text, and only from its own wake.
+  const [author] = await db.select({ prior: sql<unknown>`${heartbeatRuns.contextSnapshot}->'paperclipWake'->'comments'` })
+    .from(issueComments).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, delta.baseRunId),
+      eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
+      eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "succeeded"),
+      sessionId ? eq(heartbeatRuns.nativeSessionId, sessionId) : sql`false`,
+      sql`${heartbeatRuns.resultJson}#>>'{personStop,userId}' = ${writer}
+        and ${heartbeatRuns.resultJson}#>'{personStop,pending}' is null
+        and ${heartbeatRuns.resultJson}#>'{personStop,afterResult}' is null`))
+    .where(and(direct, eq(issueComments.id, currentId)));
+  if (!author) return [];
+  const previous = wakeAttachmentSelections({ paperclipWake: { comments: author.prior } })
+    .filter(file => uuid(file.id) && uuid(file.commentId) && !current.has(file.commentId));
+  if (!earlier.length && !previous.length) return [];
+  return db.select({ id: issueAttachments.id, commentId: issueComments.id }).from(issueComments)
+    .innerJoin(issueAttachments, and(eq(issueAttachments.companyId, binding.companyId), eq(issueAttachments.issueId, binding.issueId),
+      eq(issueAttachments.issueCommentId, issueComments.id), isNull(issueAttachments.originatingRunId)))
+    .innerJoin(assets, and(eq(assets.companyId, binding.companyId), eq(assets.id, issueAttachments.assetId),
+      eq(assets.createdByUserId, writer), isNull(assets.createdByAgentId)))
+    .where(and(direct, or(
+      sql`${issueComments.id} = any(${sql.param(earlier)}::uuid[])`,
+      ...previous.map(file => and(eq(issueAttachments.id, file.id), eq(issueComments.id, file.commentId))),
+    )))
+    .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id)).limit(limit);
+}
+
 export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   db: Db;
   binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId" | "runId" | "agentId">;
   requireRunning?: boolean;
+  onEarlierFiles?: (info: { omitted: boolean }) => void;
 }) {
   const [run] = await input.db
     .select({
       contextSnapshot: heartbeatRuns.contextSnapshot,
+      sessionId: heartbeatRuns.nativeSessionId,
       agentStatus: agents.status,
       assigneeAgentId: issues.assigneeAgentId,
       issueSourceTrust: issues.sourceTrust,
@@ -882,7 +960,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       run.agentStatus,
     )
   ) {
-    throw new Error("paperclip_runner_attachment_staging_not_authorized");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED);
   }
   const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
   const nativeReview = reviewContext
@@ -894,13 +972,13 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       })
     : null;
   if (run.assigneeAgentId !== input.binding.agentId && !nativeReview) {
-    throw new Error("paperclip_runner_attachment_staging_not_authorized");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED);
   }
   const selections: Array<{ readonly id: string; readonly commentId: string | null }> =
     wakeAttachmentSelections(run.contextSnapshot);
   const maxStagedAttachments = readLimitFromEnv("PAPERCLIP_MAX_STAGED_ATTACHMENTS", 20);
   if (selections.length > maxStagedAttachments) {
-    throw new Error("paperclip_runner_attachment_staging_count_denied");
+    throw new Error(PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED);
   }
   // Files a person attached to the task itself (usually description
   // screenshots) are part of every turn's assignment, but no wake comment
@@ -943,12 +1021,20 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
       selections.push({ id: attachment.id, commentId: null });
     }
   }
+  if (!isLowTrustQuarantined(run.issueSourceTrust)) {
+    const files = await continuedMessageFiles(input.db, input.binding, run.contextSnapshot, run.sessionId, maxStagedAttachments + 1);
+    const seen = new Set(selections.map(file => file.id));
+    const additional = files.filter(file => !seen.has(file.id));
+    const slots = maxStagedAttachments - selections.length;
+    if (additional.length) input.onEarlierFiles?.({ omitted: additional.length > slots });
+    selections.push(...additional.slice(0, slots));
+  }
   return selections;
 }
 
 /**
- * Materialize the exact attachments admitted into this run's server-built
- * wake snapshot. The provider receives only the staged path and metadata.
+ * Materialize the files of this wake, task and continuation.
+ * The provider receives only the staged path and metadata.
  */
 export async function stageNativeRunnerWakeAttachments(input: {
   readonly db: Db;
@@ -964,6 +1050,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
   readonly storage?: StorageService;
   readonly stageRemoteAttachment?: NativeRunnerAttachmentStager;
   readonly downloadRemoteAttachment?: NativeRunnerAttachmentDownload;
+  readonly onEarlierFiles?: (info: { omitted: boolean }) => void;
 }): Promise<NativeRunnerAttachmentStage> {
   const selections = await resolveNativeRunnerWakeAttachmentSelections(input);
   const workspaceRoot =
@@ -1244,16 +1331,22 @@ async function assertCurrentBinding(
   return { statusVersion: context.issue.statusVersion };
 }
 
-export async function prepareNativeRunnerFileHandoff(input: {
-  readonly db: Db;
-  readonly binding: NativeRunnerFileHandoffBinding;
-  readonly verifiedFile: VerifiedWorkspaceFile;
-  readonly storage?: StorageService;
-}): Promise<PreparedNativeRunnerFileHandoff> {
-  const { statusVersion } = await assertCurrentBinding(input.db, input.binding);
-  const verified = input.verifiedFile;
-
-  const [existing] = await input.db
+export async function findExistingNativeRunnerFileHandoff(
+  db: Db,
+  binding: Pick<
+    NativeRunnerFileHandoffBinding,
+    "companyId" | "issueId" | "runId" | "agentId"
+  >,
+  verified: Pick<
+    VerifiedWorkspaceFile,
+    "filename" | "contentType" | "body" | "sha256"
+  >,
+): Promise<{
+  attachmentId: string;
+  commentId: string | null;
+  workProductId: string | null;
+} | null> {
+  const [existing] = await db
     .select({
       attachmentId: issueAttachments.id,
       commentId: issueAttachments.issueCommentId,
@@ -1264,26 +1357,26 @@ export async function prepareNativeRunnerFileHandoff(input: {
       assets,
       and(
         eq(assets.id, issueAttachments.assetId),
-        eq(assets.companyId, input.binding.companyId),
+        eq(assets.companyId, binding.companyId),
       ),
     )
     .leftJoin(
       issueWorkProducts,
       and(
-        eq(issueWorkProducts.companyId, input.binding.companyId),
-        eq(issueWorkProducts.issueId, input.binding.issueId),
+        eq(issueWorkProducts.companyId, binding.companyId),
+        eq(issueWorkProducts.issueId, binding.issueId),
         eq(issueWorkProducts.type, "artifact"),
         eq(issueWorkProducts.provider, "paperclip"),
         sql`${issueWorkProducts.externalId} = ${issueAttachments.id}::text`,
-        eq(issueWorkProducts.createdByRunId, input.binding.runId),
+        eq(issueWorkProducts.createdByRunId, binding.runId),
       ),
     )
     .where(
       and(
-        eq(issueAttachments.companyId, input.binding.companyId),
-        eq(issueAttachments.issueId, input.binding.issueId),
-        eq(issueAttachments.originatingRunId, input.binding.runId),
-        eq(assets.createdByAgentId, input.binding.agentId),
+        eq(issueAttachments.companyId, binding.companyId),
+        eq(issueAttachments.issueId, binding.issueId),
+        eq(issueAttachments.originatingRunId, binding.runId),
+        eq(assets.createdByAgentId, binding.agentId),
         eq(assets.originalFilename, verified.filename),
         eq(assets.contentType, verified.contentType),
         eq(assets.byteSize, verified.body.length),
@@ -1292,6 +1385,59 @@ export async function prepareNativeRunnerFileHandoff(input: {
     )
     .orderBy(issueAttachments.createdAt, issueAttachments.id)
     .limit(1);
+  return existing ?? null;
+}
+
+export async function stageNativeRunnerFileHandoff(input: {
+  readonly binding: Pick<NativeRunnerFileHandoffBinding, "companyId" | "issueId">;
+  readonly verifiedFile: VerifiedWorkspaceFile;
+  readonly storage?: StorageService;
+}): Promise<StagedNativeRunnerFileUpload> {
+  const storage = input.storage ?? getStorageService();
+  const verified = input.verifiedFile;
+  const stored = await storage.putFile({
+    companyId: input.binding.companyId,
+    namespace: `issues/${input.binding.issueId}`,
+    originalFilename: verified.filename,
+    contentType: verified.contentType,
+    body: verified.body,
+  });
+  if (
+    stored.byteSize !== verified.body.length ||
+    stored.sha256.toLowerCase() !== verified.sha256 ||
+    stored.contentType !== verified.contentType
+  ) {
+    await storage
+      .deleteObject(input.binding.companyId, stored.objectKey)
+      .catch(() => undefined);
+    throw new Error("paperclip_runner_file_handoff_storage_mismatch");
+  }
+  return {
+    stored,
+    verifiedSha256: verified.sha256,
+    verifiedByteSize: verified.body.length,
+    verifiedContentType: verified.contentType,
+    cleanup: async () => {
+      await storage.deleteObject(input.binding.companyId, stored.objectKey);
+    },
+  };
+}
+
+export async function prepareNativeRunnerFileHandoff(input: {
+  readonly db: Db;
+  readonly binding: NativeRunnerFileHandoffBinding;
+  readonly verifiedFile: VerifiedWorkspaceFile;
+  readonly storage?: StorageService;
+  readonly stagedUpload?: StagedNativeRunnerFileUpload;
+}): Promise<PreparedNativeRunnerFileHandoff> {
+  const { statusVersion } = await assertCurrentBinding(input.db, input.binding);
+  const verified = input.verifiedFile;
+
+  const existing = await findExistingNativeRunnerFileHandoff(
+    input.db,
+    input.binding,
+    verified,
+  );
 
   if (existing?.commentId) {
     if (!existing.workProductId) {
@@ -1338,14 +1484,28 @@ export async function prepareNativeRunnerFileHandoff(input: {
     };
   }
 
-  const storage = input.storage ?? getStorageService();
-  const stored = await storage.putFile({
-    companyId: input.binding.companyId,
-    namespace: `issues/${input.binding.issueId}`,
-    originalFilename: verified.filename,
-    contentType: verified.contentType,
-    body: verified.body,
-  });
+  const callerOwnsStagedUpload = Boolean(input.stagedUpload);
+  let storage: StorageService | null = null;
+  let stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  if (input.stagedUpload) {
+    if (
+      input.stagedUpload.verifiedByteSize !== verified.body.length ||
+      input.stagedUpload.verifiedSha256 !== verified.sha256 ||
+      input.stagedUpload.verifiedContentType !== verified.contentType
+    ) {
+      throw new Error("paperclip_runner_file_handoff_storage_mismatch");
+    }
+    stored = input.stagedUpload.stored;
+  } else {
+    storage = input.storage ?? getStorageService();
+    stored = await storage.putFile({
+      companyId: input.binding.companyId,
+      namespace: `issues/${input.binding.issueId}`,
+      originalFilename: verified.filename,
+      contentType: verified.contentType,
+      body: verified.body,
+    });
+  }
   try {
     if (
       stored.byteSize !== verified.body.length ||
@@ -1411,14 +1571,18 @@ export async function prepareNativeRunnerFileHandoff(input: {
         ],
         scheduledWakeIds: [],
       },
-      rollbackDefinitePreCommitFailure: async () => {
-        await storage.deleteObject(input.binding.companyId, stored.objectKey);
-      },
+      rollbackDefinitePreCommitFailure: callerOwnsStagedUpload
+        ? null
+        : async () => {
+            await storage!.deleteObject(input.binding.companyId, stored.objectKey);
+          },
     };
   } catch (error) {
-    await storage
-      .deleteObject(input.binding.companyId, stored.objectKey)
-      .catch(() => undefined);
+    if (!callerOwnsStagedUpload && storage) {
+      await storage
+        .deleteObject(input.binding.companyId, stored.objectKey)
+        .catch(() => undefined);
+    }
     throw error;
   }
 }

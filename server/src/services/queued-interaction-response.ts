@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { consumedInteractionResponseExists, INTERACTION_RESPONSE_READ_EVENT } from "./interaction-response-consumption.js";
+import { consumedInteractionResponseExists, INTERACTION_RESPONSE_READ_EVENT, resultRevisionSql } from "./interaction-response-consumption.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { currentConversationCommentCondition } from "./agent-conversations.js";
@@ -17,12 +17,12 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export { INTERACTION_RESPONSE_READ_EVENT };
+export { INTERACTION_RESPONSE_READ_EVENT, resultRevisionSql };
 
 export async function recordInteractionResponseRead(db: Db, input: {
   companyId: string; agentId: string; runId: string;
   issue: { id: string; companyId: string; assigneeAgentId: string | null };
-  interactions: Array<{ id: string; status: string; result?: unknown; resolvedAt?: Date | string | null }>;
+  interactions: Array<{ id: string; status: string; resultSha256: string; resolvedAt?: Date | string | null }>;
 }) {
   if (input.issue.companyId !== input.companyId || input.issue.assigneeAgentId !== input.agentId) return;
   const resolved = input.interactions.filter(row => ["accepted", "answered", "rejected"].includes(row.status) && row.resolvedAt);
@@ -47,7 +47,7 @@ export async function recordInteractionResponseRead(db: Db, input: {
     }
     for (const row of resolved) {
       const payload = { issueId: input.issue.id, interactionId: row.id, status: row.status,
-        resolvedAt: new Date(row.resolvedAt!).toISOString(), result: row.result ?? null };
+        resolvedAt: new Date(row.resolvedAt!).toISOString(), resultSha256: row.resultSha256 };
       if (seen.get(row.id)?.some(previous => isDeepStrictEqual(previous, payload))) continue;
       await appendHeartbeatRunEvent(tx, { companyId: input.companyId, agentId: input.agentId, runId: input.runId,
         eventType: INTERACTION_RESPONSE_READ_EVENT, stream: "system", level: "info", payload });

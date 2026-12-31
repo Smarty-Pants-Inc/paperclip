@@ -1,4 +1,5 @@
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
+import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
@@ -54,6 +55,8 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
       ...input.claimValues, status: "running", startedAt: run.startedAt ?? input.claimedAt,
       updatedAt: input.claimedAt,
     }).where(eq(heartbeatRuns.id, run.id)).returning();
+    // Ours: the first claim's read-tracking stamp, in this claim's transaction, from the locked row.
+    if (claimed && !run.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
     if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({
       status: "claimed", claimedAt: input.claimedAt, updatedAt: input.claimedAt,
     }).where(eq(agentWakeupRequests.id, run.wakeupRequestId));

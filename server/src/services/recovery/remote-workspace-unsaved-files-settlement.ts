@@ -4,6 +4,7 @@ import { hasWorkspaceRestoreFailure, readRemoteWorkspaceAuthority } from "@paper
 import type { OwnerProof } from "../owner-proof.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
+import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 import type { InProgressRecord, SettleOutcome } from "./ownership-registry.js";
@@ -76,6 +77,12 @@ export async function settlePreparationOnlyRemoteWorkspaceEpoch(db: Db, record: 
     if (hasRequiredWorkspaceRecovery(locked.resultJson) || hasWorkspaceRestoreFailure(locked.resultJson)) {
       return { settled: false, reason: "workspace_recovery_required", watch: false };
     }
+    // Fork: an ended run can still be winding down (a Stop while it was being prepared, with a slow sandbox provider). Its owner
+    // keeps its fence until it is done, and the proof below refuses for as long. That is no reason to give the folder up: the
+    // next pass looks again, when nobody is at work there any more.
+    const [owner] = await tx.select({ atWork: runOwnerFenceHeldSql() }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    if (owner?.atWork) return { settled: false, reason: "writer_owner_live" };
     // A preparation that restored the saved version and then did nothing else
     // left exactly that version in its root. When the durable unchanged-baseline
     // proof holds, hand the workspace on at its saved version and keep the root,

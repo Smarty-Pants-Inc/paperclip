@@ -64,9 +64,12 @@ export class GitHubWebhookRecoveryError extends Error {
     readonly statusCode: number | null = null,
     readonly retryAfterMs: number | null = null,
     readonly requestMayHaveBeenAccepted = false,
+    /** Which call, and which field of its answer, could not be read: names of ours, never a value. */
+    readonly call: string | null = null,
+    readonly field: string | null = null,
   ) {
     super(
-      `GitHub webhook recovery could not be confirmed (${code}${statusCode === null ? "" : `; HTTP ${statusCode}`}).`,
+      `GitHub webhook recovery could not be confirmed (${code}${statusCode === null ? "" : `; HTTP ${statusCode}`}${call === null ? "" : `; call ${call}`}${field === null ? "" : `; field ${field}`}).`,
     );
     this.name = "GitHubWebhookRecoveryError";
   }
@@ -89,6 +92,30 @@ function invalidResponse(): never {
   throw new GitHubWebhookRecoveryError(
     "github_webhook_recovery_invalid_response",
   );
+}
+
+/** The same refusal with the names of the call and the field, as far as they are not known yet. */
+function located(error: unknown, call: string | null, field: string | null): unknown {
+  if (!(error instanceof GitHubWebhookRecoveryError) || error.code !== "github_webhook_recovery_invalid_response") return error;
+  return new GitHubWebhookRecoveryError(error.code, error.statusCode, error.retryAfterMs, error.requestMayHaveBeenAccepted,
+    error.call ?? call, error.field ?? field);
+}
+
+function readField<T>(field: string, read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    throw located(error, null, field);
+  }
+}
+
+/** The name of a call by its path, without ids. */
+function callName(path: string): string {
+  if (path === "/app/hook/config") return "config";
+  if (/^\/app\/hook\/deliveries(\?|$)/.test(path)) return "deliveries";
+  if (path.endsWith("/attempts")) return "redelivery";
+  if (path.startsWith("/app/hook/deliveries/")) return "delivery";
+  return path.startsWith("/repos/") ? "comment" : "token";
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -282,7 +309,8 @@ async function readLosslessJson(
       new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
       (key: string, value: unknown, context?: { source?: string }) => {
         if (ID_KEYS.has(key) && typeof value === "number") {
-          return decimalId(context?.source);
+          // The digits as they came. Whether they are an id is asked where one is used, not of rows and fields nobody reads.
+          return typeof context?.source === "string" ? context.source : invalidResponse();
         }
         return value;
       },
@@ -373,7 +401,7 @@ async function recoveryRequest<T>(input: {
       })(),
     ]);
   } catch (error) {
-    if (error instanceof GitHubWebhookRecoveryError) throw error;
+    if (error instanceof GitHubWebhookRecoveryError) throw located(error, callName(input.path), null);
     throw new GitHubWebhookRecoveryError(
       "github_webhook_recovery_transport",
       null,
@@ -385,32 +413,55 @@ async function recoveryRequest<T>(input: {
   }
 }
 
+function deliveryGuid(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value)) invalidResponse();
+  return value.toLowerCase();
+}
+
+function flag(value: unknown): boolean {
+  if (typeof value !== "boolean") invalidResponse();
+  return value;
+}
+
+function deliveryStatus(value: unknown): number | null {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value) || (value !== 0 && (value < 100 || value > 599))) invalidResponse();
+  return value;
+}
+
 function deliveryMetadata(value: unknown): GitHubAppWebhookDelivery {
   const row = record(value);
-  if (
-    typeof row.guid !== "string" ||
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(
-      row.guid,
-    ) ||
-    typeof row.redelivery !== "boolean" ||
-    (row.status_code !== null &&
-      (!Number.isInteger(row.status_code) ||
-        typeof row.status_code !== "number" ||
-        (row.status_code !== 0 &&
-          (row.status_code < 100 || row.status_code > 599))))
-  )
-    invalidResponse();
   return {
-    id: decimalId(row.id),
-    guid: row.guid.toLowerCase(),
-    deliveredAt: timestamp(row.delivered_at),
-    redelivery: row.redelivery,
-    statusCode: row.status_code as number | null,
-    event: eventName(row.event),
-    action: optionalEventName(row.action),
-    installationId: optionalId(row.installation_id),
-    repositoryId: optionalId(row.repository_id),
-    throttledAt: optionalTimestamp(row.throttled_at),
+    id: readField("id", () => decimalId(row.id)),
+    guid: readField("guid", () => deliveryGuid(row.guid)),
+    deliveredAt: readField("delivered_at", () => timestamp(row.delivered_at)),
+    redelivery: readField("redelivery", () => flag(row.redelivery)),
+    statusCode: readField("status_code", () => deliveryStatus(row.status_code)),
+    event: readField("event", () => eventName(row.event)),
+    action: readField("action", () => optionalEventName(row.action)),
+    installationId: readField("installation_id", () => optionalId(row.installation_id)),
+    repositoryId: readField("repository_id", () => optionalId(row.repository_id)),
+    throttledAt: readField("throttled_at", () => optionalTimestamp(row.throttled_at)),
+  };
+}
+
+/** The kinds a caller of the list looks for: comments to recover, and the ping that proves a new app's address. */
+const LISTED_EVENTS = new Set(["issue_comment", "pull_request_review_comment", "ping"]);
+
+/**
+ * One entry of the list. The app may receive many other kinds, with names, actions and ids of other shapes. Nothing here uses
+ * them, so such an entry counts only by its time, which moves the scan on; it must not make the comments unreadable.
+ */
+function listedDelivery(value: unknown): GitHubAppWebhookDelivery {
+  const row = record(value);
+  const event = readField("event", () => {
+    if (typeof row.event !== "string") invalidResponse();
+    return row.event;
+  });
+  if (LISTED_EVENTS.has(event)) return deliveryMetadata(row);
+  return {
+    id: "0", guid: "", deliveredAt: readField("delivered_at", () => timestamp(row.delivered_at)), redelivery: false, statusCode: null,
+    event: "other", action: null, installationId: null, repositoryId: null, throttledAt: null,
   };
 }
 
@@ -497,8 +548,8 @@ export async function listGitHubAppWebhookDeliveries(
       );
       if (!Array.isArray(parsed) || parsed.length > 100) invalidResponse();
       return {
-        deliveries: parsed.map(deliveryMetadata),
-        nextCursor: nextCursor(response.headers.get("link")),
+        deliveries: parsed.map(listedDelivery),
+        nextCursor: readField("link", () => nextCursor(response.headers.get("link"))),
       };
     },
   });
@@ -521,7 +572,7 @@ export async function readGitHubAppWebhookConfig(
       )
         invalidResponse();
       return {
-        url: callbackUrl(config.url),
+        url: readField("url", () => callbackUrl(config.url)),
         contentType: config.content_type,
         insecureSsl: String(config.insecure_ssl) as "0" | "1",
       };

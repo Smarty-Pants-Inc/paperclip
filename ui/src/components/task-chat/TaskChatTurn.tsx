@@ -33,6 +33,7 @@ interface TaskChatTurnProps {
    */
   leading?: ReactNode;
   hideFooter?: boolean;
+  hideHeader?: boolean;
   footerRetry?: ReactNode;
 }
 
@@ -102,6 +103,7 @@ function TaskChatTurnContent({
   timestampPrefix,
   leading,
   hideFooter = false,
+  hideHeader = false,
   footerRetry,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
@@ -122,12 +124,18 @@ function TaskChatTurnContent({
   // Keep chronological phases and one ending; legacy turns keep the run-wide fold below.
   if (item.standaloneHeader) {
     const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
+    const continuation = Boolean(item.finalResponse?.fastReplyText);
+    const answer = item.finalResponse ? (
+      <div ref={readRef} className="w-full" data-testid="task-chat-final-response">
+        <TaskChatMessageBody item={item.finalResponse} />
+      </div>
+    ) : null;
     return (
       <RunnerReasoningDisplay><div
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
-        {(item.agentName || !item.historical) && hasContent ? <div
+        {!hideHeader && !continuation && (item.agentName || !item.historical) && hasContent ? <div
           className="flex min-h-8 w-full min-w-0 items-center gap-2 pb-1 pt-1.5 text-sm text-muted-foreground"
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
@@ -140,8 +148,11 @@ function TaskChatTurnContent({
           ) : null}
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
+        {continuation && answer}
         {item.workHistory && <SavedWork item={item} completed={completed || (item.settled && item.summary.failed === true) || item.workOnly === true} />}
-        {item.items.length > 0 ? (
+        {(continuation || hideHeader) && !item.workHistory ? (
+          <TaskChatRunnerTimeline turnId={item.id} rows={item.items} completed={completed} renderChild={renderChild} />
+        ) : item.items.length > 0 ? (
           <div
             className="flex min-w-0 flex-col gap-2 py-1"
             data-testid="task-chat-turn-timeline"
@@ -159,11 +170,7 @@ function TaskChatTurnContent({
             ))}
           </div>
         ) : null}
-        {item.finalResponse ? (
-          <div ref={readRef} className="w-full" data-testid="task-chat-final-response">
-            <TaskChatMessageBody item={item.finalResponse} />
-          </div>
-        ) : null}
+        {!continuation && answer}
         {item.settled && !hideFooter && (!item.workOnly || (item.footerNotice?.kind === "message" && Boolean(item.footerNotice.endStateRunId))) && (item.finalResponse || item.summary.failed || item.summary.personStopped || item.waitingLabel || item.footerNotice) ? <TaskChatAnswerFooter runId={item.id.split(":turn")[0]} failed={item.summary.failed && !item.summary.personStopped} cancelled={item.summary.cancelled} waiting={Boolean(item.waitingLabel)}
           duration={item.summary.durationLabel}
           state={answerEndState({ ...item.summary, duration: item.summary.durationLabel, waitingLabel: item.waitingLabel })}

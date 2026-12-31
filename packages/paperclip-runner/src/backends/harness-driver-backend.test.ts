@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessDriver, HarnessSession, PersistedHarnessSession } from "../contracts/harness-driver.js";
 import {
@@ -193,6 +193,34 @@ describe("HarnessDriverBackend", () => {
     expect((await recovered.session!.capabilities()).steering).toBe(supported);
     expect(steer).not.toHaveBeenCalled();
   });
+  it("preserves a later accepting turn when the same result already has a terminal", async () => {
+    class LaterTurnSession extends FakeHarnessSession {
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        const snapshot = await super.snapshot();
+        return {
+          ...snapshot, activeTurnId: "turn-2",
+          semanticResult: { ...snapshot.semanticResult!, turnId: "turn-2" },
+          terminalTurns: [{ turnId: "turn-1", fingerprint: JSON.stringify({
+            status: "completed", semanticResult: canonicalTestJson(result),
+          }) }],
+        };
+      }
+    }
+    const session = new LaterTurnSession();
+    const recoverSession = vi.fn(async (_snapshot: PersistedHarnessSession) => ({ recovered: true, session }));
+    const backend = new HarnessDriverBackend({ ...driver, openSession: async () => session, recoverSession });
+    const opened = await backend.openSession({ identity: {
+      runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
+    } });
+    const checkpoint = JSON.parse(JSON.stringify(await opened.snapshot()));
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[0]![0].semanticResult?.turnId).toBe("turn-2");
+    // Legacy checkpoints cannot distinguish a later acceptance from the first terminal.
+    delete checkpoint.activeSemanticTurnId;
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[1]![0].semanticResult?.turnId).toBe("turn-1");
+  });
+
   it("retains Codex accounting and startup state through a serialized native checkpoint", async () => {
     const fields = { workingDirectory: "/workspace/selected", codexUsageBaseline: {
       baseline: { inputTokens: 100, outputTokens: 20 },
@@ -1223,6 +1251,108 @@ describe("HarnessDriverBackend", () => {
     expect(events.some(event => event.eventType === "turn.cancelled")).toBe(true);
   });
 
+  describe("a stopped turn that never says it has ended", () => {
+    /** Its events come when the test sends them; without one it is as silent as a Runner that hangs. */
+    class SilentSession extends FakeHarnessSession {
+      #sent: PrpEvent[] = []; #wake: (() => void) | null = null;
+      send(event: PrpEvent) { this.#sent.push(event); this.#wake?.(); }
+      override async *events() {
+        for (;;) {
+          while (this.#sent.length) yield this.#sent.shift()!;
+          await new Promise<void>(resolve => { this.#wake = resolve; });
+        }
+      }
+      async interrupt() {}
+    }
+    async function opened(provider = new SilentSession()) {
+      const session = await new HarnessDriverBackend({ ...driver, async openSession() { return provider; } }).openSession({
+        identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" }, workingDirectory: "/workspace" });
+      const read = session.events()[Symbol.asyncIterator]();
+      provider.send(prpEvent(1, "item.delta", { text: "before stop" }));
+      await read.next();
+      return { provider, session, read };
+    }
+    /** What the next read has come to by now. */
+    const watch = (next: Promise<unknown>) => { const seen = { outcome: "waiting" as unknown };
+      next.then(value => { seen.outcome = value; }, (error: Error) => { seen.outcome = error.message; }); return seen; };
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each(["interrupt", "cancel"] as const)("ends the wait two minutes after the Stop (%s)", async how => {
+      const { session, read } = await opened(how === "cancel" ? undefined : Object.assign(new SilentSession(), { interrupt: () => new Promise<void>(() => undefined) }));
+      const seen = watch(read.next());
+      if (how === "interrupt") void session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      else await cancelSession(session, { reason: "operator stop", signal: new AbortController().signal }).cleanup;
+      await vi.advanceTimersByTimeAsync(119_000);
+      expect(seen.outcome).toBe("waiting");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(seen.outcome).toBe("native_stopped_turn_unanswered");
+    });
+
+    it("waits for the end of a turn whose Stop was confirmed, until the run is cancelled", async () => {
+      const { session, read } = await opened();
+      const seen = watch(read.next());
+      await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(seen.outcome).toBe("waiting");
+      await cancelSession(session, { reason: "Cancelled by a user", signal: new AbortController().signal }).cleanup;
+      await vi.advanceTimersByTimeAsync(121_000);
+      expect(seen.outcome).toBe("native_stopped_turn_unanswered");
+    });
+
+    it("waits as before without a Stop, after a refused one, and for an interrupt that no person asked for", async () => {
+      const refusing = Object.assign(new SilentSession(), { interrupt: async (input?: { reason?: string }) => { if (input?.reason === "person_stop") throw new Error("no active provider turn"); } });
+      const { session, read } = await opened(refusing);
+      const seen = watch(read.next());
+      await expect(session.interrupt!({ turnId: "turn-1", reason: "person_stop" })).rejects.toThrow("no active provider turn");
+      await session.interrupt!({ turnId: "turn-1", reason: "steering" });
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(seen.outcome).toBe("waiting");
+    });
+
+    it("gives the next turn its own time when the stopped one has ended", async () => {
+      const { provider, session, read } = await opened();
+      await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      provider.send(prpEvent(2, "turn.completed", { status: "completed" }));
+      await expect(read.next()).resolves.toMatchObject({ value: { eventType: "turn.completed" } });
+      const seen = watch(read.next());
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(seen.outcome).toBe("waiting");
+    });
+
+    it("doesn't cut the next turn when the Stop came just after the end of the one before", async () => {
+      const { provider, session, read } = await opened();
+      provider.send(prpEvent(2, "turn.completed", { status: "completed" }));
+      await expect(read.next()).resolves.toMatchObject({ value: { eventType: "turn.completed" } });
+      await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      await session.startTurn({ message: { role: "user", text: "Go on." } });
+      const seen = watch(read.next());
+      await vi.advanceTimersByTimeAsync(130_000);
+      expect(seen.outcome).toBe("waiting");
+      // Its own cancellation is still waited for no longer than two minutes.
+      await cancelSession(session, { reason: "Cancelled by a user", signal: new AbortController().signal }).cleanup;
+      await vi.advanceTimersByTimeAsync(121_000);
+      expect(seen.outcome).toBe("native_stopped_turn_unanswered");
+    });
+
+    it("gives the next turn its own time when it begins before the stopped one's end was read", async () => {
+      const { session, read } = await opened();
+      await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      await session.startTurn({ message: { role: "user", text: "Go on." } });
+      const seen = watch(read.next());
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(seen.outcome).toBe("waiting");
+    });
+
+    it("reads an ending that came in while the last event was still being written down", async () => {
+      const { provider, session, read } = await opened();
+      await session.interrupt!({ turnId: "turn-1", reason: "person_stop" });
+      provider.send(prpEvent(2, "turn.completed", { status: "completed" }));
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await expect(read.next()).resolves.toMatchObject({ value: { eventType: "turn.completed" } });
+    });
+  });
+
   it("does not start provider work when Stop arrives before the first turn", async () => {
     const provider = new FakeHarnessSession();
     const start = vi.spyOn(provider, "startTurn");
@@ -1320,8 +1450,35 @@ describe("HarnessDriverBackend", () => {
     const saved = await session.snapshot();
     if (terminal) expect(saved.terminal).toMatchObject(terminal);
     else expect(saved.terminal).toBeNull();
-    expect(saved.awaitingProviderTurn).toBe(stop ? undefined : true);
+    expect(saved.awaitingProviderTurn).toBeUndefined();
     await expect(session.result()).resolves.toBeNull();
+  });
+
+  it("re-enables awaitingProviderTurn on a later turn after an earlier wait ended", async () => {
+    class MultiTurnWaitingSession extends FakeHarnessSession {
+      override async *events() {
+        yield prpEvent(1, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+        yield prpEvent(2, "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" });
+        yield prpEvent(3, "turn.started", { status: "inProgress" });
+        yield prpEvent(4, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+      }
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: null, activeTurnId: null, awaitingProviderTurn: true };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new MultiTurnWaitingSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      workingDirectory: "/workspace",
+    });
+    const iterator = session.events()[Symbol.asyncIterator]();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
+    await iterator.next();
+    expect((await session.snapshot()).awaitingProviderTurn).toBeUndefined();
+    await iterator.next();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
   });
 
   it("does not synthesize a fallback after explicit run cancellation", async () => {

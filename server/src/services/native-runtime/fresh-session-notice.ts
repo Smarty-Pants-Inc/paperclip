@@ -6,7 +6,22 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { keyValueRow, runLinkRow } from "../recovery/notice-format.js";
-import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
+import { nativeFreshSessionMarker } from "./continued-session.js";
+
+/** Ours: the run keeps the selection's own code (session-continuity.ts); the person reads what it means. */
+const PLAIN_REASONS: Readonly<Record<string, string>> = {
+  task_row_missing: "no saved conversation was found for this task",
+  task_session_empty: "no saved conversation was found for this task",
+  last_run_missing: "the saved conversation's last turn could not be found",
+  resume_source_unavailable: "the saved conversation's last turn could not be found",
+  checkpoint_rejected: "the saved conversation could not be verified",
+  same_run_last_run: "the saved conversation could not be verified",
+  non_native_session_id: "the saved conversation could not be verified",
+  bound_native_session_priority: "the saved conversation could not be verified",
+  persisted_input_without_checkpoint: "this turn was started again without its saved conversation",
+  other: "the saved conversation could not be continued",
+};
+const reasonForPerson = (reason: string) => Object.hasOwn(PLAIN_REASONS, reason) ? PLAIN_REASONS[reason]! : reason;
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -20,12 +35,14 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
   run: typeof heartbeatRuns.$inferSelect;
   mayInsert: boolean;
   upgradeBase?: boolean;
+  /** Fork: the reason, where the run's own selection named none. */
+  reason?: string;
 }): Promise<ActivityPublication | null> {
   const { issue, run } = input;
   const freshContinuity = parseObject(parseObject(run.runnerProfileJson).sessionContinuity);
   const namedFresh = freshContinuity.freshWithPriorConversation === true;
-  const sections: NonNullable<IssueCommentMetadata["sections"]> = namedFresh ? [{ title: "Conversation", rows: [
-    keyValueRow("Reason", String(freshContinuity.reason)),
+  const sections: NonNullable<IssueCommentMetadata["sections"]> = namedFresh || input.reason ? [{ title: "Conversation", rows: [
+    keyValueRow("Reason", reasonForPerson(namedFresh ? String(freshContinuity.reason) : input.reason!)),
     runLinkRow("Run", { id: run.id, status: run.status, agentId: run.agentId }),
   ] }] : [];
   const [marker] = await tx.select({ id: issueComments.id, metadata: issueComments.metadata }).from(issueComments).where(and(
@@ -64,7 +81,7 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
       companyId: issue.companyId, issueId: issue.id, authorType: "system",
       authorAgentId: null, authorUserId: null, createdByRunId: null,
       conversationSessionGeneration: issue.conversationSessionGeneration,
-      body: NATIVE_FRESH_SESSION_MARKER,
+      body: nativeFreshSessionMarker(run.id, context),
       presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
       metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections }, createdAt: markerAt,
     });

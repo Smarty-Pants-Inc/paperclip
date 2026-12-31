@@ -15,6 +15,7 @@ import {
   approvals,
   decisionTrainingExamples,
   executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
   issueComments,
@@ -30,6 +31,7 @@ import type {
 } from "@paperclipai/shared";
 import { DECISION_TRAINING_RETENTION_POLICY } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
+import { RUN_ACTIVITY_TOUCH_INTERVAL_SQL } from "./run-activity-clock.js";
 import { interactionCarriesGoogleWorkspaceAction, interactionsCarryingGoogleWorkspaceAction, runsThatUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 
 type CaptureInput = {
@@ -157,6 +159,22 @@ async function loadSourceDecision(db: Db, input: CaptureInput, capturedAt: Date)
   };
 }
 
+/**
+ * A running native run's output moves its updated_at at most every RUN_ACTIVITY_TOUCH_INTERVAL_MS
+ * (run-activity-clock.ts), so an updated_at within that interval before the cutoff does not show that the run
+ * wrote nothing after it. Such a run is captured only when its last output is a stored event created by the
+ * cutoff. A run whose last output was a span range, which records no write time, is left out.
+ */
+function outputThroughCutoff(cutoffAt: Date) {
+  const cutoff = sql`${cutoffAt.toISOString()}::timestamptz`;
+  return sql`not (${heartbeatRuns.status} = 'running' and ${heartbeatRuns.runtimeMode} = 'native'
+    and ${heartbeatRuns.updatedAt} > ${cutoff} - ${sql.raw(RUN_ACTIVITY_TOUCH_INTERVAL_SQL)}
+    and ${heartbeatRuns.nextEventSeq} > 1
+    and not exists (select 1 from ${heartbeatRunEvents} last_event
+      where last_event.run_id = ${heartbeatRuns.id} and last_event.seq = ${heartbeatRuns.nextEventSeq} - 1
+        and last_event.created_at <= ${cutoff}))`;
+}
+
 function googleRunStub(run: typeof heartbeatRuns.$inferSelect) {
   return jsonCopy({
     id: run.id,
@@ -247,6 +265,7 @@ export async function captureDecisionSnapshot(
       isNotNull(heartbeatRuns.startedAt),
       lte(heartbeatRuns.startedAt, decision.cutoffAt),
       lte(heartbeatRuns.updatedAt, decision.cutoffAt),
+      outputThroughCutoff(decision.cutoffAt),
       or(
         sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issueId}`,
         sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${input.issueId}`,
