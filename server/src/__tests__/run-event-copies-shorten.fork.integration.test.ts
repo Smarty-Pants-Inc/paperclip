@@ -94,6 +94,24 @@ it("requires a bound and independent confirmation, previews without writing, and
   expect(await f.rowTexts(run)).toEqual(before);
 }, 180_000);
 
+it("takes younger runs only when told how many days to keep, and never fewer than three", async () => {
+  const owner = await f.company(), { companyId } = owner, issueId = randomUUID();
+  await f.db.insert(issues).values({ companyId, id: issueId, title: "Past work", status: "done" });
+  const ended = (days: number) => { const at = new Date(Date.now() - days * 86400_000); return { issueId, createdAt: at, startedAt: at, finishedAt: at }; };
+  const run = await f.finishedRun(owner, seedRows(), ended(5));
+  expect((await f.copy(companyId, run)).summary).toMatchObject({ copied: 1 });
+  const cmd = async (...argv: string[]) => (await f.command("run-event-copy.ts", ["shorten", companyId, "--limit", "9", ...argv]).done).summary;
+  const taken = { results: [{ runId: run, outcome: "preview" }] };
+  expect(await cmd()).toMatchObject({ results: [] });
+  expect(await cmd("--days", "6")).toMatchObject({ results: [] });
+  expect(await cmd("--days", "4")).toMatchObject(taken);
+  for (const days of ["2", "0", "3.5", "-4", "soon"]) expect(await cmd(`--days=${days}`)).toMatchObject({ reason: "usage" });
+  // The conversation has to be quiet for as long: its last two turns wait for a later one, too.
+  await f.finishedRun(owner, seedRows(), ended(3.5));
+  expect(await cmd("--days", "4")).toMatchObject({ results: [] });
+  expect(await cmd("--days", "3")).toMatchObject(taken);
+}, 120_000);
+
 it("never overwrites a changed retained row, and restores underneath later receipts", async () => {
   const { companyId, run, apply, before } = await prepare();
   expect((await apply().done).summary).toMatchObject({ results: [{ outcome: "shortened" }] });
