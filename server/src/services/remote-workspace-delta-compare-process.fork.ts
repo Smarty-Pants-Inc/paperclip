@@ -38,8 +38,9 @@ async function compare(): Promise<Comparison> {
     const { entries } = await compareBesideDelta({ storage, whole, beside, base, scratch });
     return { result: "equal", entries, bytes };
   } catch (error) {
-    const name = error instanceof Error ? /^remote_workspace_snapshot_(base|delta|whole)_invalid$/.exec(error.message)?.[1] : undefined;
+    const name = error instanceof Error ? /^remote_workspace_snapshot_(base|delta|whole|git)_invalid$/.exec(error.message)?.[1] : undefined;
     // What was deleted meanwhile says nothing about the other one. Neither does an outage or a full disk: only a name of ours is a finding.
+    if (error instanceof Error && error.message.endsWith("no_room_to_expand")) return { result: "not_compared", reason: "no_room", bytes };
     return await gone() ?? (name ? { result: "different", reason: name, bytes } : { result: "not_compared", reason: "failed", bytes });
   }
 }
