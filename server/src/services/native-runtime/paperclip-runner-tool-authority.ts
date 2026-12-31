@@ -4323,7 +4323,8 @@ export class PaperclipRunnerToolAuthority {
         stateRevision: updated.statusVersion, entityRefs: [taskId],
         scheduledWakeIds: changed && assigneeAgentId && updated.status === "todo" ? [`${durableKey}:${updated.statusVersion}`] : [],
       };
-      if (changed) await issueService(tx).addComment(taskId, reason, { agentId: this.binding.agentId, runId: this.binding.runId });
+      if (changed) await issueService(tx).addComment(taskId, reason, { agentId: this.binding.agentId, runId: this.binding.runId },
+        { message: { handingOver: true } });
       const activity = await persistActivity(tx, {
         companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId,
         agentId: this.binding.agentId, runId: this.binding.runId, issueId: taskId,

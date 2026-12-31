@@ -183,6 +183,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { nextMessageCheck } from "../agent-message-state.js";
 import {
   afterTransactionCommit,
   agents,
@@ -3713,6 +3714,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   AND live_issue_run.status IN ('queued', 'running', 'scheduled_retry'))`,
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
+    // One start per task. A person's goes first, as before agent messages were saved here.
+    pauseLifted.sort((a, b) => Number(a.wake.requestedByActorType === "agent") - Number(b.wake.requestedByActorType === "agent"));
     const pauseLiftedIssues = new Set<string>();
     for (const { wake } of pauseLifted) {
       const issueKey = `${wake.companyId}:${String(wake.payload?.issueId)}`;
@@ -8222,9 +8225,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   idempotencyKey: opts.idempotencyKey ?? null,
                   finishedAt: throttleNow,
                 });
-                // Don't let a crash between admission and the HTTP reply defeat the brake.
+                // Don't let a crash between admission and the HTTP reply defeat the brake. It stays due: whoever
+                // doesn't read this in the answer to his call is told, and nothing starts the receiver again.
                 if (opts.agentMessageId) await tx.update(agentMessages).set({ state: "returned",
-                  reason: "issue_rewake_throttled", dueAt: null }).where(and(eq(agentMessages.commentId, opts.agentMessageId),
+                  reason: "issue_rewake_throttled", dueAt: nextMessageCheck() }).where(and(eq(agentMessages.commentId, opts.agentMessageId),
                   eq(agentMessages.state, "waiting")));
                 return { ...skippedWake("issue_rewake_throttled"), nextAllowedAt: throttleDecision.nextAllowedAt };
               }

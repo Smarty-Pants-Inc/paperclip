@@ -357,7 +357,7 @@ import { readObject } from "../lib/objects.js";
 import { agentNameFixed } from "../lib/primary-owner.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
-import { startReceipt } from "../services/agent-message-delivery.js";
+import { directStart, startReceipt } from "../services/agent-message-delivery.js";
 import {
   AGENT_PROFILE_CHANGE_CONSENT_FIELDS,
   agentInstructionsChangeTargetKey,
@@ -1983,9 +1983,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   function peerWakeWithoutRun(deferred: boolean, reason: string | null, until?: Date) {
     // A direct wake has no saved text: without a queue receipt there is no retry.
-    const delivery = !deferred && reason && ["paused", "budget.blocked", "company.inactive", "issue_tree_hold_active"].includes(reason)
+    const delivery = !deferred && reason && (["paused", "budget.blocked", "company.inactive", "issue_tree_hold_active"].includes(reason)
+      || reason.startsWith("heartbeat.daily_"))
       ? { woken: false, reason, message: `Not delivered: ${reason}. Ask the owner to resume work, then retry.` }
-      : startReceipt(null, deferred, reason, until);
+      : directStart(startReceipt(null, deferred, reason, until));
     return deferred
       ? { delivery, status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true }
       : { delivery, status: "skipped", reason: reason ?? "heartbeat.not_admitted" };
@@ -7873,7 +7874,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     // Permission to wake a peer is not permission to read its saved session or dispatch context.
-    res.status(202).json(peerWake ? { delivery: startReceipt(run.status, false), id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
+    res.status(202).json(peerWake ? { delivery: directStart(startReceipt(run.status, false)), id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   };
 
   const prewarmAgentSchema = z.object({
@@ -8108,7 +8109,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       });
     }
 
-    res.status(202).json(peerWake ? { delivery: startReceipt(run.status, false), id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
+    res.status(202).json(peerWake ? { delivery: directStart(startReceipt(run.status, false)), id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   });
 
   router.post("/agents/:id/claude-login", async (req, res) => {

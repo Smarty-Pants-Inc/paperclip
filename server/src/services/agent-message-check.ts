@@ -8,6 +8,7 @@ import { settleAgentMessageRun } from "./agent-message-finish.js";
 import { deliverAgentMessageNotice } from "./agent-message-notice.js";
 import { nextMessageCheck, returnAgentMessage, type AgentMessage } from "./agent-message-state.js";
 import { personReview } from "./agent-messages.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "./remote-workspace-writer-hold.js";
 
 // Lease only the receipt. Never take a task lock while holding this lock.
@@ -20,7 +21,8 @@ async function claimDue(db: Db) {
   });
 }
 
-async function checkWaiting(db: Db, row: AgentMessage) {
+/** The row to start now; "with him" while a turn that has it is running; otherwise nothing to do yet. */
+async function checkWaiting(db: Db, row: AgentMessage): Promise<AgentMessage | "with him" | undefined> {
   const { companyId, issueId, commentId } = row;
   return db.transaction(async tx => {
     const [task] = await tx.select({ status: issues.status, executionState: issues.executionState,
@@ -31,12 +33,13 @@ async function checkWaiting(db: Db, row: AgentMessage) {
     const stillWaiting = and(eq(messages.commentId, commentId), eq(messages.state, "waiting"));
     const [current] = await tx.select().from(messages).where(stillWaiting);
     if (!current) return;
-    const back = (why: string) => returnAgentMessage(tx, commentId, why);
+    const back = async (why: string) => { await returnAgentMessage(tx, commentId, why); return undefined; };
     if (!task || task.status === "cancelled") return back("cancelled");
     if (current.runId) {
       const [run] = await tx.select({ runId: runs.id, agentId: runs.agentId, status: runs.status })
         .from(runs).where(eq(runs.id, current.runId));
-      if (run && ["queued", "running", "scheduled_retry"].includes(run.status)) return;
+      if (run?.status === "running") return "with him" as const;
+      if (run && ["queued", "scheduled_retry"].includes(run.status)) return;
       if (run) {
         await settleAgentMessageRun(tx, { issueId, ...run });
         return;
@@ -48,9 +51,9 @@ async function checkWaiting(db: Db, row: AgentMessage) {
     if (personReview(task)) return;
     const agentId = task.assigneeAgentId;
     if (!agentId) return back("no_agent");
-    const [owner] = await tx.select({ status: agents.status }).from(agents)
+    const [owner] = await tx.select({ status: agents.status, runtimeConfig: agents.runtimeConfig }).from(agents)
       .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
-    if (!owner || ["terminated", "pending_approval"].includes(owner.status)) return back("agent_unavailable");
+    if (!owner || ["terminated", "pending_approval"].includes(owner.status) || !isHeartbeatWakeOnDemandEnabled(owner)) return back("agent_unavailable");
     if (owner.status === "paused" || task.executionRunId || task.checkoutRunId) return;
     // A queued run doesn't yet own executionRunId. Neither it nor a saved
     // deferred start needs a second wake after a controller restart.
@@ -81,8 +84,9 @@ export async function checkAgentMessages(db: Db, wake: MessageWake, signal?: Abo
         await deliverAgentMessageNotice(db, row.commentId, "returned");
       } else if (row.state === "waiting") {
         const ready = await checkWaiting(db, row);
-        if (ready) await startAgentMessage(db, wake, ready);
-        if (!row.delayedAt && row.createdAt.getTime() <= Date.now() - 3_600_000) {
+        if (ready && ready !== "with him") await startAgentMessage(db, wake, ready);
+        // A turn can work on it for hours. Then nobody waits, and "nobody has read it" would be wrong.
+        if (ready !== "with him" && !row.delayedAt && row.createdAt.getTime() <= Date.now() - 3_600_000) {
           await deliverAgentMessageNotice(db, row.commentId, "delayed");
         }
       }

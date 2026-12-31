@@ -8,6 +8,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
   CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { heartbeatService } from "../heartbeat.js";
+import { settleAgentMessageRun } from "../agent-message-finish.js";
 import { issueService } from "../issues.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
@@ -123,6 +124,49 @@ describe.skipIf(!support.supported)("unread requests at the finish boundary", ()
     await finish(run!.id);
     expect((await f.task()).status).toBe(stepped ? "done" : "in_progress");
     expect(await f.receipts()).toMatchObject([{ comment_id: comment.id, ...(stepped ? { run_id: run!.id } : { state: "waiting" }) }]);
+  }, 30_000);
+
+  it.each([
+    ["named input then a model step", true], ["acknowledgement then a completed turn", false],
+    ["unnamed second input then a model step", false], ["input without a step", false],
+    ["step before input", false], ["step in another turn", false], ["wrong message", false],
+    ["input after acceptance", false], ["step after acceptance", false],
+  ] as const)("handed into a running turn: %s, read=%s", async (sign, read) => {
+    const f = await pair();
+    await f.working(f.b);
+    const { comment } = await f.ask();
+    const { runId, agentId } = f.b;
+    const event = async (seq: number, eventType: string, itemId: string, kind: string, turnId = "turn-1") => {
+      await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId, agentId, seq,
+        sourceEventId: `${runId}:${seq}`, eventType, payload: { prpEvent: { turnId, itemId, payload: { kind } } } });
+    };
+    const enter = (seq: number) => event(seq, "item.started", sign.startsWith("unnamed") ? "item-2" :
+      `turn-1:input:${sign === "wrong message" ? randomUUID() : comment.id}`, "userMessage");
+    const step = (seq: number) => event(seq, "item.started", "assistant", "agentMessage", sign === "step in another turn" ? "turn-2" : "turn-1");
+    await event(-9, "item.started", "item-1", "userMessage");
+    await event(-8, "item.completed", `turn-1:steer:${comment.id}`, "steering_acknowledgement");
+    if (sign === "step before input") await step(-7);
+    if (sign.startsWith("acknowledgement")) await event(-6, "turn.completed", "end", "turn");
+    else if (sign !== "input after acceptance") {
+      await enter(-5);
+      if (!["step before input", "input without a step", "step after acceptance"].includes(sign)) await step(-4);
+    }
+    await accept(f, runId);
+    if (sign === "input after acceptance") await enter(9_001);
+    if (sign.endsWith("after acceptance")) await step(9_002);
+    await finish(runId);
+    expect((await f.task()).status).toBe(read ? "done" : "in_progress");
+    await db.transaction(tx => settleAgentMessageRun(tx, { ...f.b, status: "succeeded" }));
+    expect(await f.receipts()).toMatchObject([{ comment_id: comment.id, state: read ? "read" : "waiting",
+      ...(read ? { run_id: runId, due_at: null } : { due_at: expect.anything() }) }]);
+  }, 30_000);
+
+  it("a turn's own last word on a task that was handed on asks nobody for anything", async () => {
+    const f = await pair();
+    await f.working(f.b);
+    await db.update(issues).set({ assigneeAgentId: f.other }).where(eq(issues.id, f.b.issueId));
+    await f.svc.addComment(f.b.issueId, "The figures are in the report.", f.b);
+    expect(await f.receipts()).toMatchObject([{ kind: "note", state: "withdrawn", due_at: null }]);
   }, 30_000);
 
   it.each(["person", "cancel", "other", "sender"] as const)("%s closes over unread input", async who => {

@@ -16,6 +16,7 @@ export const agentMessages = pgTable("agent_messages", {
   tries: integer("tries").notNull().default(0),
   depth: integer("depth").notNull().default(0),
   runId: uuid("run_id"),
+  // The task as it was before a request reopened it. `news`: how far the sender of a returned request has heard of it.
   previous: jsonb("previous").$type<Record<string, unknown>>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   dueAt: timestamp("due_at", { withTimezone: true }),
