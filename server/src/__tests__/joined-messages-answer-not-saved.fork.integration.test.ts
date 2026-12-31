@@ -2,8 +2,9 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { CHAT_COMPLETION_WAKE_REASON, chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -287,6 +288,55 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await turn.pass();
     expect(await turn.done(), "once").toEqual(["roses"]);
     expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+  }, 60_000);
+
+  const queued = (companyId: string) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
+  /** A task he handed off from this chat is finished: its report is due here. */
+  async function taskFinished({ companyId, agentId, issueId }: { companyId: string; agentId: string; issueId: string }) {
+    const taskId = randomUUID(), id = randomUUID();
+    await db.insert(issues).values({ id: taskId, companyId, title: "Order seeds", status: "done", assigneeAgentId: agentId });
+    await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
+    await db.insert(chatCompletionDeliveries).values({ id, companyId, taskId, statusVersion: 1 });
+    return id;
+  }
+
+  it("a finished task's report waits for the note instead of being refused until its tries are used up", async () => {
+    const turn = await turnEnded("succeeded", { noWaiter: true });
+    await turn.saves(["peas", "leeks"]);
+    await ensureSteeredWakeRelease(db, turn);
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, turn.issueId));
+    const id = await taskFinished(turn);
+    const reports = chatCompletionDeliveryService(other, { wakeup: (agentId, options) => turn.queue.enqueueWakeup(agentId, options) });
+    for (let due = 0; due < 6; due++) {
+      await db.update(chatCompletionDeliveries).set({ nextAttemptAt: sql`now() - interval '1 second'` }).where(eq(chatCompletionDeliveries.id, id));
+      await reports.deliver(id);
+    }
+    expect((await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, id)))[0]).toMatchObject({ status: "pending", attempts: 0 });
+    expect(await queued(turn.companyId), "nothing passes the note").toEqual([]);
+    await turn.ownEnd();
+    await turn.pass(); await turn.pass();
+    const started = await queued(turn.companyId);
+    expect(started, "once").toHaveLength(1);
+    expect(started[0]!.contextSnapshot).toMatchObject({ wakeReason: CHAT_COMPLETION_WAKE_REASON, chatCompletionDeliveryIds: [id] });
+  }, 60_000);
+
+  it("a report behind an earlier turn's note starts without the next message", async () => {
+    const turn = await turnEnded("succeeded", { noWaiter: true }), { companyId, agentId, issueId } = turn;
+    await turn.saves(["peas", "leeks"]);
+    const [later] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(), finishedAt: new Date(),
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: later!.id, phase: "committed" });
+    await db.update(issues).set({ executionRunId: later!.id }).where(eq(issues.id, issueId));
+    await ensureSteeredWakeRelease(db, turn);
+    const report = { chatCompletionDeliveryIds: [await taskFinished(turn)], conversationSessionGeneration: 0 };
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+      requestedByActorType: "system", requestedByActorId: "chat_completion_delivery", idempotencyKey: `chat-completion:${report.chatCompletionDeliveryIds[0]}:0`,
+      payload: { issueId, ...report, _paperclipWakeContext: { issueId, taskId: issueId, wakeReason: CHAT_COMPLETION_WAKE_REASON, ...report } } });
+    await turn.release(db, later!.id);
+    expect(await queued(companyId), "the earlier turn's note still stands").toEqual([]);
+    await turn.pass(); await turn.pass();
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+    expect((await queued(companyId)).map(run => run.contextSnapshot)).toMatchObject([report]);
   }, 60_000);
 
   it("an old note stops holding admission but is still checked and cleared", async () => {
