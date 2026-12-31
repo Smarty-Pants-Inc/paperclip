@@ -1424,6 +1424,8 @@ export type StrandedRecoveryOutcome = {
   /** Stop won the scheduler's locked recheck after the sweep read the run. */
   personStopped?: boolean;
   workspaceWaitChanged?: boolean;
+  /** Fork: the look read the run as failed, and its saved result has settled since. */
+  settledSinceRead?: boolean;
   /** The person's original Retry or message no longer authorizes this run's
    * continuation (for example the task or its message changed since). */
   continuationRefused?: boolean;
@@ -2686,6 +2688,8 @@ export function recoveryService(
     workspaceWait?: StrandedWorkspaceRetry;
     reviewAssigneeId?: string | null;
     latestRunSeenId?: string;
+    /** Fork: the caller starts a turn because it read this run as failed. */
+    afterFailure?: boolean;
     extraContext?: Record<string, unknown>;
     /**
      * Out-parameter: set `retryExhausted` when no successor was queued
@@ -2742,6 +2746,12 @@ export function recoveryService(
           }
           return null;
         }
+        return null;
+      }
+      // Fork: a recovered result opens its task first and sets its run from failed to succeeded a moment later. Whoever read
+      // the run in between saw an open task without a run. There is no failure to go on from: the result says what comes next.
+      if (input.afterFailure && predecessor?.status === "succeeded") {
+        if (input.outcome) input.outcome.settledSinceRead = true;
         return null;
       }
     }
@@ -7281,11 +7291,16 @@ export function recoveryService(
         source: "issue.continuation_recovery",
         workspaceWait: withheld,
         retryOfRunId: latestRun?.id ?? issue.checkoutRunId ?? null,
+        afterFailure: isUnsuccessfulTerminalIssueRun(latestRun),
         outcome: recoveryOutcome,
       });
       if (queued) {
         result.continuationRequeued += 1;
         result.issueIds.push(issue.id);
+      } else if (recoveryOutcome.settledSinceRead) {
+        // Look again at once, now at the settled result.
+        opts?.onDeferredDeadline?.(Date.now());
+        result.skipped += 1;
       } else if (
         (recoveryOutcome.retryExhausted || recoveryOutcome.continuationRefused || preparationRetry) &&
         !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&

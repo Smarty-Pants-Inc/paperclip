@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
+import { promisify } from "node:util";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -27,6 +29,7 @@ import { reconcileNativeFinalizations } from "../services/native-runtime/native-
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "../services/remote-workspaces.js";
+import { recoveryService } from "../services/recovery/service.js";
 import { recoverRetainedWorkspace } from "../services/workspace-recovery.js";
 import { verifiedWorkspaceRepairReceipt } from "../services/workspace-recovery-receipt.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
@@ -159,7 +162,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     }
     const personBooked = ["a person's check", "person reopens early", "no recovery"].includes(scenario);
-    const response = scenario.startsWith("response_wake"), booked = scenario === "reused check" || personBooked;
+    const response = scenario.startsWith("response_wake") || scenario === "not settled yet, no check", booked = scenario === "reused check" || personBooked;
     if (personBooked) await request(board({ db, companyId, userId })).patch(`/api/issues/${issueId}`).send({ executionPolicy: { monitor } }).expect(200);
     if (!response && scenario !== "no monitor" && !booked) await new PaperclipRunnerToolAuthority(db, binding).execute({
       tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "schedule", monitor },
@@ -215,7 +218,8 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const decisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.cause, "monitor_wait_authority_lost"), inArray(issueRecoveryActions.status, ["active", "escalated"])));
-    const recovered = { db, issueId, agentId, userId, companyId, monitor, task, settle, decisions, holds, resultJson, run, manager };
+    const send = () => request(board({ db, companyId, userId })).post(`/api/issues/${issueId}/comments`).send({ body: "Please go on." }).expect(201);
+    const recovered = { send, db, issueId, agentId, userId, companyId, monitor, task, settle, decisions, holds, resultJson, run, manager };
     if (start === "ordinary check") {
       expect((await save()).value).not.toBeInstanceOf(Error);
       if (scenario === "no recovery") {
@@ -303,6 +307,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         }
       });
     }
+    if (scenario.startsWith("not settled yet")) return { ...recovered, owner: applied };
     const blockWhileSettling = scenario === "person blocks while it settles";
     if (reopen || blockWhileSettling || scenario === "Stop while settling" || scenario === "pause while settling") {
       // Stop the first assessment INSERT, after arbitration read readiness but before the decision locks the task.
@@ -620,5 +625,103 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const f = await recover("in_progress", scenario);
     expect((await f.task()).status).toBe("blocked");
     expect(f.owner).toMatchObject({ phase: "retryable_failure", failureCode: "monitor_wait_authority_lost" });
+  }, 60_000);
+
+  type Recovered = Awaited<ReturnType<typeof recover>>;
+  /** The server's own look for open tasks without a run. */
+  async function lookForStranded(f: Recovered, afterStrandedLatestRunRead?: (read: { runId: string | null }) => Promise<void>) {
+    let again: number | undefined;
+    await recoveryService(f.db, { enqueueWakeup: heartbeatService(f.db).wakeup, afterStrandedLatestRunRead })
+      .reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, onDeferredDeadline: at => { again = at; } });
+    return again;
+  }
+  const turnsAfter = async (f: Recovered) => (await f.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`))).filter(run => run.id !== f.run.id).map(run => run.contextSnapshot?.wakeReason);
+  async function settledAs(f: Recovered) {
+    const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    const [owner] = await f.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    return [owner.phase, run.status];
+  }
+  /** The agent's one place is taken, so a turn that somebody starts stays in the queue. */
+  async function placeTaken(f: Recovered) {
+    const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+    return () => f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+  }
+  /** The result is committed and the task is open again. A lock stops the finalizer just before it sets the run from failed to
+   * succeeded. The look reads the run there, and goes on when the finalizer has ended. */
+  async function lookWhileItSettles(f: Recovered) {
+    let ended!: () => void, look!: Promise<number | undefined>;
+    const finalizerEnded = new Promise<void>(resolve => { ended = resolve; });
+    const { settling } = await f.db.transaction(async tx => {
+      await tx.execute(sql`select id from heartbeat_runs where id = ${f.run.id} for key share`);
+      const settling = f.settle();
+      await expect.poll(() => settledAs(f), { timeout: 20_000 }).toEqual(["committed", "failed"]);
+      await new Promise<void>((hasRead, failed) => {
+        look = lookForStranded(f, async ({ runId }) => { expect(runId).toBe(f.run.id); hasRead(); await finalizerEnded; });
+        look.then(() => failed(new Error("the look ended without reading the run")), failed);
+      });
+      return { settling };
+    });
+    await settling;
+    expect(await settledAs(f)).toEqual(["committed", "succeeded"]);
+    ended();
+    return look;
+  }
+  /** The server that settles the result is killed in the same moment. */
+  async function killedWhileItSettles(f: Recovered) {
+    const died = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { createDb } from "@paperclipai/db";
+      import { finalizeNativeRun } from "./src/services/native-runtime/native-run-finalizer.ts";
+      await finalizeNativeRun({ db: createDb(process.env.DATABASE_URL), runId: process.argv[1], workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    `, f.run.id], { cwd: join(import.meta.dirname, "../.."), timeout: 90_000,
+      env: { ...process.env, PAPERCLIP_CRASH_POINT: "native.finalize.after_decision_before_projection" } }).then(() => null, (error: { signal: string }) => error.signal);
+    expect(died).toBe("SIGKILL");
+    expect(await settledAs(f)).toEqual(["committed", "failed"]);
+  }
+
+  it.each(["in_progress", "in_review"] as const)("starts no turn before the booked check when the server looks while the result settles: %s", async status => {
+    const f = await recover(status, "not settled yet"), free = await placeTaken(f);
+    await lookWhileItSettles(f);
+    expect(await turnsAfter(f)).toEqual([]);
+    await lookForStranded(f);
+    expect(await turnsAfter(f)).toEqual([]);
+    await free();
+    expect(await f.task()).toMatchObject({ status, monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
+    await checkDispatch(f, false);
+    await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+  }, 60_000);
+
+  it("fires the booked check when the server stopped while the result settled", async () => {
+    const f = await recover("in_progress", "not settled yet"), free = await placeTaken(f);
+    await killedWhileItSettles(f);
+    await lookForStranded(f);
+    expect(await turnsAfter(f)).toEqual([]);
+    await free();
+    await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+  }, 60_000);
+
+  it.each(["the turn waits for a reply", "the hour of the check has passed"])("looks again at the settled result, and the task does not get stuck: %s", async what => {
+    const reply = what === "the turn waits for a reply";
+    const f = await recover("in_progress", reply ? "not settled yet, no check" : "not settled yet"), free = await placeTaken(f);
+    if (!reply) {
+      vi.setSystemTime(new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+      onTestFinished(() => { vi.useRealTimers(); });
+    }
+    expect(await lookWhileItSettles(f), "the next look is asked for at once").toBeLessThanOrEqual(Date.now());
+    await lookForStranded(f);
+    expect(await turnsAfter(f)).toEqual([]);
+    if (reply) await f.send(); else await heartbeatService(f.db).tickIssueMonitors();
+    await expect.poll(() => turnsAfter(f), { timeout: 15_000 }).toEqual([reply ? "issue_commented" : "issue_monitor_due"]);
+    await free();
+  }, 60_000);
+
+  it("leaves a run that stays failed to the recovery as before", async () => {
+    const f = await recover("in_progress", "not settled yet"), free = await placeTaken(f);
+    await issueService(f.db).update(f.issueId, { status: "in_progress", actorUserId: f.userId });
+    const before = await settledAs(f);
+    await lookForStranded(f);
+    expect(await settledAs(f)).toEqual(before);
+    expect([(await f.task()).status, await turnsAfter(f)]).toEqual(["in_progress", []]);
+    await free();
   }, 60_000);
 });
