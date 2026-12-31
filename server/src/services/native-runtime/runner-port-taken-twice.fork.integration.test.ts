@@ -287,6 +287,26 @@ describeEmbeddedPostgres("a sandbox whose Runner port stays taken", () => {
     expect(await t.heard(WORDS)).toBe(1);
   }, 700_000);
 
+  boxIt("stays in the sandbox while only that has the newest turn, whose save the store refused, beside an older save that is good", async () => {
+    const server = await t.otherServer();
+    await t.say("Check March.", {}, server.wakeup);
+    const { box } = await saved((await t.runs())[0]!);
+    storage.refuse = (method, path) => method === "PUT" && decodeURIComponent(path).includes("/native-harness-backups/");
+    await t.say("Check May.", {}, server.wakeup);
+    await kill(server);
+    storage.refuse = undefined;
+    t.boxes.get(box)!.halt();
+    let taken = true;
+    takePort(() => taken);
+    await t.say(WORDS);
+    await t.drain();
+    // The first start after that server's death ends its run at once. The next run begins a new conversation, and has its three tries.
+    await expect.poll(async () => { await pass(); return (await t.runs()).length; }, { timeout: 60_000 }).toBe(4);
+    await staysAndAnswers(4, box, () => { taken = false; });
+    expect(await conversations()).toEqual([[1, 0], [1, 1], [2, 0]]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 700_000);
+
   boxIt("stays in the sandbox while only that has a turn that was sent as the server died, and of which nothing was written down", async () => {
     const GATE = 41_927_306;
     const server = await t.otherServer();
