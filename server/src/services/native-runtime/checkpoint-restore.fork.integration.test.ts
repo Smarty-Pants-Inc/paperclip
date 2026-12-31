@@ -1,18 +1,19 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { randomBytes, randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
-import { heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentTaskSessions, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 import { getStorageService } from "../../storage/index.js";
 import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { prestageNativeControllers } from "./native-controller-migration.js";
-import { readMovedRun, restoreMovedRun, restoreSession, withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
+import { readMovedRun, restoreMovedRun, restoreSession, waitForCheckpoint, withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
 import { encryptNativeRunnerCheckpointParts, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointPart, nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
 import { encodeCheckpoint, type SavedRecord } from "./checkpoint-file.fork.js";
 
@@ -211,6 +212,10 @@ describe("a file-backed conversation", () => {
     const session = writer.nativeSessionId!;
     await restoreSession(t.db, t.companyId, session);
     await fixtureFile(first.id);
+    // A second scan must not fetch the history. This older writer is only
+    // needed when a projection actually names it.
+    await restoreSession(t.db, t.companyId, session);
+    expect(await markerExists(first.id)).toBe(true);
     let inspected = false;
     intercept = async () => {
       await t.db.transaction(async tx => {
@@ -240,6 +245,71 @@ describe("a file-backed conversation", () => {
     expect(after.unchanged).toBe(before.unchanged - 1);
     expect(await markerExists(first.id)).toBe(true);
   }, 240_000);
+
+  it("continues only the selected conversation when the abandoned one's file is gone", async () => {
+    const { server, first, thread } = await firstTurn();
+    // Reset the session on this synthetic task, then write a new one.
+    await t.db.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, t.companyId),
+      eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)));
+    const next = await server.say("Begin another conversation.");
+    expect(next.status).toBe("succeeded");
+    expect(await server.pause()).toMatchObject({ failed: 0 });
+    const selected = (await t.turns()).at(-1)!.thread;
+    expect(selected).not.toBe(thread);
+    expect((await run(next.id)).nativeSessionId).not.toBe((await run(first.id)).nativeSessionId);
+    const old = await fixtureFile(first.id);
+    for (const key of old.files.keys()) await getStorageService().deleteObject(t.companyId, key);
+    await fixtureFile(next.id);
+    const fetched: string[] = [];
+    intercept = async key => { fetched.push(key); };
+    expect((await server.say("Continue.")).status).toBe("succeeded");
+    expect(fetched.length).toBeGreaterThan(0);
+    expect(fetched.every(key => key.includes(next.id))).toBe(true);
+    expect(await markerExists(first.id)).toBe(true);
+    expect((await t.turns()).at(-1)).toMatchObject({ thread: selected, before: 1 });
+  }, 240_000);
+
+  it("ends a blocked opening at ten minutes without cancelling another reader or losing the conversation", async () => {
+    const { first, server, thread } = await firstTurn();
+    await fixtureFile(first.id);
+    const entered = barrier(), release = barrier();
+    intercept = async () => { entered.resolve(); await release.promise; };
+    const other = restoreMovedRun(t.db, binding(first.id));
+    await entered.promise;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const opening = waitForCheckpoint(stop => restoreMovedRun(t.db, binding(first.id), stop), new AbortController().signal);
+      const result = expect(opening).rejects.toThrow("The conversation was kept");
+      vi.advanceTimersByTime(600_000);
+      await result;
+    } finally { vi.useRealTimers(); release.resolve(); }
+    await other;
+    expect((await server.say("Continue.")).status).toBe("succeeded");
+    expect((await t.turns()).at(-1)).toMatchObject({ thread, before: 1 });
+  }, 240_000);
+
+  it("starts a second task of the same agent within three seconds during a twenty-second fetch", async () => {
+    const { first, server, thread } = await firstTurn();
+    const other = randomUUID();
+    await t.db.insert(issues).values({ id: other, companyId: t.companyId, title: "Check April", status: "in_progress",
+      priority: "medium", assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner });
+    await fixtureFile(first.id);
+    const entered = barrier();
+    let finished = false;
+    intercept = async () => { entered.resolve(); await delay(20_000); finished = true; };
+    const old = server.say("And May?");
+    await entered.promise;
+    const at = performance.now();
+    const otherWake = server.wake(other);
+    await expect.poll(async () => (await t.db.select({ started: heartbeatRuns.startedAt }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.issueId, other)))[0]?.started != null, { timeout: 3_000, interval: 25 }).toBe(true);
+    expect(performance.now() - at).toBeLessThan(3_000);
+    expect(finished).toBe(false);
+    await Promise.all([old, otherWake]);
+    // No new dispatch request from the test: completion of the file read wakes the original run.
+    await expect.poll(async () => (await t.turns()).some(turn => turn.thread === thread && turn.before === 1),
+      { timeout: 60_000 }).toBe(true);
+  }, 120_000);
 
   it("lets two controller processes read together but admits the original message only once", async () => {
     const { server, first, thread } = await firstTurn();

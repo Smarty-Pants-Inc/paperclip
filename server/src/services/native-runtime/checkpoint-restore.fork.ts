@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { addAbortSignal } from "node:stream";
 import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { openingExpired } from "./checkpoint-notices.fork.js";
 import { getStorageService } from "../../storage/index.js";
 import { digest, listing, MovedCheckpoint, openCheckpointPiece, UnreadCheckpoint, type Listing, type SavedRun } from "./checkpoint-file.fork.js";
 
@@ -16,7 +17,17 @@ export function bounded<T>(db: Db, work: (tx: Tx) => Promise<T>) {
 export async function movedRuns(tx: Tx, scope: SQL) {
   return tx.execute<SavedRun>(sql`select m.company_id as "companyId", m.issue_id as "issueId", m.run_id as "runId"
     from heartbeat_runs r join native_runner_checkpoints m on m.run_id=r.id and m.company_id=r.company_id
-    where m.part='moved' and ${scope} order by m.run_id`);
+    where m.part='moved' and ${scope}
+      -- Do not prefetch a long journal's entire history. The latest
+      -- successful writer is needed for admission. A stale local journal or
+      -- a prior attachment can name an older run; those readers restore by id.
+      and not exists (select from heartbeat_runs newer
+        join native_runner_checkpoints h on h.run_id=newer.id and h.part='header'
+        where newer.company_id=r.company_id and newer.native_session_id=r.native_session_id
+          and newer.agent_id=r.agent_id and newer.native_issue_id=r.native_issue_id
+          and newer.status='succeeded' and newer.finished_at is not null
+          and (newer.created_at,newer.id)>(r.created_at,r.id))
+    order by m.run_id`);
 }
 
 function failure(error: unknown) {
@@ -28,7 +39,7 @@ function failure(error: unknown) {
   return new UnreadCheckpoint("away");
 }
 
-async function fetchPiece(run: SavedRun, piece: Listing["pieces"][number]) {
+export async function fetchPiece(run: SavedRun, piece: Listing["pieces"][number]) {
   const signal = AbortSignal.timeout(30_000);
   try {
     const { stream } = await getStorageService().getObject(run.companyId, piece.name, { signal });
@@ -151,19 +162,39 @@ export async function withRestoredCheckpoint<T>(db: Db, read: () => Promise<T>, 
     try { return await read(); }
     catch (error) {
       if (!(error instanceof MovedCheckpoint)) throw error;
-      await waitForCheckpoint(() => restoreMovedRun(db, error.run, signal), signal);
+      await waitForCheckpoint(stop => restoreMovedRun(db, error.run, stop), signal);
     }
   }
 }
 
-export async function waitForCheckpoint(open: () => Promise<void>, signal?: AbortSignal) {
-  for (;;) {
-    signal?.throwIfAborted();
-    try { return await open(); }
-    catch (error) {
-      if (!(error instanceof UnreadCheckpoint) || !signal) throw error;
-      await delay(error.kind === "away" ? 10_000 : 60_000, undefined, { signal });
+export class CheckpointWaitExpired extends UnreadCheckpoint {
+  constructor() { super("away"); this.message = openingExpired; }
+}
+
+// Bound the whole opening, including time spent behind a different restore.
+// Abandon only this caller, never the shared download or the session pointer.
+export async function waitForCheckpoint(open: (stop?: AbortSignal) => Promise<void>, signal?: AbortSignal) {
+  if (!signal) return open();
+  signal.throwIfAborted();
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new CheckpointWaitExpired()), 600_000);
+  const stop = AbortSignal.any([signal, deadline.signal]);
+  let reject!: (reason: unknown) => void;
+  const cancelled = new Promise<never>((_, fail) => { reject = fail; });
+  const abort = () => reject(stop.reason);
+  stop.addEventListener("abort", abort, { once: true });
+  try {
+    for (;;) {
+      try { return await Promise.race([cancelled, open(stop)]); }
+      catch (error) {
+        stop.throwIfAborted();
+        if (!(error instanceof UnreadCheckpoint)) throw error;
+        await Promise.race([cancelled, delay(error.kind === "away" ? 10_000 : 60_000, undefined, { signal: stop })]);
+      }
     }
+  } finally {
+    clearTimeout(timer);
+    stop.removeEventListener("abort", abort);
   }
 }
 

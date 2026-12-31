@@ -76,6 +76,8 @@ import {
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
   readPluginTaskError,
 } from "../environment-task-runtime.js";
+import { checkpointWait } from "../native-runtime/checkpoint-notices.fork.js";
+import { CheckpointWaitExpired } from "../native-runtime/checkpoint-restore.fork.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
@@ -2073,6 +2075,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const nonRetryablePreflightCode = nonRetryablePreflightFailureCode(err);
     const turnStartRefusal = nativeTurnStartRefusalMessage(err);
     const failureErrorCode =
+      (err instanceof CheckpointWaitExpired ? checkpointWait : null) ??
       (err instanceof NativeTurnPromptExceedsCommandBoundError ? err.code : null) ??
       nonRetryablePreflightCode ??
       (workspaceValidationFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationFailure) : null) ??
@@ -2419,7 +2422,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
             && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
           // Fork: a rejected model never wrote the inherited thread or its settings.
-          const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
+          const sessionUntouched = err instanceof CheckpointWaitExpired || unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false))
