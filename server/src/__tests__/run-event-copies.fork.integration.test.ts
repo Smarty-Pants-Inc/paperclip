@@ -23,9 +23,9 @@ for (const versions of [true, false]) {
     expect(again.code).toBe(0);
     expect((await f.putBack(run)).summary).toMatchObject({ equal: true, rowsInFile: original.length });
     expect(await f.rowTexts(run)).toEqual(original);
-    if (versions) expect(f.file(run).rows.map(({ row }) => row)).toEqual(original);
+    if (versions) expect((await f.file(run)).rows.map(({ row }) => row)).toEqual(original);
     expect(f.objects.requestsFor(run).filter(m => m !== "GET")).toEqual(["PUT"]);
-    expect(f.objects.writtenKeys(run)[0]).toMatch(new RegExp(`^main/${owner.companyId}/run-event-copies/v2/${run}/[0-9]+-[0-9a-f-]+\\.jsonl\\.gz$`));
+    expect(f.objects.writtenKeys(run)[0]).toMatch(new RegExp(`^main/${owner.companyId}/run-event-copies/sealed/${run}/[0-9]+-[0-9a-f-]+\\.jsonl\\.gz\\.sealed$`));
     expect(first.summary).toMatchObject({ tries: 1, withCopy: 1, withoutCopy: 0 });
     expect(again.summary).toMatchObject({ tries: 0, withCopy: 1 });
   }, versions);
@@ -35,7 +35,7 @@ scenario("a replacement under the same id and seq is lost, even alongside genuin
   const { companyId, agentId } = await f.company();
   const run = await f.finishedRun({ companyId, agentId }, plainRows(3));
   expect((await f.copy(companyId, run)).code).toBe(0);
-  const original = f.file(run);
+  const original = await f.file(run);
   await f.db.execute(sql`update heartbeat_run_events set message='different' where run_id=${run} and seq=2`);
   await f.db.execute(sql`insert into heartbeat_run_events(company_id,agent_id,run_id,seq,event_type)
     values(${companyId},${agentId},${run},4,'more')`);
@@ -44,7 +44,7 @@ scenario("a replacement under the same id and seq is lost, even alongside genuin
   const result = await f.copy(companyId, run);
   expect(await f.note(run)).toMatchObject({ state: "mismatch", reason: "rows_lost" });
   expect(result.summary).toMatchObject({ withCopy: 0, withoutCopy: 1, reported: 1, byReason: { rows_lost: 1 } });
-  expect(f.file(run)).toEqual(original);
+  expect(await f.file(run)).toEqual(original);
   await f.age(run);
   expect((await f.copy()).summary).toMatchObject({ tries: 0, reported: 1 });
   expect((await f.copy(companyId, run)).summary).toMatchObject({ tries: 1, reported: 1 });
@@ -72,7 +72,7 @@ for (const mode of ["added", "type", "removed", "truncated", "another form"] as 
     const run = await f.finishedRun(owner, plainRows(2));
     const args = [owner.companyId, run];
     expect((await f.copy(...args)).code).toBe(0);
-    const original = f.file(run);
+    const original = await f.file(run);
     if (mode === "truncated") f.objects.changeVersion(original.version, bytes => bytes.subarray(0, -4));
     if (mode === "another form") f.objects.changeVersion(original.version, () => Buffer.from("future"));
     if (mode === "added") await f.db.execute(sql`alter table heartbeat_run_events add column extra text default 'new'`);
@@ -93,13 +93,13 @@ for (const mode of ["added", "type", "removed", "truncated", "another form"] as 
   });
 }
 
-scenario("checks every file across pages, including one the note doesn't know; failed listing or GET is not absence", async f => {
+scenario("checks the keyed file across pages, ignores orphans, and distinguishes failed listing or GET from absence", async f => {
   const owner = await f.company();
   const run = await f.finishedRun(owner, plainRows(2));
   const args = [owner.companyId, run];
   expect((await f.copy(...args)).code).toBe(0);
-  const first = f.file(run);
-  const second = first.key.replace(/[^/]+$/, "later.jsonl.gz");
+  const first = await f.file(run);
+  const second = first.key.replace(/[^/]+$/, "999-aaa.jsonl.gz.sealed");
   const response = await fetch(`${f.objects.endpoint}/run-event-copies/${second}`,
     { method: "PUT", body: new Uint8Array(f.objects.versions(run)[0]!.bytes) });
   expect(response.ok).toBe(true);
@@ -110,23 +110,28 @@ scenario("checks every file across pages, including one the note doesn't know; f
   expect(f.objects.continuations()).toBe(1);
   expect(failed.summary).toMatchObject({ errors: 1, withCopy: 0 });
   f.objects.paginate(1);
-  const refusal = f.objects.refuse({ method: "GET", matches: k => k === second });
+  const refusal = f.objects.refuse({ method: "GET", matches: k => k === first.key });
   await f.age(run);
   expect((await f.copy(...args)).summary).toMatchObject({ errors: 1, withCopy: 0 });
   refusal.lift();
   f.objects.changeVersion(f.objects.versions(run).find(v => v.key === second)!.id, bytes => bytes.subarray(0, -1));
+  await f.age(run);
+  expect((await f.copy(...args)).summary).toMatchObject({ reported: 0, reused: 1 });
+  expect(f.objects.requestsFor(second)).toEqual(["PUT"]);
+  await f.db.execute(reset);
+  f.objects.changeVersion(first.version, bytes => bytes.subarray(0, -1));
   await f.age(run);
   expect((await f.copy(...args)).summary).toMatchObject({ reported: 1, byReason: { file_unreadable: 1 } });
   expect(f.objects.versions(run)).toHaveLength(2);
   expect(f.objects.writes(run)).toBe(2);
 });
 
-scenario("reset preserves store and start and reuses files even with no note", async f => {
+scenario("reset preserves the key and reuses the noted file, but a lost note requires a fresh object", async f => {
   const owner = await f.company();
   const run = await f.finishedRun(owner, plainRows(2));
   const args = [owner.companyId, run];
   expect((await f.copy(...args)).code).toBe(0);
-  const first = f.file(run);
+  const first = await f.file(run);
   await f.age(run);
   const before = await f.note(run);
   await f.db.execute(reset);
@@ -138,9 +143,11 @@ scenario("reset preserves store and start and reuses files even with no note", a
   await f.db.execute(sql`delete from heartbeat_run_event_copies where run_id=${run}`);
   await f.db.execute(reset);
   const orphan = await f.copy(...args);
-  expect(f.objects.writes(run)).toBe(1);
-  expect(f.file(run)).toEqual(first);
-  expect(orphan.summary).toMatchObject({ reused: 1, withCopy: 1 });
+  expect(f.objects.writes(run)).toBe(2);
+  const replacement = await f.file(run);
+  expect(replacement.key).not.toBe(first.key);
+  expect(replacement.content).toBe(first.content);
+  expect(orphan.summary).toMatchObject({ copied: 1, reused: 0, withCopy: 1 });
   expect(other.summary).toMatchObject({ tries: 0, passedOver: 1, byReason: { other_store: 1 } });
 });
 
@@ -197,7 +204,7 @@ scenario("a file download finishes before the first row snapshot, and even a mat
   const run = await f.finishedRun(owner, plainRows(2));
   const args = [owner.companyId, run];
   expect((await f.copy(...args)).code).toBe(0);
-  const original = f.file(run);
+  const original = await f.file(run);
   await f.age(run);
   await f.db.execute(reset);
   const hold = f.objects.hold({ method: "GET", matches: key => key === original.key, when: "before" });
@@ -207,7 +214,7 @@ scenario("a file download finishes before the first row snapshot, and even a mat
     await f.db.execute(sql`update heartbeat_run_events set message='replacement' where run_id=${run} and seq=1`);
   } finally { hold.release(); }
   expect((await cmd.done).summary).toMatchObject({ reported: 1, byReason: { rows_lost: 1 } });
-  expect(f.file(run)).toEqual(original);
+  expect(await f.file(run)).toEqual(original);
   await f.age(run);
   await f.db.execute(reset);
   expect((await f.copy()).summary).toMatchObject({ tries: 1, reported: 1 });

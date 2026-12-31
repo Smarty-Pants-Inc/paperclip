@@ -1,8 +1,8 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { isUuidLike } from "@paperclipai/shared";
-import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
+import { newFileKey, sealedHeaderBytes, startOpen, startSeal, unwrapFileKey, wrapFileKey } from "../sealed-file.fork.js";
 
 export type SavedRun = { companyId: string; issueId: string; runId: string };
 export type SavedRecord = { part: string; at: string; material: string };
@@ -52,17 +52,16 @@ function validate(row: SavedRecord) {
 // Format encoder only. It has no database or store access. Each line carries
 // the original jsonb text, not a decoded or re-encrypted journal record.
 export function encodeCheckpoint(run: SavedRun, records: Iterable<SavedRecord>) {
-  const key = randomBytes(32), id = randomUUID(), seen = new Set<string>();
+  const key = newFileKey(), id = randomUUID(), seen = new Set<string>();
   const pieces: Piece[] = [], files = new Map<string, Buffer>();
   let lines: string[] = [], size = 0;
   function flush() {
     if (!lines.length) return;
     const name = objectPrefix(run) + id + "-" + pieces.length;
-    const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(aad(run, name));
+    const { cipher, header } = startSeal(key, aad(run, name));
     const body = cipher.update(gzipSync(lines.join("\n"), { level: 1 }));
     const end = cipher.final();
-    const bytes = Buffer.concat([iv, cipher.getAuthTag(), body, end]);
+    const bytes = Buffer.concat([header(), body, end]);
     files.set(name, bytes);
     pieces.push({ name, bytes: bytes.length, rows: lines.length, sha256: digest(bytes) });
     lines = []; size = 0;
@@ -80,11 +79,8 @@ export function encodeCheckpoint(run: SavedRun, records: Iterable<SavedRecord>) 
     }
     flush();
     const index = listing(run, { schema, id, pieces });
-    const plain = Buffer.concat([binding(run, index), key]);
-    try {
-      const wrapped = createLocalEncryptedCipher("read").encryptBytes(plain);
-      return { files, marker: { ...index, key: wrapped, removed: [] as string[] } };
-    } finally { plain.fill(0); }
+    const wrapped = wrapFileKey(key, binding(run, index), "read");
+    return { files, marker: { ...index, key: wrapped, removed: [] as string[] } };
   } finally { key.fill(0); }
 }
 
@@ -93,13 +89,11 @@ export function encodeCheckpoint(run: SavedRun, records: Iterable<SavedRecord>) 
 export function openCheckpointPiece(run: SavedRun, list: Listing, piece: Piece,
   wrapped: Record<string, unknown>, bytes: Buffer): SavedRecord[] {
   channel("paperclip.checkpoint.open").publish({ runId: run.runId });
-  const plain = createLocalEncryptedCipher("read").decryptBytes(wrapped);
+  const key = unwrapFileKey(wrapped, binding(run, list));
+  if (!key) throw new UnreadCheckpoint();
   try {
-    if (plain.length !== 64 || !plain.subarray(0, 32).equals(binding(run, list))) throw new UnreadCheckpoint();
-    const decipher = createDecipheriv("aes-256-gcm", plain.subarray(32), bytes.subarray(0, 12));
-    decipher.setAAD(aad(run, piece.name));
-    decipher.setAuthTag(bytes.subarray(12, 28));
-    const zipped = Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]);
+    const decipher = startOpen(key, aad(run, piece.name), bytes.subarray(0, sealedHeaderBytes));
+    const zipped = Buffer.concat([decipher.update(bytes.subarray(sealedHeaderBytes)), decipher.final()]);
     const data = gunzipSync(zipped, { maxOutputLength: pieceLimit });
     try {
       const lines = data.toString("utf8").split("\n");
@@ -111,5 +105,5 @@ export function openCheckpointPiece(run: SavedRun, list: Listing, piece: Piece,
         return row;
       });
     } finally { data.fill(0); }
-  } finally { plain.fill(0); }
+  } finally { key.fill(0); }
 }

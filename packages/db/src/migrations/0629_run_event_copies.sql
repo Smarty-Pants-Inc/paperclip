@@ -12,6 +12,7 @@ CREATE TABLE "heartbeat_run_event_copies" (
 	"object_version" text,
 	"byte_size" bigint,
 	"content_bytes" bigint,
+	"wrapped_key" jsonb,
 	"content_sha256" text,
 	"event_count" bigint,
 	"verified_at" timestamp with time zone
@@ -22,6 +23,7 @@ CREATE TABLE "heartbeat_run_event_shortenings" (
 	"company_id" uuid NOT NULL,
 	"store_id" text NOT NULL,
 	"object_key" text NOT NULL,
+	"wrapped_key" jsonb NOT NULL,
 	"content_sha256" text NOT NULL,
 	"kept_sha256" text NOT NULL,
 	"next_event_seq" bigint NOT NULL,

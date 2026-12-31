@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { readdir, readFile, readlink } from "node:fs/promises";
+import { gunzipSync } from "node:zlib";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { heartbeatRunEvents, issues } from "@paperclipai/db";
+import { atVerification } from "./helpers/run-event-copy-gate.fork.js";
 import { reset, startRunEventCopyFixture, type RunEventCopyFixture } from "./helpers/run-event-copies.fork.js";
 
 let f: RunEventCopyFixture;
@@ -31,7 +34,7 @@ async function conversation(box = f) {
   return { owner, nativeSessionId, turn, shorten, restore, copy };
 }
 
-it("reads a file predating a mapped column and restores new columns with defaults, without resetting retained values", async () => {
+it("never shortens from a copy that predates a column, then uses a fresh copy and restores newer defaults", async () => {
   const box = await startRunEventCopyFixture();
   try {
     const c = await conversation(box);
@@ -41,7 +44,18 @@ it("reads a file predating a mapped column and restores new columns with default
     const proof = await c.copy(run);
     await box.db.execute(sql`alter table heartbeat_run_events add column color text not null default 'blue'`);
     expect((await box.putBack(run)).summary).toMatchObject({ equal: true });
-    expect((await c.shorten(run, "--apply", "--archive-check", proof)).summary).toMatchObject({ results: [{ outcome: "shortened" }] });
+    await box.db.execute(sql`update heartbeat_run_events set color='red' where run_id=${run} and seq=2`);
+    const original = await box.rowTexts(run);
+    for (const flags of [[], ["--apply"]]) {
+      const refused = await c.shorten(run, ...flags, "--archive-check", proof);
+      expect(refused.code).toBe(1);
+      expect(refused.summary).toMatchObject({ results: [{ runId: run, outcome: "refused", reason: "copy_missing_columns" }] });
+      expect(await box.rowTexts(run)).toEqual(original);
+      expect((await box.note(run))?.state).toBe(flags.length ? "waiting" : "verified");
+    }
+    await box.age(run);
+    const fresh = await c.copy(run);
+    expect((await c.shorten(run, "--apply", "--archive-check", fresh)).summary).toMatchObject({ results: [{ outcome: "shortened" }] });
     await box.db.execute(sql`alter table heartbeat_run_events add column future_column integer not null default 7`);
     await box.db.execute(sql`update heartbeat_run_events set future_column=9 where run_id=${run} and seq=3`);
     const server = await box.startServer();
@@ -54,7 +68,7 @@ it("reads a file predating a mapped column and restores new columns with default
     expect((await c.restore(run)).summary).toMatchObject({ restored: 3 });
     const data = await box.db.execute(sql`select seq::int, color, future_column, payload from heartbeat_run_events
       where run_id=${run} order by seq`);
-    expect(data).toMatchObject([{ seq: 1, color: "blue", future_column: 7 }, { seq: 2, color: "blue", future_column: 7 },
+    expect(data).toMatchObject([{ seq: 1, color: "blue", future_column: 7 }, { seq: 2, color: "red", future_column: 7 },
       { seq: 3, color: "blue", future_column: 9, payload: { prpEvent: { payload: { output: "x".repeat(450) } } } }]);
   } finally { await box.close(); }
 }, 240_000);
@@ -67,12 +81,73 @@ it("protects a session active or recently used on a different task", async () =>
   const other = await f.finishedRun(c.owner, [], {
     issueId, nativeSessionId: c.nativeSessionId, status: "running", finishedAt: null,
   });
-  expect((await c.shorten(run, "--apply", "--archive-check", proof)).summary).toEqual({ apply: true, results: [] });
+  const busy = await c.shorten(run, "--apply", "--archive-check", proof);
+  expect(busy.code).toBe(1);
+  expect(busy.summary).toMatchObject({ results: [{ runId: run, outcome: "refused", reason: "session_running" }] });
   await f.db.execute(sql`update heartbeat_runs set status='succeeded', finished_at=now() where id=${other}`);
-  expect((await c.shorten(run)).summary).toMatchObject({ results: [] });
+  expect((await c.shorten(run)).summary).toMatchObject({ results: [{ runId: run, reason: "conversation_recent" }] });
   await f.db.execute(sql`update heartbeat_runs set native_session_id=gen_random_uuid() where id=${other}`);
   expect((await c.shorten(run)).summary).toMatchObject({ results: [{ outcome: "preview" }] });
 }, 90_000);
+
+it("uses the manifest even for preview and reports all unavailable names without exposing another company", async () => {
+  const c = await conversation(), other = await conversation();
+  const oldest = await c.turn(7), listed = await c.turn(6), foreign = await other.turn();
+  await c.copy(oldest);
+  const proof = await c.copy(listed);
+  const preview = await c.shorten("--limit", "1", "--archive-check", proof);
+  expect(preview.summary).toMatchObject({ results: [{ runId: listed, checked: true }] });
+  const unknown = randomUUID();
+  const call = await c.shorten(listed, foreign, unknown);
+  expect(call.code).toBe(1);
+  expect(call.summary).toMatchObject({ results: expect.arrayContaining([
+    expect.objectContaining({ runId: listed, outcome: "preview" }),
+    { runId: foreign, outcome: "refused", reason: "run_unavailable" },
+    { runId: unknown, outcome: "refused", reason: "run_unavailable" },
+  ]) });
+}, 120_000);
+
+it("writes only the sealed upload and read-back to anonymous disk spools", async () => {
+  const c = await conversation(), run = await c.turn();
+  const gate = await atVerification(f);
+  try {
+    const cmd = f.start([c.owner.companyId, run], { DATABASE_URL: gate.url });
+    await cmd.reached(gate.reached(false));
+    const object = f.objects.versions(run)[0]!.bytes;
+    // Inspect only this synthetic child while it waits for publication.
+    // Linux exposes the unlinked files; both must be ciphertext.
+    if (process.platform === "linux") {
+      const directory = `/proc/${cmd.pid}/fd`;
+      const matches = [];
+      for (const entry of await readdir(directory)) {
+        const path = directory + "/" + entry;
+        const target = await readlink(path).catch(() => "");
+        if (!target.includes("/paperclip-run-events-")) continue;
+        const bytes = await readFile(path);
+        matches.push(bytes.equals(object) ? "download" : bytes.equals(object.subarray(28)) ? "upload" : "unexpected");
+      }
+      expect(matches.sort()).toEqual(["download", "upload"]);
+    }
+    await gate.release();
+    expect((await cmd.done).code).toBe(0);
+  } finally { await gate.close(); }
+}, 120_000);
+
+it("seals packed events and refuses a different run's file", async () => {
+  const c = await conversation(), a = await c.turn(7), b = await c.turn(6);
+  const password = randomUUID();
+  await f.db.execute(sql`update heartbeat_run_events set message=${password} where run_id=${a} and seq=1`);
+  const proof = await c.copy(a, b);
+  const first = f.objects.versions(a)[0]!, other = f.objects.versions(b)[0]!;
+  expect(first.bytes.includes(Buffer.from(password))).toBe(false);
+  expect(() => gunzipSync(first.bytes)).toThrow();
+  expect(first.key).toMatch(/\/sealed\/.*\.sealed$/);
+  f.objects.changeVersion(first.id, () => other.bytes);
+  const call = await c.shorten(a, "--apply", "--archive-check", proof);
+  expect(call.code).toBe(1);
+  expect(call.summary).toMatchObject({ results: [{ runId: a, reason: "file_unreadable" }] });
+  expect(await f.rowTexts(a)).toHaveLength(3);
+}, 120_000);
 
 it("reports an individual refusal, preserves the earlier success and continues past the bad file", async () => {
   const c = await conversation();
@@ -118,6 +193,11 @@ it("applies the default and override to uncompressed content before taking the b
   for (const id of [large, small]) expect((await f.copy(c.owner.companyId, id)).summary).toMatchObject({ copied: 1 });
   const count = f.objects.requests(large);
   expect((await c.shorten("--limit", "1")).summary).toMatchObject({ results: [{ runId: small }] });
+  const blocked = await c.shorten(large, small);
+  expect(blocked.code).toBe(1);
+  expect(blocked.summary).toMatchObject({ results: [
+    { runId: large, outcome: "refused", reason: "content_too_large" }, { runId: small, outcome: "preview" },
+  ] });
   expect(f.objects.requests(large)).toBe(count);
   expect((await c.shorten(large, "--max-content-mb", "32")).summary).toMatchObject({ results: [{ runId: large, outcome: "preview" }] });
   expect((await c.shorten(large, "--max-content-mb", "0")).code).toBe(1);

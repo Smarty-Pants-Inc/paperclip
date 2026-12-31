@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createServer, type AddressInfo } from "node:net";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -35,6 +35,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     : await startEmbeddedPostgresTestDatabase("event-copies-");
   const db = createDb(database.connectionString);
   const home = await mkdtemp(join(tmpdir(), "event-copy-"));
+  let master = randomBytes(32);
   const logBase = join(home, "logs");
   const running = new Set<() => Promise<unknown>>();
 
@@ -72,7 +73,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
       cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"],
       env: {
         PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: home, NODE_ENV: "production", ...credentials, E2E_TELEMETRY_DISABLED: "1", DO_NOT_TRACK: "1",
-        RUN_LOG_BASE_PATH: logBase,
+        RUN_LOG_BASE_PATH: logBase, PAPERCLIP_SECRETS_MASTER_KEY: master.toString("hex"),
         PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: name, CODEX_HOME: join(home, "codex"),
         PAPERCLIP_RUNNER_STATE_DIR: join(home, "durable-sessions"), DATABASE_URL: connectionString,
         PAPERCLIP_PUBLIC_URL: `http://127.0.0.1:${port}`, PAPERCLIP_AGENT_JWT_SECRET: randomUUID(),
@@ -121,6 +122,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     const child = spawn(process.execPath, ["--import", tsx, join(serverRoot, "scripts", script), ...args], {
       cwd: serverRoot, stdio: ["ignore", "pipe", "inherit"],
       env: { PATH: process.env.PATH, HOME: home, NODE_ENV: "production", DATABASE_URL: database.connectionString,
+        PAPERCLIP_SECRETS_MASTER_KEY: master.toString("hex"),
         PAPERCLIP_HOME: home, PAPERCLIP_STORAGE_PROVIDER: "s3", PAPERCLIP_STORAGE_S3_BUCKET: "run-event-copies",
         PAPERCLIP_STORAGE_S3_PREFIX: "main", PAPERCLIP_STORAGE_S3_ENDPOINT: objects.endpoint,
         PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true", AWS_EC2_METADATA_DISABLED: "true",
@@ -184,18 +186,58 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
         .map(row => Object.values(row as Record<string, string | null>));
     });
   }
-  /** The run's file, unpacked, without the server's code. */
-  function file(runId: string) {
-    const kept = objects.versions(`/run-event-copies/v2/${runId}/`);
-    if (kept.length !== 1) throw new Error(`${kept.length} versions are left of the run's file`);
-    const content = gunzipSync(kept[0]!.bytes).toString("utf8");
+  // Independent decoder for the stored format. Keep both keys in the
+  // fixture and never return them in comparison results or diagnostics.
+  function unwrap(material: Record<string, unknown>) {
+    const read = (key: string) => Buffer.from(String(material[key]), "base64");
+    const decipher = createDecipheriv("aes-256-gcm", master, read("iv"));
+    decipher.setAuthTag(read("tag"));
+    return Buffer.concat([decipher.update(read("ciphertext")), decipher.final()]);
+  }
+  async function rotate(runId: string) {
+    const next = randomBytes(32);
+    await db.transaction(async tx => {
+      for (const table of ["heartbeat_run_event_copies", "heartbeat_run_event_shortenings"]) {
+        const [record] = await tx.execute<{ wrapped_key: Record<string, unknown> }>(
+          sql`select wrapped_key from ${sql.identifier(table)} where run_id=${runId} for update`);
+        const plain = unwrap(record!.wrapped_key);
+        try {
+          const iv = randomBytes(12);
+          const cipher = createCipheriv("aes-256-gcm", next, iv);
+          const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+          const material = { scheme: "local_encrypted_v1", iv: iv.toString("base64"),
+            ciphertext: ciphertext.toString("base64"), tag: cipher.getAuthTag().toString("base64") };
+          await tx.execute(sql`update ${sql.identifier(table)} set wrapped_key=${JSON.stringify(material)}::jsonb where run_id=${runId}`);
+        } finally { plain.fill(0); }
+      }
+    });
+    master.fill(0);
+    master = next;
+  }
+
+  async function file(runId: string) {
+    const current = await note(runId);
+    if (!current?.objectKey || !current.wrappedKey) throw new Error("missing publication");
+    const kept = objects.versions(current.objectKey);
+    if (kept.length !== 1) throw new Error("expected one version of the noted object");
+    const bytes = kept[0]!.bytes;
+    const aad = Buffer.from([current.companyId, runId, current.objectKey].join("/"));
+    const plain = unwrap(current.wrappedKey);
+    let content: string;
+    try {
+      if (!plain.subarray(0, 32).equals(createHash("sha256").update(aad).digest())) throw new Error("wrong address");
+      const decipher = createDecipheriv("aes-256-gcm", plain.subarray(32), bytes.subarray(0, 12));
+      decipher.setAAD(aad);
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      content = gunzipSync(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()])).toString("utf8");
+    } finally { plain.fill(0); }
     const [head, ...lines] = content.slice(0, -1).split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
     return { key: kept[0]!.key, version: kept[0]!.id, content, head: head!, last: lines.pop()!, rows: lines as Array<{ sha256: string; row: Array<string | null> }> };
   }
 
   // Model a previously shortened database, independently of the writer.
   async function omitSecond(runId: string) {
-    const { head, rows } = file(runId);
+    const { head, rows } = await file(runId);
     const kept = rows.filter((_, i) => i !== 1);
     const hash = createHash("sha256");
     hash.update(JSON.stringify({ ...head, count: kept.length }) + "\n");
@@ -204,8 +246,8 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     await db.transaction(async tx => {
       await tx.execute(sql`delete from heartbeat_run_events where run_id=${runId} and seq=2`);
       await tx.execute(sql`insert into heartbeat_run_event_shortenings
-        (company_id,run_id,store_id,object_key,content_sha256,kept_sha256,run_finished_at,next_event_seq)
-        select company_id,run_id,store_id,object_key,content_sha256,${sum},run_finished_at,next_event_seq
+        (company_id,run_id,store_id,object_key,wrapped_key,content_sha256,kept_sha256,run_finished_at,next_event_seq)
+        select company_id,run_id,store_id,object_key,wrapped_key,content_sha256,${sum},run_finished_at,next_event_seq
           from heartbeat_run_event_copies where run_id=${runId}`);
     });
   }
@@ -214,7 +256,7 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     const path = join(home, randomUUID() + ".json");
     const checks = [];
     for (const runId of ids) {
-      const { head, rows } = file(runId);
+      const { head, rows } = await file(runId);
       const archived = await rowTexts(runId);
       if (head.companyId !== companyId || JSON.stringify(rows.map(row => row.row)) !== JSON.stringify(archived)) {
         throw new Error("fixture archive differs");
@@ -230,8 +272,9 @@ export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: s
     return path;
   }
 
-  return { db, objects, startServer, command, logBase, omitSecond, archiveCheck, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
+  return { db, objects, startServer, command, logBase, omitSecond, archiveCheck, rotate, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
     async close() {
+      master.fill(0);
       for (const server of servers) await server.kill();
       for (const dir of homes) await rm(dir, { recursive: true, force: true });
       for (const stop of running) await stop();

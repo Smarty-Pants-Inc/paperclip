@@ -5,7 +5,7 @@ import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
 /*
- * The form of the file: gzip over lines of JSON.
+ * The sealed file contains one gzip member over lines of JSON.
  *
  *   {"form", "companyId", "runId", "count", "firstSeq", "lastSeq", "columns": [{"name", "type"}, ...]}
  *   {"sha256", "row": [...]}      one line per row in `seq` order
@@ -193,18 +193,6 @@ export async function writeRunEventLines(tx: Tx, run: RunEventCopyRun, sink: Wri
     sink.destroy();
     throw error;
   }
-}
-
-/** Hash through EOF, including the last line (which can't cover itself). */
-export async function compareRunEventLines(source: AsyncIterable<Buffer>, expected: Pick<RunEventCopyContent, "wireSha256" | "bytes">) {
-  const hash = createHash("sha256");
-  let bytes = 0;
-  for await (const part of source) {
-    bytes += part.length;
-    if (bytes > expected.bytes) return false;
-    hash.update(part);
-  }
-  return bytes === expected.bytes && hash.digest("hex") === expected.wireSha256;
 }
 
 /** The lines of a stored file. Only a line feed ends one: a row may hold every other line separator. */

@@ -4,18 +4,22 @@ import { sql } from "drizzle-orm";
 import { fileStorageDb, type Db } from "@paperclipai/db";
 import { compareFile, encode, inSnapshot, privateCopy } from "./file.js";
 import { RunEventCopyError, writeRunEventLines, type RunEventCopyRun } from "./lines.js";
+import { sealedFolder, validFileName } from "./sealed.js";
 import { markFor, withOriginal } from "./shortened.js";
 import type { CopyStore, Download } from "./store.js";
 
 export type Options = { only?: RunEventCopyRun; days: number; tries: number; minutes: number };
 type Candidate = RunEventCopyRun & { revision: string; previous: string | null; tried: string; finished: string };
-type Attempt = Candidate & { note: string; start: string };
+type Publication = { note: string; start: string; objectKey: string | null; wrappedKey: Record<string, unknown> | null };
+type Attempt = Candidate & Publication;
 type Reason = { bucket: string; reason: string; count: number };
 const reports = ["file_unreadable", "columns_differ", "rows_lost"];
 
 // The scratch restore checks the configured store separately, before opening the file.
 export function runEventCopyCountsSql(note: string, run: string) {
   return sql.raw(`(${note}.kind='event_copy' and ${note}.state='verified' and ${note}.object_key is not null
+    and ${note}.wrapped_key is not null
+    and ${note}.object_key like ${run}.company_id::text || '/run-event-copies/sealed/' || ${run}.id::text || '/%.jsonl.gz.sealed'
     and ${note}.company_id=${run}.company_id and ${note}.run_finished_at=${run}.finished_at
     and ${note}.next_event_seq=${run}.next_event_seq)`);
 }
@@ -92,8 +96,9 @@ async function begin(db: Db, run: Candidate, store: string): Promise<Attempt | n
         where run_id=${run.runId}::uuid and company_id=${run.companyId}::uuid and exists(select from target)
           and n.xmin::text=${run.previous} and n.kind='event_copy' and n.store_id=${store}
           and n.started_at<=clock_timestamp()-interval '10 minutes'`;
-  const [started] = await db.execute<{ note: string; start: string }>(sql`with target as (${target}) ${change}
-    returning xmin::text as note, (extract(epoch from started_at)*1000000)::bigint::text as start`);
+  const [started] = await db.execute<Publication>(sql`with target as (${target}) ${change}
+    returning xmin::text as note, (extract(epoch from started_at)*1000000)::bigint::text as start,
+      object_key as "objectKey", wrapped_key as "wrappedKey"`);
   return started ? { ...run, ...started } : null;
 }
 
@@ -122,23 +127,31 @@ async function copy(db: Db, store: CopyStore, run: Attempt) {
     if (mark.companyId !== run.companyId) throw new RunEventCopyError("rows_of_another_company");
     return withOriginal(db, store, mark, async (tx, file) => {
       const [published] = await tx.execute(sql`update heartbeat_run_event_copies set state='verified', reason=null,
-        object_key=${mark.objectKey}, object_version=null, byte_size=${file.bytes}, content_bytes=${file.contentBytes},
+        object_key=${mark.objectKey}, wrapped_key=${JSON.stringify(mark.wrappedKey)}::jsonb,
+        object_version=null, byte_size=${file.bytes}, content_bytes=${file.contentBytes},
         content_sha256=${mark.contentSha256}, event_count=${file.count}, next_event_seq=${mark.nextEventSeq},
         verified_at=clock_timestamp() where ${ours(run)} returning run_id`);
       if (!published) throw new RunEventCopyError("superseded");
       return "reused" as const;
     });
   }
-  const folder = `${run.companyId}/run-event-copies/v2/${run.runId}/`;
+  const folder = sealedFolder(run);
   const files: Download[] = [];
   const spool = await privateCopy();
   const timeout = () => AbortSignal.timeout(600_000);
   try {
-    for (const name of await store.list(folder, timeout())) files.push(await store.download(name, timeout()));
+    // Only an address with a committed key can be opened. An upload
+    // interrupted before publication is deliberately never adopted.
+    const names = await store.list(folder, timeout());
+    if (run.objectKey && run.wrappedKey && validFileName(run, run.objectKey)) {
+      if (!names.has(run.objectKey)) throw new RunEventCopyError("download_missing");
+      files.push(await store.download(run, run.objectKey, run.wrappedKey, timeout()));
+    }
+    const name = `${folder}${run.start}-${randomUUID()}.jsonl.gz.sealed`;
     const { first, bytes, match } = await inSnapshot(db, async tx => {
-      const first = await encode(tx, run, spool.sink, timeout());
+      const first = await encode(tx, run, name, spool.sink, timeout());
       if (first.revision !== run.revision) throw new RunEventCopyError("run_changed");
-      const bytes = await spool.size();
+      const bytes = first.header.length + await spool.size();
       let match: Download | undefined;
       const findings = new Set<string>();
       for (const file of files) {
@@ -151,10 +164,9 @@ async function copy(db: Db, store: CopyStore, run: Attempt) {
     });
     let chosen = match;
     if (!chosen) {
-      const name = `${folder}${run.start}-${randomUUID()}.jsonl.gz`;
       const signal = await uploadSignal(db, run);
-      await store.upload(name, spool.body(bytes), bytes, signal);
-      chosen = await store.download(name, timeout());
+      await store.upload(name, spool.body(bytes - first.header.length, 0, first.header), bytes, signal);
+      chosen = await store.download(run, name, first.wrappedKey, timeout());
       files.push(chosen);
     }
     const file = chosen;
@@ -168,7 +180,8 @@ async function copy(db: Db, store: CopyStore, run: Attempt) {
       const checked = await compareFile(tx, run, file, first, bytes);
       if (checked !== "same") throw new RunEventCopyError(checked === "more" ? "file_unreadable" : checked);
       const [published] = await tx.execute(sql`update heartbeat_run_event_copies set state='verified', reason=null,
-          object_key=${file.name}, object_version=null, byte_size=${file.bytes}, content_bytes=${first.bytes},
+          object_key=${file.name}, wrapped_key=${JSON.stringify(file.wrappedKey)}::jsonb,
+          object_version=null, byte_size=${file.bytes}, content_bytes=${first.bytes},
           content_sha256=${first.sha256}, event_count=${first.count}, next_event_seq=${first.nextEventSeq}::bigint,
           verified_at=clock_timestamp() where ${ours(run)} returning run_id`);
       if (!published) throw new RunEventCopyError("superseded");

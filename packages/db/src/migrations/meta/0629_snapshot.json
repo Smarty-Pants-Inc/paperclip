@@ -85994,6 +85994,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "wrapped_key": {
+          "name": "wrapped_key",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
         "content_sha256": {
           "name": "content_sha256",
           "type": "text",
@@ -86083,6 +86089,12 @@
         "object_key": {
           "name": "object_key",
           "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "wrapped_key": {
+          "name": "wrapped_key",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": true
         },

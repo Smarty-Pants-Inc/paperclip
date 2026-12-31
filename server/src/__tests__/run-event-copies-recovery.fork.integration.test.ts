@@ -28,7 +28,7 @@ it("loses the verification commit reply; the next command finds exactly one veri
   expect((await f.putBack(run)).summary).toMatchObject({ equal: true });
 }, 180_000);
 
-it("a kill after upload but before verification leaves an adoptable file, not a second upload", async () => {
+it("a kill after upload leaves an unreadable orphan; the next attempt writes beside it", async () => {
   const gate = await atVerification(f);
   try {
     const cmd = f.start(args, { DATABASE_URL: gate.url });
@@ -37,11 +37,15 @@ it("a kill after upload but before verification leaves an adoptable file, not a 
     expect((await cmd.kill()).signal).toBe("SIGKILL");
     await gate.disconnectBlockedBackend();
   } finally { await gate.close(); }
-  expect(await f.note(run)).toMatchObject({ state: "copying" });
+  expect(await f.note(run)).toMatchObject({ state: "copying", wrappedKey: null });
+  const orphan = f.objects.versions(run)[0]!;
+  const requests = f.objects.requestsFor(orphan.key);
   await f.age(run);
   const next = await f.copy(...args);
-  expect(f.objects.writes(run)).toBe(1);
-  expect(next.summary).toMatchObject({ reused: 1, withCopy: 1 });
+  expect(f.objects.writes(run)).toBe(2);
+  expect(f.objects.requestsFor(orphan.key)).toEqual(requests);
+  expect(f.objects.versions(run)).toContainEqual(orphan);
+  expect(next.summary).toMatchObject({ copied: 1, reused: 0, reported: 0, withCopy: 1 });
   expect((await f.putBack(run)).summary).toMatchObject({ equal: true });
 }, 180_000);
 
