@@ -55,7 +55,6 @@ export async function readWorkspaceInventory(root: string, controllerCopy = fals
       check();
       const next = relative ? `${relative}/${name}` : name;
       if (next === ".paperclip-runtime") continue;
-      if (next === ".paperclip/earlier-conversations") { exclude.push(next); continue; }
       if (!name || name === "." || name === ".." || /[\\\u0000-\u001f\u007f]/u.test(name)) fail();
       const file = path.join(root, next), stat = await fs.lstat(file);
       // A copied worktree pointer or alternate could resolve against the

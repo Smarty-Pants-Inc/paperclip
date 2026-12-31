@@ -1057,7 +1057,7 @@ export async function exportSandboxWorkspaceSnapshot(input: {
   if ((await fs.readdir(input.stagingDir)).length) throw new Error("Workspace snapshot destination is not empty");
   const operations: SandboxSyncOperation[] = [{
     operationId: input.operationId,
-    files: [{ sourcePath: input.remoteDir, targetPath: input.stagingDir, kind: "directory", exclude: [".paperclip-runtime", ".paperclip/earlier-conversations"] }],
+    files: [{ sourcePath: input.remoteDir, targetPath: input.stagingDir, kind: "directory", exclude: [".paperclip-runtime"] }],
   }];
   assertSyncOperationsConfined(operations, { sourceRoots: [input.remoteDir], targetRoots: [input.stagingDir] });
   if (!input.client.syncOut) throw Object.assign(new Error("Validated workspace export is unavailable for this provider"),
@@ -1491,7 +1491,7 @@ export async function prepareSandboxManagedRuntime(input: {
     input.workspaceFileMode === "all" ? [] : SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES,
     input.workspaceFileMode === "all" && !gitSnapshot ? [] : [...GIT_ARCHIVE_EXCLUDES],
     // A turn can lose the sandbox before its private reading copy is removed.
-    [".paperclip-runtime", ".paperclip/earlier-conversations"],
+    [".paperclip-runtime"],
     input.preserveAbsentOnRestore,
     input.workspaceExclude,
     gitIgnoredExcludes,

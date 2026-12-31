@@ -35,6 +35,7 @@ import { findPluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cl
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
+import { clearEarlierConversations } from "./native-runtime/earlier-conversation-files.fork.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -920,11 +921,26 @@ export function environmentRunOrchestrator(
       effectiveExecutionWorkspaceMode,
     } = input;
     let { lease, persistedExecutionWorkspace } = input;
-    const withAcquisitionReceipt = (target: AdapterExecutionTarget | null): AdapterExecutionTarget | null => {
-      if (!input.sandboxLeaseAcquisition || target?.kind !== "remote" || target.transport !== "sandbox") return target;
-      if (lease.providerLeaseId !== input.sandboxLeaseAcquisition.providerLeaseId) {
+    const assertSandboxLease = () => {
+      if (input.sandboxLeaseAcquisition && lease.providerLeaseId !== input.sandboxLeaseAcquisition.providerLeaseId) {
         throw remoteRecoveryLeaseMismatch("environment_resume", "provider_lease_id");
       }
+    };
+    // Only provider-backed sandboxes support direct execution. Clear the last
+    // dispatch's private files before either workspace path can run user code.
+    if (environment.driver === "sandbox" && lease.metadata?.sandboxProviderPlugin) {
+      assertSandboxLease();
+      await input.assertOwned?.();
+      const cwd = typeof lease.metadata.remoteCwd === "string" ? lease.metadata.remoteCwd : "";
+      const cleared = await environmentRuntime.execute({ environment, lease, command: "node",
+        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: 4_000 });
+      if (cleared.timedOut || cleared.exitCode !== 0) {
+        throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
+      }
+    }
+    const withAcquisitionReceipt = (target: AdapterExecutionTarget | null): AdapterExecutionTarget | null => {
+      if (!input.sandboxLeaseAcquisition || target?.kind !== "remote" || target.transport !== "sandbox") return target;
+      assertSandboxLease();
       return { ...target, sandboxLeaseAcquisition: input.sandboxLeaseAcquisition };
     };
     const remoteAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
