@@ -4,10 +4,14 @@ import { mkdir, readdir, readFile, realpath, rm, stat, symlink, truncate, writeF
 import { dirname, join, resolve } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
+import express from "express";
+import request from "supertest";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts,
   storedObjectDeletions, toolApplications, toolConnections, toolInvocations, workspaceOperations } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { getStorageService } from "../storage/index.js";
+import { conversationCopyKey, conversationHoldsDeletedContent, noteConversationSource } from "./native-runtime/conversation-copies.fork.js";
+import { freshSessionRetryContext } from "./native-runtime/fresh-session-retry-context.js";
 import { persistNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { createConnectionContentDeletion } from "./tool-access/connections/content-deletion.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
@@ -22,7 +26,7 @@ import { fellBeforeTurn } from "./native-runtime/last-saved-turn.fork.js";
 import { createNativeSessionHandoffLoader } from "./native-runtime/native-session-handoff.js";
 import { readVerifiedWorkspaceFile } from "./native-runtime/native-runner-file-handoff.js";
 import { getRunLogStore } from "./run-log-store.js";
-import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { recoverRetainedWorkspace } from "./workspace-recovery.js";
 
 const targets = new Map<string, AdapterSandboxExecutionTarget>();
@@ -588,19 +592,22 @@ describe("a fresh conversation after retained workspace recovery", () => {
     expect(f.key).toBe(`${f.companyId}/workspace-recovery/conversations/${f.runId}`);
   }, 60_000);
 
-  it.each(["before", "while"])("keeps no copy when an earlier turn's content is deleted %s it is stored", async when => {
+  it.each(["before", "while", "lost reply"])("keeps no copy across concurrent deletion: %s", async when => {
     const storage = getStorageService(), put = storage.putFile.bind(storage);
     const spy = vi.spyOn(storage, "putFile").mockImplementation(async input => {
       const stored = await put(input);
-      if (when === "while" && input.objectKey?.includes("/conversations/")) await markEarlierTurns(input.companyId);
+      if (when !== "before" && input.objectKey?.includes("/conversations/")) {
+        await markEarlierTurns(input.companyId);
+        if (when === "lost reply") throw new Error("PUT reply lost");
+      }
       return stored;
     });
     try {
       const f = await cut(when === "before" ? "deleted" : "", 2);
       expect(f.outcome).toBe("deleted");
       const key = `${f.companyId}/workspace-recovery/conversations/${f.runId}`;
-      expect(spy.mock.calls.some(([input]) => input.objectKey?.includes("/conversations/"))).toBe(when === "while");
-      expect((await storage.headObject(f.companyId, key)).exists).toBe(when === "while");
+      expect(spy.mock.calls.some(([input]) => input.objectKey?.includes("/conversations/"))).toBe(when !== "before");
+      expect((await storage.headObject(f.companyId, key)).exists).toBe(when !== "before");
       const deletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
       await deletion.processPending(new AbortController().signal);
       expect((await storage.headObject(f.companyId, key)).exists).toBe(false);
@@ -631,6 +638,123 @@ describe("a fresh conversation after retained workspace recovery", () => {
       .where(eq(nativeHarnessBackups.runId, f.runId))).toEqual([{ status: "current" }]);
     await expectDeleted(f);
   }, 60_000);
+
+  it("deletes by execution order, not queue order, and stops at a proved reset", async () => {
+    const f = await storedCut(), { companyId, issueId, agentId } = f, source = await run(f.runId);
+    const at = (offset: number) => new Date(+source.createdAt + offset);
+    await db.update(heartbeatRuns).set({ createdAt: at(-1500), contextSnapshot: { issueId, conversationSessionGeneration: 1 } }).where(eq(heartbeatRuns.id, f.runId));
+    const later = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: later, created: -2000, started: 1000, generation: 1 },
+      { id: randomUUID(), created: -1500, started: -1000, generation: 1 },
+      { id: randomUUID(), created: 2000, started: 2000, generation: 2 },
+    ].map(({ id, created, started, generation }) => ({ companyId, agentId, issueId, id, nativeIssueId: issueId,
+      nativeSessionId: generation === 1 ? source.nativeSessionId : randomUUID(), status: "failed", runtimeMode: "native", driverKind: "pi_rpc",
+      createdAt: at(created), startedAt: at(started), finishedAt: at(started + 100), contextSnapshot: { issueId, conversationSessionGeneration: generation } })));
+    const calls = vi.spyOn(getStorageService(), "deleteObject");
+    try {
+      await deleteContentOf(companyId, f.runId);
+      expect(calls.mock.calls.map(([company, key, options]) => [company, key, options?.allVersions]).sort()).toEqual([
+        [companyId, f.key, true], [companyId, conversationCopyKey({ companyId, id: later }), true],
+      ].sort());
+    } finally { calls.mockRestore(); }
+  }, 60_000);
+
+  it("commits a private run-bound time before placement, with no workspace work or run-page change", async () => {
+    const f = await storedCut(), source = await run(f.runId), runner = f.target.runner!, execute = runner.execute.bind(runner);
+    let beforeSend: unknown;
+    const spy = vi.spyOn(runner, "execute").mockImplementation(async input => {
+      if (input.stdin) {
+        const [reader] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "running")));
+        beforeSend = reader?.contextSnapshot?.paperclipConversationSource;
+      }
+      return execute(input);
+    });
+    const next = await fresh(f).finally(() => spy.mockRestore());
+    expect(next.prompt).toContain(next.file);
+    expect(await readFile(next.file, "utf8")).toContain("violet");
+    await next.cleanup();
+    expect(beforeSend).toEqual({ [next.runId]: expect.any(String) });
+    expect(Date.parse((beforeSend as Record<string, string>)[next.runId]!)).toBe(+source.startedAt!);
+    const { agentRoutes } = await import("../routes/agents.js");
+    const app = express();
+    app.use((req, _res, done) => { req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [f.companyId] }; done(); });
+    app.use("/api", agentRoutes(db));
+    const path = `/api/heartbeat-runs/${next.runId}`;
+    const context = { ...(await run(next.runId)).contextSnapshot };
+    delete context.paperclipConversationSource;
+    for (const status of ["running", "failed"]) {
+      if (status === "failed") await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.runId));
+      const response = await request(app).get(path).expect(200);
+      expect(response.body.contextSnapshot).toEqual(context);
+      expect(response.text).not.toContain("paperclipConversationSource");
+      expect((await request(app).get(`${path}/workspace-operations`).expect(200)).body).toEqual([]);
+    }
+    expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, next.runId))).toHaveLength(0);
+    await expect(noteConversationSource(db, source, next.runId)).rejects.toThrow("conversation_source_not_recorded");
+  }, 30_000);
+
+  it("keeps the earliest bound across stale rewrites and a retry, never applying a copied note to another session", async () => {
+    const f = await answered(), source = await run(f.runId), next = await fresh(f);
+    await next.cleanup();
+    const reader = await run(next.runId), context = { ...reader.contextSnapshot };
+    const note = context.paperclipConversationSource;
+    expect(note).toBeDefined();
+    expect(freshSessionRetryContext(context)).not.toHaveProperty("paperclipConversationSource");
+    const [copy] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
+      nativeSessionId: randomUUID(), startedAt: new Date(+source.startedAt! + 2500), contextSnapshot: context }).returning();
+    delete context.paperclipConversationSource;
+    await Promise.all([
+      db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory({ ...context, otherWrite: true }) })
+        .where(eq(heartbeatRuns.id, reader.id)),
+      noteConversationSource(db, copy!, reader.id),
+    ]);
+    const retained = await run(reader.id);
+    expect(retained.contextSnapshot).toMatchObject({ paperclipConversationSource: note, otherWrite: true });
+    await db.update(heartbeatRuns).set({ resultJson: { contentDeletedAt: new Date(+source.startedAt! + 1000).toISOString() } })
+      .where(eq(heartbeatRuns.id, source.id));
+    expect(await conversationHoldsDeletedContent(db, retained)).toBe(true);
+    expect(await conversationHoldsDeletedContent(db, copy!)).toBe(false);
+  });
+
+  it("remembers the source when deletion was dated before a fresh reader but committed after it", async () => {
+    const f = await storedCut();
+    const next = await db.transaction(async tx => {
+      await tx.update(heartbeatRuns).set({ resultJson: { contentDeletedAt: new Date(Date.now() - 1000).toISOString() } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      return fresh(f); // separate connection: cannot see the uncommitted marker
+    });
+    expect(await readFile(next.file, "utf8")).toContain("violet");
+    await next.cleanup();
+    // A later full context write from the older preparation must not lose the source.
+    await db.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory({ issueId: f.issueId }),
+      status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.runId));
+    expect(await conversationHoldsDeletedContent(db, await run(next.runId))).toBe(true);
+  });
+
+  it.each(["cut", "answered"])("revokes an in-flight placement after a deletion (%s)", async kind => {
+    const f = kind === "cut" ? await storedCut(1) : await answered();
+    const runner = f.target.runner!, execute = runner.execute.bind(runner);
+    const spy = vi.spyOn(runner, "execute").mockImplementation(async input => {
+      if (input.stdin) await markEarlierTurns(f.companyId);
+      return execute(input);
+    });
+    try { await expectDeleted(f); } finally { spy.mockRestore(); }
+  });
+
+  it("refuses a receipt replaced during the cut read", async () => {
+    const f = await storedCut(), store = getStorageService(), get = store.getObject.bind(store);
+    const spy = vi.spyOn(store, "getObject").mockImplementation(async (...args) => {
+      const response = await get(...args);
+      if (args[1] === f.key) await db.update(workspaceOperations).set({ metadata: {} }).where(eq(workspaceOperations.heartbeatRunId, f.runId));
+      return response;
+    });
+    try {
+      const next = await fresh(f);
+      expect(next.prompt).not.toContain(notice);
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { spy.mockRestore(); }
+  });
 
   it("checks for deletion again after fetching a cut copy", async () => {
     const f = await storedCut(1), store = getStorageService(), get = store.getObject.bind(store);
