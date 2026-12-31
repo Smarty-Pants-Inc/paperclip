@@ -64,10 +64,9 @@
       "mode": "strict"
     },
     {
-      "config": "playwright-composer-stop.config.ts",
-      "mode": "report",
-      "native": true,
-      "reason": "composer-stop.spec.ts:136 times out on its run predicate (:49) on fix-line 712c573a"
+      "config": "playwright-composer-stop.fork.config.ts",
+      "mode": "strict",
+      "native": true
     },
     {
       "config": "playwright-transcript-delivery.config.ts",
