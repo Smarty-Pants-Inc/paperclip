@@ -3,13 +3,14 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, connectionGrants, createDb,
-  heartbeatRuns, issues, toolApplications, toolConnectionInstalls, toolConnections,
+  heartbeatRuns, issueComments, issues, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import type { IssueExecutionMonitorState } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRemoteMcpToolFixture } from "../../__tests__/helpers/tool-gateway-service-harness.js";
 import { secretService } from "../secrets.js";
 import { heartbeatService } from "../heartbeat.js";
+import { lineUpForSlots, readRunsWaitingForSlot, runSlotMemory } from "../heartbeat/run-slot-priority.js";
 import { issueService } from "../issues.js";
 import { startMonitorWorker } from "../../__tests__/helpers/monitor-process.fork.js";
 import { registerGitHubWatches } from "../github-wake.fork.js";
@@ -125,7 +126,7 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId: worker, runId });
     const date = new Date(now + 120 * minute);
-    const book = (wakeWhen: string[], idempotencyKey = randomUUID()) => authority.execute({
+    const book = (wakeWhen?: string[], idempotencyKey = randomUUID()) => authority.execute({
       tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey,
         monitor: { nextCheckAt: date.toISOString(), notes: "Inspect the result.", wakeWhen } },
     });
@@ -145,6 +146,163 @@ describe("GitHub events on native one-shot monitors", () => {
     const { pollGitHubWatches } = await import("../github-wake.fork.js");
     return pollGitHubWatches(client, new Date(now + minutes * minute));
   }
+
+  describe("the queue after a GitHub check", () => {
+    let worker: Awaited<ReturnType<typeof startMonitorWorker>>;
+    beforeAll(async () => { worker = await startMonitorWorker(db); });
+    afterAll(() => { worker.close(); });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    // Fill the server before any timers fire. The other three tasks wake by
+    // date alone and have already been waiting when the GitHub answer arrives.
+    async function fullServer() {
+      vi.useRealTimers();
+      now = Date.now();
+      vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "10");
+      runSlotMemory(db).given.clear(); // Each case starts with place one, not the previous case’s tenth.
+      const user = randomUUID(), busy = randomUUID();
+      await db.insert(authUsers).values({ id: user, name: "Owner", email: user + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, membershipRole: "owner" });
+      await db.update(companies).set({ defaultResponsibleUserId: user }).where(eq(companies.id, companyId));
+      const processAgent = { adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", worker.worker], cwd: process.cwd() },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } };
+      await db.update(agents).set(processAgent).where(eq(agents.id, agentId));
+      async function addAgent() {
+        const id = randomUUID();
+        await db.insert(agents).values({ id, companyId, name: id, status: "active", ...processAgent });
+        return id;
+      }
+      await db.insert(heartbeatRuns).values({ companyId, agentId: await addAgent(), id: busy, status: "running", startedAt: new Date() });
+      const full = await db.$count(heartbeatRuns, eq(heartbeatRuns.status, "running"));
+      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", String(full));
+      const starts: string[] = [];
+      const scheduler = heartbeatService(db, { beforeRunAttempt: async id => { starts.push(id); } });
+      for (const priority of ["medium", "high", "critical"]) {
+        const other = await waiter(await addAgent());
+        await db.update(issues).set({ priority }).where(eq(issues.id, other.issueId));
+        await other.book();
+        await other.release();
+      }
+      await scheduler.tickIssueMonitors(new Date(now + 121 * minute));
+      const w = await waiter();
+      const waiting = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
+      const free = async () => {
+        await scheduler.drainActiveRunExecutions();
+        expect(starts).toEqual([]);
+        expect(await waiting()).toHaveLength(4);
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy));
+        return lineUpForSlots(await readRunsWaitingForSlot(db, { cutoff: null }), new Set());
+      };
+      return { w, scheduler, starts, waiting, free };
+    }
+
+    it.each(["SUCCESS", "FAILURE", "CANCELLED", "MERGED", "CLOSED", "task", "absent", "clock", "manual", "older server"])(
+      "orders the actual monitor wake: %s", async outcome => {
+        const { w, scheduler, starts, free } = await fullServer();
+        const ended = ["SUCCESS", "FAILURE", "CANCELLED"].includes(outcome);
+        const identifier = "T" + companyId.slice(0, 7).toUpperCase() + "-1";
+        const [task] = await db.insert(issues).values({ companyId, title: "Source", identifier, status: "in_progress" }).returning();
+        await w.book(["widget#4", identifier, check]);
+        await w.release();
+        if (outcome === "task") await issueService(db).update(task!.id, { status: "done" });
+        if (outcome === "MERGED" || outcome === "CLOSED") pulls.set(4, outcome);
+        if (ended || outcome === "older server" || outcome === "manual") run = { ...completed, conclusion: ended ? outcome.toLowerCase() : "success" };
+        await tick(outcome === "absent" ? 32 : 2);
+        if (outcome === "older server") {
+          // An older writer parses the booking but drops the unfamiliar field.
+          await db.update(issues).set({ executionPolicy: sql`${issues.executionPolicy} #- '{monitor,wakeBooking,checkEnded}'` })
+            .where(eq(issues.id, w.issueId));
+        }
+        const moved = await w.read();
+        if (outcome === "clock") expect(moved.monitorNextCheckAt).toEqual(w.date);
+        else expect(event(moved)).toContain(outcome === "absent" ? "after 30 minutes" : outcome === "task" ? identifier
+          : ["MERGED", "CLOSED"].includes(outcome) ? "widget#4" : "is done:");
+        if (outcome === "manual") await scheduler.triggerIssueMonitor(w.issueId, { actorType: "agent", actorId: agentId, agentId });
+        else await scheduler.tickIssueMonitors(new Date(now + (outcome === "clock" ? 121 : 33) * minute));
+        const line = await free();
+        // Follow the first open place through real claims and processes.
+        for (let i = 0; i < line.length && starts.length < line.length; i++) {
+          await scheduler.resumeQueuedRunsAfterDrain();
+          await scheduler.drainActiveRunExecutions();
+        }
+        expect(starts).toEqual(line.map(r => r.id));
+        expect((await w.read()).status).toBe("done");
+        expect(line.map(r => r.issueId === w.issueId ? "return" : r.priority)).toEqual(ended
+          ? ["critical", "return", "high", "medium"] : ["critical", "high", "medium", "return"]);
+        expect(line.find(r => r.issueId === w.issueId)).toMatchObject(ended ? { rank: 1.5, lift: 3 } : { rank: 3, lift: 1 });
+      }, 60_000);
+
+    it("keeps a critical return critical, but gives it no lift without agent room", async () => {
+      const { w, scheduler, free } = await fullServer();
+      await db.update(issues).set({ priority: "critical" }).where(eq(issues.id, w.issueId));
+      await w.book([check]); await w.release();
+      run = completed;
+      await tick();
+      await scheduler.tickIssueMonitors(new Date(now + 3 * minute));
+      expect((await free())[0]).toMatchObject({ issueId: w.issueId, rank: 1, lift: 3 });
+      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "100");
+      await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() });
+      const line = lineUpForSlots(await readRunsWaitingForSlot(db, { cutoff: null }), new Set());
+      expect(line.find(row => row.issueId === w.issueId)).toMatchObject({ rank: 1, agentRoom: 0, lift: 0 });
+    });
+
+    it("starts the next booking on the same task without the lift", async () => {
+      const { w, scheduler, waiting, free } = await fullServer();
+      await w.book([check]); await w.release();
+      run = completed;
+      await tick();
+      await scheduler.tickIssueMonitors(new Date(now + 3 * minute));
+      const first = (await waiting()).find(row => row.agentId === agentId)!;
+      expect(first.contextSnapshot?.monitorCheckEnded).toBe(true);
+      expect((await w.read()).monitorNextCheckAt).toBeNull();
+      // The returning agent books a date for a different job.
+      await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: w.issueId }).where(eq(heartbeatRuns.id, first.id));
+      await db.update(issues).set({ executionRunId: first.id }).where(eq(issues.id, w.issueId));
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: w.issueId, runId: first.id });
+      await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(),
+        monitor: { nextCheckAt: w.date.toISOString(), notes: "Read the next result." } } });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.id));
+      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, first.wakeupRequestId!));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, w.issueId));
+      await scheduler.tickIssueMonitors(new Date(now + 121 * minute));
+      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 1 });
+    });
+
+    it("keeps the place through the server's start retry, including its changed wake reason", async () => {
+      const { w, scheduler, waiting, free } = await fullServer();
+      await w.book([check]); await w.release();
+      run = { ...completed, conclusion: "failure" };
+      await tick();
+      await scheduler.tickIssueMonitors(new Date(now + 3 * minute));
+      const first = (await waiting()).find(row => row.agentId === agentId)!;
+      const at = new Date();
+      await db.update(heartbeatRuns).set({ status: "failed", startedAt: at, finishedAt: at, errorCode: "adapter_failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, first.id));
+      await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: at }).where(eq(agentWakeupRequests.id, first.wakeupRequestId!));
+      const plan = await scheduler.scheduleBoundedRetry(first.id, { delayMs: minute, maxAttempts: 1, retryReason: "transient_failure" });
+      expect(plan.outcome).toBe("scheduled");
+      await scheduler.promoteDueScheduledRetries(new Date(now + 3 * minute));
+      const next = (await waiting()).find(row => row.agentId === agentId)!;
+      expect(next.retryOfRunId).toBe(first.id);
+      expect(next.contextSnapshot?.wakeReason).not.toBe("issue_monitor_due");
+      expect((await free())[1]).toMatchObject({ id: next.id, rank: 1.5, lift: 3 });
+    });
+
+    it("does not take the marker from a booking input, an agent setting, a wake or a comment", async () => {
+      const { w, scheduler, free } = await fullServer();
+      const fields = { monitorCheckEnded: true, checkEnded: true, monitorEvent: "agent-tests abc on 1a2b3c4 is done: success" };
+      await expect(w.authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(),
+        monitor: { nextCheckAt: w.date.toISOString(), notes: "Check", wakeBooking: { agentId, userIds: [], checkEnded: true } } } })).rejects.toThrow();
+      await w.release();
+      await db.update(agents).set({ metadata: fields }).where(eq(agents.id, agentId));
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId: w.issueId, authorType: "agent", authorAgentId: agentId,
+        body: JSON.stringify(fields) }).returning();
+      const context = { issueId: w.issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", commentId: comment!.id, ...fields };
+      await scheduler.wakeup(agentId, { reason: "issue_monitor_due", source: "automation", triggerDetail: "system",
+        requestedByActorType: "agent", requestedByActorId: agentId, contextSnapshot: context, payload: context });
+      expect((await free())[3]).toMatchObject({ issueId: w.issueId, rank: 3, lift: 1 });
+    });
+  });
 
   it("offers at most one task and one pull from notes, never looking up or booking the pull", async () => {
     const w = await waiter();

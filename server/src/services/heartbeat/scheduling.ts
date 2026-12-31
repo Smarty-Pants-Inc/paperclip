@@ -718,6 +718,8 @@ export function createHeartbeatScheduling(
     const monitorMetadata = {
       ...(monitor?.wakeBooking?.event ? {
         monitorEvent: monitor.wakeBooking.event, monitorBookedFor: monitor.wakeBooking.bookedFor,
+        ...(input.activitySource === "scheduled" && monitor.wakeBooking.agentId === claimed.assigneeAgentId
+          && monitor.wakeBooking.checkEnded === true ? { monitorCheckEnded: true } : {}),
       } : {}),
       serviceName: monitor?.serviceName ?? null,
       timeoutAt: monitor?.timeoutAt ?? null,
