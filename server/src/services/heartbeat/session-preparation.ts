@@ -9,7 +9,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
-import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { historyForNewConversation } from "../native-runtime/unread-task-history.fork.js"; // Fork
 import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -679,7 +679,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     sessionConfigMetadata.settingsNoticeCarried = settingsLines;
     if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;
   }
-  const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
+  const getFreshSessionHandoff = issueRef ? historyForNewConversation({ // Fork: a read that fails is tried again
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     runId: agent.adapterType === "paperclip_runner" ? run.id : undefined,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),
