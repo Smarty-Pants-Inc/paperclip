@@ -306,7 +306,11 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
   });
 }
 
-export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; ownCompany?: boolean } = {}) {
+export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: {
+  agentFiles?: boolean; ownCompany?: boolean;
+  /** Install the case's own workers instead of starting a second coordinator on the same database. */
+  startServer?: typeof crossProcessServer;
+} = {}) {
   const { runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString) as unknown as Db;
   // STOP verifies every lease in the company, but this provider only knows this case's boxes.
@@ -516,7 +520,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
   registerAssignedMcpGateway(db, createToolGatewayService(db));
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
-  const endServer = await crossProcessServer(db, temporary.connectionString, heartbeat);
+  const endServer = await (options.startServer ?? crossProcessServer)(db, temporary.connectionString, heartbeat);
 
   const others: ChildProcess[] = [];
   /** Another server on the same database, storage and provider: a process of its own, with its own disk. `sameDisk`: with this one's, as after a restart. */

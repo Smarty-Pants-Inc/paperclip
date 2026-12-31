@@ -13,6 +13,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { registerNativeCancellationDelivery } from "./native-cancellation-delivery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
@@ -21,8 +22,8 @@ describeEmbeddedPostgres("a start that was cut off, with files that nobody can v
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, alone: undefined | (() => Promise<void>);
-  afterEach(async () => { await alone?.(); alone = undefined; await t?.close(); });
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
+  afterEach(async () => { await t?.close(); });
 
   const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
   const settled = async () => (await t.holds()).find(hold => hold.evidence.retainedSourceFallback);
@@ -35,9 +36,11 @@ describeEmbeddedPostgres("a start that was cut off, with files that nobody can v
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", String(shared));
     // A server that is gone is known to be gone after this time, instead of 90 seconds.
     vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "10000");
-    t = await refusingSandboxTask(fixture);
     let takesWork = true;
-    if (shared) alone = await shareWork(t.db, fixture.current.temporary.connectionString, t.heartbeat, () => takesWork);
+    t = await refusingSandboxTask(fixture, shared ? {
+      startServer: (db, url, heartbeat) => shareWork(db, url, heartbeat, () => takesWork,
+        work => registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready),
+    } : {});
     await t.say("Check March.");
     await ended();
     const [first] = await t.runs();
