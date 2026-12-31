@@ -16,6 +16,7 @@ import {
   createProviderTraceObjectStore,
   importingProviderTraceRef,
 } from "./provider-trace-object-store.js";
+import { traceWithinRetention } from "./provider-trace-policy.js";
 import { openLegacyRunLogForMigration } from "./run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -387,7 +388,7 @@ export async function migrateRunEvidence(
             and(
               sql`${providerTraceRecords.traceRef} not like 's3-segments-v1:%'`,
               isNull(providerTraceRecords.deletedAt),
-              gt(providerTraceRecords.expiresAt, new Date()),
+              traceWithinRetention(new Date()),
               options.companyId ? eq(providerTraceRecords.companyId, options.companyId) : undefined,
               options.afterTraceId ? gt(providerTraceRecords.id, options.afterTraceId) : undefined,
             ),
@@ -480,7 +481,7 @@ export async function migrateRunEvidence(
                   eq(providerTraceRecords.id, trace.id),
                   eq(providerTraceRecords.traceRef, trace.traceRef),
                   isNull(providerTraceRecords.deletedAt),
-                  gt(providerTraceRecords.expiresAt, new Date()),
+                  traceWithinRetention(new Date()),
                 ),
               )
               .returning({ id: providerTraceRecords.id });
@@ -501,7 +502,7 @@ export async function migrateRunEvidence(
                   eq(providerTraceRecords.id, trace.id),
                   eq(providerTraceRecords.traceRef, trace.traceRef),
                   isNull(providerTraceRecords.deletedAt),
-                  gt(providerTraceRecords.expiresAt, new Date()),
+                  traceWithinRetention(new Date()),
                 ),
               );
             if (!current) throw new Error("trace_migration_authority_changed");
@@ -528,7 +529,7 @@ export async function migrateRunEvidence(
                 eq(providerTraceRecords.id, trace.id),
                 eq(providerTraceRecords.traceRef, trace.traceRef),
                 isNull(providerTraceRecords.deletedAt),
-                gt(providerTraceRecords.expiresAt, new Date()),
+                traceWithinRetention(new Date()),
                 sql`exists (select 1 from ${heartbeatRuns} where ${and(
                   eq(heartbeatRuns.id, trace.runId),
                   eq(heartbeatRuns.companyId, trace.companyId),

@@ -213,6 +213,7 @@ import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { authorizeAgentInboxRead, isAgentsResponsibleUser, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { providerTraceExpired } from "../services/provider-trace-policy.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -8871,7 +8872,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const trace = await providerTraces.getByRun(run.id, run.companyId);
       let unavailable: WorkspaceDiffReprojectionSkipReason | null = null;
       if (!trace || trace.deletedAt) unavailable = { reason: "trace_unavailable" };
-      else if (trace.expiresAt <= new Date()) unavailable = { reason: "trace_expired" };
+      else if (providerTraceExpired(trace.expiresAt, new Date())) unavailable = { reason: "trace_expired" };
       else if (trace.status !== "complete") unavailable = { reason: "trace_incomplete" };
       if (unavailable !== null) {
         res.json({ created: 0, skipped: 1, skipReasons: [unavailable] });

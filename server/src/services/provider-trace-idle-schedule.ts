@@ -1,6 +1,7 @@
 import { providerTraceRecords, type Db } from "@paperclipai/db";
 import { getTableColumns, sql } from "drizzle-orm";
 import { importingProviderTraceRef, objectProviderTraceRef } from "./provider-trace-object-store.js";
+import { keepProviderTraces } from "./provider-trace-policy.js";
 import { finishedIdleRun } from "./idle-work-proof.js";
 import { idleDeadlineRowLimit, isFutureIdleDeadline, type IdleDeadlineSnapshot } from "./idle-deadline-types.js";
 
@@ -23,6 +24,7 @@ export function projectIdleProviderTraceSchedule(rows: IdleProviderTraceRow[], n
     if (importingProviderTraceRef(trace.traceRef) || (objectRef && (objectRef[1] !== trace.companyId || objectRef[2] !== trace.runId))
       || (!objectRef && !localRef)
       || trace.deletedAt || !["complete", "incomplete", "truncated"].includes(trace.status)) return blocked();
+    if (keepProviderTraces) continue;
     const at = trace.expiresAt.getTime();
     if (!isFutureIdleDeadline(at, now)) return blocked();
     deadlines.push(at);
