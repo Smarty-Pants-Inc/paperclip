@@ -2130,11 +2130,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
       return db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
         const evidence = await readReleaseRun(tx, input);
-        const run = evidence.run;
+        let run = evidence.run;
         if (!run) {
           throw new Error(`wake-queue: run ${input.runId} was not found while releasing issue execution`);
         }
-        const runSnapshot = toRunSnapshot(run);
+        let runSnapshot = toRunSnapshot(run);
         if (input.resumeStrandedQueue && (!run.finishedAt || !["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status))) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
@@ -2191,6 +2191,16 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               `,
         );
         const lockedIssueIds = Array.from(lockedRows, (row) => String(row.id));
+
+        // A continuation can settle and stamp a failed run while we wait for its
+        // task. Decide both admission and the failure block from the locked view.
+        if (run.runtimeMode === "native" && lockedIssueIds.length && !agentRunSupersededByFreshContinuation(run)
+          && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) {
+          const current = await readReleaseRun(tx, input);
+          if (current.kind !== "native") return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          run = current.run;
+          runSnapshot = toRunSnapshot(run);
+        }
 
         // A run the fresh-continuation fallback replaced is settled for good: its
         // finalization may stay terminal_failure (restart recovery ended it), and

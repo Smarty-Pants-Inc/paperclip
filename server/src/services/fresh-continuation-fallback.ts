@@ -1656,14 +1656,52 @@ export async function settleHoldIntoAbandonedEpochContinuation(db: Db, input: {
   });
 }
 
-async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect; run: typeof heartbeatRuns.$inferSelect;
-  prior: typeof issueRecoveryActions.$inferSelect; holds: Array<typeof issueRecoveryActions.$inferSelect>; now: Date }) {
+/** Only for a newly inserted system reconciliation watchdog, with its task locked
+ * before insertion. A different hold on the same failed run is not its twin. */
+export async function settleLateWatchdogTwin(tx: Db, issue: typeof issues.$inferSelect, hold: typeof issueRecoveryActions.$inferSelect) {
+  const { companyId } = issue;
+  const runId = hold.evidence.runId;
+  if (hold.companyId !== companyId || hold.sourceIssueId !== issue.id || hold.ownerType !== "system"
+      || typeof runId !== "string" || !hold.returnOwnerAgentId || hold.returnOwnerAgentId !== issue.assigneeAgentId
+      || issue.assigneeUserId || ["done", "cancelled"].includes(issue.status) || hold.ownerAgentId || hold.recoveryIssueId
+      || isRestoreHold(hold) || hold.evidence.systemRecovery || hold.evidence.automaticRecovery) return null;
+
+  // Lock the primary too: delivery must either be visible here or update the
+  // coalesced row after this transaction commits.
+  const [match] = await tx.select({ prior: issueRecoveryActions, run: {
+    id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, finishedAt: heartbeatRuns.finishedAt, error: heartbeatRuns.error,
+  } }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.nativeIssueId, issue.id),
+    eq(heartbeatRuns.agentId, hold.returnOwnerAgentId),
+    sql`jsonb_typeof(${heartbeatRuns.resultJson}->${FRESH_CONTINUATION_SUPERSEDED_KEY}) = 'string'`,
+  )).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+    eq(issueRecoveryActions.kind, hold.kind), eq(issueRecoveryActions.cause, hold.cause),
+    eq(issueRecoveryActions.fingerprint, hold.fingerprint), eq(issueRecoveryActions.ownerType, "system"),
+    eq(issueRecoveryActions.returnOwnerAgentId, hold.returnOwnerAgentId), eq(issueRecoveryActions.status, "resolved"),
+    eq(issueRecoveryActions.resolutionNote, "continued_fresh_from_last_saved"),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${runId}`,
+  )).orderBy(desc(issueRecoveryActions.resolvedAt)).limit(1).for("update", { of: issueRecoveryActions });
+  if (!match || !isOwnedReconciliationHold(hold, match.run)) return null;
+  await settleLateHolds(tx, { companyId, issue, ...match, holds: [hold], newlyInserted: true, now: new Date() });
+  const [settled] = await tx.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
+  return settled;
+}
+
+async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "finishedAt">;
+  prior: typeof issueRecoveryActions.$inferSelect; holds: Array<typeof issueRecoveryActions.$inferSelect>; newlyInserted?: boolean; now: Date }) {
   const { companyId, issue, run, prior, holds, now } = input;
   if (!holds.length) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  const ownsBlock = issue.status === "blocked" && holds.some(hold => holdOwnsBlockedStatus(hold, issue, run));
+  // A brand-new watchdog cannot predate block receipts. Without one, don't
+  // infer ownership of a recent, independent block from its timestamp.
+  const ownsBlock = issue.status === "blocked" && holds.some(hold =>
+    (!input.newlyInserted || hold.evidence.nativeFailureBlock !== undefined) && holdOwnsBlockedStatus(hold, issue, run));
   const delivery = String(prior.evidence.continuationDelivery);
   const followed = ["delivered", "invalidated"].includes(delivery) ? delivery : "coalesced";
   for (const hold of holds) {

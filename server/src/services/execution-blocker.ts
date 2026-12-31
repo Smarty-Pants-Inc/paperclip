@@ -619,12 +619,12 @@ function projectExecutionBlocker(input: {
   action: BlockerAction; restoreHold: BlockerAction | undefined; conversation: BlockerIssue | undefined;
   run: BlockerRun | undefined; runId: string | null; withoutWorkspace: boolean; workspaceRepairRequired: boolean;
   workspaceRecoveryState: ExecutionBlocker["workspaceRecovery"]; canReconstructWorkspace: boolean;
-  reconstructionPending: boolean; savedMessageCount: number; eligibleContinuation: boolean; startAfterStop: StartAfterStop | null | undefined;
+  reconstructionPending: boolean; savedMessageCount: number; parkedWakeCount: number; eligibleContinuation: boolean; startAfterStop: StartAfterStop | null | undefined;
   recoveredFailure: boolean; canRetry: boolean; chatBinding: BlockerChatBinding | undefined; heldRefusal: string | undefined;
 }): ExecutionBlocker {
   const {
     action, restoreHold, conversation, run, runId, withoutWorkspace, workspaceRepairRequired,
-    workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, savedMessageCount,
+    workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, savedMessageCount, parkedWakeCount,
     eligibleContinuation, recoveredFailure, canRetry, chatBinding, heldRefusal,
   } = input;
   const cancellation = run ? readRunCancellation(run.resultJson) : null;
@@ -670,9 +670,12 @@ function projectExecutionBlocker(input: {
     nextAction = "Verify the Grok connection, then send a new message to continue. The stopped work will not be replayed.";
   }
   const shownAction = workspaceRecovery?.message ?? (reconstructionPending ? "Continuation from saved sources is queued and waiting for execution checks." : nextAction);
+  const baseNextAction = retryOffered ? shownAction : withoutRetryAdvice(shownAction);
+  const parkedWakeNote = parkedWakeCount > 0
+    ? ` ${parkedWakeCount} saved ${parkedWakeCount === 1 ? "wake is" : "wakes are"} waiting for this task.` : "";
   return {
     recoveryActionId: action.id, runId, agentId: run?.agentId ?? null, cause: action.cause,
-    nextAction: retryOffered ? shownAction : withoutRetryAdvice(shownAction),
+    nextAction: `${baseNextAction}${parkedWakeNote}`,
     ...(workspaceRecovery ? { workspaceRecovery } : {}),
     runStatus: run?.status ?? null, runError: (runError && !retryOffered ? withoutRetryAdvice(runError) : runError)?.slice(0, 1024) ?? null,
     canContinue: eligibleContinuation && !chatBinding, canRetry: retryOffered,
@@ -995,9 +998,18 @@ export async function listExecutionBlockersForIssues(
   for (const action of actionByIssue.values()) knownActionsById.set(action.id, action);
   const savedIdsByIssue = new Map<string, Set<string>>();
   const wakeupsByIssue = new Map<string, typeof wakeupRows>();
+  const parkedWakeCountByIssue = new Map<string, number>();
   const allSavedCommentIdSet = new Set<string>();
   for (const entry of wakeupRows) {
-    if (!actionByIssue.has(entry.issueId)) continue;
+    const action = actionByIssue.get(entry.issueId);
+    if (!action) continue;
+    // A saved automatic wake without a comment isn't part of savedMessageCount.
+    // Name it only on the settled hold it actually waits for.
+    if (action.status === "resolved" && entry.executionWaitReason === "execution_recovery"
+        && entry.recoveryActionId === action.id && entry.runId === null && entry.requestedByActorType !== "user"
+        && !entry.commentId && !entry.wakeCommentId && !(Array.isArray(entry.wakeCommentIds) && entry.wakeCommentIds.length)) {
+      parkedWakeCountByIssue.set(entry.issueId, (parkedWakeCountByIssue.get(entry.issueId) ?? 0) + 1);
+    }
     const list = wakeupsByIssue.get(entry.issueId) ?? [];
     list.push(entry);
     wakeupsByIssue.set(entry.issueId, list);
@@ -1147,6 +1159,7 @@ export async function listExecutionBlockersForIssues(
       withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired,
       workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace,
       reconstructionPending, savedMessageCount: savedCountByIssue.get(ctx.issueId) ?? 0,
+      parkedWakeCount: parkedWakeCountByIssue.get(ctx.issueId) ?? 0,
       eligibleContinuation, recoveredFailure, startAfterStop: starts.get(ctx.issueId),
       canRetry, chatBinding: eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
     }));
