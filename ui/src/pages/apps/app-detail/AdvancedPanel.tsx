@@ -27,7 +27,7 @@ import { connectionTransportLabel } from "@/lib/connection-transport-label";
 import { Link } from "@/lib/router";
 import type { AppDetailSectionProps } from "./types";
 import { RevokeGrantDialog } from "./IdentitiesSection";
-import { googleContentDeletionNotice } from "@/features/connections/googleAccessRemoval";
+import { connectAgainNotice, connectionNeedsNoKey, googleContentDeletionNotice, keyStillWorksNotice, removalEndsGoogleAccess } from "@/features/connections/googleAccessRemoval";
 import { oauthStartFailureMessage } from "@/features/connections/oauthFailureMessages";
 import { describeError } from "@/api/errors";
 import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWorkspaceServices";
@@ -35,6 +35,7 @@ import { useGoogleWorkspaceServiceGate } from "@/features/connections/GoogleWork
 export function AdvancedPanel({
   connection,
   appName,
+  ownAppName,
   galleryEntry,
   removing,
   onRemove,
@@ -52,6 +53,7 @@ export function AdvancedPanel({
   onReconnectIdentity,
   onRevokeIdentity,
 }: Pick<AppDetailSectionProps, "connection" | "appName" | "galleryEntry"> & {
+  ownAppName?: string;
   removing: boolean;
   onRemove: () => void;
   onReplaced: () => void;
@@ -86,6 +88,7 @@ export function AdvancedPanel({
       ) : null}
       <DangerZone
         appName={appName}
+        ownAppName={ownAppName}
         connection={connection}
         galleryEntry={galleryEntry}
         removing={removing}
@@ -480,6 +483,7 @@ export function TechnicalDetails({
 
 export function DangerZone({
   appName,
+  ownAppName = appName,
   connection,
   galleryEntry = null,
   removing,
@@ -498,6 +502,8 @@ export function DangerZone({
   onRevokeIdentity,
 }: {
   appName: string;
+  /** The app's name without an owner or a connection label: where its key is changed. */
+  ownAppName?: string;
   connection?: ToolConnection;
   galleryEntry?: AppDefinition | null;
   removing: boolean;
@@ -524,6 +530,7 @@ export function DangerZone({
   const methodUnavailable = connection ? connectionMethodUnavailable(connection, galleryEntry) : false;
   const googleWorkspace = isGoogleWorkspaceConnectionConfig(connection?.config, connection?.transportConfig);
   const deletionNotice = googleContentDeletionNotice(connection?.contentDeletionDisabled);
+  const needsNoKey = connectionNeedsNoKey(connection);
 
   return (
     <Collapsible
@@ -622,7 +629,7 @@ export function DangerZone({
               <div>
                 <p className="text-sm font-medium text-foreground">Remove this app</p>
                 <p className="text-xs text-muted-foreground">
-                  {`Deletes credentials for ${appName} and removes agent access. Reconnecting requires a new sign-in or key.`}
+                  {`Agents lose access immediately.${needsNoKey || removalEndsGoogleAccess(connection) ? "" : ` ${keyStillWorksNotice(ownAppName)}`} ${connectAgainNotice(needsNoKey)}`}
                 </p>
                 {googleWorkspace ? <p className="text-xs text-muted-foreground">{deletionNotice}</p> : null}
               </div>

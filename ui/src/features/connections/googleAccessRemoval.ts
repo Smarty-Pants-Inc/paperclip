@@ -1,4 +1,4 @@
-import type { AiSignInRemoval, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
+import { isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceConnectorProfileId, type AiSignInRemoval, type ManagedGoogleAccessRemoval, type ToolConnection } from "@paperclipai/shared";
 import type { ToastAction, ToastInput, ToastTone } from "../../context/ToastContext";
 
 export const GOOGLE_THIRD_PARTY_ACCESS_URL = "https://myaccount.google.com/connections";
@@ -72,16 +72,59 @@ export function aiSignInRemovalNotice(removal: AiSignInRemoval | null | undefine
   };
 }
 
+/** Said beside Remove and Disconnect, and afterwards: a key can go on working at the app itself. */
+export function keyStillWorksNotice(appName: string): string {
+  return `A key or sign-in from ${appName} can still work there until you change or end it at ${appName}.`;
+}
+
+/** A connection without a sign-in or a key: nothing can go on working at the app, and nothing has to be entered again. */
+export function connectionNeedsNoKey(
+  connection: Pick<ToolConnection, "authKind" | "credentialRefs" | "credentialSecretRefs"> | undefined,
+): boolean {
+  return connection?.authKind === "none" && !connection.credentialRefs?.length && !connection.credentialSecretRefs?.length;
+}
+
+/** How to get an app back after its last connection is removed. */
+export function connectAgainNotice(needsNoKey: boolean): string {
+  return needsNoKey ? "You can connect it again later." : "To connect it again later, sign in or enter a key again.";
+}
+
+/**
+ * Whether removing the connection also ends Paperclip's access at Google. It does for a
+ * Google sign-in, through Paperclip's own connector or with another OAuth client. A pasted
+ * key and an AI account stay valid at Google.
+ */
+export function removalEndsGoogleAccess(
+  connection: Pick<ToolConnection, "authKind" | "connectionPurpose" | "config" | "transportConfig"> | undefined,
+  applicationMetadata?: unknown,
+): boolean {
+  if (connection?.authKind !== "oauth" || connection.connectionPurpose === "ai") return false;
+  const { strategy, connectorProfile } = (connection.config?.oauth ?? {}) as Record<string, unknown>;
+  if (strategy === "paperclip_cloud_connector" || strategy === "paperclip_id_connector") {
+    return typeof connectorProfile === "string" && isGoogleWorkspaceConnectorProfileId(connectorProfile);
+  }
+  return isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig, applicationMetadata);
+}
+
 export function connectionRemovalToast(input: {
   title: string;
   body: string;
+  /** The app to name in the sentence about its key. Left out for chat channels, connection pools and connections without a key. */
+  appName?: string;
+  /** Follows that sentence: how to connect again. */
+  reconnect?: string;
   providerAccess: ManagedGoogleAccessRemoval | null | undefined;
   signInRemoval?: AiSignInRemoval | null;
 }): ToastInput {
-  const notice = googleAccessRemovalNotice(input.providerAccess) ?? aiSignInRemovalNotice(input.signInRemoval);
+  const googleNotice = googleAccessRemovalNotice(input.providerAccess);
+  const notice = googleNotice ?? aiSignInRemovalNotice(input.signInRemoval);
+  // Google's notice stands in for the sentence about the key. So does Antigravity's,
+  // which says the same, except when it only reports that the sign-in is still saved.
+  const noticeStandsIn = googleNotice !== null || (notice !== null && input.signInRemoval?.savedSignIn !== "not_deleted");
+  const keyNotice = input.appName && !noticeStandsIn ? keyStillWorksNotice(input.appName) : null;
   return {
     title: input.title,
-    body: notice ? `${input.body} ${notice.body}` : input.body,
+    body: [input.body, keyNotice, input.reconnect, notice?.body].filter(Boolean).join(" "),
     tone: notice?.tone ?? "success",
     ...(notice?.action ? { action: notice.action } : {}),
   };

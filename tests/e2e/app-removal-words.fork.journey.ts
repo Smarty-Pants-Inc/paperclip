@@ -1,0 +1,89 @@
+import { createServer } from "node:http";
+import { expect, test, type APIResponse, type Page } from "@playwright/test";
+import { listenOnFetchAllowedPort } from "./fetch-allowed-port";
+
+// A person removes an app and reads beside the button what happens to its key.
+// Paperclip cannot end a pasted key at the app itself, so the page says that it
+// can still work there. An app that was connected without a key or a sign-in
+// has nothing to end, and nothing to enter again.
+const APPS = {
+  "Cedar Desk": { key: null, left: null, again: "You can connect it again later." },
+  "Fern Board": {
+    key: "synthetic-key-of-fern-board",
+    left: "A key or sign-in from Fern Board can still work there until you change or end it at Fern Board.",
+    again: "To connect it again later, sign in or enter a key again.",
+  },
+} as const;
+const NEVER_ENTERED = /key|sign[- ]?in/i;
+
+async function json(response: APIResponse) {
+  expect(response.ok(), `${response.url()} ${response.status()} ${await response.text()}`).toBe(true);
+  return response.json();
+}
+
+async function startApp() {
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      const message = raw ? JSON.parse(raw) : {};
+      const result = message.method === "initialize"
+        ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "synthetic", version: "1" } }
+        : message.method === "tools/list"
+          ? { tools: [{ name: "read_row", description: "Reads a row", inputSchema: { type: "object", properties: {} } }] }
+          : {};
+      res.statusCode = message.id === undefined ? 202 : 200;
+      res.setHeader("content-type", "application/json");
+      res.end(message.id === undefined ? "" : JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+    });
+  });
+  const port = await listenOnFetchAllowedPort(server);
+  return { url: `http://127.0.0.1:${port}/mcp`, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+}
+
+async function openRemoval(page: Page, prefix: string, applicationId: string) {
+  await page.goto(`/${prefix}/apps/plugin/${encodeURIComponent(`application:${applicationId}`)}`);
+  await page.locator('button[aria-label^="Manage "][aria-label$=" connection"]').first().click();
+  await page.getByRole("menuitem", { name: "Remove connection" }).click();
+  return page.getByRole("alertdialog");
+}
+
+for (const [device, viewport] of [["computer", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]] as const) {
+  test(`on a ${device}, removing an app says what is left of its key, and nothing about a key that was never entered`, async ({ page, request }) => {
+    await page.setViewportSize(viewport);
+    const app = await startApp();
+    try {
+      const company = await json(await request.post("/api/companies", { data: { name: `Removal words ${device} ${Date.now()}` } }));
+      const agent = await json(await request.post(`/api/companies/${company.id}/agents`, {
+        data: { name: "Scout", role: "qa", adapterType: "process", adapterConfig: { command: "node", args: ["-e", "0"] } },
+      }));
+      for (const [name, { key, left, again }] of Object.entries(APPS)) {
+        const connected = await json(await request.post(`/api/companies/${company.id}/tools/apps/connect`, {
+          data: { link: `${app.url}?app=${encodeURIComponent(name)}`, name, ...(key ? { credentialValues: { "credentials.authorization": key } } : {}) },
+        }));
+        await json(await request.post(`/api/companies/${company.id}/tools/apps/${connected.connectionId}/finish`, {
+          data: { enabledCatalogEntryIds: connected.catalog.map((entry: { id: string }) => entry.id), askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] } },
+        }));
+        const { applicationId } = await json(await request.get(`/api/tool-connections/${connected.connectionId}`));
+
+        await page.goto(`/${company.issuePrefix}/apps/${connected.connectionId}/advanced`);
+        await page.getByRole("button", { name: "Danger zone" }).click();
+        const line = page.getByText(/^Agents lose access immediately\./);
+        await expect(line).toHaveText(["Agents lose access immediately.", left, again].filter(Boolean).join(" "));
+
+        const dialog = await openRemoval(page, company.issuePrefix, applicationId);
+        await expect(dialog).toContainText(again);
+        if (left) await expect(dialog).toContainText(left);
+        else await expect(dialog).not.toContainText(NEVER_ENTERED);
+
+        await dialog.getByRole("button", { name: "Remove connection" }).click();
+        const message = page.getByText(new RegExp(`^${name} is no longer available to agents through this connection\\.`));
+        await expect(message).toHaveText([`${name} is no longer available to agents through this connection.`, left].filter(Boolean).join(" "));
+        const { status } = await json(await request.get(`/api/tool-connections/${connected.connectionId}`));
+        expect(status).toBe("archived");
+      }
+    } finally {
+      await app.close();
+    }
+  });
+}
