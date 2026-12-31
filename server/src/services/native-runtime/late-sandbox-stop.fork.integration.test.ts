@@ -133,4 +133,25 @@ describeEmbeddedPostgres("a fallen start's sandbox whose stop is confirmed late"
     expect((await leaseOf((await t.runs()).at(-1)!.id)).providerLeaseId).toBe(box);
     expect(t.boxes.size, await seen()).toBe(1);
   }, 280_000);
+
+  // Until here the next start came on the server that had the fallen one, or after the stop. Servers can share the folder that holds the Runner's state.
+  const SERVERS = ["this server", "another server with the same folder", "another server"];
+  boxIt.each(SERVERS)("a start on %s waits for a stop that the provider refuses at first, asks again and gets the same sandbox back", async which => {
+    const { first, box, confirm } = await goesOnWithoutTheStop("is refused");
+    const wakeup = which === "this server" ? t.heartbeat.wakeup
+      : (await t.otherServer({ sameDisk: which === "another server with the same folder" })).wakeup as unknown as typeof t.heartbeat.wakeup;
+    const going = deliverReconciledExecutions(t.db, wakeup);
+    await until(async () => (await t.runs()).length > 2, "the next start begins");
+    const refused = () => t.cleanup.filter(call => call.method === "environmentStopLease" && call.providerLeaseId === box).length, before = refused();
+    // The start asks for the stop itself and hears no. The provider says yes the next time.
+    await until(async () => refused() > before || (await t.runs()).at(-1)!.finishedAt !== null, "the start asks for the open stop itself");
+    letItStop();
+    await going;
+    await t.drain();
+    await expectSameConversation(first, [FELL]);
+    expect((await t.runs()).filter(run => run.status === "failed"), await seen()).toHaveLength(1);
+    expect((await leaseOf((await t.runs()).at(-1)!.id)).providerLeaseId, await seen()).toBe(box);
+    expect(t.boxes.size, await seen()).toBe(1);
+    await confirm();
+  }, 280_000);
 });
