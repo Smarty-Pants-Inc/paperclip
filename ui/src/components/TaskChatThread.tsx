@@ -2370,8 +2370,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         keys.forEach(key => restoredStopCommentIds.current.delete(key));
         setRestoredHere(current => new Set([...current].filter(id => !returned.includes(id))));
       };
-      // An answered chat shows before this receipt is read, so the person may have typed by then. Words of a turn
-      // that this screen never showed at work don't join theirs: they stay in the thread, marked as not read.
+      // An answered chat shows before this receipt is read, so the person may have typed by then, or left and come
+      // back to a saved draft. Words of a turn that this screen never showed at work don't join theirs: they stay in
+      // the thread, marked as not read.
       void onRestoreStoppedMessages(returned, orderedIds, shownLiveRunIds.current.has(runId)).then(done => { if (!done) forget(); }, forget);
     }
   }, [issueId, stopReturnedByRun, comments, currentUserId, onRestoreStoppedMessages]);

@@ -558,6 +558,43 @@ for (const [screen, viewport] of SCREENS) test(`words typed before the runs are 
   }
 });
 
+for (const back of ["another page", "a reload"] as const) test(`words typed before the runs are read are still alone in the message box after ${back}`, async ({ page, request }) => {
+  const f = await setup(request);
+  let release = () => {};
+  try {
+    const stopped = "Words the person stopped", typed = "New words";
+    const chat = await openWithStoppedMessage(page, request, f, stopped);
+    release = chat.release;
+    await chat.box.click();
+    await page.keyboard.type(typed);
+    await expect(chat.box).toHaveText(typed);
+    const url = page.url();
+    if (back === "another page") {
+      const read = page.waitForResponse(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/);
+      await page.locator('a[href$="/agents"]:visible, a[href$="/dashboard"]:visible, a[href$="/inbox"]:visible, a[href$="/issues"]:visible').first().click();
+      await expect(page).not.toHaveURL(url);
+      // The read lands while the chat is closed, so the page knows of the stopped message as soon as it is back.
+      release();
+      await (await read).finished();
+      await page.goBack();
+    } else {
+      // The box saves a draft shortly after the last key.
+      await expect.poll(() => page.evaluate((text) => [sessionStorage, localStorage].some((store) =>
+        Object.keys(store).some((key) => store.getItem(key) === text)), typed)).toBe(true);
+      release();
+      await page.reload();
+    }
+    await expect(page).toHaveURL(url);
+    await expect(page.getByTestId("task-chat-not-read")).toBeVisible({ timeout: 30_000 });
+    await expect(chat.box).toHaveText(typed);
+    await chat.send.click();
+    await expect.poll(async () => (await chat.personMessages()).filter((body) => body.includes(typed)), { timeout: 30_000 }).toEqual([typed]);
+  } finally {
+    release();
+    await f.restore();
+  }
+});
+
 test("words sent before the runs are read go out alone, and a stopped message then comes back to the empty box", async ({ page, request }) => {
   const f = await setup(request);
   let release = () => {};

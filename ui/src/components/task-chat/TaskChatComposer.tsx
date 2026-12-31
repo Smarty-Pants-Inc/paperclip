@@ -37,6 +37,7 @@ import {
   loadDraftAttachments,
   saveDraft,
   saveRestoredDraft,
+  holdsOnlyStoppedComments,
   restoreStoppedCommentDrafts,
   retireResubmittedDrafts,
   discardStoppedCommentDrafts,
@@ -658,10 +659,7 @@ export function TaskChatComposer({
   const markRequestUnbound = useRequestOwnerBinding({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
-  // Whether the box holds words from this visit, not only a saved draft or returned messages.
-  const typedHereRef = useRef(false);
   function changeBody(value: string) {
-    if (value !== bodyRef.current || !value) typedHereRef.current = Boolean(value);
     if (heldSendRef.current && value !== heldSendRef.current.body) heldSendRef.current = null;
     bodyRef.current = value;
     if (creation) {
@@ -689,7 +687,7 @@ export function TaskChatComposer({
     focus: () => editorRef.current?.focus(),
     restoreStoppedMessages: (comments, orderedIds, joinTyped = true) => {
       if (!draftKey || creation || queuedEdit || submittingRef.current || uncertainSubmission) return [];
-      if (!joinTyped && (attachmentsRef.current.length > 0 || (typedHereRef.current && bodyRef.current.trim()))) return [];
+      if (!joinTyped && (attachmentsRef.current.length > 0 || !holdsOnlyStoppedComments(draftKey, bodyRef.current))) return [];
       const pending = comments.filter(comment => !resubmittedCommentIds?.has(comment.id));
       if (!pending.length) return [];
       const restored = restoreStoppedCommentDrafts(draftKey, bodyRef.current, pending, orderedIds);
