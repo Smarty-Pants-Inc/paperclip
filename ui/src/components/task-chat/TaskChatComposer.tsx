@@ -39,6 +39,8 @@ import {
   retireResubmittedDrafts,
   discardStoppedCommentDrafts,
   saveDraftAttachments,
+  addFinishedDraftUpload,
+  onFinishedDraftUpload,
   loadDraftSubmission,
   replayableRequest,
   saveDraftSubmission,
@@ -554,6 +556,28 @@ export function TaskChatComposer({
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
   const isCurrentAccount = useCurrentAccountGuard();
+  // Fork: the draft on screen, null once this composer is gone, and the uploads the person took back.
+  const shownDraftKeyRef = useRef<typeof draftKey | null>(draftKey);
+  useLayoutEffect(() => {
+    shownDraftKeyRef.current = draftKey;
+    return () => { shownDraftKeyRef.current = null; };
+  }, [draftKey]);
+  const removedUploadIdsRef = useRef(new Set<string>());
+  /** True when the draft an upload was started for is no longer on screen: its file is saved with that draft instead. */
+  function keepWithItsDraft(uploadDraftKey: typeof draftKey, id: string, file: File, attachment: { id: string; contentPath: string; originalFilename?: string | null; contentType?: string | null }) {
+    if (!uploadDraftKey || shownDraftKeyRef.current === uploadDraftKey) return false;
+    if (removedUploadIdsRef.current.has(id) || !isCurrentAccount()) return true;
+    const pending = pendingDraftRef.current;
+    addFinishedDraftUpload(uploadDraftKey, { attachmentId: attachment.id,
+      name: attachment.originalFilename ?? file.name, size: file.size, inline: false, contentType: attachment.contentType ?? file.type, contentPath: attachment.contentPath },
+      pending?.draftKey === uploadDraftKey ? pending.attemptId : undefined);
+    return true;
+  }
+  useEffect(() => draftKey ? onFinishedDraftUpload(draftKey, item => setAttachments(previous =>
+    previous.some(entry => entry.attachmentId === item.attachmentId) ? previous : [...previous, { ...item, id: `receipt:${item.attachmentId}`, status: "attached" }])) : undefined,
+  // setAttachments reads refs only.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [draftKey]);
   useEffect(() => {
     if (!heldSend) return;
     setHeldSend(null);
@@ -897,6 +921,7 @@ export function TaskChatComposer({
   }
 
   async function uploadImage(file: File): Promise<string> {
+    const uploadDraftKey = draftKey;
     const id = createUuid();
     setAttachments((prev) => [
       ...prev,
@@ -915,6 +940,7 @@ export function TaskChatComposer({
         ? attachment?.contentPath
         : await onImageUpload?.(file);
       if (!url) throw new Error("Upload did not return a file URL");
+      if (attachment && keepWithItsDraft(uploadDraftKey, id, file, { ...attachment, contentPath: url })) return url;
       if (!attachmentsRef.current.some((item) => item.id === id))
         throw new Error("Attachment was removed");
       setAttachments((prev) =>
@@ -949,6 +975,7 @@ export function TaskChatComposer({
 
   /** Non-image files: attach to the task and track in the chip row. */
   async function attachNonImageFile(file: File) {
+    const uploadDraftKey = draftKey;
     const id = `${file.name}:${file.size}:${file.lastModified}:${Math.random().toString(36).slice(2)}`;
     setAttachments((prev) => [
       ...prev,
@@ -972,6 +999,7 @@ export function TaskChatComposer({
       const attachment = await onAttachImage(file);
       if (!attachment?.contentPath)
         throw new Error("Upload did not return a file URL");
+      if (keepWithItsDraft(uploadDraftKey, id, file, { ...attachment, contentPath: attachment.contentPath })) return;
       const name = attachment?.originalFilename ?? file.name;
       setAttachments((prev) =>
         prev.map((item) =>
@@ -1002,11 +1030,16 @@ export function TaskChatComposer({
     }
   }
 
+  function removeUpload(id: string) {
+    removedUploadIdsRef.current.add(id);
+    setAttachments(current => current.filter(item => item.id !== id));
+  }
+
   /** Retry a failed upload from its kept file; only ever on an explicit click. */
   function retryUpload(attachment: ComposerAttachment) {
     const file = attachment.file;
     if (!file) return;
-    setAttachments((prev) => prev.filter((item) => item.id !== attachment.id));
+    removeUpload(attachment.id);
     void attachPickedFile(file);
   }
 
@@ -1026,9 +1059,8 @@ export function TaskChatComposer({
         evt.target.value = "";
         return;
       }
-      void (async () => {
-        for (const file of Array.from(files)) await attachPickedFile(file);
-      })();
+      // All begin now: one that began after the person went to another task would be uploaded there.
+      for (const file of Array.from(files)) void attachPickedFile(file);
     }
     evt.target.value = "";
   }
@@ -1972,7 +2004,7 @@ export function TaskChatComposer({
             disabled={disabled || !!uncertainSubmission || submitting || creation?.readOnly}
             onRemove={(id) => {
               if (creation) creation.onRemoveImage?.(id);
-              else setAttachments(current => current.filter(item => item.id !== id));
+              else removeUpload(id);
             }}
             onRetry={creation ? undefined : (id) => {
               const image = attachments.find(item => item.id === id);
@@ -2077,11 +2109,7 @@ export function TaskChatComposer({
                         aria-label={`Remove ${attachment.name}`}
                         aria-describedby={errorId}
                         disabled={!!uncertainSubmission}
-                        onClick={() =>
-                          setAttachments((prev) =>
-                            prev.filter((item) => item.id !== attachment.id),
-                          )
-                        }
+                        onClick={() => removeUpload(attachment.id)}
                       >
                         <X aria-hidden />
                       </AttachmentAction>

@@ -15,6 +15,8 @@ import { serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
+import { registerPersonMessageAlarmWork } from "./services/person-message-alarm.js";
+import { startForSavedAnswer } from "./routes/issues.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
@@ -178,6 +180,7 @@ import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { PROCESS_PROFILE_DIR_ENV, startProcessProfileTrigger } from "./process-profile-trigger.js";
+import { startMallocTrim } from "./services/malloc-trim.fork.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -1271,8 +1274,13 @@ async function startServerWithDatabaseTeardown(
   const eventLoopStallMonitor = startEventLoopStallMonitor({
     log: (stall) => logger.warn({ eventLoopStall: stall }, `event loop blocked for ${stall.stallMs} ms (likely ${stall.likelyCause})`),
   });
+  const stopMallocTrim = startMallocTrim(server);
+  const stopProcessMonitors = () => {
+    stopMallocTrim();
+    eventLoopStallMonitor.stop();
+  };
   // A failed startup closes the listener without the ordered shutdown path.
-  server.once("close", () => eventLoopStallMonitor.stop());
+  server.once("close", stopProcessMonitors);
   // Where the processor time and heap go, on the operator's request: off unless
   // the operator names a directory; no signal and no port (process-profile-trigger.ts).
   const processProfileTrigger = startProcessProfileTrigger({ dir: process.env[PROCESS_PROFILE_DIR_ENV],
@@ -2102,6 +2110,10 @@ async function startServerWithDatabaseTeardown(
       // unrelated recovery passes can hold up those commits. Adoption is complete;
       // the same worker still checks the dispatch lease and all admission gates.
       const canDispatch = () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped;
+      // Fork: before the passes below, which can take minutes: a person's message from just before the restart counts its minute on.
+      void registerPersonMessageAlarmWork(db as any, deliveryWork, { wakeup: heartbeat.wakeup,
+        startForAnswer: answer => startForSavedAnswer(db as any, heartbeat, answer) }, canDispatch).ready
+        .catch(err => logger.warn({ err }, "the first look for people's waiting messages failed; its queue tries again"));
       let earlyQueue: ReturnType<typeof heartbeat.registerQueuedRunDispatchWork> | undefined;
       if (crossProcessRunStarts) {
         trackHeartbeatSchedulerWork(pass("QueuedRunDispatch", async () => {
@@ -2509,7 +2521,7 @@ async function startServerWithDatabaseTeardown(
   ) => {
     const shutdownStartedAt = Date.now();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
-    eventLoopStallMonitor.stop();
+    stopProcessMonitors();
     const nativeHandOffStartedAt = Date.now();
     const nativeHandOff = volumeFreeRunHandover && runStartHandover && handOffNativeRunsForShutdown
       ? handOffNativeRunsForShutdown(signal).then(runIds => {

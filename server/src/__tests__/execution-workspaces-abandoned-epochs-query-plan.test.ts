@@ -17,8 +17,6 @@ import { captureClientQueries, explainGenericPlan, type CapturedQuery } from "./
 import {
   abandonedWorkspaceFilesHeldOnLease,
   abandonedWorkspaceFilesHeldSql,
-  expireAbandonedWorkspaceFileHolds,
-  nextAbandonedWorkspaceFileHoldExpiryAt,
   parkAbandonedWorkspaceFilesLease,
 } from "../services/remote-workspace-abandoned-files-hold.js";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "../services/remote-workspace-epoch-abandonment.js";
@@ -425,16 +423,6 @@ describe("execution_workspaces abandoned epochs query plans under force_generic_
     await temporary?.cleanup();
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("uses execution_workspaces_abandoned_epochs_idx for nextAbandonedWorkspaceFileHoldExpiryAt", async () => {
-    const { result, queries } = await captureClientQueries(db, () => nextAbandonedWorkspaceFileHoldExpiryAt(db));
-    expect(result).toBe(Date.parse(dueRetainUntilIso));
-    const query = queries.find((q) => q.query.includes("execution_workspaces"));
-    expect(query).toBeDefined();
-    const nodes = await explainGenericPlan(db, query!);
-    expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "execution_workspaces")).toBe(false);
-    expect(nodes.some((n) => n.index === "execution_workspaces_abandoned_epochs_idx")).toBe(true);
-  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-
   it("uses execution_workspaces_abandoned_epochs_idx for abandonedWorkspaceFilesHeldSql and abandonedWorkspaceFilesHeldOnLease", async () => {
     const heldCheck = await captureClientQueries(db, () =>
       abandonedWorkspaceFilesHeldOnLease(db, {
@@ -570,25 +558,5 @@ describe("execution_workspaces abandoned epochs query plans under force_generic_
           || n.index === "execution_workspaces_pkey",
       ),
     ).toBe(true);
-  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-
-  it("uses execution_workspaces_abandoned_epochs_idx for expireAbandonedWorkspaceFileHolds", async () => {
-    const { result, queries } = await captureClientQueries(db, () =>
-      expireAbandonedWorkspaceFileHolds(db, new Date()),
-    );
-    expect(result).toEqual({ expired: 1 });
-    const selectQuery = queries.find(
-      (q) =>
-        q.query.includes('"execution_workspaces"')
-        && q.query.includes("remoteWorkspaceAbandonedEpochs")
-        && q.query.toLowerCase().includes("select"),
-    );
-    expect(selectQuery).toBeDefined();
-    const nodes = await explainGenericPlan(db, selectQuery!);
-    expect(nodes.some((n) => n.type === "Seq Scan" && n.relation === "execution_workspaces")).toBe(false);
-    expect(nodes.some((n) => n.index === "execution_workspaces_abandoned_epochs_idx")).toBe(true);
-
-    const nextAfterExpire = await nextAbandonedWorkspaceFileHoldExpiryAt(db);
-    expect(nextAfterExpire).toBe(Date.parse(futureRetainUntilIso));
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

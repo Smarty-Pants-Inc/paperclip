@@ -8,6 +8,8 @@ export const STATUS_ONLY_RECOVERY_GUARD_CONTEXT = {
 } as const;
 
 const RECOVERY_CONTEXT_KEYS = [
+  // The conversation source belongs to the original run, not its successor.
+  "paperclipConversationSource",
   // Retired model-profile fields are scrubbed from old queued contexts so an
   // upgrade cannot restore the removed execution path.
   "modelProfile",

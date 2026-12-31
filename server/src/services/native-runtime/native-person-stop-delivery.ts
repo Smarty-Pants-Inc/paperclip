@@ -154,6 +154,9 @@ export async function admitPersonStop(db: Db, existing: Run, input: { pressedAt:
     const [run] = await tx.select().from(heartbeatRuns).where(scope(existing.companyId, existing.id)).for("no key update");
     if (!run || run.status !== "running") {
       const stoppedRetry = run && !input.requestId ? await recordRetirementRetryStop(tx, task, run, input) : null;
+      // Fork: the turn's end was saved while this Stop waited for the run. The receipt says that a person pressed.
+      if (run?.status === "cancelled") await tx.insert(personStopReceipts).values({ runId: run.id })
+        .onConflictDoNothing({ target: personStopReceipts.runId });
       return stoppedRetry ? { kind: "retirement_retry_stopped", run: stoppedRetry } : { kind: "no_op" };
     }
     const records = readRecords(run.resultJson, run.id), presses = records.presses;

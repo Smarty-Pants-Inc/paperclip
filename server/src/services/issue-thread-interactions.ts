@@ -11,6 +11,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
+import { expediteFreshContinuationPendingDecisionCheck } from "./fresh-continuation-decision-expedite.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
@@ -6717,6 +6718,8 @@ export function issueThreadInteractionService(
         } satisfies RequestItemVerdictsResult;
         if (complete) await notifyIssueReviewState(tx, { companyId: issue.companyId, issueId: issue.id });
         else await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
+        // Fork: these answers don't pass releaseDecisionHeldExecution, which tells the alarm of all others.
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.personMessages);
         const [updated] = await tx
           .update(issueThreadInteractions)
           .set({
@@ -7747,6 +7750,7 @@ export function issueThreadInteractionService(
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitBoardEvents: BoardEventView[] = [];
       let shouldTouchIssueAfterCommit = false;
+      let expediteDecision: Parameters<typeof expediteFreshContinuationPendingDecisionCheck>[1] | null = null;
       const updated = await db.transaction(async (tx) => {
         // Serialize against task completion/cancellation and use the persisted
         // status, including when the caller read the task before it closed.
@@ -7802,6 +7806,8 @@ export function issueThreadInteractionService(
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
+          expediteDecision = { companyId: issue.companyId, issueId: issue.id,
+            reason: "question_pending", sourceRunId: current.sourceRunId };
           // Ours: no delivery, so no run, for an answer nobody waits for; input its turn held on the card still needs that run.
           if (!answerStartsNoRun(answered) || (answered.sourceRunId && await cardHoldsUnsettledInput(tx as unknown as Db,
             { companyId: issue.companyId, cardId: row.id, runId: answered.sourceRunId }))) {
@@ -7855,6 +7861,12 @@ export function issueThreadInteractionService(
         return row;
       });
 
+      if (expediteDecision) {
+        // The answer is saved: a failure here is only logged, and the hourly check still runs.
+        await db.transaction(tx => expediteFreshContinuationPendingDecisionCheck(tx as unknown as Db, expediteDecision!))
+          .catch((err: unknown) => logger.warn({ err, issueId: issue.id, interactionId },
+            "Saved an answer but could not bring its held check forward"));
+      }
       for (const publication of postCommitActivityPublications) {
         publishActivity(publication);
       }

@@ -18,14 +18,15 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { nextEnvironmentCleanupAt } from "../services/environment-cleanup-state.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../services/environment-lease-controller.js";
-import { hasPendingRunCleanup } from "../services/execution-blocker.js";
+import { hasPendingRunCleanup, pendingRunCleanupRunIds } from "../services/execution-blocker.js";
+import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.js";
 import { hasRecoveredCleanupStopReceipt } from "../services/remote-execution-termination.js";
 import { taskChatRetryExecutionStopped } from "../services/chat-channels/task-retry-authority.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, settleStopOnlyCleanup } from "../services/sandbox-stop-and-retain.js";
 import { releasableRetainedOrphanCondition } from "../services/environment-retained-orphan-settlement.js";
-import { expireAbandonedWorkspaceFileHoldsWhenDue, nextAbandonedWorkspaceFileHoldExpiryAt } from "../services/remote-workspace-abandoned-files-hold.js";
+import { abandonedWorkspaceFilesHeldOnLease, releaseAbandonedWorkspaceFiles } from "../services/remote-workspace-abandoned-files-hold.js";
 import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "../services/remote-workspace-epoch-abandonment.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -111,41 +112,106 @@ suite("retained orphan sandbox on the shared ownership path", () => {
 
   const DAY = 24 * 60 * 60_000;
 
-  async function setAsideFiles(leaseId: string, runId: string, abandonedAt: Date, savedRetentionDays: number) {
-    const lease = await row(leaseId), id = randomUUID();
+  /** Set-aside files as earlier versions wrote them: with a date to keep them until, and let go by themselves after it. */
+  async function setAsideFiles(leaseId: string, runId: string, ageDays: number, letGoByAge = false) {
+    const lease = await row(leaseId), id = randomUUID(), abandonedAt = Date.now() - ageDays * DAY;
     await db.insert(executionWorkspaces).values({ id, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
       strategyType: "remote_sandbox", name: "Task files", status: "active", providerType: "fake",
       metadata: { remoteWorkspaceAbandonedEpochs: [{ schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: 1, runId,
         snapshotId: null, location: { environmentId, leaseId, providerLeaseId: lease.providerLeaseId, remoteCwd: "/work" },
-        abandonedAt: abandonedAt.toISOString(),
-        retainUntil: new Date(abandonedAt.getTime() + savedRetentionDays * DAY).toISOString() }] } });
+        abandonedAt: new Date(abandonedAt).toISOString(), retainUntil: new Date(abandonedAt + 7 * DAY).toISOString(),
+        ...(letGoByAge ? { released: { reason: "retention_expired", releasedAt: new Date(abandonedAt + 7 * DAY).toISOString(),
+          actorType: "system", actorId: "workspace-retention" } } : {}) }] } });
+    return id;
   }
 
-  it.each([7, 30])("keeps the sandbox of unchecked set-aside files for 30 days when %i days were recorded", async recordedDays => {
-    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
-    const abandonedAt = new Date(Date.now() - 8 * DAY);
-    await setAsideFiles(leaseId, runId, abandonedAt, recordedDays);
+  const discard = (workspaceId: string) => releaseAbandonedWorkspaceFiles(db, { companyId, workspaceId, epoch: 1,
+    reason: "discarded", actorType: "user", actorId: "board" });
 
-    expect(await expireAbandonedWorkspaceFileHoldsWhenDue(db)).toEqual({ expired: 0 });
-    expect(await nextAbandonedWorkspaceFileHoldExpiryAt(db)).toBe(abandonedAt.getTime() + 30 * DAY);
+  it.each([
+    ["set aside 8 days ago", 8, false],
+    ["set aside 31 days ago", 31, false],
+    ["set aside 400 days ago", 400, false],
+    ["let go by an earlier version because of their age", 15, true],
+  ])("keeps the sandbox of unsaved files until somebody releases them: %s", async (_name, ageDays, letGoByAge) => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
+    const workspaceId = await setAsideFiles(leaseId, runId, ageDays, letGoByAge);
+
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
     await pass();
     expect(await row(leaseId)).toMatchObject({ status: "released", cleanupStatus: "success" });
 
-    expect(await expireAbandonedWorkspaceFileHoldsWhenDue(db, new Date(abandonedAt.getTime() + 30 * DAY - 1_000))).toEqual({ expired: 0 });
-    expect(await expireAbandonedWorkspaceFileHoldsWhenDue(db, new Date(abandonedAt.getTime() + 30 * DAY + 1_000))).toEqual({ expired: 1 });
+    expect(await discard(workspaceId)).toBe(true);
     await pass();
     expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "retained_orphan_sandbox_released" });
   });
 
-  it("uses the same 30-day deadline when the database timezone changes its clock", async () => {
+  it("takes back a sandbox that an earlier version queued for removal because of its files' age", async () => {
     const runId = await run("failed"), leaseId = await retainedOrphan(runId);
-    const abandonedAt = new Date("2027-03-01T12:00:00.000Z");
-    await setAsideFiles(leaseId, runId, abandonedAt, 7);
-    const next = await db.transaction(async tx => {
-      await tx.execute(sql`set local timezone to 'America/New_York'`);
-      return nextAbandonedWorkspaceFileHoldExpiryAt(tx);
-    });
-    expect(next).toBe(abandonedAt.getTime() + 30 * DAY);
+    const workspaceId = await setAsideFiles(leaseId, runId, 31, true);
+    await db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
+      failureReason: "abandoned_workspace_files_released", metadata: { abandonedWorkspaceFilesRelease: { issueId, workspaceId,
+        abandonedEpoch: 1, reason: "retention_expired", keptDays: 7, runId }, pendingCleanupInFlight: false } })
+      .where(eq(environmentLeases.id, leaseId));
+
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(await row(leaseId)).toMatchObject({ status: "retained", failureReason: "abandoned_workspace_files_held" });
+
+    expect(await discard(workspaceId)).toBe(true);
+    expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "abandoned_workspace_files_released" });
+  });
+
+  it("lets the next message start while a stopped sandbox is taken back out of the removal queue", async () => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
+    await pass();
+    expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "retained_orphan_sandbox_released" });
+    const workspaceId = await setAsideFiles(leaseId, runId, 15, true);
+
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
+    const parked = await row(leaseId);
+    expect(parked).toMatchObject({ status: "retained", failureReason: "abandoned_workspace_files_held" });
+    expect(hasRecoveredCleanupStopReceipt(parked)).toBe(true);
+    expect(await hasPendingRunCleanup(db, companyId, runId)).toBe(false);
+    expect(await pendingRunCleanupRunIds(db, companyId, [runId])).toEqual(new Set());
+    // Parked is what makes the old stop still count: nothing may resume a parked sandbox.
+    expect(hasRecoveredCleanupStopReceipt({ ...parked, metadata: { ...parked.metadata, abandonedWorkspaceFilesParked: null } })).toBe(false);
+
+    expect(await discard(workspaceId)).toBe(true);
+    expect(await row(leaseId)).toMatchObject({ status: "pending_cleanup", failureReason: "abandoned_workspace_files_released" });
+  });
+
+  it("holds a sandbox that was let go by age when only its lease still says so", async () => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId), workspaceId = randomUUID();
+    const queued = (reason: string) => db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
+      failureReason: "abandoned_workspace_files_released", metadata: { abandonedWorkspaceFilesRelease: { issueId, workspaceId,
+        abandonedEpoch: 1, reason, keptDays: 7, runId }, pendingCleanupInFlight: false } }).where(eq(environmentLeases.id, leaseId));
+    await queued("retention_expired");
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(await row(leaseId)).toMatchObject({ status: "retained", failureReason: "abandoned_workspace_files_held" });
+
+    await queued("discarded");
+    await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect((await row(leaseId)).failureReason).not.toBe("abandoned_workspace_files_held");
+  });
+
+  it("lets a queued sandbox go once somebody releases the files that age had released", async () => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
+    const workspaceId = await setAsideFiles(leaseId, runId, 31, true);
+    await db.update(environmentLeases).set({ metadata: { abandonedWorkspaceFilesRelease: { issueId, workspaceId,
+      abandonedEpoch: 1, reason: "retention_expired", keptDays: 7, runId } } }).where(eq(environmentLeases.id, leaseId));
+    const lease = await row(leaseId);
+    expect(await abandonedWorkspaceFilesHeldOnLease(db, lease)).toBe(true);
+    expect(await discard(workspaceId)).toBe(true);
+    expect(await abandonedWorkspaceFilesHeldOnLease(db, lease)).toBe(false);
+  });
+
+  it("keeps the hold when a change of the workspace brings older metadata along", async () => {
+    const runId = await run("failed"), leaseId = await retainedOrphan(runId);
+    const workspaceId = await setAsideFiles(leaseId, runId, 8);
+    await executionWorkspaceService(db).update(workspaceId, { metadata: { note: "written before the files were set aside" } });
+    expect(await abandonedWorkspaceFilesHeldOnLease(db, await row(leaseId))).toBe(true);
+    await pass();
+    expect(await row(leaseId)).toMatchObject({ status: "released", cleanupStatus: "success" });
   });
 
   it("marks the lease when the orphaned-run-lease settle stops and keeps its sandbox", async () => {

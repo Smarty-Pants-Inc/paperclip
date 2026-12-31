@@ -30,6 +30,7 @@ import {
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
 import { releaseAfterLastBlockerRemoval } from "./last-blocker-removal.fork.js";
+import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 
 function activityActorFields(actor: HeadlessActorContext) {
   return {
@@ -304,6 +305,8 @@ export async function mutateTaskDependencies(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  /** Fork: the agent's run that asks. */
+  actorRunId?: string | null,
 ): Promise<TaskDependenciesView> {
   enforceHeadlessScopes(actor, { action: "tasks.dependencies" });
   const parsed = TaskDependenciesMutationSchema.safeParse(rawInput ?? {});
@@ -400,6 +403,10 @@ export async function mutateTaskDependencies(
         status: issue.status,
       });
     }
+
+    // Fork: the task is locked here. Whoever has claimed the task is at work on it.
+    const holdsClaim = hadActiveLease && epochMatches && verifyClaimToken(issue.claimTokenHash, token);
+    if (actor.principalType === "agent" && !holdsClaim) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { blockedByIssueIds: addIds }, actorRunId ?? null);
 
     const inserted = new Set<string>();
     if (addIds.length > 0) {

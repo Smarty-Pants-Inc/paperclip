@@ -146,7 +146,7 @@ describe("Pi same-turn steering", () => {
     // steer method, active-turn check and negotiated Pi capability boundary.
     const session = Object.assign(Object.create(CodexHarnessSession.prototype), {
       driverKind: "acpx_runtime", activeTurnId: "turn", opened: { threadId: "thread" },
-      protocolIntegrityFailure: null, terminalTurns: new Map(), acknowledgedSteeringCorrelations: new Map(),
+      protocolIntegrityFailure: null, terminalTurns: new Map(), terminalTurnSourceSeqs: new Map(), acknowledgedSteeringCorrelations: new Map(),
       transport: { turnControlCapabilities: () => ({ steering: true, queuedFollowUp: true }), request: async (method: string, params: Row) => { calls.push({ method, params }); return {}; } },
       emit: (type: string, payload: Row, extra: Row) => f.append(type, payload, extra),
     }) as CodexHarnessSession;

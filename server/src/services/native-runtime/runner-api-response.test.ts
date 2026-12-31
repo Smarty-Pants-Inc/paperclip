@@ -3,7 +3,7 @@ import { access, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { captureRunnerApiResponse } from "./runner-api-response.js";
-import { acquireRunnerApiResponseSlot, runnerApiCompanyCaptureMaxBytes, RUNNER_API_CAPTURE_WAIT_MS, RUNNER_API_RESPONSE_MAX_BYTES, waitForRunnerApiResponseSlot } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, runnerApiCompanyCaptureMaxBytes, RUNNER_API_CAPTURE_WAIT_MS, RUNNER_API_COMPANY_CAPTURE_SLOTS, RUNNER_API_COMPANY_CAPTURE_WAITERS, RUNNER_API_RESPONSE_MAX_BYTES, waitForRunnerApiResponseSlot } from "./runner-api-response-limits.js";
 
 const controller = () => new AbortController();
 describe("streamed API response capture", () => {
@@ -129,7 +129,7 @@ describe("large response concurrency", () => {
   it("limits each company and the server and releases slots idempotently", () => {
     const releases: Array<() => void> = [];
     try {
-      releases.push(acquireRunnerApiResponseSlot("a"), acquireRunnerApiResponseSlot("a"));
+      for (let n = 0; n < RUNNER_API_COMPANY_CAPTURE_SLOTS; n++) releases.push(acquireRunnerApiResponseSlot("a"));
       expect(() => acquireRunnerApiResponseSlot("a")).toThrow("busy");
       releases.push(acquireRunnerApiResponseSlot("b"), acquireRunnerApiResponseSlot("b"));
       expect(() => acquireRunnerApiResponseSlot("c")).toThrow("busy");
@@ -141,7 +141,7 @@ describe("large response concurrency", () => {
   });
 
   it("admits the oldest eligible read without blocking a different company", async () => {
-    const a = [acquireRunnerApiResponseSlot("a"), acquireRunnerApiResponseSlot("a")];
+    const a = Array.from({ length: RUNNER_API_COMPANY_CAPTURE_SLOTS }, () => acquireRunnerApiResponseSlot("a"));
     const b = [acquireRunnerApiResponseSlot("b"), acquireRunnerApiResponseSlot("b")];
     const abort = controller();
     const first = waitForRunnerApiResponseSlot("a", abort.signal);
@@ -162,14 +162,32 @@ describe("large response concurrency", () => {
     }
   });
 
+  it("answers twenty reads of a company that come at the same moment, and refuses none", async () => {
+    vi.useFakeTimers();
+    let done = 0, most = 0, busy = 0;
+    const read = async () => {
+      const release = await waitForRunnerApiResponseSlot("a", controller().signal);
+      most = Math.max(most, ++busy);
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      busy--; done++; release();
+    };
+    try {
+      const reads = Array.from({ length: 20 }, read);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await Promise.all(reads);
+      expect([done, most]).toEqual([20, RUNNER_API_COMPANY_CAPTURE_SLOTS]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("bounds the queue and removes cancelled and expired reads before admitting another", async () => {
     vi.useFakeTimers();
-    const releases = [acquireRunnerApiResponseSlot("a"), acquireRunnerApiResponseSlot("a")];
+    const releases = Array.from({ length: RUNNER_API_COMPANY_CAPTURE_SLOTS }, () => acquireRunnerApiResponseSlot("a"));
     const abort = controller();
     const cancelled = waitForRunnerApiResponseSlot("a", abort.signal);
     const expired = waitForRunnerApiResponseSlot("a", controller().signal);
     const expectCancelled = expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
-    const expectExpired = expect(expired).rejects.toMatchObject({ code: "api_response_capture_busy" });
+    const others = Array.from({ length: RUNNER_API_COMPANY_CAPTURE_WAITERS - 2 }, () => waitForRunnerApiResponseSlot("a", controller().signal));
+    const expectExpired = Promise.all([expired, ...others].map(wait => expect(wait).rejects.toMatchObject({ code: "api_response_capture_busy" })));
     try {
       await expect(waitForRunnerApiResponseSlot("a", controller().signal)).rejects.toMatchObject({ code: "api_response_capture_busy" });
       abort.abort();
