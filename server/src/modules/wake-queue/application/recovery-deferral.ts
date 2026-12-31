@@ -40,7 +40,8 @@ export function createWakeRecoveryDeferral<Publication>(
       if (saved) onReceiptSaved?.();
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
-    if (condition.reason === "steered_report_wait" || durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+    if (condition.reason === "steered_report_wait" || condition.reason === "steered_task_wait" ||
+      durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
       readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({

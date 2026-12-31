@@ -1,7 +1,13 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import express from "express";
+import request from "supertest";
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, agentWakeupRequests, assets, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { activityLog, agents, agentWakeupRequests, approvals, assets, authUsers, companies, companyMemberships, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createWakeQueue, handOverWaitingStarts, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, readBoardQueuedComments, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { toEnvironmentLease } from "../services/environments.js";
 import { buildExecutionContinuation } from "../services/execution-continuation.js";
@@ -10,6 +16,14 @@ import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
+import { errorHandler } from "../middleware/index.js";
+import { approvalRoutes } from "../routes/approvals.js";
+import { issueApprovalService } from "../services/issue-approvals.js";
+import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { waitForCondition } from "./helpers/native-restart.js";
 import { issueService } from "../services/issues.js";
 import { claimFirstTurnQueuedInput, type FirstTurnQueuedInputReceipt } from "../services/native-runtime/first-turn-queued-input.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
@@ -34,7 +48,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
     return agent && taskKey ? createHeartbeatRunState(db).resolveSessionBeforeForWakeup(agent, taskKey) : null;
   };
-  const release = (input: { companyId: string; runId: string }) => createWakeQueue(db, {
+  const release = (input: { companyId: string; runId: string }, connection = db) => createWakeQueue(connection, {
     resolveResponsibleUserId: async () => "sam", getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }), resolveSessionBeforeForWakeup,
     wakeAdmissionHelpers: { filterZombieCoalesceTarget: async (_tx: unknown, run: unknown) => run as never,
       mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
@@ -425,6 +439,182 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await pendingSteeredWakeReleases(db, { companyId: f.companyId })).toEqual([]);
   });
 
+  async function sweep(companyId: string) {
+    const service = heartbeatService(db);
+    await service.resumeDeferredExecutionReceipts({ companyId, onError: error => { throw error; } });
+    await service.drainActiveRunExecutions();
+  }
+
+  // Observe the durable run at the API/controller boundary. A no-op process
+  // adapter would itself trigger unrelated missing-disposition repair runs.
+  function queueOnApi() {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_ROLE", "api");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+  }
+
+  async function finishedTaskTurn(copied = true) {
+    queueOnApi();
+    const f = await lostSteer(copied ? "installed" : "unread");
+    const { companyId, taskId: issueId, agentId, first: runId } = f;
+    const turnId = `turn-of-${runId}`;
+    await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 2, eventType: "item.completed", sourceEventId: randomUUID(),
+      payload: { prpEvent: { turnId, itemId: `${turnId}:final`, payload: { kind: "agentMessage", channel: "final", text: "Checked.", answers: [copied ? f.messageId : f.openingId] } } } });
+    await f.event(runId, 3, "turn.completed");
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    await ensureSteeredWakeRelease(db, { companyId, runId });
+    expect(await pendingSteeredWakeReleases(db, { companyId })).toHaveLength(1);
+    await db.update(issues).set({ executionRunId: null, responsibleUserId: "sam" }).where(eq(issues.id, issueId));
+    await db.insert(authUsers).values({ id: "sam", name: "Sam", email: "sam@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalId: "sam", principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: "sam" }).where(eq(companies.id, companyId));
+    await db.update(agents).set({ status: "idle", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "console.log('checked')"], cwd: process.cwd() } }).where(eq(agents.id, agentId));
+    const next = () => db.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, context: heartbeatRuns.contextSnapshot, wake: heartbeatRuns.wakeupRequestId })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId)));
+    const receipts = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), ne(agentWakeupRequests.id, f.wakeId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+    return { ...f, next, receipts, heartbeat: heartbeatService(db) };
+  }
+
+  function board(companyId: string) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: "sam", companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+    app.use("/api", approvalRoutes(db));
+    app.use(errorHandler);
+    return request(app);
+  }
+
+  async function finishPrerequisite(f: Awaited<ReturnType<typeof finishedTaskTurn>>, child: boolean) {
+    const { companyId, taskId } = f;
+    const id = randomUUID();
+    await db.insert(issues).values({ id, companyId, title: "Get the numbers", status: "in_progress", parentId: child ? taskId : null });
+    if (!child) {
+      await db.insert(issueRelations).values({ companyId, issueId: id, relatedIssueId: taskId, type: "blocks" });
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, taskId));
+    }
+    const response = await board(companyId).patch(`/api/issues/${id}`).send({ status: "done" });
+    expect(response.status, response.body.error).toBe(200);
+    await waitForCondition("the completion wake", async () => (await f.receipts()).length > 0);
+    return child ? { wakeReason: "issue_children_completed", completedChildIssueId: id }
+      : { wakeReason: "issue_blockers_resolved", resolvedBlockerIssueId: id };
+  }
+
+  it.each(["child", "blocker", "monitor", "assignment", "approval", "decision", "automation"])(
+    "a task file hold saves a start without a comment exactly once: %s", async source => {
+      const f = await finishedTaskTurn();
+      const { companyId, taskId: issueId, agentId, heartbeat } = f;
+      let expected: Record<string, unknown>;
+      if (source === "child" || source === "blocker") {
+        expected = await finishPrerequisite(f, source === "child");
+      } else if (source === "approval") {
+        await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+        const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+          requestedByAgentId: agentId, payload: { title: "Proceed?" } }).returning();
+        await issueApprovalService(db).link(issueId, approval!.id, { userId: "sam" });
+        const response = await board(companyId).post(`/api/approvals/${approval!.id}/approve`).send({});
+        expect(response.status, response.body.error).toBe(200);
+        expected = { wakeReason: "approval_approved", approvalId: approval!.id, reviewPathLost: true };
+      } else if (source === "monitor") {
+        const at = new Date(Date.now() - 1000);
+        await db.update(issues).set({ monitorNextCheckAt: at, monitorNotes: "Check again", monitorScheduledBy: "assignee",
+          executionPolicy: { mode: "normal", commentRequired: true, stages: [],
+            monitor: { nextCheckAt: at.toISOString(), notes: "Check again", scheduledBy: "assignee" } } }).where(eq(issues.id, issueId));
+        await heartbeat.tickIssueMonitors(new Date());
+        expected = { wakeReason: "issue_monitor_due", nextCheckAt: at.toISOString() };
+      } else {
+        const reason = source === "assignment" ? "issue_assigned" : source === "decision" ? "decision_decided" : "issue_status_changed";
+        expected = { wakeReason: reason };
+        await heartbeat.wakeup(agentId, { source: source === "assignment" ? "assignment" : "automation", triggerDetail: "system",
+          reason, payload: { issueId }, requestedByActorType: "system", contextSnapshot: { issueId, wakeReason: reason } });
+      }
+      expect(await f.next()).toEqual([]);
+      const saved = await f.receipts();
+      expect.soft(saved.map(row => row.status)).toEqual(["deferred_issue_execution"]);
+      // A release may commit and the server die before it drains. Recovery must find the start on its own.
+      if (source === "automation") await releaseUncoveredSteeredWakes(db, { companyId, runId: f.first });
+      await sweep(companyId);
+      await sweep(companyId);
+      if (source === "monitor") {
+        expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.monitorNextCheckAt).toBeNull();
+        await heartbeat.tickIssueMonitors(new Date(Date.now() + 3_600_000));
+      }
+      expect(await f.next()).toMatchObject([{ status: "queued", wake: saved[0]!.id, context: expected }]);
+      expect(await f.owners()).toEqual({ runs: 0, waiting: 0 });
+
+      // Now let a controller actually start it. The stand-in command does not
+      // update the task; subsequent disposition repairs are separate requests.
+      vi.unstubAllEnvs();
+      const controller = heartbeatService(db);
+      await controller.resumeQueuedRunsForAgent(companyId, agentId);
+      await controller.drainActiveRunExecutions();
+      const starts = (await f.next()).filter(run => run.context?.wakeReason === expected.wakeReason || run.wake === saved[0]!.id);
+      expect(starts).toMatchObject([{ wake: saved[0]!.id, startedAt: expect.any(Date), context: expected }]);
+    }, 60_000);
+
+  it("a task file hold does not turn recurring liveness checks into extra work", async () => {
+    const f = await finishedTaskTurn();
+    const { companyId, agentId, taskId: issueId } = f;
+    const check = () => f.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", payload: { issueId, mutation: "assigned_work_invariant" },
+      contextSnapshot: { issueId, wakeReason: "issue_continuation_needed", source: "issue.assigned_work_invariant", previousRunId: f.first } });
+    await check();
+    await check();
+    expect((await f.receipts()).map(row => row.status)).toEqual(["skipped"]);
+    await sweep(companyId);
+    expect(await f.next()).toEqual([]);
+    await check();
+    expect(await f.next()).toMatchObject([{ status: "queued", context: { wakeReason: "issue_continuation_needed" } }]);
+  }, 60_000);
+
+  it("a task file hold puts an unread picture before the child result", async () => {
+    const f = await finishedTaskTurn(false);
+    const expected = await finishPrerequisite(f, true);
+    await f.close(f.first);
+    const first = await f.next();
+    expect(first).toMatchObject([{ wake: f.wakeId, context: { wakeCommentIds: [f.messageId] } }]);
+    const [picture] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, f.wakeId));
+    await f.ends(picture!.id, "succeeded");
+    await f.close(picture!.id);
+    await sweep(f.companyId);
+    const next = await f.next();
+    expect(next).toHaveLength(2);
+    expect(next.find(row => row.wake !== f.wakeId)?.context).toMatchObject(expected);
+  }, 60_000);
+
+  it("a task file hold expires without another send even if release still fails", async () => {
+    const f = await finishedTaskTurn();
+    const { companyId, taskId: issueId, agentId } = f;
+    const reason = "issue_status_changed";
+    await f.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason, payload: { issueId },
+      requestedByActorType: "system", contextSnapshot: { issueId, wakeReason: reason } });
+    expect(await f.next()).toEqual([]);
+    await db.transaction(async lock => {
+      await lock.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)).for("update");
+      const deadlines: number[] = [];
+      const retry = () => f.heartbeat.resumeDeferredExecutionReceipts({ companyId, steeredRunId: f.first,
+        onDeferredDeadline: at => deadlines.push(at), onError: error => { throw error; } });
+      await retry();
+      expect(deadlines).toHaveLength(1);
+      expect(await f.next()).toEqual([]);
+      // Advance the finish past the cap. Only the worker's scheduled retry runs.
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 901_000) }).where(eq(heartbeatRuns.id, f.first));
+      await retry();
+      await f.heartbeat.drainActiveRunExecutions();
+      expect(await pendingSteeredWakeReleases(db, { companyId })).toHaveLength(1);
+      expect(await f.next()).toMatchObject([{ status: "queued", context: { wakeReason: reason } }]);
+    });
+    await sweep(companyId);
+    expect(await f.next()).toHaveLength(1);
+  }, 60_000);
+
   async function handover(f: Awaited<ReturnType<typeof lost>>) {
     const { companyId, taskId: issueId } = f;
     const [next] = await db.insert(agents).values({ companyId, name: "Next", status: "idle", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning();
@@ -495,6 +685,78 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await h.close()).toEqual([]);
     expect(await h.waiting()).toEqual([[h.next, "sam", [f.messageId]]]);
   });
+
+  it.each(["lock", "crash", "moved", "unassigned"])(
+    "a task file hold survives an interrupted hand-over: %s", async fault => {
+      const f = await lostSteer("unread");
+      const h = await handover(f);
+      const { companyId, taskId: issueId, first: runId } = f;
+      await h.move(h.next);
+      await ensureSteeredWakeRelease(db, { companyId, runId });
+      const kept = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)))[0]!.error;
+      if (fault === "crash") {
+        // Kill a separate release process on return from the real COMMIT, before it can take the task lock.
+        const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+          import { createDb } from "@paperclipai/db";
+          import { releaseUncoveredSteeredWakes } from "./services/steered-wake-release.ts";
+          const db = createDb(process.env.TEST_DATABASE);
+          const commit = db.transaction.bind(db);
+          db.transaction = async (...args) => {
+            await commit(...args);
+            process.kill(process.pid, "SIGKILL");
+          };
+          await releaseUncoveredSteeredWakes(db, ${JSON.stringify({ companyId, runId })});
+        `], { cwd: join(import.meta.dirname, ".."), env: { ...process.env, TEST_DATABASE: temporary.connectionString }, stdio: "inherit" });
+        expect((await once(child, "exit"))[1]).toBe("SIGKILL");
+      } else {
+        await db.transaction(async lock => {
+          // The new holder's FK blocks only the second transaction, on insertion of the new request.
+          await lock.select().from(agents).where(eq(agents.id, h.next)).for("update");
+          const closer = createDb(temporary.connectionString, { maxConnections: 1 });
+          try {
+            await closer.execute(sql`set lock_timeout = '200ms'`);
+            await release({ companyId, runId }, closer); // exhaust the queue's four attempts
+          } finally { await closer.$client.end({ timeout: 0 }); }
+        });
+      }
+      expect(await kept()).toBe(KEPT_FOR_NEXT_HOLDER);
+      expect(await h.waiting()).toEqual([]);
+      expect.soft(await pendingSteeredWakeReleases(db, { companyId })).toHaveLength(1);
+      const next = fault === "moved" ? (await db.insert(agents).values({ companyId, name: "Third", status: "idle",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }).returning())[0]!.id : h.next;
+      if (fault === "moved" || fault === "unassigned") await h.move(fault === "moved" ? next : null);
+      await sweep(companyId);
+      await sweep(companyId);
+      if (fault === "unassigned") {
+        expect(await h.waiting()).toEqual([]);
+        await h.move(h.next);
+      }
+      expect(await pendingSteeredWakeReleases(db, { companyId })).toEqual([]);
+      expect(await h.waiting()).toEqual([[next, "sam", [f.messageId]]]);
+    }, 120_000);
+
+  it("a task file hold cannot strand the new holder's assignment after fifteen minutes", async () => {
+    const f = await lostSteer("unread");
+    const h = await handover(f);
+    const { companyId, taskId: issueId, first: runId } = f;
+    await h.move(h.next);
+    await db.update(issues).set({ responsibleUserId: "sam" }).where(eq(issues.id, issueId));
+    queueOnApi();
+    await ensureSteeredWakeRelease(db, { companyId, runId });
+    await heartbeatService(db).wakeup(h.next, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
+    const starts = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, h.next));
+    await db.transaction(async lock => {
+      await lock.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)).for("update");
+      await sweep(companyId);
+      expect(await starts()).toEqual([]);
+      await db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 901_000) }).where(eq(heartbeatRuns.id, runId));
+      await sweep(companyId);
+      expect(await starts()).toMatchObject([{ status: "queued", contextSnapshot: { wakeReason: "issue_assigned" } }]);
+    });
+    await sweep(companyId);
+    expect(await h.waiting()).toEqual([[h.next, "sam", [f.messageId]]]);
+  }, 60_000);
 
   async function assignment(owner: string) {
     const f = await lost({ owner, running: true, sealed: true, beside: "text" });

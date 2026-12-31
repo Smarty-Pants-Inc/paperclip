@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFin
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening, runnableChatWake } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { noteSteeredWakeRelease } from "./pending-steered-wake-release.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
@@ -458,6 +459,20 @@ async function takenIntoFirstTurn(tx: Tx, companyId: string, run: { id: string; 
     queueId: wakes.find(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId))?.id ?? null }));
 }
 
+async function settleRelease(tx: Tx, input: { companyId: string; runId: string }, holder?: string | null) {
+  const [cleared] = await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'steeredWakeReleasePending'` })
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      sql`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`)).returning({ agentId: heartbeatRuns.agentId });
+  if (cleared) await notifyQueuedRunDispatch(tx, { companyId: input.companyId, agentId: holder ?? cleared.agentId });
+}
+
+async function boundReleaseLockWait(tx: Tx, runId: string) {
+  // A blocked wake must not occupy the recovery worker indefinitely. Keep a shorter site timeout.
+  await tx.execute(sql`select set_config('lock_timeout', '500ms', true)
+    where current_setting('lock_timeout')::interval not between interval '1 ms' and interval '500 ms'
+      and exists (select 1 from heartbeat_runs where id = ${runId}::uuid and result_json ? 'steeredWakeReleasePending')`);
+}
+
 /**
  * A person's message steered into a running chat turn is acknowledged by the provider, and the ACK cancels the message's own wake (queued-comment-board-postgres.ts: nothing else
  * owns it any more, the live turn does). The turn owns it only until the run ends: when the run ends without a reply that COVERS the message, the message would be left with no reply
@@ -480,10 +495,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   const now = input.now ?? new Date();
   const movedOn: Array<{ issueId: string; wakeId: string }> = [];
   const returned = await db.transaction(async tx => {
-    // A blocked wake must not occupy the recovery worker indefinitely. A turn with a note is tried again, so keep a shorter site timeout for it.
-    await tx.execute(sql`select set_config('lock_timeout', '500ms', true)
-      where current_setting('lock_timeout')::interval not between interval '1 ms' and interval '500 ms'
-        and exists (select 1 from heartbeat_runs where id = ${input.runId}::uuid and result_json ? 'steeredWakeReleasePending')`);
+    await boundReleaseLockWait(tx, input.runId);
     // A warning is a comment and points at the task. Take the task first, as the queue's own locks do (task, then run), or the two could stop each other.
     await tx.execute(sql`select id from issues where company_id = ${input.companyId}::uuid
       and id = (select coalesce(native_issue_id, issue_id) from heartbeat_runs where id = ${input.runId}::uuid) for key share`);
@@ -507,13 +519,13 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
     if (!run) return [];
-    if (run.noted) {
-      // Invisible until this entire transaction commits, including the no-op paths (Stop, already
-      // answered, deleted). A failed attempt rolls back the removal along with all its wake writes.
-      await notifyQueuedRunDispatch(tx, { companyId: run.companyId, agentId: run.agentId });
-      await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'steeredWakeReleasePending'` })
-        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
-    }
+    // If ownership changed, commit the return with the note still in place. Even a
+    // process loss before the transfer then leaves work for the ordinary release worker.
+    const finish = async (ids: string[]) => {
+      if (!movedOn.length && run.noted) await settleRelease(tx, input);
+      if (movedOn.length && !run.noted) await noteSteeredWakeRelease(tx, input);
+      return ids;
+    };
     // A previous close may have committed the return but not reached handOnToHolder. Retry just
     // that transfer after commit, never the release itself. A completed transfer changed the reason.
     for (const wake of locked) if (wake.keptIssueId) movedOn.push({ issueId: wake.keptIssueId, wakeId: wake.id });
@@ -534,7 +546,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         afterEventSeq: typeof ack.afterEventSeq === "number" ? ack.afterEventSeq : 0,
         acknowledgedAt: typeof ack.acknowledgedAt === "string" ? new Date(ack.acknowledgedAt) : null }] : []; });
     const first = await takenIntoFirstTurn(tx, input.companyId, run);
-    if (acknowledgements.length === 0 && first.length === 0) return restored;
+    if (acknowledgements.length === 0 && first.length === 0) return finish(restored);
     const released = record(result.steeredWakeReleases);
     const holds = record(result.cardHolds);
     const notices = record(result.fileReadNotices);
@@ -636,19 +648,23 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
         ...(warned ? { fileReadNotices: notices } : {}) }, updatedAt: now })
         .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
     }
-    return [...restored, ...done];
+    return finish([...restored, ...done]);
   });
-  if (movedOn.length) await handOnToHolder(db, { companyId: input.companyId, issueId: movedOn[0]!.issueId, wakeIds: movedOn.map(row => row.wakeId) });
+  if (movedOn.length) await handOnToHolder(db, { companyId: input.companyId, runId: input.runId, issueId: movedOn[0]!.issueId, wakeIds: movedOn.map(row => row.wakeId) });
   return returned;
 }
 
 /** In a transaction of its own: the hand-over takes the task before the requests, and the one above holds a run. */
-async function handOnToHolder(db: Db, input: { companyId: string; issueId: string; wakeIds: string[] }) {
+async function handOnToHolder(db: Db, input: { companyId: string; runId: string; issueId: string; wakeIds: string[] }) {
   const { handOverWaitingStarts } = await import("../modules/wake-queue/index.js");
   await db.transaction(async tx => {
+    await boundReleaseLockWait(tx, input.runId);
     const [task] = await tx.select({ holder: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
     if (task?.holder) await handOverWaitingStarts(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, fromAgentId: null,
       toAgentId: task.holder, onlyWakeIds: input.wakeIds });
+    // With no holder the parked request itself is durable: assignment takes
+    // this same task lock and collects KEPT_FOR_NEXT_HOLDER. Take the run last.
+    await settleRelease(tx, input, task?.holder);
   });
 }

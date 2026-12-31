@@ -444,7 +444,9 @@ export function createHeartbeatScheduling(
         inArray(agentWakeupRequests.reason, ["issue_monitor_recovery", "issue_execution_same_name"]),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${input.claimed.id}`,
         sql`${agentWakeupRequests.status} <> 'skipped'`)).limit(1);
+    let saved = false;
     const wake = accepted ?? await enqueueWakeup(input.claimed.assigneeAgentId!, {
+      onDeferredIssueWake: reason => { saved = reason === "steered_task_wait"; },
       issueStateGuard: { statuses: [input.claimed.status], assigneeAgentId: input.claimed.assigneeAgentId!,
         monitorNextCheckAt: input.scheduledAtIso,
         monitorWakeRequestedAt: input.claimed.monitorWakeRequestedAt!.toISOString(),
@@ -485,7 +487,7 @@ export function createHeartbeatScheduling(
       ),
     });
 
-    if (!wake) return false;
+    if (!wake && !saved) return false;
 
     await logActivity(db, {
       companyId: input.claimed.companyId,
@@ -892,7 +894,11 @@ export function createHeartbeatScheduling(
       if (wakeTarget) {
         let executionDeferredCause: string | null = null;
         let executionDeferredRecoveryActionId: string | null = null;
+        // The file hold saved this exact check in the issue queue. Consume
+        // its booking like an immediate run, or the scheduler sends it twice.
+        let saved = false;
         const wake = await enqueueWakeup(targetAgentId, {
+          onDeferredIssueWake: reason => { saved = reason === "steered_task_wait"; },
           issueStateGuard: { statuses: [claimed.status], assigneeAgentId: claimed.assigneeAgentId,
             monitorNextCheckAt: scheduledAtIso, monitorWakeRequestedAt: claimed.monitorWakeRequestedAt!.toISOString(),
             onExecutionDeferred: (cause, recoveryActionId) => {
@@ -928,7 +934,7 @@ export function createHeartbeatScheduling(
             manualTrigger: input.activitySource === "manual",
           },
         });
-        if (!wake) {
+        if (!wake && !saved) {
           const blockerCause = executionDeferredCause &&
             ([...EXECUTION_RECONCILIATION_CAUSES, "execution_owner_active"] as readonly string[]).includes(executionDeferredCause)
             ? executionDeferredCause : undefined;

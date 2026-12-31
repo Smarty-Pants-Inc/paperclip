@@ -580,6 +580,10 @@ const deferredOrphanedChatWakesStatements = preparedStatements<DeferredScopeNoCu
     .prepare(`heartbeat_deferred_orphaned_chat_wakes_${shape}`),
 );
 
+// Unlike a reconciliation diagnostic this is a saved start. The server may have
+// committed the hand-back but died before draining it, even with no comments left.
+const taskReleaseWaitSql = sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'steered_task_wait'`;
+
 const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
     .select({ wake: agentWakeupRequests })
@@ -607,7 +611,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
         sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
         sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
         dependencyResolvedWakePayloadSql,
-        assignmentWakePayloadSql, systemWaitSql,
+        assignmentWakePayloadSql, systemWaitSql, taskReleaseWaitSql,
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
@@ -3645,7 +3649,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
               ), sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
-              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql, systemWaitSql),
+              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql, systemWaitSql, taskReleaseWaitSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               noActiveRunOnDeferredTask(scope.companyId),
@@ -3659,6 +3663,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // message: it owns that close, which is no answer the response reader names.
       const ownerWake = (wake.requestedByActorType === "system" && [CHAT_COMPLETION_WAKE_REASON, "issue_monitor_due"]
         .includes(String(parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]).wakeReason)))
+        || parseObject(wake.payload?.executionWait).reason === "steered_task_wait"
         || isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
         || wake.payload?.mutation === "annotation_reaction" || returnedWakeCardClose(wake.payload) !== null;
       if (!ownerWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
@@ -5706,7 +5711,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let oldestPersonWake: typeof agentWakeupRequests.$inferSelect | undefined;
       let newlyQueuedRun: typeof heartbeatRuns.$inferSelect | null = null;
       const reportDeferred = opts.onDeferredIssueWake;
-      const onReceiptSaved = reportDeferred ? () => afterTransactionCommit(reportDeferred) : undefined;
+      const onReceiptSaved = reportDeferred ? (waitReason?: string) => afterTransactionCommit(() => reportDeferred(waitReason)) : undefined;
 
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
@@ -6432,7 +6437,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             const deferred = await recovery.defer({
-              onReceiptSaved,
+              onReceiptSaved: () => onReceiptSaved?.(continuationWait?.reason),
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
@@ -7825,7 +7830,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // request instead of admitting it or recursively resuming the apparent head ahead of them.
           if (await steeredReleaseHoldsChat(tx, issue.companyId, issue.id)) {
             const report = reason === CHAT_COMPLETION_WAKE_REASON && opts.requestedByActorType === "system" && opts.requestedByActorId === "chat_completion_delivery";
-            continuationWait = { reason: report ? "steered_report_wait" : "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
+            // A liveness scan asks again from current state. Its attempt is not a new
+            // instruction. In particular do not turn each scan into another continuation.
+            const scan = opts.requestedByActorType === "system" && !opts.requestedByActorId && (
+              payload?.mutation === "assigned_work_invariant" || payload?.mutation === "assigned_todo_liveness_dispatch" ||
+              (reason === "issue_assignment_recovery" && enrichedContextSnapshot.retryReason === "assignment_recovery") ||
+              (reason === "issue_continuation_needed" && enrichedContextSnapshot.retryReason === "issue_continuation_needed"));
+            const saveStart = !isConversation(issue) && !scan && !wakeCommentId &&
+              !hasInteractionContinuationWakeContext(enrichedContextSnapshot);
+            continuationWait = { reason: report ? "steered_report_wait" : saveStart ? "steered_task_wait" : "execution_recovery",
+              message: "Waiting for earlier saved messages. Your message is saved." };
             return deferBlockedExecution(continuationHold());
           }
 

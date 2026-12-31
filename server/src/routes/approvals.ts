@@ -229,6 +229,7 @@ export async function cancelApprovalAndNotify(input: {
         triggerDetail: "system",
         reason: "approval_cancelled",
         approvalDecisionWake: true,
+        onDeferredIssueWake: reason => { primaryReviewPathWakeCovered = reason === "steered_task_wait" && Boolean(primaryReviewPathContext); },
         payload: {
           approvalId: approval.id,
           approvalStatus: approval.status,
@@ -250,7 +251,7 @@ export async function cancelApprovalAndNotify(input: {
           ...(primaryReviewPathContext ?? {}),
         },
       });
-      primaryReviewPathWakeCovered = Boolean(wakeRun && primaryReviewPathContext);
+      primaryReviewPathWakeCovered ||= Boolean(wakeRun && primaryReviewPathContext);
       await logActivity(db, {
         companyId: approval.companyId,
         actorType: "user",
@@ -524,6 +525,7 @@ export function approvalRoutes(
             triggerDetail: "system",
             reason: "approval_approved",
             approvalDecisionWake: true,
+            onDeferredIssueWake: reason => { primaryReviewPathWakeCovered = reason === "steered_task_wait" && Boolean(primaryReviewPathContext); },
             payload: {
               approvalId: approval.id,
               approvalStatus: approval.status,
@@ -544,7 +546,7 @@ export function approvalRoutes(
               ...(primaryReviewPathContext ?? {}),
             },
           });
-          primaryReviewPathWakeCovered = Boolean(wakeRun && primaryReviewPathContext);
+          primaryReviewPathWakeCovered ||= Boolean(wakeRun && primaryReviewPathContext);
 
           await logActivity(db, {
             companyId: approval.companyId,
