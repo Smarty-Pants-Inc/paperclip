@@ -19,6 +19,17 @@ async function json<T = Record<string, any>>(response: APIResponse): Promise<T> 
   return response.json();
 }
 
+// All four pages share the board user's dismissal on this throwaway server.
+async function dismissCurrentAnnouncement(api: Page["request"], companyId: string) {
+  const current = () => api.get("/api/announcements/current", { params: { companyId } });
+  const announcement = await json<{ id: string } | null>(await current());
+  if (!announcement) return;
+  await expect(await api.post(`/api/announcements/${announcement.id}/dismiss`, {
+    data: { companyId },
+  })).toBeOK();
+  expect(await json(await current())).toBeNull();
+}
+
 /** The whole page, not only the notice: the sentence once and the card, and nothing that reads as a failure. */
 async function expectCalmWait(page: Page) {
   await expect(page.getByText("Waiting for the sandbox provider", { exact: true })).toBeVisible();
@@ -60,7 +71,7 @@ test("a chat and a task that wait for a computer say so calmly, and go on by the
       { timeout: 90_000 }).toBe("ready");
     // The provider names a time 90 seconds ahead before which it starts nothing.
     await writeFile(holdFile, "90");
-    await page.route("**/api/announcements/current", route => route.fulfill({ json: null }));
+    await dismissCurrentAnnouncement(api, company.id);
 
     const chat = await json(await api.post(`/api/companies/${company.id}/chats/${agent.id}`, { data: {} }));
     const chatRoute = `/${company.issuePrefix}/chats/${agent.id}`;
@@ -73,6 +84,8 @@ test("a chat and a task that wait for a computer say so calmly, and go on by the
     const task = await json(await api.post(`/api/companies/${company.id}/issues`, { data: {
       title: "Write the launch note", description: "Please write it.", status: "todo", assigneeAgentId: agent.id,
     } }));
+    // Creating the first manual task can make a connector announcement eligible.
+    await dismissCurrentAnnouncement(api, company.id);
     const taskRoute = `/${company.issuePrefix}/issues/${task.identifier}`;
 
     // The pages that stay open, from before the wait until after the answer.
@@ -81,7 +94,6 @@ test("a chat and a task that wait for a computer say so calmly, and go on by the
       for (const [kind, route, answer] of [["chat", chatRoute, CHAT_ANSWER], ["task", taskRoute, TASK_ANSWER]] as const) {
         if (size === "desktop" && kind === "chat") continue;
         const other = await context.newPage();
-        await other.route("**/api/announcements/current", r => r.fulfill({ json: null }));
         await other.setViewportSize(viewport);
         await other.goto(route);
         open.push({ page: other, answer, name: `${size} ${kind}` });
