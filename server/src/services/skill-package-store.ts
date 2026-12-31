@@ -175,7 +175,7 @@ export const SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY = 8;
 export const SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY = 8;
 export const SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY = 2;
 export const SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES = 2 * MAX_SKILL_PACKAGE_BYTES;
-type PackageIoWaiter = { wake: () => void; bytes: number };
+type PackageIoWaiter = { wake: () => void; bytes: number; run: boolean };
 export type PackageIoQueue = {
   active: number;
   maxConcurrency: number;
@@ -256,13 +256,13 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
     queue.active++;
     queue.activeBytes += bytes;
   } else {
-    if (queue.waiting.length >= 32) {
-      if (!runSkillIo()) throw conflict("Skill package storage is busy; retry shortly.");
-      logger.debug({ waiting: queue.waiting.length }, "Run waiting in full skill package queue");
-    }
+    const run = runSkillIo();
+    // Waiting runs don't count: a page behind them waits its turn too, and only other callers fill the limit.
+    if (!run && queue.waiting.filter(waiter => !waiter.run).length >= 32) throw conflict("Skill package storage is busy; retry shortly.");
+    if (run && queue.waiting.length >= 32) logger.debug({ waiting: queue.waiting.length }, "Run waiting in full skill package queue");
     await new Promise<void>((resolve, reject) => {
       const ready = () => { cancellation?.removeEventListener("abort", aborted); resolve(); };
-      const waiter: PackageIoWaiter = { wake: ready, bytes };
+      const waiter: PackageIoWaiter = { wake: ready, bytes, run };
       const aborted = () => {
         const index = queue.waiting.indexOf(waiter);
         if (index >= 0) {

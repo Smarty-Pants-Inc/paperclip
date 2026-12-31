@@ -169,9 +169,9 @@ describe("skill package backpressure on the server", () => {
   }, 120_000);
 
   let number = 0;
-  async function publish(withReference = false) {
+  async function publish(withReference = false, owner = company) {
     const slug = "guide-" + ++number;
-    const root = "/companies/" + company + "/skills";
+    const root = "/companies/" + owner + "/skills";
     const skill = await api<Parameters<ReturnType<typeof skillPublisher>["publish"]>[0] & { markdown: string }>("POST", root, { name: slug, slug,
       markdown: `---\nname: ${slug}\ndescription: Writing guide.\n---\n# ${slug}\nSee references/words.md.\n` });
     const path = root + "/" + skill.id;
@@ -268,6 +268,41 @@ describe("skill package backpressure on the server", () => {
     expect(queuedManifests.size).toBe(40);
     expect(reads.filter(path => queuedManifests.has(path))).toEqual([]);
   }, 120_000);
+
+  it("lets a page wait behind the runs of six companies that start together", async () => {
+    activeManifests.clear();
+    const agents: { owner: string; id: string }[] = [];
+    for (let i = 0; i < 6; i++) {
+      const owner = (await api("POST", "/companies", { name: "Starter " + i })).id;
+      const skills = [];
+      for (let j = 0; j < 8; j++) skills.push(await publish(true, owner));
+      for (const { manifest, archive } of skills) { activeManifests.add(manifest); activeManifests.add(archive); }
+      const { id } = await api("POST", `/companies/${owner}/agents`, { name: "Starter", role: "engineer",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "test-model" },
+        desiredSkills: skills.map(skill => skill.key), runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+      agents.push({ owner, id });
+    }
+    const known = await publish();
+    expect((await page(known.version)).status).toBe(200);
+    const { version } = await publish();
+    const before = waits;
+    let issues: string[] = [];
+    let opened: ReturnType<typeof page> | undefined;
+    held = [];
+    try {
+      issues = (await Promise.all(agents.map(({ owner, id }) => api("POST", `/companies/${owner}/issues`, { title: "Write a note",
+        description: "Write a note.", status: "todo", assigneeAgentId: id })))).map(issue => issue.id);
+      // A run that finds 32 others waiting logs it: from here on the queue holds only runs.
+      await expect.poll(() => waits > before, { timeout: DEADLINE_MS }).toBe(true);
+      opened = page(version);
+      // The same route answers five times for a version that needs no storage: by then this page has met the queue.
+      for (let i = 0; i < 5; i++) expect((await page(known.version)).status).toBe(200);
+    } finally { release(); }
+    expect(await opened).toMatchObject({ status: 200 });
+    for (const issue of issues) {
+      await expect.poll(async () => (await api<RunRow[]>("GET", `/issues/${issue}/runs`))[0]?.status, { timeout: DEADLINE_MS }).toBe("succeeded");
+    }
+  }, 300_000);
 
   for (const [outcome, title] of [
     ["succeeded", "serves a run behind 32 waiting pages but still refuses another page"],
