@@ -2148,7 +2148,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   // The active-run and history queries settle independently. Keep the last live
   // transcript and its placement inputs subscribed until saved history takes over.
-  const [lastLive, setLastLive] = useState<{
+  // A ref: it is read only once the run has stopped, and as state it drew the whole chat again at every live message.
+  // Dropping it is state, so that the chat is drawn without it.
+  const [, setForgotten] = useState(0);
+  const forgetLastLive = () => { lastLiveRef.current = null; setForgotten(count => count + 1); };
+  const lastLiveRef = useRef<{
     issueId: typeof issueId;
     companyId: typeof companyId;
     run: NonNullable<typeof liveRun>;
@@ -2158,9 +2162,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const liveRequestId = liveRun ? observedRequestComments.get(liveRun.id) : undefined;
   const liveChain = liveRun ? observedRunChains.get(liveRun.id) : undefined;
   useLayoutEffect(() => {
-    if (liveRun) setLastLive({ issueId, companyId, run: liveRun, requestId: liveRequestId, chain: liveChain });
-    else setLastLive(previous => previous && previous.issueId === issueId && previous.companyId === companyId ? previous : null);
+    if (liveRun) lastLiveRef.current = { issueId, companyId, run: liveRun, requestId: liveRequestId, chain: liveChain };
+    else if (lastLiveRef.current?.issueId !== issueId || lastLiveRef.current?.companyId !== companyId) lastLiveRef.current = null;
   }, [issueId, companyId, liveRun, liveRequestId, liveChain]);
+  const lastLive = lastLiveRef.current;
   const settling = !liveRun && lastLive && lastLive.issueId === issueId && lastLive.companyId === companyId ? lastLive : null;
   const settlingRun = settling?.run ?? null;
   const retainedSource = settling && !observedRuns.some(run => run.id === settling.run.id) ? settling : null;
@@ -5379,11 +5384,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useLayoutEffect(() => {
     if (!settlingRun) return;
     if (settledRunRendered) {
-      setLastLive(null);
+      forgetLastLive();
       return;
     }
     const timer = window.setTimeout(
-      () => setLastLive(null),
+      forgetLastLive,
       SETTLING_TAIL_MAX_MS,
     );
     return () => window.clearTimeout(timer);
@@ -6292,12 +6297,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
-  const sendMcpAppMessage = useCallback(
+  const sendMcpAppMessage = useLatestHandler(
     async (body: string, clientRequestId: string) => {
       await handleThreadAdd(body, undefined, undefined, undefined, clientRequestId);
     },
-    [handleThreadAdd],
-  );
+  )!;
   const requestRun = [...runs].filter(run => latestUserComment && requestCommentByRun.get(run.id) === latestUserComment.id)
     .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt)).at(-1);
   const requestChain = requestRun ? runChainIdsById.get(requestRun.id) ?? [requestRun.id] : [];
