@@ -70,13 +70,7 @@ controller sources the admitted pack from there and verifies it as it verifies
 its own pack. Keep an entry while any kept session admits it.
 
 Local Docker builds must supply a full `PAPERCLIP_BUILD_COMMIT` to include a
-qualified pack. For example, build the production target at the checked-out commit:
-
-```sh
-docker build --target production --build-arg PAPERCLIP_BUILD_COMMIT="$(git rev-parse HEAD)" -t paperclip-local .
-```
-
-Unstamped builds remain usable for local adapters and skip pack
+qualified pack. Unstamped builds remain usable for local adapters and skip pack
 generation. The pack stays root-owned and readable by remapped runtime UIDs.
 
 The legacy recurring public `-cloud` publisher is retired. Master pushes,
