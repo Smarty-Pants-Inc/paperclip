@@ -1,3 +1,4 @@
+import { readProviderSetting } from "@paperclipai/adapter-utils/provider-setting";
 import { isOpenRouterUrl, openRouterAttributionHeaders } from "@paperclipai/adapter-utils/openrouter-attribution";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -186,9 +187,15 @@ export async function prepareOpenCodeRuntimeConfig(input: {
   // custom provider with an explicit models map. We accept it as config (not
   // hard-coded) so the gateway URL, key env, and model list stay declarative.
   const controllerEnv: NodeJS.ProcessEnv = controllerEnvFallback ? process.env : {};
-  const resolveEnv = (name: string): string | undefined => input.env[name] ?? controllerEnv[name];
+  // A remote target reads the provider JSON and its {env:NAME} placeholders from the agent's env only.
+  const { text: providerText, resolveEnv } = controllerEnvFallback
+    ? await readProviderSetting(input.env, "PAPERCLIP_OPENCODE_PROVIDERS")
+    : {
+      text: input.env.PAPERCLIP_OPENCODE_PROVIDERS,
+      resolveEnv: (name: string): string | undefined => input.env[name],
+    };
   const gatewayProviders = parseProviderConfig(
-    input.env.PAPERCLIP_OPENCODE_PROVIDERS ?? controllerEnv.PAPERCLIP_OPENCODE_PROVIDERS,
+    providerText,
     resolveEnv,
     notes,
   );

@@ -12,6 +12,7 @@ export function createAcpxCommandLeaseOwner(
   let refresh: Promise<void> | null = null;
   const admission = new AbortController();
   const command: VerifiedAcpxCommandLease = {
+    get fixedArguments() { return current.fixedArguments; },
     spawn(...args) {
       if (closing) throw new Error("Verified ACPX command owner is closing");
       consumed = true;

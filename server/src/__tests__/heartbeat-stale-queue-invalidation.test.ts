@@ -2020,7 +2020,8 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     // Adapter entry guarantees this exact execution is registered. Await its
     // owning completion barrier before terminal assertions and fixture cleanup.
     await adapterStarted;
-    await heartbeat.waitForRunExecutionDrain(runId);
+    // Fork design difference (Ruling C, signed): this case's own 3.1 s hold leaves ~1.9 s of the 5 s drain default for post-terminal completion, which CI load exceeds.
+    await heartbeat.waitForRunExecutionDrain(runId, { timeoutMs: 30_000 });
     expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.status).toBe("succeeded");
     expect(countExecuteCallsForRun(runId)).toBe(1);
     expect(claimedIssue).toEqual({ status: "in_progress", executionRunId: runId });

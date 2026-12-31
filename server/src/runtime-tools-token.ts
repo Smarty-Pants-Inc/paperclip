@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { resolvePaperclipInstanceId } from "./home-paths.js";
+import { runTokenSecret as secret, runTokenVerificationSecrets } from "./run-token-secret.fork.js"; // Fork: secret replacement
 
 export interface RuntimeToolsTokenClaims {
   sub: string;
@@ -14,18 +15,11 @@ export interface RuntimeToolsTokenClaims {
 
 const TOKEN_TTL_SECONDS = 60 * 60;
 
-function secret() {
-  return process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim()
-    || process.env.BETTER_AUTH_SECRET?.trim()
-    || null;
-}
-
 function encode(value: unknown) {
   return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
 }
 
-function sign(value: string, companyId: string, instanceId: string) {
-  const master = secret();
+function sign(value: string, companyId: string, instanceId: string, master = secret()) {
   if (!master) return null;
   const key = createHmac("sha256", master)
     .update(`runtime-tools:${instanceId}:${companyId}`)
@@ -82,8 +76,11 @@ export function verifyRuntimeToolsToken(token: string, scope: RuntimeToolsTokenC
   const companyId = typeof claims.company_id === "string" ? claims.company_id : null;
   const instanceId = typeof claims.instance_id === "string" ? claims.instance_id : null;
   if (!companyId || !instanceId || instanceId !== resolvePaperclipInstanceId()) return null;
-  const expected = sign(`${parts[0]}.${parts[1]}`, companyId, instanceId);
-  if (!expected || !safeEqual(parts[2]!, expected)) return null;
+  // Fork: a run that began before the secret was replaced keeps its token, for the set time.
+  if (!runTokenVerificationSecrets().some((master) => {
+    const expected = sign(`${parts[0]}.${parts[1]}`, companyId, instanceId, master);
+    return expected !== null && safeEqual(parts[2]!, expected);
+  })) return null;
   if (
     typeof claims.sub !== "string"
     || typeof claims.run_id !== "string"

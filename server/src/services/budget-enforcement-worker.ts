@@ -1,4 +1,4 @@
-import type { Db } from "@paperclipai/db";
+import { accountingDb, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -31,6 +31,7 @@ export function wakeCostAccountingWork(db: Db): void {
 /** The version pair is durable cancellation intent. Signals only request an
  * inspection; startup and concrete deadlines recover work after interruption. */
 export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, hooks: BudgetServiceHooks) {
+  const workerDb = accountingDb(db);
   let startup = true;
   let reconciliationCursor: string | null = null;
   let evaluationCursor: string | null = null;
@@ -45,17 +46,17 @@ export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, 
     async run(signal) {
       if (signal.aborted) return;
       if (startup || reconciling || (nextDeadline !== null && nextDeadline <= Date.now())) {
-        const page = await reconcileDueBudgetPolicies(db, { startup, ...(reconciliationCursor ? { cursor: reconciliationCursor } : {}) });
+        const page = await reconcileDueBudgetPolicies(workerDb, { startup, ...(reconciliationCursor ? { cursor: reconciliationCursor } : {}) });
         reconciliationCursor = page.nextCursor;
         reconciliationFailed ||= Boolean(page.hadFailures);
         reconciling = reconciliationCursor !== null;
         if (!reconciling) { startup = reconciliationFailed; reconciliationFailed = false; }
       }
       if (signal.aborted) return;
-      const evaluation = await flushBudgetEvaluationWorkPage(db, { ...(evaluationCursor ? { cursor: evaluationCursor } : {}) });
+      const evaluation = await flushBudgetEvaluationWorkPage(workerDb, { ...(evaluationCursor ? { cursor: evaluationCursor } : {}) });
       evaluationCursor = evaluation.nextCursor;
       if (signal.aborted) return;
-      await withBudgetSpan("budget.enforcement.deliver", () => deliverBudgetEnforcement(db, hooks));
+      await withBudgetSpan("budget.enforcement.deliver", () => deliverBudgetEnforcement(workerDb, hooks));
       if (signal.aborted) return;
       // Claims a resume saved, including runs whose Stop this pass just landed.
       // Registered with the always-on budget worker, not scheduled agent work.
@@ -64,13 +65,13 @@ export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, 
     },
     async hasPending() {
       const [pending, next, evaluation, resume, claimExpiry] = await Promise.all([
-        hasPendingBudgetEnforcement(db), nextBudgetReconciliationAt(db), hasPendingBudgetEvaluation(db),
+        hasPendingBudgetEnforcement(workerDb), nextBudgetReconciliationAt(workerDb), hasPendingBudgetEvaluation(workerDb),
         // A deliverable resume claim (for example after a retryable refusal or
         // a database error) keeps this worker on its retry schedule.
-        hooks.deliverResumeContinuations ? hasDeliverableBudgetResume(db) : Promise.resolve(false),
+        hooks.deliverResumeContinuations ? hasDeliverableBudgetResume(workerDb) : Promise.resolve(false),
         // A claim held by a dispatcher that failed becomes deliverable when it
         // goes stale; wake for that moment without another budget signal.
-        hooks.deliverResumeContinuations ? nextBudgetResumeClaimExpiryAt(db) : Promise.resolve(null),
+        hooks.deliverResumeContinuations ? nextBudgetResumeClaimExpiryAt(workerDb) : Promise.resolve(null),
       ]);
       nextDeadline = next?.getTime() ?? null;
       resumeClaimDeadline = claimExpiry ?? null;
@@ -90,7 +91,7 @@ export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, 
     if (event.type !== "heartbeat.run.status" || String(event.payload.status) !== "cancelled") return;
     const runId = event.payload.runId;
     if (typeof runId !== "string") return;
-    void hasPendingBudgetResumeForRun(db, runId).then(pending => { if (pending) worker.wake(); })
+    void hasPendingBudgetResumeForRun(workerDb, runId).then(pending => { if (pending) worker.wake(); })
       .catch(error => logger.warn({ err: error, runId }, "Budget resume wake check failed"));
   });
   return { ...worker, stop: async () => { unsubscribe(); await worker.stop(); } };
@@ -101,6 +102,7 @@ export function registerBudgetEnforcementWork(db: Db, coordinator: Coordinator, 
 export function registerCostAccountingWork(
   db: Db, coordinator: Coordinator, reconcile: () => Promise<unknown>, scanLease?: InstanceScanLease,
 ) {
+  const workerDb = accountingDb(db);
   let nextDeadline: number | null = null;
   let sharedPassRan = false;
   const worker = coordinator.register(DELIVERY_QUEUES.accounting, {
@@ -130,7 +132,7 @@ export function registerCostAccountingWork(
         sharedPassRan = false;
         if (!canInspectSharedWork) return (await indexPendingUsageReceipts()).size > 0;
       }
-      const work = await readCostAccountingWork(db);
+      const work = await readCostAccountingWork(workerDb);
       nextDeadline = work.nextRunAt;
       return work.pending;
     },

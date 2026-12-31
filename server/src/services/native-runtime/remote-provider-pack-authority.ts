@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { piPredecessorLink, type ColdPiLaunch, type PiPackPredecessor } from "./pi-pack-successor.fork.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { canonicalProviderPackJson, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
 
@@ -34,9 +35,10 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
   matchesSavedProviderDigest?: (digest: string) => boolean;
   reattach: boolean;
   retainProviderPack?: boolean;
+  coldPi?: ColdPiLaunch<T>;
   current: () => T;
   runnerArtifact: () => RunnerArtifactIdentity;
-}): { manifest: T; runnerArtifact: RunnerArtifactIdentity; select: (manifest: T) => void; verified: () => void } {
+}): { manifest: T; predecessor?: PiPackPredecessor; runnerArtifact: RunnerArtifactIdentity; select: (manifest: T) => void; verified: () => void } {
   const root = lstatSync(input.stateDirectory);
   if (!root.isDirectory() || root.isSymbolicLink()) {
     throw new Error("runner_remote_provider_artifact_incompatible: provider pack authority directory is unsafe");
@@ -74,6 +76,9 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
       if (fd !== undefined) closeSync(fd);
     }
   }
+  // Only a new cold Pi launch can use a verified mapped successor. Reattachment stays exact.
+  const predecessor = manifest && !input.reattach && input.coldPi ? piPredecessorLink(manifest, input.coldPi) : undefined;
+  if (predecessor) manifest = input.coldPi!.candidate;
   manifest ??= input.current();
   assertManifest(manifest);
   runnerArtifact ??= input.runnerArtifact();
@@ -87,6 +92,7 @@ export function resolveRemoteProviderPackAuthority<T extends ProviderPackIdentit
   let receipt = serialize(selected);
   return {
     get manifest() { return selected; },
+    ...(predecessor ? { predecessor } : {}),
     select: (manifest: T) => {
       if (input.reattach || input.retainProviderPack) throw new Error("runner_remote_provider_artifact_incompatible: cannot replace an attached pack authority");
       assertManifest(manifest);

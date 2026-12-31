@@ -5,13 +5,24 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
 import { getRunLogStore } from "./run-log-store.js";
 import { createConnectionContentDeletion } from "./tool-access/connections/content-deletion.js";
+import { createContentDeletionCaseDelivery } from "./tool-access/connections/content-deletion-case.js";
+import { createStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
+import { getStorageService } from "../storage/index.js";
+import { connectionContentDeletionDisabled } from "./tool-access/connections/content-deletion-policy.js";
 
+// While deletion is switched off (the default), this worker writes the tasks of owed deletion cases and does the
+// ordinary storage cleanup of stored assets (a removed attachment's file, a deleted company's files) that are not
+// traces. It deletes no run log and no saved response, and creates no connection or task content deletion service.
+// Switched on, it writes any owed cases and then processes every deletion, as before.
 export function registerToolConnectionContentDeletionWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   canRun: () => boolean,
 ) {
-  const deletions = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+  const cases = createContentDeletionCaseDelivery(db);
+  const deletions = connectionContentDeletionDisabled() ? null : createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+  const storedAssets = deletions ? null
+    : createStoredObjectDeletion(db, { runLogStore: getRunLogStore, storage: () => getStorageService(), keepTraces: true });
   let deadline: number | null | undefined;
   const unregister = registerIdleLocalWorkProbe(() => {
     if (deadline === undefined) return "unknown";
@@ -24,9 +35,17 @@ export function registerToolConnectionContentDeletionWork(
     onSettled: () => {
       deadline = undefined;
     },
-    run: (signal) => signal.aborted ? Promise.resolve() : deletions.processPending(signal),
+    run: async (signal) => {
+      if (signal.aborted) return;
+      await cases.deliverPending(signal);
+      if (deletions && !signal.aborted) await deletions.processPending(signal);
+      if (storedAssets && !signal.aborted) await storedAssets.drain(signal);
+    },
     next: async () => {
-      deadline = await deletions.nextDeadline();
+      const owed = await cases.nextDeadline();
+      const assetsDue = storedAssets ? await storedAssets.nextDeadline() : null;
+      const pending = deletions ? await deletions.nextDeadline() : assetsDue === null ? null : Math.max(Date.now(), assetsDue);
+      deadline = owed === null ? pending : pending === null ? owed : Math.min(owed, pending);
       return deadline;
     },
   });

@@ -86,7 +86,29 @@ export interface AttentionTriageAttribution {
   updatedAt: string;
 }
 
-export type AttentionSortMode = "activity" | "decide";
+export type AttentionSortMode = "activity" | "decide" | "priority";
+
+export interface AttentionPriorityScore {
+  /** Jev `priority_for_user` score (0–3). */
+  score: number;
+  /** Whether Jev believes the user can resolve this in <30s to unblock waiting work. */
+  quickUnblock: boolean;
+  /** Raw probability (0–1) for `quick_unblock`. */
+  quickUnblockProb: number;
+  scoredAt: string;
+  profileVersion: number;
+}
+
+export interface AttentionPrioritizationMeta {
+  /** True when both the experimental toggle and company Decision Model (enabled + allowBackground) are active. */
+  active: boolean;
+  experimentalEnabled: boolean;
+  decisionModelReady: boolean;
+  profileSource: "llm" | "fallback" | null;
+  profileUpdatedAt: string | null;
+  scoredCount: number;
+  pendingCount: number;
+}
 
 export interface AttentionFeedQuery {
   includeDismissed?: boolean;
@@ -234,9 +256,9 @@ export interface AttentionResolverAudience {
  * {@link AttentionResolverAudience}, which says who may *act*. The server
  * computes this once per item from participation facts (an explicit addressee,
  * the chat user, the review participant or human assignee, or the instigator
- * who created the originating human work) and never from `responsibleUserId`,
- * the routine creator, a connected account, the agent owner, or a manual
- * routine starter. `kind` drives the three-view switch: `user` belongs in that
+ * who created the originating human work). If none applies, the task's active
+ * responsible user precedes the project and company decision owners.
+ * `kind` drives the three-view switch: `user` belongs in that
  * user's "For you" list, `pool` belongs in the claimable "Unassigned" pool, and
  * `company` belongs in the operator "Company" view. Audience governs placement
  * only; the resolver policy still gates every action.
@@ -249,6 +271,7 @@ export type AttentionAudienceReason =
   | "reviewer"
   | "assignee"
   | "instigator"
+  | "responsible"
   | "requester"
   /** The company's default decision owner (task 1d-lite). */
   | "escalation_owner"
@@ -684,6 +707,11 @@ export interface AttentionItem {
    * so inline cards can render immediately without per-task interaction fetches.
    */
   interaction?: IssueThreadInteraction | null;
+  /**
+   * Cached per-user Decision Model priority score when personalized
+   * prioritization is enabled.
+   */
+  priority?: AttentionPriorityScore | null;
 }
 
 export interface AttentionFeed {
@@ -713,6 +741,11 @@ export interface AttentionFeed {
    * for the For you view (`view=mine`) only; not counted in any badge.
    */
   receipts?: AttentionReceipt[];
+  /**
+   * Personalized prioritization availability and scoring progress for the
+   * requesting user.
+   */
+  prioritization?: AttentionPrioritizationMeta;
 }
 
 /** Canonical attention counts without downloading the decision cards. */

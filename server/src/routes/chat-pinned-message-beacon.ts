@@ -1,18 +1,19 @@
-import { Router } from "express";
+import type { RequestHandler } from "express";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { issueComments, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
-import { accessService, activityService, issueService } from "../services/index.js";
+import { activityService } from "../services/activity.js";
+import { accessService, issueService } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+
+import { chatPinnedMessageBeaconSchema, type ChatPinnedMessageBeacon } from "./chat-pinned-message-beacon-schema.js";
+
+export type { ChatPinnedMessageBeacon };
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_BEACONS_PER_WINDOW = 20;
 const MAX_TRACKED_ACTORS = 2_000;
-
-import { chatPinnedMessageBeaconSchema, type ChatPinnedMessageBeacon } from "./chat-pinned-message-beacon-schema.js";
-
-export { chatPinnedMessageBeaconSchema, type ChatPinnedMessageBeacon };
 
 export interface ChatPinnedMessageBeaconRouteOptions {
   windowMs?: number;
@@ -25,8 +26,7 @@ export interface ChatPinnedMessageBeaconRouteOptions {
  * Diagnostic receipt for a chat message that stays pinned while its run already works. The page sends it at most
  * once per message per load; the server writes one info log line with exactly the fields above and stores nothing.
  */
-export function chatPinnedMessageBeaconRoutes(db: Db, options: ChatPinnedMessageBeaconRouteOptions = {}) {
-  const router = Router();
+export function chatPinnedMessageBeaconHandler(db: Db, options: ChatPinnedMessageBeaconRouteOptions = {}): RequestHandler {
   const access = accessService(db);
   const issues = issueService(db);
   const activity = activityService(db);
@@ -55,76 +55,53 @@ export function chatPinnedMessageBeaconRoutes(db: Db, options: ChatPinnedMessage
     return true;
   }
 
-  router.post(
-    "/companies/:companyId/issues/:issueId/pinned-message-beacon",
-    async (req, res) => {
-      const parsed = chatPinnedMessageBeaconSchema.safeParse(req.body);
-      if (!parsed.success) {
-        // The request log records the body of a failed request; a rejected beacon's body is never kept.
-        req.body = {};
-        res.status(400).json({ error: "Invalid pinned-message beacon" });
-        return;
-      }
-      req.body = parsed.data;
-      const companyId = req.params.companyId as string;
-      const issueId = req.params.issueId as string;
-      if (!z.uuid().safeParse(companyId).success || !z.uuid().safeParse(issueId).success) {
-        res.status(400).json({ error: "Invalid pinned-message beacon" });
-        return;
-      }
-      assertBoard(req);
-      assertCompanyAccess(req, companyId);
-      if (!allowActor(getActorInfo(req).actorId)) {
-        res.status(429).json({ error: "Too many pinned-message beacons" });
-        return;
-      }
-      const body = req.body as ChatPinnedMessageBeacon;
-      // Every id must name this company's issue that the caller can read, a comment on that issue and one of that
-      // issue's runs. Anything else gets the same bare 404, so the route tells nothing about other ids.
-      const notFound = { error: "Not found" };
-      const issue = await getAccessibleResource(req, res, issues.getById(issueId).then(found =>
-        found?.companyId === companyId ? found : null), "Not found", notFound);
-      if (!issue) return;
-      const readable = await access.decide({
-        actor: req.actor,
-        action: "issue:read",
-        resource: {
-          type: "issue",
-          companyId: issue.companyId,
-          issueId: issue.id,
-          projectId: issue.projectId,
-          parentIssueId: issue.parentId,
-          assigneeAgentId: issue.assigneeAgentId,
-          assigneeUserId: issue.assigneeUserId,
-          status: issue.status,
-        },
-      });
-      const [comment] = readable.allowed ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
-        eq(issueComments.id, body.commentId), eq(issueComments.issueId, issue.id), eq(issueComments.companyId, issue.companyId))) : [];
-      const viewerUserId = getActorInfo(req).actorId;
-      const runs = comment ? await activity.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, [body.runId],
-        { skipLivenessBackfill: true }) : [];
-      if (!runs.some(run => run.runId === body.runId)) {
-        res.status(404).json(notFound);
-        return;
-      }
-      // Exactly the validated fields, in a fixed order: nothing from the request beyond them.
-      log({
-        commentId: body.commentId,
-        runId: body.runId,
-        linkedByWindow: body.linkedByWindow,
-        linkedBySnapshot: body.linkedBySnapshot,
-        openingReadSeen: body.openingReadSeen,
-        outputSeen: body.outputSeen,
-        windowRowStatus: body.windowRowStatus,
-        windowRowStartedAt: body.windowRowStartedAt,
-        socketConnected: body.socketConnected,
-        visibilityState: body.visibilityState,
-        secondsPinned: body.secondsPinned,
-      }, "chat pinned message beacon");
-      res.status(204).end();
-    },
-  );
-
-  return router;
+  return async (req, res) => {
+    const parsed = chatPinnedMessageBeaconSchema.safeParse(req.body);
+    // The request log records the body on failure. Never retain a rejected body's contents.
+    req.body = parsed.success ? parsed.data : {};
+    const companyId = req.params.companyId as string;
+    const issueId = req.params.issueId as string;
+    if (!parsed.success || !z.uuid().safeParse(companyId).success || !z.uuid().safeParse(issueId).success) {
+      res.status(400).json({ error: "Invalid pinned-message beacon" });
+      return;
+    }
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    const viewerUserId = getActorInfo(req).actorId;
+    if (!allowActor(viewerUserId)) {
+      res.status(429).json({ error: "Too many pinned-message beacons" });
+      return;
+    }
+    const body = parsed.data;
+    // Bind every id to the same readable issue. Use one response for all mismatches.
+    const notFound = { error: "Not found" };
+    const issue = await getAccessibleResource(req, res, issues.getById(issueId).then(found =>
+      found?.companyId === companyId ? found : null), "Not found", notFound);
+    if (!issue) return;
+    const readable = await access.decide({
+      actor: req.actor,
+      action: "issue:read",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        status: issue.status,
+      },
+    });
+    const [comment] = readable.allowed ? await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.id, body.commentId), eq(issueComments.issueId, issue.id), eq(issueComments.companyId, issue.companyId))) : [];
+    const runs = comment ? await activity.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, [body.runId],
+      { skipLivenessBackfill: true }) : [];
+    if (!runs.some(run => run.runId === body.runId)) {
+      res.status(404).json(notFound);
+      return;
+    }
+    // The strict schema admits only the diagnostic fields, never the message text.
+    log(body, "chat pinned message beacon");
+    res.status(204).end();
+  };
 }

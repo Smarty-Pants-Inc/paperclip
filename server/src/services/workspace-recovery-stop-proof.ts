@@ -6,9 +6,9 @@ import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
-import { createSystemRecovery, FINISHED_COORDINATOR_PHASES, isExhaustedStopProofWait, readStopProofRecovery, readSystemRecovery, STOP_PROOF_MAX_REARMS,
+import { createSystemRecovery, FINISHED_COORDINATOR_PHASES, isExhaustedStopProofWait, readStopProofRecovery, readSystemRecovery, stopProofRearmPending, STOP_PROOF_MAX_REARMS,
   STOP_PROOF_RECOVERY_KEY, STOP_PROOF_RECOVERY_SCHEMA, type SystemRecoveryState } from "./system-recovery-state.js";
-import { terminalWorkspaceRunStates, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
+import { terminalWorkspaceRunStates, workspaceRecoveryActionEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 
 type Coordinator = { leaseOwner: string | null; leaseExpiresAt?: Date | null; phase?: string | null };
 
@@ -92,21 +92,21 @@ export async function rearmExhaustedStopProof(db: Db, input: WorkspaceRecoverySo
         eq(nativeRunFinalizations.runId, input.runId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.id, input.runId))).for("update");
+    // Fork: recheck the same file obligation as the sweep, including resolved no-replay holds.
     const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
-      eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.id, input.actionId))).for("update");
+      eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.id, input.actionId),
+      workspaceRecoveryActionEligible())).for("update");
     if (!issue || !run || !action) return null;
     const system = readSystemRecovery(action.evidence);
     if (!system || system.generationId !== observed.generationId || system.revision !== observed.revision
-      || !isExhaustedStopProofWait(system) || system.sourceRunId !== run.id) return null;
-    if (!["active", "escalated"].includes(action.status)
-      || action.evidence.runId !== run.id || action.evidence.executionReconciliation || action.evidence.retainedSourceFallback) return null;
+      || !stopProofRearmPending(system, action.evidence) || system.sourceRunId !== run.id || action.evidence.runId !== run.id) return null;
     // The agent is provably gone: its run ended and nothing still executes or
     // finalizes it. The new attempt still proves the sandbox stop itself.
     const at = new Date(now);
     if (!sourceRunProvablyOver(run, coordinator, at)) return null;
     const marker = readStopProofRecovery(action.evidence);
     const rearms = marker?.rearms ?? 0;
-    if (rearms >= STOP_PROOF_MAX_REARMS || (marker?.nextRearmAt ?? 0) > now) return null;
+    if ((marker?.nextRearmAt ?? 0) > now) return null;
     // A lapsed owner of the finished coordinator would refuse the new attempt's stop check.
     const releasedLapsedOwner = await releaseLapsedCoordinatorOwner(tx, input, coordinator, at);
     // Any workspace recovery the worker owns: export holds and restore holds alike.

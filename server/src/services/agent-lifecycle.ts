@@ -22,9 +22,11 @@ import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } fro
 import { recordAgentStatusEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
+import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, initializeAgentHireWithMembership, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
 import { resolveApprovedHireRunner } from "./hire-proposal.js";
+import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fenceActiveCompanyAgentStopsInTransaction as fenceActiveCompanyStops } from "../modules/agent-lifecycle/index.js";
 import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
@@ -70,14 +72,15 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}, opt
     },
     async beforeStatusChange(tx, companyId, agentId, before, after) {
       await notifyAttentionRetentionWork(tx, { companyId });
+      const becameInvokable = !isAgentStatusInvokable(before) && isAgentStatusInvokable(after);
       if (before !== after) {
         afterTransactionCommit(() => publishLiveEvent({ companyId, type: "agent.status", payload: { agentId, status: after } }));
         await notifyStrandedAgentStatus(tx, { companyId, agentId });
-        await notifyAgentStatusDispatch(tx, { companyId, agentId });
+        await notifyAgentStatusDispatch(tx, { companyId, agentId, becameInvokable });
         await notifyDeferredExecutionEligibility(tx, { companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       }
-      if (!isAgentStatusInvokable(before) && isAgentStatusInvokable(after)) {
+      if (becameInvokable) {
         await notifyNativeResponsePresentation(tx, { companyId, agentId });
         await notifyNativeReviewResponse(tx, { companyId, agentId });
         await notifyChatInboundWakeNotices(tx, { companyId });
@@ -113,8 +116,10 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}, opt
     resolveApprovedHireRunner,
     prepareHire: prepareAgentHire,
     initializeHire: options.hiresGrantMembership ? initializeAgentHireWithMembership : initializeAgentHire,
+    initializeHeadless: initializeDurableAgentFiles,
     prepareHireApproval: prepareAgentHireApproval,
     completeHireApproval: completeAgentHireApproval,
+    afterHirePermissionsChange: async (tx, change) => { await retireInboxReadWhenRestrictionLifted(tx, change); },
   };
 }
 

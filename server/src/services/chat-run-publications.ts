@@ -1,10 +1,10 @@
 import { notifyChatNativeProgress } from "./chat-native-progress-notifications.js";
-import { allowsAutomaticRunPublication, chatRunProjectionWindow } from "./chat-run-publication-policy.js";
+import { chatRunProjectionWindow } from "./chat-run-publication-policy.js";
 import { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
 export { enqueueSafeNativeChatProgress } from "./chat-native-progress.js";
 import type { ChatRunMilestoneScope } from "./chat-run-milestone-notifications.js";
 import { notifyChatPublicationWork } from "./chat-work-notifications.js";
-import { and, asc, eq, gt, gte, inArray, isNull, ne, notExists, or, sql, desc } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, ne, notExists, or, sql, desc, Subquery } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -24,16 +24,17 @@ import { safeChatTaskUrl } from "./chat-task-url.js";
 import { hasChatRunOwnedProviderInteraction } from "./chat-interaction-arbitration.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "./heartbeat-run-summary.js";
 import { resolveChatOriginPublicationBindings } from "./issues.js";
-import { CHAT_MILESTONE_RUN_STATUSES, chatMilestoneRunColumns, chatRunMilestoneSweepSource } from "./chat-run-milestone-candidates.js";
+import { CHAT_MILESTONE_RUN_STATUSES, OWNERSHIP_ATTENTION_CODES, chatMilestoneRunColumns, chatRunMilestoneKey, chatRunMilestoneSweepSource } from "./chat-run-milestone-candidates.js";
+import {
+  chatRunMilestoneAllowsAutomaticRunPublication,
+  chatRunMilestoneBoundIssueId,
+  chatRunMilestoneConversationId,
+  chatRunMilestoneEndpointId,
+} from "./chat-run-milestone-candidates.js";
 import { authorizeNativeChatReviewPresentation } from "./native-runtime/native-chat-review-presentation.js";
 
 type SafeRunMilestone =
   "queued" | "working" | "waiting_for_input" | "completed" | "failed";
-
-const OWNERSHIP_ATTENTION_CODES = [
-  "native_execution_ownership_unverified",
-  "native_adopted_runner_authentication_timeout",
-] as const;
 
 export { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON };
 
@@ -130,8 +131,8 @@ export async function githubLatestTaskResponseUrl(
   )).where(and(
     eq(chatActions.companyId, input.companyId),
     eq(chatActions.endpointId, input.endpointId),
-    eq(chatActions.kind, "github_review_publication"),
-    eq(chatActions.status, "processed"),
+    sql`${chatActions.kind} = 'github_review_publication'`,
+    sql`${chatActions.status} = 'processed'`,
     sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
     sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
     sql`${chatActions.payload}->'session'->>'agentId' = (select ${chatEndpoints.assignedAgentId}::text from ${chatEndpoints}
@@ -175,7 +176,7 @@ export async function githubRunReplyState(
     .where(and(
       eq(chatActions.companyId, input.companyId),
       eq(chatActions.endpointId, input.endpointId),
-      eq(chatActions.kind, "github_review_publication"),
+      sql`${chatActions.kind} = 'github_review_publication'`,
       sql`${chatActions.payload}->'session'->>'companyId' = ${input.companyId}`,
       sql`${chatActions.payload}->'session'->>'issueId' = ${input.issueId}`,
       sql`${chatActions.payload}->'session'->>'runId' = ${input.runId}`,
@@ -344,15 +345,6 @@ const explicitlyAuthoredCommentReason = sql<boolean>`(
 function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneScope) {
   const run = chatMilestoneRunColumns;
   const issueIdFromContext = run.boundIssueId;
-  const milestoneFromStatus = sql<string>`case
-    when ${heartbeatRuns.status} = 'queued' then 'queued'
-    when ${heartbeatRuns.status} = 'running'
-      and ${inArray(heartbeatRuns.errorCode, [...OWNERSHIP_ATTENTION_CODES])}
-      then 'waiting_for_input'
-    when ${heartbeatRuns.status} = 'running' then 'working'
-    when ${heartbeatRuns.status} = 'succeeded' then 'completed'
-    else 'failed'
-  end`;
   const hasQuestionContinuationTarget = sql<boolean>`exists (
     select 1
     from issue_question_response_deliveries question_delivery
@@ -464,45 +456,29 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         // Keep PostgreSQL precision: a Date cursor can repeatedly select a
         // rejected page whose updated_at has submillisecond digits.
         runUpdatedAt: sql<string>`${heartbeatRuns.updatedAt}::text`,
-        issueId: chatConversations.issueId,
-        companyId: chatConversations.companyId,
-        endpointId: chatConversations.endpointId,
-        conversationId: chatConversations.id,
+        issueId: chatRunMilestoneBoundIssueId,
+        companyId: heartbeatRuns.companyId,
+        endpointId: chatRunMilestoneEndpointId,
+        conversationId: chatRunMilestoneConversationId,
         agentName: agents.name,
       })
-      .from(chatRunMilestoneSweepSource(since, scope))
-      .innerJoin(
-        chatConversations,
-        and(
-          eq(chatConversations.companyId, heartbeatRuns.companyId),
-          sql`${issueIdFromContext} = ${chatConversations.issueId}::text`,
-          inArray(chatConversations.state, ["active", "waiting"]),
-        ),
-      )
-      .innerJoin(
-        chatEndpoints,
-        and(
-          eq(chatEndpoints.companyId, chatConversations.companyId),
-          eq(chatEndpoints.id, chatConversations.endpointId),
-          eq(chatEndpoints.publicationMode, "automatic"),
-          eq(chatEndpoints.assignedAgentId, heartbeatRuns.agentId),
-        ),
-      )
+      .from(chatRunMilestoneSweepSource(since, scope, true))
       .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
-      .leftJoin(
-        chatPublications,
-        and(
-          eq(chatPublications.companyId, heartbeatRuns.companyId),
-          eq(chatPublications.endpointId, chatConversations.endpointId),
-          sql`${chatPublications.idempotencyKey} = 'run:' || ${heartbeatRuns.id}::text || ':' || ${milestoneFromStatus} || ':' || ${chatConversations.endpointId}::text`,
-        ),
-      )
+      // Fork: a look-up of one row by its unique key for each run and chat. As a plain join PostgreSQL could read all
+      // published news of the company to check the few runs of one task.
+      .leftJoinLateral(new Subquery(sql`select ${chatPublications.id} from ${chatPublications}
+        where ${chatPublications.companyId} = ${heartbeatRuns.companyId}
+          and ${chatPublications.endpointId} = ${chatRunMilestoneEndpointId}
+          and ${chatPublications.idempotencyKey} = ${chatRunMilestoneKey(chatRunMilestoneEndpointId)}
+        limit 1`, { id: chatPublications.id }, "chat_publications"), sql`true`)
       .where(
         and(
           inArray(heartbeatRuns.status, [...CHAT_MILESTONE_RUN_STATUSES]),
-          or(allowsAutomaticRunPublication(),
+          or(chatRunMilestoneAllowsAutomaticRunPublication,
             inArray(heartbeatRuns.status, ["succeeded", "interrupted", "failed", "timed_out", "cancelled"])),
-          or(
+          // Reject existing publications before lineage work or reading a large result.
+          sql`case when ${chatPublications.id} is not null then false
+          when (${or(
             and(
               sql`${run.contextSource} like 'chat:%'`,
               sql`not (${hasQuestionContinuationTarget})`,
@@ -526,32 +502,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
             hasConnectionContinuation,
             hasMonitorContinuation,
             hasTaskContinuation,
-          ),
-          // Heartbeat marks a run succeeded before the presentation resolver
-          // finishes. Waiting for its durable decision prevents a generic
-          // completion from racing an explicitly authored final comment.
-          // Only an unpublished succeeded run reads its result, outside the
-          // candidate fence: once per joined conversation row, and both
-          // conditions use that one copy.
-          sql`case when ${chatPublications.id} is null then (
-            ${heartbeatRuns.status} <> 'succeeded' or coalesce((
-              select (settled.result -> 'presentationDecision') is not null and coalesce(
-                settled.result->'nativeResult'->>'reportedWorkDisposition',
-                settled.result->'acceptedResult'->>'reportedWorkDisposition',
-                settled.result->'semanticResult'->'result'->>'reportedWorkDisposition', ''
-              ) <> 'yielded'
-              from (
-                select result_run.result_json || '{}'::jsonb as result
-                from heartbeat_runs result_run
-                where result_run.id = ${heartbeatRuns.id}
-                offset 0
-              ) settled
-            ), false)
-          ) else false end`,
-          // A successful or interrupted run's selected final remains its
-          // authoritative response. Filter it before LIMIT so a page of settled
-          // runs cannot starve later milestones.
-          or(
+          )}) is not true then false
+          when (${or(
             and(
               ne(heartbeatRuns.status, "succeeded"),
               ne(heartbeatRuns.status, "interrupted"),
@@ -570,19 +522,16 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
                 .where(
                   and(
                     eq(chatPublications.companyId, heartbeatRuns.companyId),
-                    eq(
-                      chatPublications.endpointId,
-                      chatConversations.endpointId,
-                    ),
-                    eq(chatPublications.conversationId, chatConversations.id),
+                    sql`${chatPublications.endpointId} = ${chatRunMilestoneEndpointId}`,
+                    sql`${chatPublications.conversationId} = ${chatRunMilestoneConversationId}`,
                     eq(issueComments.authorType, "agent"),
                     eq(issueComments.createdByRunId, heartbeatRuns.id),
                     explicitlyAuthoredCommentReason,
                   ),
                 ),
             ),
-          ),
-          or(
+          )}) is not true then false
+          when (${or(
             hasConnectionContinuation,
             hasMonitorContinuation,
             hasTaskContinuation,
@@ -590,7 +539,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
               select 1
               from ${chatMessageLinks}
               where ${chatMessageLinks.companyId} = ${heartbeatRuns.companyId}
-                and ${chatMessageLinks.conversationId} = ${chatConversations.id}
+                and ${chatMessageLinks.conversationId} = ${chatRunMilestoneConversationId}
                 and ${chatMessageLinks.direction} = 'inbound'
                 and ${chatMessageLinks.commentId} = any(${run.contextCommentIds})
             )`,
@@ -598,8 +547,8 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
               select 1
               from chat_publications prompt
               where prompt.company_id = ${heartbeatRuns.companyId}
-                and prompt.conversation_id = ${chatConversations.id}
-                and prompt.issue_id = ${chatConversations.issueId}
+                and prompt.conversation_id = ${chatRunMilestoneConversationId}
+                and prompt.issue_id = ${chatRunMilestoneBoundIssueId}
                 and prompt.state = 'published'
                 and prompt.payload ->> 'interactionId' = ${run.contextInteractionId}
                 and prompt.idempotency_key = 'interaction:' || (prompt.payload ->> 'interactionId') || ':' || prompt.endpoint_id::text
@@ -610,7 +559,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
               inner join chat_publications target_prompt
                 on target_prompt.company_id = target_delivery.company_id
                 and target_prompt.issue_id = target_delivery.issue_id
-                and target_prompt.conversation_id = ${chatConversations.id}
+                and target_prompt.conversation_id = ${chatRunMilestoneConversationId}
                 and target_prompt.payload ->> 'interactionId' = target_delivery.interaction_id::text
                 and target_prompt.idempotency_key = 'interaction:' || target_delivery.interaction_id::text || ':' || target_prompt.endpoint_id::text
                 and target_prompt.state = 'published'
@@ -618,13 +567,29 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
                 and target_delivery.target_run_id = ${heartbeatRuns.id}
                 and target_delivery.status in ('delivered', 'fallback_queued')
             )`,
-          ),
+          )}) is not true then false
+          when ${heartbeatRuns.status} <> 'succeeded' then true
+          -- Read the unpublished result once. A generic completion must not race
+          -- a selected final before the durable presentation decision is present.
+          else coalesce((
+            select (settled.result -> 'presentationDecision') is not null and coalesce(
+              settled.result->'nativeResult'->>'reportedWorkDisposition',
+              settled.result->'acceptedResult'->>'reportedWorkDisposition',
+              settled.result->'semanticResult'->'result'->>'reportedWorkDisposition', ''
+            ) <> 'yielded'
+            from (
+              select result_run.result_json || '{}'::jsonb as result
+              from heartbeat_runs result_run
+              where result_run.id = ${heartbeatRuns.id}
+              offset 0
+            ) settled
+          ), false) end`,
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-          scope?.issueId ? eq(chatConversations.issueId, scope.issueId) : undefined,
+          scope?.issueId ? sql`${chatRunMilestoneBoundIssueId} = ${scope.issueId}::uuid` : undefined,
           gte(heartbeatRuns.updatedAt, since),
           isNull(chatPublications.id),
           pageCursor
-            ? sql`(${heartbeatRuns.updatedAt}, ${heartbeatRuns.id}, ${chatConversations.id}) >
+            ? sql`(${heartbeatRuns.updatedAt}, ${heartbeatRuns.id}, ${chatRunMilestoneConversationId}) >
                 (${pageCursor.updatedAt}::timestamptz, ${pageCursor.runId}::uuid, ${pageCursor.conversationId}::uuid)`
             : undefined,
         ),
@@ -632,7 +597,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
       .orderBy(
         asc(heartbeatRuns.updatedAt),
         asc(heartbeatRuns.id),
-        asc(chatConversations.id),
+        asc(chatRunMilestoneConversationId),
       )
       .limit(pageSize);
   };

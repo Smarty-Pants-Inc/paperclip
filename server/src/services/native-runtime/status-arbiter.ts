@@ -1,14 +1,18 @@
+import type { ModelAfterRefusal, RefusedTurn } from "./model-after-refusal.fork.js";
 import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
-import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
+import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+  NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
+import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 
 /** A review request card's prompt limit (requestConfirmationPayloadSchema). */
 export const REVIEW_PROMPT_MAX_CHARS = 1_000;
@@ -32,6 +36,7 @@ export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
 /** The automatic continuation after a failed turn is used once per chain. */
 export const NATIVE_RUN_FAILED_RETRY_CAUSE = "native_run_failed";
+export const NATIVE_RUN_FAILED_CONTINUED_REASON = "run_failed_partial_evidence_preserved";
 export const NATIVE_RESPONSE_WAKE_WAITING_REASON = "response_wake_waiting_for_input";
 /** The continuation key of a server-settled "ended without an accepted finish" result; never a model's report. */
 export const NATIVE_FINISH_REFUSED_KEY_PREFIX = "native-finish-refused:";
@@ -40,6 +45,9 @@ export const EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST = "external_chat_res
 export const NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE = "native_blocker_superseded_by_queued_request";
 export const NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION =
   "The agent's turn failed again after Paperclip continued it automatically. The saved work is kept. Check the failed run, then Retry the task.";
+export const RETIRED_CASE_HANDOFF_SUPERSEDED_CODE = "retired_case_handoff_continuation_superseded";
+export const RETIRED_CASE_HANDOFF_ACTION =
+  "Cases and case handoffs were retired; continue or reassign the task explicitly.";
 
 export type NativeAuthoritativeIssueStatus =
   | "backlog"
@@ -62,6 +70,8 @@ export type NativeStatusEffect =
       requestKey?: string;
       prompt: string;
       detailsMarkdown?: string | null;
+      /** The locked card's addressee was changed by Claim or Transfer after binding. */
+      routedByPerson?: true;
       ownerUserId?: string | null;
       ownerAgentId?: string | null;
     }
@@ -83,7 +93,8 @@ export type NativeStatusEffect =
       owner: IssueUnblockDescriptor["owner"];
       action: string;
     }
-  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string }
+  // Fork: `taskModel` is the model the task goes on with; the committer writes it as the task's own choice.
+  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string; taskModel?: ModelAfterRefusal }
   | {
       kind: "record_finalization_error";
       cause: string;
@@ -234,6 +245,27 @@ export function supersedeHandedOffDecision(
   };
 }
 
+/** Keep the task's status and wake the same agent once, in the same conversation. */
+function continueFailedTurn(input: { agentId: string; priorIssueStatus: NativeAuthoritativeIssueStatus }, taskModel?: ModelAfterRefusal): NativeStatusDecision {
+  return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: "preserve",
+    toStatus: input.priorIssueStatus,
+    reasonCode: NATIVE_RUN_FAILED_CONTINUED_REASON,
+    unblockDescriptor: null,
+    effects: [
+      {
+        kind: "schedule_retry",
+        cause: NATIVE_RUN_FAILED_RETRY_CAUSE,
+        summary:
+          "Resume the persisted native run without opening a second provider session.",
+        agentId: input.agentId,
+        ...(taskModel ? { taskModel } : {}),
+      },
+    ],
+  };
+}
+
 /** Pure authority boundary: model prose is evidence, never a status command. */
 export function arbitrateNativeStatus(input: {
   assessment: NativeEvidenceAssessment;
@@ -264,7 +296,9 @@ export function arbitrateNativeStatus(input: {
   planNotProduced?: boolean;
   monitorWaitAuthorized?: boolean;
   monitorWaitCleared?: boolean;
-  caseHandoffAuthorized?: boolean;
+  /** An accepted result saved by the previous release carried `continuation.kind === "case_handoff"`. */
+  retiredCaseHandoffContinuation?: boolean;
+  retiredCaseHandoffSuperseded?: boolean;
   /** The saved timer already admitted another run and this run no longer owns checkout. */
   monitorWaitDispatched?: boolean;
   monitorWaitPreserved?: boolean;
@@ -297,9 +331,20 @@ export function arbitrateNativeStatus(input: {
   executionReviewStageStarts?: boolean;
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
+  providerPolicyRefused?: boolean;
+  /** Fork: the turn of a task was refused, before or after some work, and what follows (model-after-refusal.fork.ts). */
+  refusedTurn?: RefusedTurn | null;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
+  /** Fork: the run's turn carries the Runner's verified pi_tool_call_limit_reached notice. */
+  toolCallLimitStopped?: boolean;
+  /** The same turn tried to wait without a pending wait after hitting the cap. */
+  externalWaitRefusedAfterCap?: boolean;
+  /** Fork: consecutive tool-call-limit continuations this run already is (0 for a first run). */
+  toolCallLimitContinuationCount?: number;
+  /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
+  toolCallLimitBlockerNeedsPerson?: boolean;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -357,11 +402,20 @@ export function arbitrateNativeStatus(input: {
     statusAction: "preserve", toStatus: input.priorIssueStatus,
     reasonCode: "provider_failure_authority_superseded", unblockDescriptor: null, effects: [],
   };
-  if (input.caseHandoffAuthorized) return {
+  if (input.retiredCaseHandoffSuperseded) return {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: "preserve", toStatus: input.priorIssueStatus,
-    reasonCode: "case_handoff_waiting_for_release", unblockDescriptor: null,
-    effects: [{ kind: "release_checkout" }],
+    reasonCode: RETIRED_CASE_HANDOFF_SUPERSEDED_CODE, unblockDescriptor: null, effects: [],
+  };
+  if (input.retiredCaseHandoffContinuation) return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: "blocked", toStatus: "blocked",
+    reasonCode: RETIRED_CASE_HANDOFF_CONTINUATION_CODE,
+    unblockDescriptor: { owner: "board", action: RETIRED_CASE_HANDOFF_ACTION },
+    effects: [
+      { kind: "release_checkout" },
+      { kind: "bind_blocker", owner: "board", action: RETIRED_CASE_HANDOFF_ACTION },
+    ],
   };
   // The agent replied but the completion contract refused every report it made, so the turn ended without
   // an accepted finish. That is not a failure: the task keeps its status and waits for the next input, as after a
@@ -373,6 +427,34 @@ export function arbitrateNativeStatus(input: {
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
+  const heldByOther = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog" || input.priorIssueStatus === "in_review"
+    || Boolean(input.governanceGate) || input.hasUnresolvedIssueBlockers || input.hasActivePauseHold;
+  const { refusedTurn } = input;
+  // Fork: the task goes on once more, on the listed model.
+  if (refusedTurn?.next && input.terminalState === "failed" && !heldByOther) return continueFailedTurn(input, refusedTurn.next);
+  // Fork: a refusal after some work is held for the same reason, when a rule applies to it or the one continuation is used up.
+  const refusedAfterWork = refusedTurn && (refusedTurn.flagged || refusedTurn.next || refusedTurn.stop || input.failedTurnContinuationUsed);
+  if ((input.providerPolicyRefused || refusedAfterWork) && input.terminalState === "failed") {
+    // Never repeat the refused prompt, replace an existing block, or take a task out of review.
+    // Fork: a reason that names the models, where there is one.
+    const action = (refusedTurn?.review ? "The model refused this review. " : "")
+      + (refusedTurn?.stop ?? "The provider refused the task's text. Change the text or the model, then start a fresh session.")
+      // What waited for the turn starts nothing (heldAfterRefusedReview in model-after-refusal.fork.ts), and the person reads it here.
+      + (refusedTurn?.review ? " Messages that were written meanwhile were not put to the model. They stay in the task until a person starts it again." : "");
+    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
+      || input.priorIssueStatus === "in_review";
+    // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task. A person's message can
+    // have taken the turn between two flags: the second is still the second.
+    if (refusedTurn?.flagged && !refusedTurn.before.length && !refusedTurn.stop && !input.failedTurnContinuationUsed && !heldByOther) return continueFailedTurn(input);
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: preserve ? "preserve" : "blocked",
+      toStatus: preserve ? input.priorIssueStatus : "blocked",
+      reasonCode: PROVIDER_POLICY_REFUSAL,
+      unblockDescriptor: preserve ? null : { owner: "board", action },
+      effects: preserve ? [{ kind: "release_checkout" }] : [{ kind: "bind_blocker", owner: "board", action }],
+    };
+  }
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
     if (input.nativeReviewOutcome === "pending") {
@@ -441,6 +523,58 @@ export function arbitrateNativeStatus(input: {
       ],
     };
   }
+  // Fork: the Pi driver's per-run tool-call cap stopped the run before the task was finished. Paperclip continues
+  // the task on the same session. An external wait requires a later refused finish on that turn, not just a cap.
+  // A blocker for a person or another agent still binds below.
+  const toolCallLimitBlocker = input.assessment.blocker;
+  // An agent that obeys the cap's refusal ends its turn with a plain reply. The Runner then synthesizes a done
+  // result whose only evidence is that reply (provider:<provider>:agent-message, provider_backend.rs terminal_events);
+  // after the cap that is unfinished work, never a completion. A real paperclip_finish cites its own evidence.
+  const runnerFallbackDone = input.assessment.reportedDisposition === "done"
+    && input.assessment.criterionAssessments.length > 0
+    && input.assessment.criterionAssessments.every(criterion => criterion.evidenceRefs.length > 0
+      && criterion.evidenceRefs.every(evidence => /^provider:[a-z0-9_]+:agent-message$/u.test(evidence.ref)));
+  const toolCallLimitUnfinished = runnerFallbackDone || (input.assessment.reportedDisposition === "blocked"
+    ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId && !input.toolCallLimitBlockerNeedsPerson
+      && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
+      && (["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
+        || (toolCallLimitBlocker!.ownerKind === "external" && input.externalWaitRefusedAfterCap === true))
+    : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
+      : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
+        && input.assessment.reportedDisposition !== "needs_review");
+  // A report that asks a person for an actionable review keeps that request: the review card is made below, never a retry.
+  if (input.toolCallLimitStopped && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
+    && !input.nativeReviewOutcome && !input.governanceGate &&
+      !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
+      input.priorIssueStatus === "in_progress") {
+    if (input.hasQueuedChatRequest || input.hasPendingChildCompletion) {
+      // The incoming request or child report owns its own delivery. Do not put a retry ahead of it.
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: input.hasQueuedChatRequest ? NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE : "native_child_completion_pending",
+        unblockDescriptor: null, effects: [{ kind: "release_checkout" }],
+      };
+    }
+    if ((input.toolCallLimitContinuationCount ?? 0) < NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS) {
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: NATIVE_TOOL_CALL_LIMIT_CODE, unblockDescriptor: null,
+        effects: [
+          { kind: "schedule_retry", cause: NATIVE_TOOL_CALL_LIMIT_CODE, summary: "Continue the task on the same session.", agentId: input.agentId },
+          ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
+        ],
+      };
+    }
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "blocked", toStatus: "blocked",
+      reasonCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+      unblockDescriptor: { owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION },
+      effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION }],
+    };
+  }
   if (input.nativeReviewOutcome) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -480,22 +614,7 @@ export function arbitrateNativeStatus(input: {
         effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION }],
       };
     }
-    return {
-      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-      statusAction: "preserve",
-      toStatus: input.priorIssueStatus,
-      reasonCode: "run_failed_partial_evidence_preserved",
-      unblockDescriptor: null,
-      effects: [
-        {
-          kind: "schedule_retry",
-          cause: NATIVE_RUN_FAILED_RETRY_CAUSE,
-          summary:
-            "Resume the persisted native run without opening a second provider session.",
-          agentId: input.agentId,
-        },
-      ],
-    };
+    return continueFailedTurn(input);
   }
   if (input.governanceGate) {
     if (
@@ -568,27 +687,7 @@ export function arbitrateNativeStatus(input: {
     input.hasUnresolvedIssueBlockers === true &&
     (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || (input.assessment.continuation?.kind === "monitor" && !authorizedMonitorWait))
   ) {
-    // Naming a dependency's agent in blocker.owner is descriptive only; the
-    // reporting assignee keeps this task and resumes when the dependency finishes.
-    const owner =
-      input.assessment.blocker?.boardOwned &&
-      input.assessment.blocker.ownerKind !== "agent"
-        ? humanBlockerOwner(input.assessment.blocker)
-        : { agentId: input.agentId };
-    return {
-      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-      statusAction: "blocked",
-      toStatus: "blocked",
-      reasonCode: "durable_dependency_blocker_bound",
-      unblockDescriptor: {
-        owner,
-        action:
-          input.assessment.blocker?.unblockAction ??
-          "Wait for the issue's durable dependency blockers to complete.",
-      },
-      // Dependency completion owns the wake and resumes the current assignee.
-      effects: [],
-    };
+    return nativeDependencyWaitDecision(input.agentId, input.assessment.blocker);
   }
   if (input.requiredQualityReviewSatisfied === false && input.assessment.reportedDisposition === "done") {
     return {
@@ -643,6 +742,11 @@ export function arbitrateNativeStatus(input: {
       // The durable outbox/deferred wake already owns exactly one continuation.
       effects: [{ kind: "release_checkout" }],
     };
+  }
+  // Fork: a Plan-mode run that says it's done without a plan to review doesn't close its task. It gets the answer that a
+  // wait without a plan gets below. A reviewer's recorded approval still completes the task.
+  if (complete && input.planNotProduced === true && !input.isConversation && input.executionStageApprovedByRun !== true) {
+    return { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, ...planNotProducedDecision(input) };
   }
   if (complete && input.executionReviewStageStarts === true) {
     return {
@@ -971,7 +1075,6 @@ export function arbitrateNativeStatus(input: {
   if (
     input.assessment.reportedDisposition === "yielded" &&
     input.assessment.continuation &&
-    input.assessment.continuation.kind !== "case_handoff" &&
     !unfinishedResponseWait
   ) {
     return {
@@ -991,8 +1094,32 @@ export function arbitrateNativeStatus(input: {
       ],
     };
   }
-  // A current response that admits blocking work must use the server's bounded
-  // repair path, not a passive wait or a model-chosen continuation retry key.
+  return incompleteNativeWorkDecision(input);
+}
+
+// Naming a dependency's agent is descriptive only. Dependency completion owns
+// the wake and resumes the current assignee, including after a dropped review.
+export function nativeDependencyWaitDecision(agentId: string, blocker: NativeEvidenceAssessment["blocker"]): NativeStatusDecision {
+  return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: "blocked",
+    toStatus: "blocked",
+    reasonCode: "durable_dependency_blocker_bound",
+    unblockDescriptor: {
+      owner: blocker?.boardOwned && blocker.ownerKind !== "agent" ? humanBlockerOwner(blocker) : { agentId },
+      action: blocker?.unblockAction ?? "Wait for the issue's durable dependency blockers to complete.",
+    },
+    effects: [],
+  };
+}
+
+// A current response that admits blocking work must use the server's bounded
+// repair path, not a passive wait or a model-chosen continuation retry key.
+export function incompleteNativeWorkDecision(input: {
+  agentId: string;
+  priorIssueStatus: NativeAuthoritativeIssueStatus;
+  allowIncompleteContinuation?: boolean;
+}): NativeStatusDecision {
   if (input.allowIncompleteContinuation === false) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,

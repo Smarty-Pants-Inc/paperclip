@@ -4,6 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveAccessibleTaskChannelPaths } from "./native-task-channels.js";
 import { runExecutionContinuation } from "./native-task-context.js";
+import { agentVisibleContinuation } from "../withheld-answers.js";
 
 export interface NativeTaskContextAccess {
   companyId: string;
@@ -47,9 +48,11 @@ export async function readableNativeTaskContextIssueIds(db: Db, access: NativeTa
 
 /** Saved evidence never bypasses a child's current privacy or channel access. */
 export async function authorizedRunExecutionContinuation(db: Db, access: NativeTaskContextAccess,
-  contextSnapshot: unknown, issueId: string) {
-  const saved = runExecutionContinuation(contextSnapshot, issueId);
-  const continuation = saved.executionContinuation;
+  contextSnapshot: unknown, issueId: string, runId: string) {
+  const stored = runExecutionContinuation(contextSnapshot, issueId).executionContinuation;
+  // Ours: returned to the agent as it may read it, masked like the provider input (withheld-answers.ts).
+  const continuation = stored && await agentVisibleContinuation(db, stored, { companyId: access.companyId, issueId, runId });
+  const saved = continuation ? { executionContinuation: continuation } : {};
   if (!continuation || !Array.isArray(continuation.interactionOutcomes)) return saved;
   const permitted = await readableNativeTaskContextIssueIds(db, access, continuationReviewIssueIds(continuation));
   return { executionContinuation: { ...continuation,

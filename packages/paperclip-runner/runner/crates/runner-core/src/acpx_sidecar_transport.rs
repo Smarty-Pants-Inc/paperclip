@@ -276,6 +276,9 @@ impl AcpxSidecarTransport {
             "antigravity" => &[
                 "GEMINI_API_KEY",
                 "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+                "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER",
+                "PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME",
+                "PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH",
             ],
             _ => {
                 return Err(LocalRunnerError::invalid(
@@ -360,6 +363,7 @@ impl AcpxSidecarTransport {
                 "AWS_DEFAULT_REGION",
                 "AWS_EC2_METADATA_DISABLED",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
                 "ANTHROPIC_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -395,11 +399,13 @@ impl AcpxSidecarTransport {
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
+                "USER",
+                "LOGNAME",
             ]);
         }
         if agent == "claude" && std::env::var_os("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME").is_some()
         {
-            keys.push("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME");
+            keys.extend_from_slice(&["PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "USER", "LOGNAME"]);
         }
         if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
             let conflicting: &[&str] = match agent {
@@ -410,6 +416,7 @@ impl AcpxSidecarTransport {
                 ],
                 "antigravity" => &[
                     "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+                    "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER",
                     "GEMINI_API_KEY",
                 ],
                 "grok" => &["PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET", "XAI_API_KEY"],
@@ -1465,6 +1472,11 @@ fn response_error_classification(error: &ResponseError) -> &'static str {
         "ACPX_MODEL_SELECTION_UNAVAILABLE" => return "model_selection_unavailable",
         "ACPX_EFFECTIVE_MODEL_MISMATCH" => return "effective_model_mismatch",
         "ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE" => return ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE,
+        "AGY_VERSION_UNAVAILABLE" => return "agy_version_unavailable",
+        "AGY_VERSION_UNSUPPORTED" => return "agy_version_unsupported",
+        "AGY_SIGN_IN_REQUIRED" => return "agy_sign_in_required",
+        "AGY_SIGN_IN_STATUS_UNKNOWN" => return "agy_sign_in_status_unknown",
+        "AGY_CREDITS_NOT_OFF" => return "agy_credits_not_off",
         // A typed /swarm refusal: the request cannot run as sent, so it waits for the user.
         "ANTIGRAVITY_SWARM_UNAVAILABLE" => return "antigravity_swarm_unavailable",
         "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED" => return "antigravity_swarm_sign_in_required",
