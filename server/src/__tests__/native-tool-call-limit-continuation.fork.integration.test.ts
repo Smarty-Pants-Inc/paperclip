@@ -2,7 +2,7 @@
 // Fork: when the Pi driver's per-run tool-call cap stops a run, Paperclip continues the task itself on the same task
 // session, as it does for the Runner's receipt limit, instead of binding the agent's block on its own limit to the board.
 // Real PostgreSQL, the real control-plane port (the Runner's notice and the run result are appended through it), the
-// real finalizer, arbiter and committer; nothing is mocked.
+// real finalizer, arbiter and committer. The relayed-comment test uses a scripted provider for the next turn.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -38,6 +38,7 @@ import { requestTaskRetry } from "../services/task-retry.js";
 import { attentionService } from "../services/attention.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { capWakeRoutes } from "./helpers/cap-wake-routes.fork.js";
+import { completingBackend } from "./helpers/completing-native-backend.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL, type PrpEvent, type PrpStructuredRunResult, type PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -451,14 +452,40 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   const pluginHost = () => buildHostServices(db, randomUUID(), "paperclip.gateway", createPluginEventBus(), undefined,
     { heartbeatRuntimeEnv: {} });
 
-  it("still coalesces a relayed user comment into an ordinary scheduled agent continuation", async () => {
-    const { issueId, retries } = await capRun({ notice: "none", blocker: { ...selfBlocker, scope: "task_wide" } });
+  it.each(["unnamed", "same", "different"])("hears a relayed user comment once (scheduled continuation's person: %s)", async person => {
+    const worker = randomUUID(), writer = person === "different" ? randomUUID() : userId;
+    if (writer !== userId) {
+      await db.insert(authUsers).values({ id: writer, name: "Writer", email: `${writer}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: writer, status: "active", membershipRole: "member" });
+    }
+    await db.insert(agents).values({ id: worker, companyId, name: worker, status: "active", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
+    const { issueId, runId, retries } = await capRun({ notice: "none", blocker: { ...selfBlocker, owner: { kind: "agent", name: worker }, scope: "task_wide" },
+      beforeFinalize: async (_, id) => {
+        if (person !== "unnamed") await db.update(heartbeatRuns).set({ responsibleUserId: userId }).where(eq(heartbeatRuns.id, id));
+      } }, worker);
     expect(retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: "native_agent_blocker_continuation" }]);
-    const comment = await pluginHost().issues.createComment({ companyId, issueId, actorUserId: userId, body: "Include this detail." });
-    expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.requestedByActorId, userId), sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`)))
-      .toMatchObject([{ status: "coalesced", runId: retries[0]!.id }]);
-  });
+    const plan = retries[0]!, body = "Include this detail.";
+    const comment = await pluginHost().issues.createComment({ companyId, issueId, actorUserId: writer, body });
+    const receipt = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, worker),
+      eq(agentWakeupRequests.requestedByActorId, writer), sql`${agentWakeupRequests.payload}->>'commentId' = ${comment.id}`));
+    expect(await receipt()).toMatchObject([person === "same" ? { status: "coalesced", runId: plan.id } : { status: "deferred_issue_execution", runId: null }]);
+    // An unnamed retry can take the task owner's message only once its claim establishes the owner.
+    await release(runId);
+    await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: plan.id, now: plan.scheduledRetryAt! });
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: completingBackend(db, { finishesTask: true }) });
+    for (let i = 0; i < 2; i++) {
+      await heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+      await heartbeat.drainActiveRunExecutions();
+    }
+    const turns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, worker), sql`${heartbeatRuns.id} <> ${runId}`))
+      .orderBy(heartbeatRuns.startedAt);
+    const heard = { status: "succeeded", responsibleUserId: writer, contextSnapshot: { executionContinuation: { objective: body } } };
+    expect(turns).toMatchObject(person === "different" ? [
+      { id: plan.id, status: "succeeded", responsibleUserId: userId, contextSnapshot: { executionContinuation: { objective: "Ship the release notes" } } }, heard,
+    ] : [{ id: plan.id, ...heard }]);
+    expect(turns.filter(turn => JSON.stringify(turn.contextSnapshot?.executionContinuation)?.includes(comment.id))).toHaveLength(1);
+    expect(await receipt()).toMatchObject([{ status: person === "same" ? "coalesced" : person === "unnamed" ? "cancelled" : "completed" }]);
+  }, 60_000);
 
   async function pendingCap(label: string, options: {
     companyId?: string; orphaned?: boolean; projectLater?: boolean; completedPrerequisite?: string;
