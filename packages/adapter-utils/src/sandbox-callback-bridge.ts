@@ -473,8 +473,9 @@ export function runSandboxBridgeControlCommand(
     normalizeTimeoutMs(input.timeoutMs, MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS),
     MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS,
   );
+  // Fork: a command that may be sent twice has time for both, the pause between them, and what a provider asks after a silent one.
   return withTimeout(runner.execute({ ...input, timeoutMs: controlTimeoutMs }),
-    controlTimeoutMs, "Sandbox bridge control command");
+    input.repeatAfterMs === undefined ? controlTimeoutMs : 2 * controlTimeoutMs + 15_000, "Sandbox bridge control command");
 }
 
 async function runShell(
@@ -484,6 +485,7 @@ async function runShell(
   timeoutMs: number,
   shellCommand: "bash" | "sh" = "sh",
   stdin?: string,
+  repeatAfterMs?: number,
 ): Promise<RunProcessResult> {
   return await runSandboxBridgeControlCommand(runner, {
     command: shellCommand,
@@ -494,6 +496,7 @@ async function runShell(
     },
     timeoutMs,
     stdin,
+    ...(repeatAfterMs === undefined ? {} : { repeatAfterMs }),
     // Every command that rides this helper is bridge control-plane plumbing:
     // input delivery, output read, callback relay, and queue/setup bookkeeping.
     // It must run concurrently with the agent, so force it off the persistent
