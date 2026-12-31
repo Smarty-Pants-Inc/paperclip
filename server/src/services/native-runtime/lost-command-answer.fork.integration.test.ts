@@ -34,12 +34,15 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
   afterEach(async () => { await t?.close(); });
 
   /** The server's own periodic work, some minutes later. */
-  async function pass() {
+  async function pass(other: Awaited<ReturnType<Task["otherServer"]>> | null) {
     const later = new Date(Date.now() + 20 * 60_000);
-    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-    await t.heartbeat.drainActiveRunExecutions();
+    if (other) await other.takesOver();
+    else {
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.drainActiveRunExecutions();
+    }
     await settleUnrecoverableExecutions(t.db, later);
-    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await deliverReconciledExecutions(t.db, other ? other.wakeup as never : t.heartbeat.wakeup);
     await t.db.execute(sql`update environment_leases set metadata = jsonb_set(metadata, '{releaseDeferral,retryAt}', to_jsonb('2000-01-01T00:00:00.000Z'::text)) where metadata ? 'releaseDeferral'`);
     await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0 });
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
@@ -86,18 +89,33 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
     ["the start of the Runner", "did run", "an agent", isLaunch],
     ["the start of the Runner", "did not run", "an agent", isLaunch],
     ["the start of the Runner", "did run, and its mark is seen late", "an agent", isLaunch],
+    ["the start of the Runner", "ran only when nobody waited any more", "an agent", isLaunch],
+    ["the start of the Runner", "did not run, and another server goes on", "a person", isLaunch],
+    ["the start of the Runner", "ran only when nobody waited any more, and another server goes on", "an agent", isLaunch],
   ] as const)("goes on in the same conversation: %s got no answer, and it %s, after the message of %s", async (_what, ran, who, which) => {
     const { first, launches } = await answeredMarch(which);
+    const other = ran.endsWith("another server goes on") ? await t.otherServer() : null;
     let lost = false, looks = 0;
+    let late: (() => Promise<unknown>) | undefined;
+    const stops: [number, string, number][] = [];
     t.provider.around = async (args, run) => {
       if (!lost && which(args)) {
         lost = true;
         if (ran.startsWith("did run")) await run();
+        if (ran.startsWith("ran only")) late = run;
         throw unconfirmed();
       }
       if (lost && args[2] === mark) {
         looks++;
         if (ran.endsWith("seen late") && looks < 4) throw unconfirmed();
+      }
+      if (late && args[2] === "paperclip-runner-retired-stop") {
+        // Measure before the lease can be stopped. A successful reply alone isn't proof.
+        const before = t.livingRunners();
+        const result = await run();
+        stops.push([before, result.stdout.trim(), t.livingRunners()]);
+        console.info("Retired Runner: before, reply, after", stops.at(-1));
+        return result;
       }
       return run();
     };
@@ -111,14 +129,26 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
       expect.soft(attempt?.status).toBe("failed");
       expect.soft(attempt?.error).toContain(unconfirmed().message);
     }
+    if (late) {
+      await late();
+      await expect.poll(t.livingRunners, { timeout: 10_000 }).toBe(1);
+    }
+    // Make this attempt due only after the delayed launch is alive. The chosen server takes
+    // the recovery claim itself, not just a possible later wake for a different run.
+    if (which === isLaunch && attempt?.status === "failed") {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
+        .where(eq(nativeRunFinalizations.runId, attempt.id));
+    }
     await expect.poll(async () => {
       if (await t.heard(WORDS)) return 1;
-      await pass();
+      await pass(other);
       return t.heard(WORDS);
     }, { timeout: 120_000 }).toBe(1);
     await t.drain();
     const runs = await t.runs(), last = runs.at(-1)!;
     const seen = runs.map(run => `${run.status} ${run.errorCode ?? "-"}`).join("\n");
+    console.info("Follow-up", ran, JSON.stringify({ launches, before: (await t.turns()).map(turn => turn.before),
+      deliveries: await t.heard(WORDS), sameSession: last.nativeSessionId === first.nativeSessionId, status: last.status }));
     expect.soft(last.status, seen).toBe("succeeded");
     expect.soft(last.nativeSessionId, seen).toBe(first.nativeSessionId);
     expect.soft((await t.opens()).filter(open => open.event === "start"), "one conversation").toHaveLength(1);
@@ -127,7 +157,9 @@ describeEmbeddedPostgres("a start whose sandbox provider doesn't confirm one com
     if (ran.startsWith("did run") && which === isLaunch) {
       expect.soft(runs.map(run => run.status), seen).toEqual(["succeeded", "succeeded"]);
     }
-    expect(launches).toEqual(Array(2).fill({ server: "first", living: 0 }));
+    if (late) expect.soft(stops, "the mark-bound stop itself removed the live Runner").toContainEqual([1, "stopped", 0]);
+    const servers = ["first", ...(late ? ["first"] : []), other ? "other" : "first"];
+    expect(launches).toEqual(servers.map(server => ({ server, living: 0 })));
   }, 280_000);
 
   boxIt.each(["answered", "RPC timeout", "lost", "lost with a disconnect"])(
