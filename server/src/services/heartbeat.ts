@@ -4942,6 +4942,7 @@ export function heartbeatService(
               configFreshness: configFreshnessResultMetadata,
               skillVersionsReplayed: preparedSession.skillVersionsReplayed,
               instructionsReplayed: preparedSession.instructionsReplayed,
+              antigravitySourceRunId: preparedSession.antigravitySourceRunId,
               settingsKept: preparedSession.settingsKept,
               settingsNotice: preparedSession.settingsNotice,
               connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,

@@ -1069,7 +1069,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerRemoteProviderPackPath:
                 providerPackPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
               stopTaskForReassignment: createReassignmentStop(db, input.services),
-              enqueueWakeup,
+              // A tools refresh ends this turn. Coalescing its wake into the run that
+              // is yielding would leave no next turn to use the new instructions.
+              enqueueWakeup: nativeExecution.provider.kind === "acpx" && nativeExecution.provider.agent === "antigravity"
+                ? (target, wake) => enqueueWakeup(target, wake.contextSnapshot.source === "connection_tools.refreshed"
+                  && wake.contextSnapshot.refreshTools === true ? { ...wake, allowRunCoalescing: false } : wake)
+                : enqueueWakeup,
               syncIssueExternalObjects: externalObjectService(db, {
                 pluginWorkerManager: options.pluginWorkerManager,
                 enabled: async () => (await instanceSettings.getExperimental()).enableExternalObjects === true,

@@ -235,6 +235,70 @@ fn runtime_context_session_identity(context: &Value) -> Option<Value> {
     Some(identity)
 }
 
+// A cold, authenticated Antigravity launch can read a new entry, connection
+// notes and new versions of the selected skills. Compare the normalized copies:
+// the descriptor that reaches the sidecar must still contain the new grants.
+fn antigravity_grants_match(mut current: Value, mut prior: Value, same_text: bool) -> bool {
+    fn clear_content(bundle: &mut Value) -> Option<()> {
+        let object = bundle.as_object_mut()?;
+        let digest = object.get("digest")?.as_str()?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        for key in ["digest", "manifestDigest", "fileCount", "totalBytes"] {
+            object.remove(key);
+        }
+        Some(())
+    }
+    let entry_changed = current.pointer("/instructions/bundle/digest")
+        != prior.pointer("/instructions/bundle/digest");
+    let notes_changed =
+        current.get("connectionInstructions") != prior.get("connectionInstructions");
+    if !same_text && !entry_changed && !notes_changed {
+        return false;
+    }
+    for context in [&mut current, &mut prior] {
+        let Some(object) = context.as_object_mut() else {
+            return false;
+        };
+        if let Some(notes) = object.remove("connectionInstructions") {
+            if !notes.as_object().is_some_and(|n| {
+                n.len() == 2 && notes["text"].is_string() && notes["digest"].is_string()
+            }) {
+                return false;
+            }
+        }
+        if entry_changed
+            && context
+                .pointer_mut("/instructions/bundle")
+                .and_then(clear_content)
+                .is_none()
+        {
+            return false;
+        }
+    }
+    let (Some(next), Some(saved)) = (
+        current.get_mut("skills").and_then(Value::as_array_mut),
+        prior.get_mut("skills").and_then(Value::as_array_mut),
+    ) else {
+        return false;
+    };
+    for (new, old) in next.iter_mut().zip(saved) {
+        if new.get("versionId") == old.get("versionId") {
+            continue;
+        }
+        for skill in [new, old] {
+            if !skill["versionId"].as_str().is_some_and(|id| !id.is_empty())
+                || skill.get_mut("bundle").and_then(clear_content).is_none()
+            {
+                return false;
+            }
+            skill["versionId"] = Value::Null;
+        }
+    }
+    current == prior
+}
+
 // Mirrors only the canonical asset suffix from composeNativeSystemInstructions.
 // No replacement is allowed inside the prompt or a user's custom entry.
 fn registered_asset_suffix(context: &Value) -> Option<String> {
@@ -2132,19 +2196,23 @@ impl AcpxCommandExecutor {
             // New runs rotate authenticated instruction text and registered
             // file-copy grants. Preserve mainline MCP refresh while comparing
             // every remaining context identity, including unknown policy fields.
-            let compatible = runtime_context_session_identity(&durable_descriptor.runtime_context)
-                .zip(runtime_context_session_identity(
-                    &previous_descriptor.runtime_context,
-                ))
-                .is_some_and(|(current, prior)| current == prior);
             let grants_changed = descriptor.instructions != state.descriptor.instructions
                 || descriptor.runtime_context != state.descriptor.runtime_context;
             let text_compatible = attachment_policy == RunAttachmentPolicy::AuthenticatedRunGrants
                 || only_registered_asset_text_changed(&descriptor, &state.descriptor);
-            if !compatible
-                || !text_compatible
-                || (grants_changed && descriptor.run_id == state.descriptor.run_id)
-            {
+            let compatible = runtime_context_session_identity(&durable_descriptor.runtime_context)
+                .zip(runtime_context_session_identity(
+                    &previous_descriptor.runtime_context,
+                ))
+                .is_some_and(|(current, prior)| {
+                    (current == prior && text_compatible)
+                        || (descriptor.agent == "antigravity"
+                            && descriptor.run_id != state.descriptor.run_id
+                            && payload.get("paperclipNextAuthority").is_none()
+                            && self.session.is_none()
+                            && antigravity_grants_match(current, prior, text_compatible))
+                });
+            if !compatible || (grants_changed && descriptor.run_id == state.descriptor.run_id) {
                 return Err(DurableRunnerError::invalid(
                     "ACPX run.attach changed runtime context outside a new authenticated run",
                 ));
@@ -5511,7 +5579,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn antigravity_attachment_rotates_only_authenticated_asset_paths() {
+    fn antigravity_attachment_refreshes_selected_context_only_on_cold_run() {
         authenticated_run_grant_attachment("antigravity");
     }
 
@@ -5564,6 +5632,8 @@ mod tests {
             "mcp": {"assignmentSetId": "assignment-1", "digest": "e".repeat(64), "bindingId": "old-run-binding"},
             "futurePolicy": {"companyId": "company-1"},
         });
+        descriptor_value["runtimeContext"]["skills"][0]["versionId"] = json!("v1");
+        descriptor_value["runtimeContext"]["skills"][0]["runtimeName"] = json!("orchard");
         if matches!(agent, "claude" | "grok" | "codex" | "antigravity") {
             descriptor_value["instructions"] = json!(format!(
                 "Pinned prompt. Custom entry mentioning /old-bundle.\n\n{}",
@@ -5835,6 +5905,42 @@ mod tests {
         original.rotate_authority(&attached_config);
         assert_eq!(original.context.run_id, "run-2");
         assert!(!marker.exists());
+        if agent == "antigravity" {
+            let mut update = descriptor_value.clone();
+            update["runtimeContext"]["skills"][0]["versionId"] = json!("v2");
+            update["runtimeContext"]["skills"][0]["bundle"]["digest"] = json!("f".repeat(64));
+            update["runtimeContext"]["instructions"]["bundle"]["digest"] = json!("a".repeat(64));
+            update["runtimeContext"]["connectionInstructions"] =
+                json!({"text": "New note", "digest": "b".repeat(64)});
+            update["instructions"] = json!(descriptor_value["instructions"]
+                .as_str()
+                .unwrap()
+                .replace("Custom entry", "Updated entry. New note"));
+            assert!(attached.attach_run(&json!({"provider": update})).is_err());
+            update["runId"] = json!("run-3");
+            let mut next = attached_config.clone();
+            next.run_id = "run-3".to_owned();
+            let mut cold = AcpxCommandExecutor::with_runner_config(&directory, &next);
+            cold.restore().unwrap();
+            for pointer in [
+                "/prompt/digest",
+                "/futurePolicy/companyId",
+                "/skills/0/key",
+                "/skills/0/runtimeName",
+            ] {
+                let mut other = update.clone();
+                *other["runtimeContext"].pointer_mut(pointer).unwrap() = json!("unrelated");
+                assert!(
+                    cold.attach_run(&json!({"provider": other})).is_err(),
+                    "{pointer}"
+                );
+            }
+            cold.attach_run(&json!({"provider": update})).unwrap();
+            let saved = &cold.state.as_ref().unwrap().descriptor;
+            assert_eq!(saved.instructions, update["instructions"]);
+            assert_eq!(saved.runtime_context, update["runtimeContext"]);
+        }
+
         fs::remove_dir_all(directory).unwrap();
     }
 
