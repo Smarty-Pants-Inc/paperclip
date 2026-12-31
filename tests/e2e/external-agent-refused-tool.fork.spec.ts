@@ -67,6 +67,30 @@ test("an external agent hears that a tool request was refused, ends its turn and
   }
 });
 
+test("a missing document and a conflicting title get public errors without changing the title twice", async ({ instance }) => {
+  const { task, start, send } = await setup();
+  const answers: Json[] = [];
+  const worker = await start(async ({ offer, tool }) => {
+    if (!String(offer.text).includes("check the title")) return;
+    answers.push(await tool("read_document", { key: "missing" }));
+    const idempotencyKey = randomUUID();
+    answers.push(await tool("set_task_title", { title: "First title", onlyIfProvisional: false, idempotencyKey }));
+    answers.push(await tool("set_task_title", { title: "Other title", onlyIfProvisional: false, idempotencyKey }));
+  });
+  try {
+    const issue = await task("Please check the title.");
+    await expect.poll(() => answers.length, { timeout: 60_000 }).toBe(3);
+    expect(answers[0]).toMatchObject({ isError: true, result: { error: "paperclip_runner_document_not_found" } });
+    expect(answers[1].isError).toBe(false);
+    expect(answers[2]).toMatchObject({ isError: true, result: { error: "Task title idempotency key was already used with different arguments" } });
+    await expect.poll(async () => (await send("GET", `/issues/${issue}`)).status, { timeout: 60_000 }).toBe("done");
+    expect((await send("GET", `/issues/${issue}`)).title).toBe("First title");
+    expect(worker.errors).toEqual([]);
+  } finally {
+    await worker.stop();
+  }
+});
+
 test("a failed wake after create_task commits recovers the saved answer on restart", async ({ instance }) => {
   const { task, start, send } = await setup();
   const db = path.join(instance.home, "instances/default/db");

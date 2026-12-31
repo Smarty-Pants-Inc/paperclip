@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -22,6 +23,7 @@ interface TestServer {
 export const test = base.extend<{ instance: TestServer }>({
   instance: async ({}, use) => {
     const home = fs.mkdtempSync(path.resolve(os.tmpdir(), "refused-tool-e2e-"));
+    const authSecret = randomUUID(), jwtSecret = randomUUID();
     let child: ChildProcess | undefined;
     async function start() {
       const health = () => fetch(`${BASE}/api/health`).then(r => r.ok, () => false);
@@ -36,7 +38,7 @@ export const test = base.extend<{ instance: TestServer }>({
           PAPERCLIP_PUBLIC_URL: "https://paperclip.test", PAPERCLIP_ALLOWED_HOSTNAMES: "paperclip.test,127.0.0.1,localhost",
           PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_MIGRATION_AUTO_APPLY: "true", PAPERCLIP_DB_BACKUP_ENABLED: "false",
           PAPERCLIP_TELEMETRY_DISABLED: "1", DO_NOT_TRACK: "1", PAPERCLIP_ANNOUNCEMENTS_ENABLED: "false",
-          BETTER_AUTH_SECRET: "refused-tool-e2e-auth-secret-0123456789", PAPERCLIP_AGENT_JWT_SECRET: "refused-tool-e2e-jwt-secret-0123456789",
+          BETTER_AUTH_SECRET: authSecret, PAPERCLIP_AGENT_JWT_SECRET: jwtSecret,
           ...(binary ? { PAPERCLIP_RUNNER_BINARY: path.resolve(binary) } : {}),
         },
       });

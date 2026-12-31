@@ -301,7 +301,7 @@ const TRANSACTIONAL_RECOVERY_REFUSALS = new Set([
 // Only these handlers do all their writing inside the receipt transaction.
 // In particular, reassignment may already have stopped work, and file and
 // instruction tools may already have changed storage. This is NOT a replay list.
-const ROLLBACK_ONLY_WRITES = new Set([
+const ROLLBACK_SAFE_WRITES = new Set([
   ...TRANSACTIONAL_RECEIPT_OPERATIONS, "request_human_input", "report_progress",
   "create_task", "set_dependencies", "set_task_monitor",
 ]);
@@ -363,9 +363,12 @@ const RECOVERABLE_READ_ERRORS = new Set([
   "paperclip_runner_approval_not_found", "paperclip_runner_tool_input_invalid",
   "paperclip_runner_read_result_too_large",
 ]);
-function readRefusal(error: unknown): error is Error {
-  return error instanceof Error && (RECOVERABLE_READ_ERRORS.has(error.message.split(":")[0]!)
-    || (error instanceof HttpError && [400, 404, 422].includes(error.status)));
+function readRefusal(error: unknown, phase: "live" | "recovery"): error is Error {
+  if (error instanceof HttpError) return [400, 404, 422].includes(error.status);
+  if (!(error instanceof Error)) return false;
+  // Preserve recovery's named errors with details. For live calls, a prefix
+  // alone does not make the rest public; mark those at the throw site.
+  return RECOVERABLE_READ_ERRORS.has(phase === "live" ? error.message : error.message.split(":")[0]!);
 }
 // A tool result travels as one durable PRP command. A document read larger than
 // that bound cannot be journaled: it would disconnect the run, and restart
@@ -373,9 +376,9 @@ function readRefusal(error: unknown): error is Error {
 function boundedDocumentRead<T>(tool: string, result: T): T {
   const bytes = Buffer.byteLength(JSON.stringify(result) ?? "");
   if (bytes <= RUNNER_TOOL_RESULT_MAX_BYTES) return result;
-  throw new Error(`paperclip_runner_read_result_too_large: The ${tool} result is ${bytes} bytes, above the `
+  throw refused(tool, new Error(`paperclip_runner_read_result_too_large: The ${tool} result is ${bytes} bytes, above the `
     + `${RUNNER_TOOL_RESULT_MAX_BYTES}-byte limit for one tool result.`
-    + (tool === "list_document_revisions" ? " Request fewer revisions with a smaller limit, such as limit: 1." : ""));
+    + (tool === "list_document_revisions" ? " Request fewer revisions with a smaller limit, such as limit: 1." : "")));
 }
 const idSimilarity = (left: string, right: string) => {
   const a = left.toLowerCase(), b = right.toLowerCase();
@@ -1092,7 +1095,7 @@ export class PaperclipRunnerToolAuthority {
     } catch (error) {
       // A known read failure is a tool outcome, not a failed transport. Keep
       // authorization, uncertain effects, and unexpected storage errors fatal.
-      if (!readRefusal(error)) throw error;
+      if (!readRefusal(error, "recovery")) throw error;
       await this.binding.assertBridgeAuthority?.();
       await this.#boundContext();
       return { isError: true, result: {
@@ -1157,7 +1160,7 @@ export class PaperclipRunnerToolAuthority {
       return await asAgentCall(() => this.#execute(call));
     } catch (error) {
       if (RECOVERABLE_READ_OPERATIONS.has(call.tool) && !this.binding.assignedMcpTools?.has(call.tool)
-        && !isConnectorTool(call.tool) && readRefusal(error)) throw refused(call.tool, error);
+        && !isConnectorTool(call.tool) && readRefusal(error, "live")) throw refused(call.tool, error);
       throw error;
     }
   }
@@ -1931,7 +1934,7 @@ export class PaperclipRunnerToolAuthority {
         await this.#refuseLowTrustCompanyRead(context, call.tool);
         const actorId = requiredString(input.actorId);
         const actor = await agentService(this.db).getById(actorId);
-        if (!actor || actor.companyId !== this.binding.companyId) throw await this.#agentNotFound(actorId);
+        if (!actor || actor.companyId !== this.binding.companyId) throw refused(call.tool, await this.#agentNotFound(actorId));
         return { actor: redactedActor(actor) };
       }
       case "list_approvals":
@@ -3644,7 +3647,7 @@ export class PaperclipRunnerToolAuthority {
   async #reportProgress(input: Record<string, unknown>): Promise<unknown> {
     const body = typeof input.body === "string" ? input.body.trim() : "";
     const idempotencyKey = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
-    if (!body || !idempotencyKey) throw new Error("paperclip_runner_tool_input_invalid");
+    if (!body || !idempotencyKey) throw refused("report_progress", new Error("paperclip_runner_tool_input_invalid"));
     const kvLabels = normalizeRunnerKvLabelsInput(input.kvLabels);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt(
@@ -3789,7 +3792,7 @@ export class PaperclipRunnerToolAuthority {
     const assigneeAgentId = assigneeUserId ? null : input.assigneeActorId == null ? this.binding.agentId : requiredString(input.assigneeActorId);
     if (assigneeAgentId) {
       const assignee = await agentService(this.db).getById(assigneeAgentId);
-      if (!assignee || assignee.companyId !== this.binding.companyId) throw await this.#agentNotFound(assigneeAgentId);
+      if (!assignee || assignee.companyId !== this.binding.companyId) throw refused("create_task", await this.#agentNotFound(assigneeAgentId));
     }
     const priority = input.priority === "critical" || input.priority === "high"
       || input.priority === "medium" || input.priority === "low"
@@ -4415,7 +4418,13 @@ export class PaperclipRunnerToolAuthority {
       } as const;
       return receiptOnly
         ? setIssueTitle(tx as unknown as Db, this.binding.companyId, this.binding.issueId, titleInput, actor, { receiptOnly: true })
-        : setIssueTitle(tx as unknown as Db, this.binding.companyId, this.binding.issueId, titleInput, actor);
+        : setIssueTitle(tx as unknown as Db, this.binding.companyId, this.binding.issueId, titleInput, actor)
+          .catch((error: unknown) => {
+            // Title receipts have their own transaction. Do not include the
+            // publish or external sync below in this refusal boundary.
+            if (transactionalRefusal(error)) throw refused("set_task_title", error);
+            throw error;
+          });
     });
     if (!receipt) return undefined;
     const { result, publication } = receipt;
@@ -5265,7 +5274,7 @@ export class PaperclipRunnerToolAuthority {
         await options.onDefinitePreCommitFailure?.().catch(() => undefined);
         // Inside the callback: the transaction must roll back. Neither a
         // failed COMMIT nor a later publish/wake passes through this catch.
-        if (effect && !options.receiptOnly && ROLLBACK_ONLY_WRITES.has(operationId) && transactionalRefusal(error)) {
+        if (effect && !options.receiptOnly && ROLLBACK_SAFE_WRITES.has(operationId) && transactionalRefusal(error)) {
           throw refused(operationId, error);
         }
         throw error;
@@ -5383,7 +5392,7 @@ export class PaperclipRunnerToolAuthority {
     const kind = interactionKinds[
       interactionKind as keyof typeof interactionKinds
     ];
-    if (!kind) throw new Error("paperclip_runner_interaction_kind_invalid");
+    if (!kind) throw refused("request_human_input", new Error("paperclip_runner_interaction_kind_invalid"));
     const prompt = requiredString(input.prompt);
     const idempotencyKey = requiredString(input.idempotencyKey);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
