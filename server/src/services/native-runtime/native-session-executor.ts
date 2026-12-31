@@ -11672,8 +11672,10 @@ export function piPackPredecessorMatches(
   return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
     previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
     previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
-    matchesNativeSessionContinuation(previous, execution,
-      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
+    // Match the recovered conversation across an idle-policy change. The
+    // separate process-reuse check still requires the exact launch digest.
+    matchesRemoteWarmExecution(previous, execution,
+      { toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
         piLegacyMcpDigest: crossing ? release.piLegacyMcpDigest : undefined,
         allowPiSkillVersionChange: crossing && release.allowPiSkillVersionChange,
         allowPiSettingsChange: release.allowPiSettingsChange });
@@ -14078,10 +14080,10 @@ function armWarmNativeSessionIdleTimer(
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
-        if (released) return;
-        if (armOrigin === "asked_again") logger.info({ runId: current.runId, issueId: current.issueId, askedClose: current.askedCloses?.count },
+        // Detaching ends our ownership, but leaves the parked Runner for its next controller.
+        if (!released && armOrigin === "asked_again") logger.info({ runId: current.runId, issueId: current.issueId, askedClose: current.askedCloses?.count },
           "warm native session closed and saved; the other server's run can have it");
-        runAfterIdleClose(current);
+        if (!released) runAfterIdleClose(current);
         await recordProvenWarmOwnerClose(current);
       })
       .catch(error => {

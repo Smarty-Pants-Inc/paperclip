@@ -1264,7 +1264,7 @@ export function nativeRuntimeContextsMatch(
 /**
  * smarty-dev#25608: a Pi launch, a resumed session included, reads its selected
  * skills from a fresh lease (--skill) and lists them at startup. A new saved
- * version of the same selected skills therefore reaches a resumed Pi session.
+ * version or an added selected skill therefore reaches a resumed Pi session.
  * Key, runtime name and every other runtime-context input must still match;
  * unversioned skills keep their exact bundle. Only a cold resume may use this:
  * a live warm process still holds its admitted lease and is never reattached.
@@ -1280,26 +1280,25 @@ export function piSkillVersionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
-/** The saved skills with the current version of each one whose version changed; null when anything else about the skills differs. */
+/** Every prior key and runtime name must survive. Only selected, versioned skills can be added. */
 function replayedSkillVersions(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot) {
-  if (previous.skills.length !== current.skills.length) return null;
   const currentByKey = new Map(current.skills.map(skill => [skill.key, skill]));
+  if (currentByKey.size !== current.skills.length) return null;
   let changed = false;
-  const skills: NativeRuntimeContextSnapshot["skills"] = [];
   for (const skill of previous.skills) {
     const next = currentByKey.get(skill.key);
-    if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return null;
-    if (skill.versionId === null) { skills.push(skill); continue; }
-    // An unchanged immutable version must keep its exact bytes.
+    if (!next || next.runtimeName !== skill.runtimeName) return null;
+    currentByKey.delete(skill.key);
     if (next.versionId === skill.versionId) {
       if (next.bundle.digest !== skill.bundle.digest) return null;
-      skills.push(skill);
-      continue;
+    } else {
+      if (!skill.versionId || !next.versionId) return null;
+      changed = true;
     }
-    changed = true;
-    skills.push(next);
   }
-  return { changed, skills };
+  // Automatic app and connector files need their own authorization.
+  for (const added of currentByKey.values()) if (!added.versionId) return null;
+  return { changed: changed || currentByKey.size > 0, skills: current.skills };
 }
 
 /**
