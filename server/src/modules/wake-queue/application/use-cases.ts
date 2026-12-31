@@ -242,6 +242,8 @@ async function runReleaseDrain(
           issue = resumed;
         }
         await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+          ...(issue.status === "blocked" && candidate.payload.interactionKind === "ask_user_questions"
+            ? { consumedByRunId: run.id } : {}),
           reason: "Interaction response consumed by the successful live run", now: input.now });
         continue;
       }

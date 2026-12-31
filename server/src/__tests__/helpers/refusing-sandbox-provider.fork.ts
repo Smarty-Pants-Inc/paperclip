@@ -187,6 +187,14 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      const release = () => {
+        if (!existsSync(shared + "/release-turn")) return;
+        watcher.close();
+        renameSync(shared + "/release-turn", shared + "/released");
+        child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
+      };
+      const watcher = require("node:fs").watch(shared, release);
+      release();
       return;
     }
   }
@@ -647,6 +655,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     },
     /** The next program's reply has no end but a Stop. */ holdReply: () => writeFile(join(shared, "hold-reply"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    releaseTurn: () => writeFile(join(shared, "release-turn"), ""),
     /** Every turn from now on works until it is told to stop, or answers as before. */
     endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
     /** When an endless turn was at work, every quarter of a second. */
