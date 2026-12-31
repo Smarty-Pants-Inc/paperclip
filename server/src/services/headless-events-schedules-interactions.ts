@@ -4,7 +4,7 @@ import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { closedPlace } from "./new-private-root.js";
-import { markIsForPeople, touchesToSave } from "./item-mark.js";
+import { markIsForPeople, sameTouches, touchesToSave } from "./item-mark.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -37,6 +37,7 @@ import {
   type BoardEventView,
   type DeploymentMode,
   type InteractionView,
+  type ItemTouch,
   type IssueThreadInteractionPayload,
   type IssueThreadInteractionResult,
   type RequestConfirmationPayload,
@@ -251,6 +252,13 @@ async function resolveAddresseeAgentId(
   return match.id;
 }
 
+/** Ours: a request that repeats a key with another mark is another request. The first card keeps the mark it was asked with. */
+function assertSameMark(card: { touches: string[] | null }, input: { touches?: ItemTouch[]; idempotencyKey?: string }) {
+  if (!sameTouches(card.touches, input.touches)) {
+    throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: input.idempotencyKey });
+  }
+}
+
 export async function askOnIssue(
   db: Db,
   issueId: string,
@@ -293,6 +301,7 @@ export async function askOnIssue(
         )
         .limit(1);
       if (existing) {
+        assertSameMark(existing, input);
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
         const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
@@ -542,6 +551,7 @@ export async function confirmOnIssue(
         )
         .limit(1);
       if (existing) {
+        assertSameMark(existing, input);
         const cursor = await getLatestCompanyEventCursor(tx, issue.companyId);
         const [card] = actor.principalType === "agent" ? await withholdHeldAnswers(tx, issue.companyId, [existing]) : [existing];
         return {
@@ -830,7 +840,9 @@ async function resolveInteractionOnIssue(
 
     if (
       isGovernedAction ||
-      (interaction.effectiveResolverPolicy === "human_only" &&
+      ((interaction.effectiveResolverPolicy === "human_only" ||
+        // Ours: as in the audience check of the card's own routes, not_creator keeps its name on a card that its mark closes to agents.
+        (interaction.effectiveResolverPolicy === "not_creator" && markIsForPeople(interaction))) &&
         actor.principalType === "agent")
     ) {
       throw forbidden("This interaction requires a human resolver", {
