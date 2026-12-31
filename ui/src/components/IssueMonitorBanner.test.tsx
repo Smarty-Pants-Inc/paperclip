@@ -148,6 +148,10 @@ it("omits the reply wake copy and centers Check now for a scheduled monitor", ()
     <IssueMonitorComposerStrip issue={monitoredIssue()} onCheckNow={() => {}} />,
   );
   expect(stripContainer.textContent).toContain("Watching: github_pr_checks");
+  // A look the agent booked for itself must not read as if the task were asleep.
+  expect(stripContainer.textContent).toContain("You can write any time");
+  expect(stripContainer.textContent).toContain("The agent also checks back by itself in");
+  expect(stripContainer.textContent).not.toContain("Resumes in");
   expect(stripContainer.textContent).not.toContain("wakes the agent now");
   expect(stripContainer.textContent).not.toContain("before the scheduled check");
   expect(stripContainer.querySelector("p")).toBeNull();

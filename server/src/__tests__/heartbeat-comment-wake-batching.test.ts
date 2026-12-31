@@ -33,6 +33,7 @@ import {
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { issueService } from "../services/issues.js";
 import { hasPendingNativeChildCompletion } from "../services/native-runtime/native-child-completion-delivery.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { isRetiredExternalChatQuestionSource, questionResponseDeliveryService } from "../services/question-response-delivery.js";
@@ -2165,7 +2166,7 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
     }
   }, 120_000);
 
-  async function startAssignedRunWithDeferredChildCompletion(input: {
+  async function startAssignedRun(input: {
     gateway: Awaited<ReturnType<typeof createControlledGatewayServer>>;
     title: string;
     firstRunComment?: boolean;
@@ -2206,6 +2207,12 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
     });
     await waitFor(() => input.gateway.getAgentPayloads().length >= 1);
 
+    return { companyId, agentId, issueId, heartbeat, firstRun: firstRun!, firstRunComment };
+  }
+
+  async function startAssignedRunWithDeferredChildCompletion(input: Parameters<typeof startAssignedRun>[0]) {
+    const task = await startAssignedRun(input);
+    const { companyId, agentId, issueId } = task;
     const childCompletionIntentId = randomUUID();
     const childCompletionWakeId = randomUUID();
     const childCompletionContext = { issueId, taskId: issueId, wakeReason: "issue_children_completed",
@@ -2221,7 +2228,7 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
       requestedByActorType: "system", requestedByActorId: `native-status-wake-dispatch:${childCompletionIntentId}`,
       payload: { issueId, taskId: issueId, _paperclipWakeContext: childCompletionContext },
     }]);
-    return { companyId, agentId, issueId, heartbeat, firstRun: firstRun!, firstRunComment, childCompletionWakeId };
+    return { ...task, childCompletionWakeId };
   }
 
   async function closeIssueAndFinishFirstRun(
@@ -2240,6 +2247,139 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
       return run?.status === "succeeded";
     }, 90_000);
   }
+
+  type RunningTask = Awaited<ReturnType<typeof startAssignedRun>>;
+
+  async function askAgain({ companyId, issueId, agentId, heartbeat }: RunningTask, body: string, sender?: string) {
+    const authorAgentId = sender ?? (await db.insert(agents).values({
+      companyId, name: body, role: "engineer", status: "idle", adapterType: "process",
+    }).returning())[0].id;
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorAgentId, authorType: "agent", body,
+    }).returning();
+    const resume = { commentId: comment.id, resumeIntent: true, followUpRequested: true };
+    expect(await heartbeat.wakeup(agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "agent", requestedByActorId: authorAgentId,
+      payload: { issueId, mutation: "comment", ...resume },
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+        wakeCommentId: comment.id, ...resume },
+    })).toBeNull();
+    return comment;
+  }
+
+  // The last scripted turn finishes its work. Leaving it open would itself request a disposition repair.
+  async function withRunningTask(
+    lastTurn: number | null,
+    exercise: (task: RunningTask, gateway: Parameters<typeof startAssignedRun>[0]["gateway"]) => Promise<void>,
+    child = true,
+  ) {
+    let task: RunningTask;
+    const gateway = await createControlledGatewayServer(async turn => {
+      if (turn === lastTurn) await db.update(issues).set({ status: "done" }).where(eq(issues.id, task.issueId));
+    });
+    try {
+      task = await (child ? startAssignedRunWithDeferredChildCompletion : startAssignedRun)({
+        gateway, title: "Check the column totals",
+      });
+      await exercise(task, gateway);
+    } finally {
+      gateway.releaseFirstWait();
+      await heartbeatService(db).drainActiveRunExecutions();
+      await gateway.close();
+    }
+  }
+
+  it.each(["Slack after child", "Slack alone", "Slack after agent", "Slack on Done", "GitHub alone"] as const)(
+    "keeps the saved reply route when an agent asks again: %s", async scenario => {
+      const child = !scenario.endsWith("alone");
+      await withRunningTask(3, async (task, gateway) => {
+        const { companyId, issueId, agentId, heartbeat } = task;
+        const earlier = scenario === "Slack after agent" || scenario === "Slack on Done"
+          ? await askAgain(task, "Correct the April total") : null;
+        const [message] = await db.insert(issueComments)
+          .values(wakeUserCommentRow(companyId, issueId, "user-1", "Send the table back here")).returning();
+        // Start at the inbound queue boundary: the thread already has its own saved turn.
+        const route = { issueId, taskId: issueId, source: scenario === "GitHub alone" ? "chat:github" : "chat:slack", chatConversationId: randomUUID(),
+          wakeReason: "External chat message received", wakeCommentId: message.id, wakeCommentIds: [message.id] };
+        const [channel] = await db.insert(agentWakeupRequests).values({
+          companyId, agentId, source: "assignment", triggerDetail: "system", reason: "issue_execution_deferred",
+          requestedByActorType: "user", requestedByActorId: "user-1", status: "deferred_issue_execution",
+          idempotencyKey: `chat-inbound:${randomUUID()}`,
+          payload: { issueId, mutation: "chat_message_received", wakeCommentId: message.id, _paperclipWakeContext: route },
+        }).returning();
+        const request = earlier ?? await askAgain(task, "Correct the April total");
+        const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, channel.id));
+        if (scenario === "Slack on Done") await closeIssueAndFinishFirstRun(gateway, issueId, task.firstRun.id);
+        else gateway.releaseFirstWait();
+        await heartbeat.drainActiveRunExecutions();
+        expect(saved).toEqual(channel);
+        const turns = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))
+          .orderBy(asc(heartbeatRuns.createdAt))).slice(1);
+        const channelFirst = !child || scenario === "Slack on Done";
+        expect(turns[channelFirst ? 0 : 1]).toMatchObject({ wakeupRequestId: channel.id, contextSnapshot: route, status: "succeeded" });
+        const sent = await Promise.all(gateway.getAgentPayloads().slice(1).map(readGatewayWakePayload));
+        expect(sent.map(wake => wake.commentIds)).toEqual(channelFirst ? [[message.id], [request.id]] : [[request.id], [message.id]]);
+      }, child);
+    }, 120_000,
+  );
+
+  it.each([1, 3])("delivers each agent request once (count: %i) on the saved child turn when the run finishes the task", async count => {
+    await withRunningTask(2, async (task, gateway) => {
+      const child = await selectDeferredWakeForAgent(task.companyId, task.agentId);
+      const first = await askAgain(task, "Review April");
+      const requests = count === 1 ? [first] : [
+        first, await askAgain(task, "Review May"), await askAgain(task, "Review June", first.authorAgentId!),
+      ];
+      expect(await hasPendingNativeChildCompletion(db, { companyId: task.companyId, issueId: task.issueId,
+        agentId: task.agentId, runId: task.firstRun.id, sourceIntentId: null })).toBe(true);
+      await closeIssueAndFinishFirstRun(gateway, task.issueId, task.firstRun.id);
+      await task.heartbeat.drainActiveRunExecutions();
+      const runs = await db.select({ wakeupRequestId: heartbeatRuns.wakeupRequestId, status: heartbeatRuns.status })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.agentId, task.agentId))
+        .orderBy(asc(heartbeatRuns.createdAt));
+      expect(runs.slice(1)).toMatchObject([{ wakeupRequestId: child!.id, status: "succeeded" }]);
+      const sent = gateway.getAgentPayloads().slice(1);
+      expect(sent).toHaveLength(1);
+      expect(await readGatewayWakePayload(sent[0])).toMatchObject({ commentIds: requests.map(c => c.id) });
+      for (const request of requests) expect(sent[0].message).toContain(request.body);
+    });
+  }, 120_000);
+
+  it.each([["done", true], ["cancelled", true], ["done", false]] as const)(
+    "keeps a person's later %s decision after an agent asks again (child: %s)", async (status, child) => {
+      await withRunningTask(null, async (task, gateway) => {
+        await askAgain(task, "Update April");
+        await issueService(db).update(task.issueId, { status, actorUserId: "user-1" });
+        gateway.releaseFirstWait();
+        await task.heartbeat.drainActiveRunExecutions();
+        const [issue] = await db.select().from(issues).where(eq(issues.id, task.issueId));
+        expect(issue.status).toBe(status);
+        expect(gateway.getAgentPayloads()).toHaveLength(1);
+        expect(await selectDeferredWakeForAgent(task.companyId, task.agentId)).toBeNull();
+      }, child);
+    }, 120_000,
+  );
+
+  it("keeps a person's ordinary comment in its turn when an agent asks again", async () => {
+    await withRunningTask(3, async (task, gateway) => {
+      const { companyId, agentId, issueId, heartbeat } = task;
+      const [message] = await db.insert(issueComments)
+        .values(wakeUserCommentRow(companyId, issueId, "user-1", "Include a header")).returning();
+      await heartbeat.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: "user-1",
+        payload: { issueId, commentId: message.id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: message.id, wakeCommentId: message.id },
+      });
+      const request = await askAgain(task, "Round the totals");
+      await closeIssueAndFinishFirstRun(gateway, issueId, task.firstRun.id);
+      await heartbeat.drainActiveRunExecutions();
+      const sent = await Promise.all(gateway.getAgentPayloads().slice(1).map(readGatewayWakePayload));
+      expect(sent.map(wake => wake.commentIds)).toEqual([[message.id], [request.id]]);
+    });
+  }, 120_000);
 
   it("keeps a pending child completion visible to the finish gate after a person's comment merges into its deferred wake", async () => {
     const gateway = await createControlledGatewayServer();

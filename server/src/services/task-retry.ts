@@ -675,13 +675,17 @@ function admitTaskRetry(input: TaskRetryRequest) {
       for (const action of records) {
         const previous = readSystemRecovery(action.evidence);
         if (!previous || previous.sourceRunId !== action.evidence.runId) continue;
-        const bindsOnly = previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous)
+        // The look at the saved files left this hold to the interrupted start, which goes on in the old folder by itself. A new
+        // generation would send the task into an empty one.
+        const leftToInterruption = previous.state === "exhausted"
+          && (action.evidence.retainedSourceFallbackCheck as { reason?: unknown } | undefined)?.reason === "interruption_owns_retired_attach";
+        const bindsOnly = leftToInterruption || previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous)
           || (previous.state === "exhausted" && previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId);
         if (!bindsOnly && (recoveryOwner.get(String(action.evidence.runId)) !== action.id || renewedSources.has(previous.sourceRunId))) continue;
         // A completed preservation still owns its snapshot evidence. Bind the
         // new intent so sibling holds can select that same continuation, without
         // repeating recovery or renewing its attempt budget.
-        if (previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous) || (previous.state === "exhausted"
+        if (leftToInterruption || previous.state === "complete" || previous.state === "running" || savedFilesUnrecoverable(previous) || (previous.state === "exhausted"
             && previous.failure?.retryClass === "use_alternative_strategy" && !previous.freshAttemptRunId)) {
           await updateSystemRecovery(db, { companyId: issue.companyId, issueId: issue.id, runId: previous.sourceRunId,
             actionId: action.id }, previous, { ...previous, intentId: active?.id ?? id });
