@@ -17,6 +17,7 @@ import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
 import { projectPinKey, usePinnedNavigation } from "@/hooks/usePinnedNavigation";
 import { useDialogActions } from "@/context/DialogContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { isFloat } from "@/float/float";
 import {
   buildCoordinatorRecents,
   recordProjectRecentVisit,
@@ -229,6 +230,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   } = useRecentTasks({ companyId: session.isSuccess ? companyId : null, userId, pinnedTaskIds });
   const recentTasksSettled = settled !== false;
   const { isMobile, setSidebarOpen } = useSidebar();
+  // With Float on a computer the organization and Search stand above this list, and New task on the pages themselves.
+  const floatFrame = isFloat() && !isMobile;
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
   // and re-fire a background recent-task warmup.
@@ -370,7 +373,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     </Button>;
     if (key === "/decisions") return <SidebarNavItem className={className} to={key} label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />;
     if (key === "/issues") return <div className="group/coordinator-new relative">
-      <SidebarNavItem to={key} label="Tasks" icon={CircleCheck} className={cn(className, "pr-24")} linkHandlers={tasksPrefetchHandlers} />
+      <SidebarNavItem to={key} end={isFloat()} label="Tasks" icon={CircleCheck} className={cn(className, "pr-24")} linkHandlers={tasksPrefetchHandlers} />
       <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
         className="absolute right-17 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
     </div>;
@@ -380,7 +383,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     <div className="design-sidebar-primary">
       <div ref={primaryNavRef} className="design-sidebar-primary my-2">
         {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}
-        {short && renderPinnedPage("new-task", "design-sidebar-item")}
+        {short && !floatFrame && renderPinnedPage("new-task", "design-sidebar-item")}
         {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} renderPage={renderPinnedPage} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.canPin ? pinnedNavigation.toggle : undefined} />}
       </div>
       {unpinnedDestinations.length > 0 && <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
@@ -402,10 +405,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     </div>
   );
   return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full min-w-0">
-    <div className="design-sidebar-brand">
+    {floatFrame ? null : <div className="design-sidebar-brand">
       <SidebarCompanyMenu />
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
-    </div>
+    </div>}
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
       <SidebarPrimaryAgents companyId={companyId} userId={userId} agents={agents.data ?? NO_AGENTS} unreadAgentIds={unreadChatAgentIds}
         open={smartiesOpen} onOpenChange={setSmartiesOpen} />

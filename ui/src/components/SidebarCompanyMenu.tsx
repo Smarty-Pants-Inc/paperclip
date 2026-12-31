@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import {
   Check,
+  ChevronsUpDown,
   LogOut,
   RefreshCw,
 } from "lucide-react";
@@ -25,6 +26,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useSidebar } from "../context/SidebarContext";
+import { isFloat } from "@/float/float";
 import { CompanyPatternIcon } from "./CompanyPatternIcon";
 import { TruncatedText } from "./TruncatedText";
 import { FlyoutHeader, FlyoutOptions } from "./ui/flyout";
@@ -75,6 +77,7 @@ function StaticCompanyItem({
   return (
     <DropdownMenuItem
       data-selected={isSelected || undefined}
+      {...(isFloat() && !isEditing ? { role: "menuitemradio", "aria-checked": isSelected } : {})}
       onSelect={(event) => {
         if (isEditing) {
           event.preventDefault();
@@ -203,6 +206,7 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompa
               {currentName ?? `Select ${switcherNoun}`}
             </TruncatedText>
           </span>
+          {isFloat() ? <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden /> : null}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
