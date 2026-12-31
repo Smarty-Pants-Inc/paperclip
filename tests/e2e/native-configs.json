@@ -124,6 +124,10 @@
       "config": "playwright-stop-then-send.config.ts",
       "mode": "strict",
       "native": true
+    },
+    {
+      "config": "playwright-primary-agent-link-settings.config.ts",
+      "mode": "strict"
     }
   ]
 }
