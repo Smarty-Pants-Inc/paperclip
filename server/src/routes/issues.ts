@@ -6731,7 +6731,7 @@ export function issueRoutes(
       runId,
       ...(options.leaveFree ? [{ leaveFree: true }] : []),
     );
-    if ("taken" in ownership && ownership.taken) takenBy.set(req, { companyId: issue.companyId, issueId: issue.id, runId });
+    if ("taken" in ownership && ownership.taken) takenBy.set(req, { companyId: issue.companyId, issueId: issue.id, runId, only: ownership.taken });
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
       await logActivity(db, {
@@ -20223,11 +20223,10 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!existing) return;
-    if (asksOwnAgent(req, existing)) await refuseEarlyWhilePersonWaits(existing, { status: "cancelled" }, req.actor.runId ?? null);
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
 
-    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null, req.actor.type === "agent" ? req.actor.runId : null);
+    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });
       return;

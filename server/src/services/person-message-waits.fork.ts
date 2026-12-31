@@ -201,11 +201,16 @@ export const isPersonMessageWaits = (error: unknown) => error instanceof HttpErr
 
 /**
  * Fork: this request took a free task for its run, and is then refused, because a person's message arrived in between. The task is given back, so that
- * the message needn't wait until that run is over. What was put off behind the run starts now.
+ * the message needn't wait until that run is over. What was put off behind the run starts now. If the queue had entered the run in the task before,
+ * the request took no more than the checkout: only that goes back, and the task stays with its run.
  */
-export async function giveTaskBack(db: Db, { companyId, issueId, runId }: { companyId: string; issueId: string; runId: string }) {
+export async function giveTaskBack(db: Db, { companyId, issueId, runId, only }: { companyId: string; issueId: string; runId: string; only: "task" | "checkout" }) {
   await db.transaction(async tx => {
     const holds = and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.checkoutRunId, runId), eq(issues.executionRunId, runId));
+    if (only === "checkout") {
+      await tx.update(issues).set({ checkoutRunId: null, updatedAt: new Date() }).where(holds);
+      return;
+    }
     if (!(await tx.select({ id: issues.id }).from(issues).where(holds).for("no key update")).length) return;
     await notifyRunDispatch(tx, { companyId, issueId });
     await notifyDeferredExecutionEligibility(tx, { companyId });
