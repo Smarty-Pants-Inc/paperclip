@@ -71,9 +71,9 @@ export function sandboxWakeUnsettledForCompany(db: Db, companyId: string) {
 export class StartRefusedByEmergencyStop extends Error {}
 
 export async function refuseStartOnEmergencyStop(db: Db, companyId: string): Promise<void> {
-  // A press holds this row until it commits. Read by its id alone, so that this waits for the press and sees it.
+  // A press holds this row until it commits. Read by its id alone, and with the lock a press minds, so that this waits for it and sees it.
   const [company] = await db.select({ status: companies.status, reason: companies.pauseReason }).from(companies)
-    .where(eq(companies.id, companyId)).for("key share");
+    .where(eq(companies.id, companyId)).for("share");
   if (company?.status === "paused" && company.reason === "emergency_stop") throw new StartRefusedByEmergencyStop("Emergency STOP: no sandbox is woken.");
 }
 

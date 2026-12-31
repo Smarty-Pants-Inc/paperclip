@@ -34,6 +34,7 @@ import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { keptByCompanyStopSql, saveCompanyStopMessages } from "./pause-turn-before-cancel.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -223,6 +224,31 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
 
 const PRESS_ANSWER_MS = 3_000;
 
+/**
+ * The STOP takes the company's row, then its agents and requests; a comment or event being written holds one of those and waits for the
+ * company. PostgreSQL then gives one of the two up, often the STOP. Rolled back whole, it goes again by itself.
+ */
+function retryStopTransaction<T>(transaction: () => Promise<T>): Promise<T> {
+  return retryTransientLockContention(transaction, 6);
+}
+
+/**
+ * A start admitted in the instant of the press may still have been writing its run. The harder lock waits until each of those is written and
+ * nothing new can follow. It only reads while it holds the lock, so nobody can wait for it in a circle. Its sandbox is the STOP worker's.
+ */
+async function lateStarts(db: Db, companyId: string, known: { id: string }[]) {
+  const seen = new Set(known.map(({ id }) => id));
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`set local lock_timeout = '5s'`);
+    const [company] = await tx.select({ pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)).for("update");
+    // Somebody has resumed already: what runs now is meant to.
+    if (company?.pauseReason !== "emergency_stop") return [];
+    return (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]))))
+      .filter(({ id }) => !seen.has(id));
+  });
+}
+
 // Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
 async function endRunsAndLeases(db: Db, companyId: string, stopMessage: string, captured: {
   runsToCancel: { id: string }[]; activeLeases: { id: string; providerLeaseId: string | null; leftToHolder: boolean }[];
@@ -231,7 +257,7 @@ async function endRunsAndLeases(db: Db, companyId: string, stopMessage: string, 
   if (cancelRun) {
     const cancelledHere = async (run: { id: string }, error: unknown) => {
       logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
-      await db
+      await retryStopTransaction(async () => db
         .update(heartbeatRuns)
         .set({
           status: "cancelled",
@@ -246,11 +272,11 @@ async function endRunsAndLeases(db: Db, companyId: string, stopMessage: string, 
             eq(heartbeatRuns.companyId, companyId),
             inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
           ),
-        );
+        )).catch((err: unknown) => logger.warn({ err, companyId, runId: run.id }, "Emergency STOP direct run cancellation failed"));
     };
     // Fork: every server hears of its Stops first. Only then are the answers waited for, all at the same time.
     const unanswered = (await mapWithConcurrency(captured.runsToCancel, 16, async run => {
-      try { await cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop", nativeAckWaitMs: 0 }); }
+      try { await retryTransientLockContention(async () => cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop", nativeAckWaitMs: 0 }), 3); }
       catch (error) {
         if (httpErrorCode(error) === "native_stop_pending") return [run];
         await cancelledHere(run, error);
@@ -258,7 +284,7 @@ async function endRunsAndLeases(db: Db, companyId: string, stopMessage: string, 
       return [];
     })).flat();
     await Promise.all(unanswered.map(async run => {
-      try { await cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop", finishRecordedStop: true }); }
+      try { await retryTransientLockContention(async () => cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop", finishRecordedStop: true }), 3); }
       catch (error) { await cancelledHere(run, error); }
     }));
   }
@@ -331,12 +357,13 @@ export async function emergencyStopCompany(
     return { runsToCancel, activeLeases };
   };
 
-  const captured = await db.transaction(async (tx) => {
+  const captured = await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
       .where(eq(companies.id, companyId))
-      .for("update");
+      // Not the harder lock: every comment and event refers to the company, so it would wait for each one being written and make each wait.
+      .for("no key update");
     if (!existing) throw notFound("Company not found");
     if (input.refuseIfArchived && existing.status === "archived") {
       throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
@@ -482,11 +509,15 @@ export async function emergencyStopCompany(
       );
 
     return capture(tx as unknown as Db, runsToCancel, providerBrowserSessions.length + localOnlyBrowserSessions.length);
-  });
+  }));
 
   // Fork: the person gets an answer after PRESS_ANSWER_MS at the latest, and it says what is not confirmed yet. A server that is
   // gone takes 20 s to be given up.
-  const ended = outsideDatabaseRequestFence(() => trackIdleWork(endRunsAndLeases(db, companyId, stopMessage, captured, deps)));
+  const ended = outsideDatabaseRequestFence(() => trackIdleWork((async () => {
+    await endRunsAndLeases(db, companyId, stopMessage, captured, deps);
+    const late = await lateStarts(db, companyId, captured.runsToCancel);
+    if (late.length) await endRunsAndLeases(db, companyId, stopMessage, { runsToCancel: late, activeLeases: [] }, deps);
+  })()));
   await Promise.race([ended, delay(PRESS_ANSWER_MS, undefined, { ref: false })]);
   void ended.catch(error => logger.error({ err: error, companyId }, "Emergency STOP could not end its runs and leases"));
   return getCompanyStopStatus(db, companyId);
@@ -500,7 +531,7 @@ export async function emergencyResumeCompany(
   const now = new Date();
   const normalizedReason = input.reason?.trim() || null;
 
-  await db.transaction(async (tx) => {
+  await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
@@ -562,7 +593,7 @@ export async function emergencyResumeCompany(
         previousPauseReason: existing.pauseReason,
       },
     });
-  });
+  }));
 
   return getCompanyStopStatus(db, companyId);
 }
