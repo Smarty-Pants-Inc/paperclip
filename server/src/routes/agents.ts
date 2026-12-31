@@ -191,6 +191,7 @@ import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/na
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
+import { withStoredSubscriptionMark } from "../services/work-costing.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, assertMaySetReservedRuns, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer, maySetReservedRuns } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -4015,7 +4016,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           code: "ai_connection_validation_failed",
           checks: result.checks.filter(check => check.level === "error" || check.code === ADAPTER_AUTH_MISSING_CHECK_CODE).map(check => ({ code: check.code, level: check.level })),
         });
-        if (selection.connection.config.aiLegacyAdoption === true) await db.update(toolConnections).set({ healthStatus: "ok", config: { ...selection.connection.config, aiLegacyAdoption: false }, updatedAt: new Date() }).where(eq(toolConnections.id, selection.connection.id));
+        if (selection.connection.config.aiLegacyAdoption === true) await db.update(toolConnections).set({ healthStatus: "ok", config: withStoredSubscriptionMark({ ...selection.connection.config, aiLegacyAdoption: false }), updatedAt: new Date() }).where(eq(toolConnections.id, selection.connection.id));
         });
       } finally { await target.release("released"); }
     }
@@ -6923,14 +6924,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
           previousAdapterConfig: existingAdapterConfig,
           nextAdapterConfig: rawEffectiveAdapterConfig,
         });
-      }
-      // Fork: an operator said of one script that it makes no paid calls. Another script needs a word of its own. The
-      // settings form sends the whole configuration, so a mark in this save can be the old one: it is said again afterwards.
-      if (existingAdapterConfig.callsNoModel === true && (changingAdapterType
-        || ["command", "args", "cwd"].some(key => !isDeepStrictEqual(rawEffectiveAdapterConfig[key], existingAdapterConfig[key]))
-        || !isDeepStrictEqual(rawEffectiveAdapterConfig.env ?? {}, existingAdapterConfig.env ?? {}))) {
-        const { callsNoModel: _saidOfAnotherScript, ...unmarked } = rawEffectiveAdapterConfig;
-        rawEffectiveAdapterConfig = unmarked;
       }
       if (requestedAdapterType === "paperclip_runner") {
         rawEffectiveAdapterConfig = normalizePaperclipRunnerAdapterConfig(requestedAdapterType, rawEffectiveAdapterConfig);

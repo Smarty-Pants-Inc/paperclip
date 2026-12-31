@@ -430,7 +430,45 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       expect(await charges(await b.run(agentId))).toMatchObject([on ? KNOWN_ZERO : UNPRICED]);
       // A change of anything else keeps it.
       await b.call("patch", `/agents/${agentId}`, { adapterConfig: { graceSec: 2 } });
-      expect(await read()).toMatchObject({ callsNoModel: true });
+      expect(await read()).toMatchObject({ callsNoModel: expect.any(String) });
+    }, 60_000);
+
+    it.each(["sent twice", "read before the mark was taken off", "still waiting when the mark is taken off"])("control: an old copy of the settings, %s, does not bring the mark back", async (how) => {
+      const b = await board();
+      const agentId = await b.hire("process", node("console.log('checked')"));
+      await b.mark(agentId, true);
+      const path = `/agents/${agentId}`, read = async () => (await b.call("get", path)).adapterConfig;
+      // The settings form saves the whole configuration as it was read, with the one change.
+      const save = { adapterConfig: { ...await read(), ...(how === "sent twice" ? { args: ["-e", "console.log('another script')"] } : { graceSec: 2 }) }, replaceAdapterConfig: true };
+      expect(save.adapterConfig).toHaveProperty("callsNoModel");
+      if (how === "sent twice") await b.call("patch", path, save);
+      else if (how.startsWith("read")) await b.mark(agentId, false);
+      if (how.startsWith("still")) {
+        let saving!: Promise<unknown>;
+        await pg.db.transaction(async tx => {
+          await tx.execute(sql`select 1 from agents where id = ${agentId} for update`);
+          saving = b.call("patch", path, save);
+          await waitsFor("agents");
+          await tx.execute(sql`update agents set adapter_config = adapter_config || '{"callsNoModel":false}' where id = ${agentId}`);
+        });
+        await saving;
+      } else await b.call("patch", path, save);
+      expect(await read()).toMatchObject(how === "sent twice" ? { args: save.adapterConfig.args } : { graceSec: 2 });
+      expect(await read()).not.toHaveProperty("callsNoModel");
+      expect(await charges(await b.run(agentId))).toMatchObject([UNPRICED]);
+    }, 60_000);
+
+    it("takes the mark from a new agent's settings only if they say it themselves", async () => {
+      const b = await board();
+      const hired = async (callsNoModel: unknown) => {
+        const { id } = await b.call("post", `/companies/${b.companyId}/agents`, { name: `Timer ${randomUUID()}`, role: "engineer", adapterType: "process",
+          adapterConfig: { ...node("console.log('checked')"), callsNoModel } });
+        return (await b.call("get", `/agents/${id}`)).adapterConfig.callsNoModel;
+      };
+      const said = await hired(true);
+      expect(said).toEqual(expect.any(String));
+      // A copy of another agent's settings.
+      expect(await hired(said)).toBeUndefined();
     }, 60_000);
 
     it.each([
@@ -469,19 +507,20 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       }
     }, 60_000);
 
-    it(`${on ? "marks" : "does not mark"} a run whichever way it starts`, async () => {
+    it(`gives a run ${on ? "the switch's present turn" : "no turn of the switch"}, whichever way it starts`, async () => {
       // The database itself notes each run in the moment it becomes running, so a way to start that is added later is seen here too.
-      await pg.db.execute(sql`create table noted_starts (run_id uuid, agent_id uuid, marked boolean)`);
+      await pg.db.execute(sql`create table noted_starts (agent_id uuid, turn_is_right boolean)`);
       await pg.db.execute(sql`create function note_start() returns trigger language plpgsql as $$ begin
-        insert into noted_starts values (new.id, new.agent_id, coalesce(new.context_snapshot ? 'workCostingTurn', false)); return new; end $$`);
+        insert into noted_starts values (new.agent_id, new.context_snapshot->>'workCostingTurn' is not distinct from
+          (select experimental->>'workCostingEnabledAt' from instance_settings where singleton_key = 'default')); return new; end $$`);
       await pg.db.execute(sql`create trigger note_start after insert or update on heartbeat_runs for each row when (new.status = 'running') execute function note_start()`);
       const b = await board();
       const starts: Record<string, boolean[]> = {};
-      /** Starts a new script agent in one way, and keeps for each write of its running runs whether the run had the mark. */
+      /** Starts a new script agent in one way, and keeps for each write of its running runs whether the run had the right turn. */
       const way = async (name: string, begin: (agentId: string) => Promise<unknown>, config: Record<string, unknown> = node("console.log('checked')")) => {
         const agentId = await b.hire("process", config);
         await b.mark(agentId, true);
-        const noted = async () => [...await pg.db.execute<{ marked: boolean }>(sql`select marked from noted_starts where agent_id = ${agentId}`)].map(row => row.marked);
+        const noted = async () => [...await pg.db.execute<{ turn_is_right: boolean }>(sql`select turn_is_right from noted_starts where agent_id = ${agentId}`)].map(row => row.turn_is_right);
         await begin(agentId);
         await vi.waitFor(async () => { expect(await noted(), name).not.toHaveLength(0); }, { timeout: 30_000 });
         await b.settle();
@@ -509,6 +548,22 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
             expect(runs.filter(run => run.startedAt && JSON.stringify(run.contextSnapshot).includes(messageId))).not.toHaveLength(0);
           }, { timeout: 30_000 });
         }, node(HANGS.replace("setInterval", "setTimeout")));
+        await way("a retry of a comment's run", async assigneeAgentId => {
+          // It copies the context of the run that failed, which started before the switch was turned.
+          await workCosting(!on);
+          const { id } = await task({ assigneeAgentId });
+          await b.settle();
+          const { id: messageId } = await b.call("post", `/issues/${id}/comments`, { body: "Please check March too." });
+          await b.settle();
+          await workCosting(on);
+          const runs = await pg.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, assigneeAgentId));
+          const failed = runs.find(run => JSON.stringify(run.contextSnapshot).includes(messageId))!;
+          await pg.db.execute(sql`delete from noted_starts where agent_id = ${assigneeAgentId}`);
+          const heartbeat = heartbeatService(pg.db);
+          expect(await heartbeat.scheduleBoundedRetry(failed.id, { now: new Date(), random: () => 0 })).toMatchObject({ outcome: "scheduled" });
+          await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 86_400_000));
+          await heartbeat.resumeQueuedRuns();
+        }, node("process.exit(3)"));
         await way("the start button", agentId => b.start(agentId));
         await way("a routine", async assigneeAgentId => {
           const { id } = await b.call("post", `/companies/${b.companyId}/routines`, { title: "Check the feed", assigneeAgentId });
@@ -524,7 +579,7 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
         await pg.db.execute(sql`drop function note_start`);
         await pg.db.execute(sql`drop table noted_starts`);
       }
-      expect(starts).toEqual(Object.fromEntries(["a new task", "a later assignment", "a comment", "a comment while the agent is at work", "the start button", "a routine", "the timer"].map(name => [name, [on]])));
+      expect(starts).toEqual(Object.fromEntries(["a new task", "a later assignment", "a comment", "a comment while the agent is at work", "a retry of a comment's run", "the start button", "a routine", "the timer"].map(name => [name, [true]])));
     }, 120_000);
 
     it.each(["project", "routine"])("control: a %s that adds to the script's environment does not get the mark", async (source) => {

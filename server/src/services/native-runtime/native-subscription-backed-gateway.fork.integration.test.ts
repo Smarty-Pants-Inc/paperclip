@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { beforeAll, describe, expect } from "vitest";
+import { beforeAll, describe, expect, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, costEvents, createDb, heartbeatRuns, issues, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -21,6 +21,7 @@ import { prepareHeartbeatExecutionConfiguration } from "../heartbeat/execution-c
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { secretService } from "../secrets.js";
+import { toolAccessService } from "../tool-access.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { createNativeUsageDelivery } from "./native-usage-delivery.js";
 import { flushBudgetEvaluationWorkPage } from "../budgets.js";
@@ -447,11 +448,35 @@ for (const line of ${JSON.stringify(lines)}) console.log(JSON.stringify(line));
       expect((await request(t.app).patch(t.settings).send({ subscriptionBacked: true, usePaidCredits: true })).status).toBe(400);
       expect((await request(t.app).patch(t.settings).send({})).status).toBe(400);
       expect((await request(t.app).patch(t.settings).send({ usePaidCredits: true })).status).toBe(422);
-      // A renewed key is the same gateway: the mark stays.
-      await aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared", name: "Company account",
+      const renew = () => aiConnectionService(t.db).save(t.companyId, t.owner, { provider: "openai", method: "api_key", ownership: "shared", name: "Company account",
         apiKey: "fixture-renewed", agentIds: [], allAgents: true, connectionId: t.connectionId,
         routing: { kind: "gateway", baseUrl: "https://gateway.example/v1", auth: "bearer", models: [], protocol: "responses" } }, "fixture-renewed");
-      expect(await t.listed()).toMatchObject({ subscriptionBacked: true });
+      const rename = () => toolAccessService(t.db).updateConnection(t.connectionId, { name: "Renamed account" });
+      // A renewed key or a new name is the same gateway: the mark stays.
+      for (const save of [renew, rename]) {
+        await save();
+        expect(await t.listed()).toMatchObject({ subscriptionBacked: true });
+      }
+      // Both write the whole configuration. If the owner changes the mark while such a save waits, the owner's word counts.
+      const waiting = () => vi.waitFor(async () => { expect(await t.db.execute(sql`select 1 from pg_stat_activity where wait_event_type = 'Lock'`)).not.toHaveLength(0); }, { timeout: 20_000 });
+      for (const subscriptionBacked of [false, true]) {
+        let saving!: Promise<unknown>;
+        await t.db.transaction(async tx => {
+          await tx.execute(sql`select 1 from connection_grants where connection_id = ${t.connectionId} for update`);
+          saving = renew();
+          await waiting();
+          expect((await t.patchMark(subscriptionBacked)).status).toBe(200);
+        });
+        await saving;
+        expect(await t.listed(), "renewed").toMatchObject({ subscriptionBacked });
+        await t.db.transaction(async tx => {
+          await tx.execute(sql`update tool_connections set config = config || ${JSON.stringify({ aiSubscriptionBacked: !subscriptionBacked })}::jsonb where id = ${t.connectionId}`);
+          saving = rename();
+          await waiting();
+        });
+        await saving;
+        expect(await t.listed(), "renamed").toMatchObject({ subscriptionBacked: !subscriptionBacked });
+      }
 
       for (const account of ["plain key", "subscription login"] as const) {
         const other = await setup(on, "openai", account);

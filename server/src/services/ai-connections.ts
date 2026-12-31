@@ -46,7 +46,7 @@ import {
   type CreateAiConnection,
   type AiConnectionLoginIntent,
 } from "@paperclipai/shared";
-import { workCostingEnabled } from "./work-costing.js";
+import { withStoredSubscriptionMark, workCostingEnabled } from "./work-costing.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
 import { requireAgySignIn, resolveAgySignIn, type AgySignIn } from "./agy-sign-in.js";
@@ -1005,7 +1005,7 @@ export function aiConnectionService(db: Db) {
             status: "active",
             healthStatus: "ok",
             healthMessage: null,
-            config: {
+            config: withStoredSubscriptionMark({
               ...reconnect.connection.config,
               ...(refreshCatalog || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
                 ? {
@@ -1019,7 +1019,7 @@ export function aiConnectionService(db: Db) {
                   }
                 : {}),
               aiIsolatedSubscription: input.method === "subscription" && input.provider !== "anthropic",
-            },
+            }),
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, id));
@@ -1531,7 +1531,7 @@ export function aiConnectionService(db: Db) {
     await db
       .update(toolConnections)
       .set({
-        config: "subscriptionBacked" in input ? { ...connection.config, aiSubscriptionBacked: input.subscriptionBacked } : {
+        config: "subscriptionBacked" in input ? sql`${toolConnections.config} || ${JSON.stringify({ aiSubscriptionBacked: input.subscriptionBacked })}::jsonb` : {
           ...restConfig,
           ai: {
             ...metadata.data,

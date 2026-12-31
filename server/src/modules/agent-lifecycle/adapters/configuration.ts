@@ -7,6 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import { agentHasActivePrimaryOwner, agentNameIsLive } from "../../../lib/primary-owner.js";
 import { agentRecordQueries, adapterConfigWithoutInstructions, AGENT_CONFIGURATION_FIELDS, jsonEqual, withSavedReservedRuns, type AgentConfigurationPatch, type UpdateAgentOptions } from "../../../lib/agent-records.js";
+import { withNoPaidCallsMark } from "../../../lib/no-paid-calls-mark.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
@@ -21,7 +22,7 @@ export async function detachDeletedSecretFromAgentConfig(
   const ref = JSON.stringify({ type: "secret_ref", secretId });
   const path = sql`array[${sql.join(configPath.map((key) => sql`${key}::text`), sql`, `)}]`;
   const [updated] = await tx.update(agents)
-    .set({ adapterConfig: sql`${agents.adapterConfig} #- ${path}`, updatedAt: new Date() })
+    .set({ adapterConfig: sql`(${agents.adapterConfig} #- ${path}) - 'callsNoModel'`, updatedAt: new Date() })
     .where(and(
       eq(agents.companyId, companyId),
       eq(agents.id, agentId),
@@ -48,6 +49,8 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
   // Fork: the caller read the number before this lock. An admin of the server may have set another one since.
   if (data.runtimeConfig && !options?.maySetReservedRuns) data = { ...data, runtimeConfig: withSavedReservedRuns(data.runtimeConfig, current.runtimeConfig) };
   const patch = await effects.prepareConfiguration(tx, current, data, options);
+  if (patch.adapterConfig) patch.adapterConfig = withNoPaidCallsMark(patch.adapterConfig,
+    (patch.adapterType ?? current.adapterType) === current.adapterType ? current.adapterConfig : null);
   assertConfigurationFields(patch);
   const patched = <K extends "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">(key: K) =>
     Object.prototype.hasOwnProperty.call(patch, key) && !jsonEqual(patch[key], current[key]);

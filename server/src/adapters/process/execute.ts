@@ -2,6 +2,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "../types.js";
+import { saysNoPaidCalls } from "../../lib/no-paid-calls-mark.js";
 import { NO_PAID_CALLS_VERSION } from "../../services/run-list-price.js";
 import {
   asString,
@@ -34,7 +35,7 @@ const NO_PAID_CALL_RECEIPT = {
 function makesNoPaidCall({ agent, config, coveredByWorkCosting, agentSettingsChangedForRun }: AdapterExecutionContext): boolean {
   if (coveredByWorkCosting !== true || agentSettingsChangedForRun === true) return false;
   const own = parseObject(agent.adapterConfig);
-  return own.callsNoModel === true && config.command === own.command
+  return saysNoPaidCalls(own) && config.command === own.command
     && JSON.stringify(asStringArray(config.args)) === JSON.stringify(asStringArray(own.args));
 }
 

@@ -5,6 +5,7 @@ import { and, eq, notInArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, type Db } from "@paperclipai/db";
 import { conflict, notFound } from "../../../errors.js";
 import { agentRecordQueries, isPlainRecord, withSavedReservedRuns, type CreateAgentOptions, type CreateAgentData } from "../../../lib/agent-records.js";
+import { withNoPaidCallsMark } from "../../../lib/no-paid-calls-mark.js";
 import { isAgentSetupDraft, canConfigureAgentConnection } from "../domain/policy.js";
 
 export function agentRecords(db: Db, effects: LifecycleEffects) {
@@ -57,6 +58,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const responsibleUserId = options?.responsibleUserId ?? options?.createdByUserId;
         const values: typeof agents.$inferInsert = {
           ...prepared,
+          ...(prepared.adapterConfig ? { adapterConfig: withNoPaidCallsMark(prepared.adapterConfig, setup?.adapterConfig ?? null) } : {}),
           // Fork: finishing a setup draft that does not mention permissions keeps the draft's: an omission is
           // never read as "standard" (it would lift a trust restriction the draft was saved with).
           ...(setup ? { permissions: data.permissions === undefined ? setup.permissions

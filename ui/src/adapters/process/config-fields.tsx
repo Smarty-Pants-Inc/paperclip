@@ -81,7 +81,7 @@ export function ProcessConfigFields({
         <ToggleField
           label="This script makes no paid calls"
           hint={help.callsNoModel}
-          checked={eff("adapterConfig", "callsNoModel", config.callsNoModel === true)}
+          checked={eff("adapterConfig", "callsNoModel", typeof config.callsNoModel === "string")}
           onChange={(v) => mark("adapterConfig", "callsNoModel", v)}
         />
       )}

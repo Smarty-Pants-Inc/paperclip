@@ -1,6 +1,6 @@
 // Fork: the one switch for work costing (enableWorkCosting in the instance's experimental settings, off by default).
 import { eq, sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, instanceSettings, type Db } from "@paperclipai/db";
+import { heartbeatRuns, instanceSettings, toolConnections, type Db } from "@paperclipai/db";
 import { normalizeExperimentalSettings } from "./instance-settings.js";
 import { WORK_COSTING_CONTEXT_KEYS } from "./work-costing-context.js";
 
@@ -34,6 +34,12 @@ export const contextUnderWorkCosting = (context: SQL = sql`${heartbeatRuns.conte
     when claim.context ?| ${savedKeys} then claim.context - ${savedKeys} else claim.context end
   from (select ${context} as context) claim left join ${instanceSettings}
     on ${instanceSettings.singletonKey} = 'default' and ${instanceSettings.experimental}->>'enableWorkCosting' = 'true')`;
+
+/** The configuration of an AI connection for a save that writes it whole: `config`, with the gateway's mark as it is stored
+ * now. The rest was read before. Without this, a renewal or a new name puts back a mark that the owner took off meanwhile. */
+export const withStoredSubscriptionMark = (config: Record<string, unknown>) => sql<Record<string, unknown>>`(
+  ${JSON.stringify(config)}::jsonb - 'aiSubscriptionBacked') || case when ${toolConnections.config} ? 'aiSubscriptionBacked'
+    then jsonb_build_object('aiSubscriptionBacked', ${toolConnections.config}->'aiSubscriptionBacked') else '{}'::jsonb end`;
 
 /** Was a run's account marked when it was prepared? "partly": a later preparation of the run found no mark any more, for
  * instance after a restart with the switch off, but usage from before can be billed under it. Null: it never was. */
