@@ -34,7 +34,7 @@ import { createStorageService } from "../storage/service.js";
 
 type Backend = NonNullable<runs.HeartbeatServiceOptions["nativeSessionBackendFactory"]>;
 type Turn = { run: string; pid: number; opening: string; inbox: { id: string; text: string }[] };
-type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers";
+type Finish = "answer" | "fail" | "cancel" | "first-only" | "two answers" | "unread";
 const shared = crossProcessWorkEnabled();
 const service = runs.heartbeatService;
 
@@ -70,7 +70,8 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
         yield* input("opening");
         const finish = await play({ run, pid: process.pid, opening, inbox }, () => { windingDown = true; active = null; }, stop.promise);
         active = null;
-        for (const message of inbox) yield* input(message.id);
+        // The provider can acknowledge delivery just as it closes, without reading the new input.
+        if (finish !== "unread") for (const message of inbox) yield* input(message.id);
         if (finish === "fail") { yield event("turn.failed", { status: "failed", error: { message: "Report failed" } }); return; }
         if (finish !== "cancel") {
           const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run));
@@ -80,7 +81,7 @@ function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Prom
             text: "The watering is on time.", answers: [] }, `${turnId}:final:b0`);
           yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
             text: finish === "first-only" ? "The planter is 30 cm wide." : `Garden reply ${turnId}.`,
-            answers: finish === "first-only" ? answers.slice(0, 1) : answers }, `${turnId}:final:b1`);
+            answers: finish === "unread" ? [] : finish === "first-only" ? answers.slice(0, 1) : answers }, `${turnId}:final:b1`);
         }
         yield event("turn.completed", { status: "completed" });
       },
@@ -162,6 +163,7 @@ if (process.argv[2] === "--report-server") {
     const environment = nativeRestartFixture();
     let db: ReturnType<typeof createDb>, owner: Awaited<ReturnType<typeof serve>> | undefined, child: ChildProcess | undefined;
     let app: express.Express, companyId: string, agentId: string, issueId: string, url: string, chat: string;
+    let windDown: () => void;
     let turns: Turn[], backend: Backend, stopping: () => Promise<unknown>, closing: Set<number>;
     let gates: Map<number, ReturnType<typeof Promise.withResolvers<Finish>>>;
     const look = () => reconsiderQueuedCommentSteering(db, { companyId, agentId, issueId });
@@ -183,6 +185,7 @@ if (process.argv[2] === "--report-server") {
       await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
       backend = provider(db, async (given, ending, cancelled) => {
         const index = turns.length;
+        windDown = ending;
         if (closing.has(index)) ending();
         turns.push(given);
         const gate = gates.get(index);
@@ -527,6 +530,28 @@ if (process.argv[2] === "--report-server") {
       await send(words[0]!); await look(); next("two answers");
       expect((await settled()).slice(1)).toEqual([["", words[0]]]);
       expect(await posted(check)).toEqual(["The watering is on time.", "Garden reply."]);
+    }, 120_000);
+
+    it("a newer text doesn't pass a waiting one when two texts were given back and open the next reply together", async () => {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+      await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc", model: "example/first" } }).where(eq(agents.id, agentId));
+      const finish = hold(0), next = hold(1);
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      await send(words[0]!); await send(words[1]!); await look();
+      expect(inputs(live)).toEqual(["", words[0], words[1]]);
+      windDown();
+      await send(words[2]!); await look();
+      expect(inputs(live)).toEqual(["", words[0], words[1]]);
+      finish("unread");
+      const reopened = await turn(1);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, reopened.run));
+      expect(run?.driverKind).toBe("pi_rpc");
+      expect(run?.contextSnapshot?.wakeCommentIds).toHaveLength(2);
+      expect((await queue()).entries.map((entry: { comment: { body: string }; automaticHold?: string }) => [entry.comment.body, entry.automaticHold]))
+        .toEqual([[words[2], undefined]]);
+      await send(words[3]!); await look(); next();
+      const heard = (await settled()).slice(1).flat().flatMap(s => s.split("+"));
+      expect(heard).toEqual(words.slice(0, 4));
     }, 120_000);
 
     it("returns just the unanswered order after a partial answer", async () => {

@@ -89,8 +89,8 @@ function personRequestedAfter() {
  * Ordinary person comments have a null generation; generated session context
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment and only its explicitly linked opening before checking
- * receipts: settling the steer must not revive unrelated older comments. */
-export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
+ * receipts: settling the steer must not revive unrelated older comments. With `answeredBy`, only that run's replies count. */
+export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string, answeredBy?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const openedRun = runOpenedWith(sql`person.id::text`);
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
@@ -122,6 +122,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
           on answer_run.company_id = reply.company_id and answer_run.id = coalesce(reply.created_by_run_id, reply.derived_created_by_run_id)
           where reply.company_id = person.company_id and reply.issue_id = person.issue_id
             and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
+            ${answeredBy ? sql`and answer_run.id = ${answeredBy}::uuid` : sql``}
             and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
             and reply.created_at > person.created_at
             and coalesce(reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
@@ -233,10 +234,10 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   return commentIds.length ? { issueId: row.issueId, userId: row.userId, commentIds } : null;
 }
 
-export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {
+export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[], answeredBy?: string) {
   const owed: string[] = [];
   for (const id of new Set(commentIds)) {
-    if ((await conversationOwedInputs(db, companyId, [issueId], undefined, id)).has(issueId)) owed.push(id);
+    if ((await conversationOwedInputs(db, companyId, [issueId], undefined, id, answeredBy)).has(issueId)) owed.push(id);
   }
   return inSavedOrder(db, companyId, issueId, owed);
 }
