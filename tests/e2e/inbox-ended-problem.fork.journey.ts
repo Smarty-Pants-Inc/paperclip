@@ -18,6 +18,11 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
   await page.goto(`/${company.issuePrefix}/decisions`);
   const card = (title: string) => page.locator("[data-attention-card]").filter({ hasText: title });
   for (const title of titles) await expect(card(title)).toBeVisible({ timeout: 30_000 });
+  // With no other task in the way, each card says what the person has to do, and not that nobody is on it.
+  for (const title of titles) {
+    await expect(card(title)).toContainText("Choose who does it.");
+    await expect(card(title)).not.toContainText("No one is working on it");
+  }
   await expect(page.locator("[data-needs-you-summary]")).toHaveText("3 problems");
   // The newest card stands first, so the first task's card is the last one.
   const below = await card(titles[0]!).boundingBox();

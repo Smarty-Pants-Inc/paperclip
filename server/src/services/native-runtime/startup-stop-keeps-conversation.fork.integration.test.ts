@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
@@ -16,7 +16,10 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { heartbeatService } from "../heartbeat.js";
+import * as preparation from "../heartbeat/agent-directory-busy.js";
+import { NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import * as warmOwner from "./remote-warm-session-recovery.js";
 
 // Fork suite. A person's message starts a run on the task's kept conversation; that person presses Stop while the run
 // is still starting (after the runtime chose the native path, before its executor claims the run), through the board's
@@ -285,5 +288,43 @@ child.on('exit', code => process.exit(code ?? 0));
     const next = (await t.drain()).at(-1)!;
     expectContinuationOf(next, stopped.id);
     await expectNewConversation(t, next);
+  }, 180_000);
+
+  // The first try waits for another server and gives up its place. The server then claims the same run again and prepares it.
+  realProcessIt("(e) after a person's Stop while the server prepared its own second try, that person's next message continues the same conversation", async () => {
+    const t = await task();
+    const prepare = preparation.prepareWithAgentDirectoryDeferral;
+    const prepares = vi.spyOn(preparation, "prepareWithAgentDirectoryDeferral");
+    const waits = vi.spyOn(warmOwner, "waitForWarmPredecessorOfSameRunRetry");
+    let tries = 0, stoppedId = "", claimed: unknown, answer: number | undefined;
+    try {
+      waits.mockImplementationOnce(async () => { throw new NativeControllerRecoveryWaitingError(new Date()); });
+      prepares.mockImplementation(async (files, options) => {
+        if (++tries === 2) {
+          stoppedId = (await t.runs()).at(-1)!.id;
+          [claimed] = await t.db.select({ attempt: nativeRunFinalizations.attempt, leaseOwner: nativeRunFinalizations.leaseOwner })
+            .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, stoppedId));
+          answer = (await t.stop(stoppedId, t.avery)).status;
+        }
+        return prepare(files, options);
+      });
+      await t.comment(t.avery, "Check April too.");
+      await t.drain();
+      await waitForCondition("the Stop on the second try", () => answer !== undefined, 60_000);
+      await t.drain();
+    } finally {
+      prepares.mockRestore();
+      waits.mockRestore();
+    }
+    expect({ claimed, answer }).toEqual({ claimed: { attempt: 0, leaseOwner: expect.stringContaining(":resume:") }, answer: 200 });
+    expect(await t.providerWork(stoppedId)).toEqual([]);
+    await t.comment(t.avery, "Only April, please.");
+    const next = (await t.drain()).at(-1)!;
+    expect(next.id, "the message is answered by a run of its own").not.toBe(stoppedId);
+    expectContinuationOf(next, stoppedId);
+    expect(next.contextSnapshot?.forceFreshSession).toBeUndefined();
+    expect(next.nativeSessionId).toBe(t.first.nativeSessionId);
+    expect((await t.opens()).at(-1)).toBe(`thread/resume:${t.first.sessionIdAfter}`);
+    expect(await t.newSessionLine(next.id)).toBe(false);
   }, 180_000);
 });

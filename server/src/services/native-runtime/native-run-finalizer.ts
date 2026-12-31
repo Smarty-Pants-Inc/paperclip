@@ -25,7 +25,7 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
-import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
+import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -2062,12 +2062,9 @@ export async function finalizeNativeRun(input: {
           })
         : Promise.resolve(null),
       issueService(input.db).getDependencyReadiness(authoritativeIssue.id, input.db),
-      acceptedInteractionFromRun({
-        db: input.db,
-        companyId: run.companyId,
-        issueId: authoritativeIssue.id,
-        runId: run.id,
-      }),
+      assessment.reportedDisposition === "needs_review" || assessment.reportedDisposition === "blocked"
+        ? acceptedInteractionFromRun({ db: input.db, companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id })
+        : Promise.resolve(null),
       (terminalState === "failed" || (terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") ||
       (assessment.reportedDisposition === "yielded" &&
       assessment.continuation?.kind === "response_wake" &&
@@ -2191,6 +2188,14 @@ export async function finalizeNativeRun(input: {
         : Promise.resolve(false),
     ]);
     const { supersededReviews, governanceGate, boardResponseWaitOrigin, boardResponseWait } = unwrapSettled(governanceChainSettled);
+    // Look after the pending gate, not before it: an answer can arrive between the two reads.
+    const key = assessment.continuation?.idempotencyKey;
+    const responseId = resultRow.schemaStatus === "accepted" && terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+      assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "response_wake" &&
+      key?.startsWith("interaction-response:") && key === record(result.continuation).idempotencyKey
+      ? key.slice("interaction-response:".length) : null;
+    const responsePath = responseId && !governanceGate
+      ? await nativeInteractionResponsePath(input.db, authoritativeIssue, run.id, responseId) : null;
     const clearedMonitorWaitCandidate = clearedMonitorWaitBeforeGovernance && !governanceGate;
     unwrapSettled(cancelContinuationSettled);
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
@@ -2258,6 +2263,7 @@ export async function finalizeNativeRun(input: {
       hasUnresolvedIssueBlockers:
         dependencyReadiness.unresolvedBlockerCount > 0,
       governanceResolvedForRun: resolvedInteraction !== null,
+      interactionResponse: responseId && responsePath ? { id: responseId, path: responsePath } : null,
       externalChatResponseWaitAuthorization,
       hasUnprovenPreservedResultStatus: preservedResultFinalization?.statusRestoration === "unproven",
       publishedExternalReview,
@@ -2414,6 +2420,7 @@ export async function finalizeNativeRun(input: {
       assessment,
       supersedesAssessmentId,
       workspaceFinalizeStatus: input.workspaceFinalizeStatus,
+      interactionResponsePath: responsePath,
       monitorDelivery,
       monitorWaitAt: assessment.continuation?.kind === "monitor" ? monitorWaitAt : null,
       monitorWaitCleared: statusInput.monitorWaitCleared && proposedDecision.reasonCode === "scheduled_monitor_cleared",
@@ -2470,6 +2477,10 @@ export async function finalizeNativeRun(input: {
         requirePlanWaitSource:
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
+        requireInteractionResponse: responseId && (decision.reasonCode === "governance_response_continuation_queued" ||
+          decision.reasonCode === "completion_evidence_incomplete" || decision.reasonCode === "prior_status_preserved_no_live_path" ||
+          (decision.reasonCode === "governed_response_waiting" && governanceGate?.id === responseId))
+          ? { id: responseId, path: responsePath } : undefined,
         requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
         requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode)) && !reviewContext
           ? childCompletionRecipient : undefined,
