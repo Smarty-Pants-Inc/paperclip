@@ -1,6 +1,6 @@
 // Fork: a person presses the company's Emergency STOP, on the board's own route, on a server that holds no agent. Whichever
 // server holds him, and also when that server is gone: his sandbox is down within a minute and keeps its disk, nobody wakes
-// before Resume, and afterwards the task goes on in the same sandbox, for an agent that waited in the same conversation. Real PostgreSQL, routes, queue, workers,
+// before Resume, and afterwards the task goes on in the same sandbox, in the same conversation unless nobody could end his turn in order. Real PostgreSQL, routes, queue, workers,
 // executor and Runner. The provider and the model are the stand-ins of refusing-sandbox-provider.fork.ts.
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -503,8 +503,8 @@ describeEmbeddedPostgres("an agent's sandbox after the company's Emergency STOP"
         forceFreshSession, explicitUserContinuation, previousRunId });
       if (quickResume) await forSeconds(30, () => { expect({ stops, runners: box.runners() }, "no late stop under the new turn").toEqual({ stops: before, runners: 1 }); });
       if (!alone) expect.soft((await lease()).providerLeaseId, "the same sandbox").toBe(id);
-      // The STOP cancels the run of an agent at work, and after a cancelled run a person's next message begins a new conversation.
-      expect.soft(new Set((await t.turns()).map(turn => turn.thread)).size, "the conversations").toBe(idle ? 1 : 2);
+      // A turn that his own server ended in order is in the save, so the conversation goes on. Without that a new one begins.
+      expect.soft(new Set((await t.turns()).map(turn => turn.thread)).size, "the conversations").toBe(idle || !cut && !stuck && !byStopJob ? 1 : 2);
       const folder = ((await t.runs()).at(-1)!.runnerProfileJson as { remoteWorkspace?: { remoteCwd?: string } }).remoteWorkspace!.remoteCwd!;
       const month = join(t.boxes.get((await lease()).providerLeaseId!)!.outside(folder), "month.txt");
       expect(existsSync(month) && readFileSync(month, "utf8"), "the file of the first turn").toBe("March");
