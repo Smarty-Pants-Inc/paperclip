@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { agentMessages, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { failAgentMessageStart, refusalReadInCall, returnAgentMessage, type AgentMessage } from "./agent-message-state.js";
-import { canStartMessage, messageWake, personReview } from "./agent-messages.js";
+import { agentMessage, canStartMessage, messageWake, personReview } from "./agent-messages.js";
 import type { WakeupOptions } from "./heartbeat/run-preparation.js";
 import { storedSteeringAcknowledgement } from "./run-identity.js";
 import { describeTaskCancellation, closedTaskNoteDelivery } from "./issue-comment-wakeup.js";
@@ -112,25 +112,53 @@ async function describe(db: Db, row: AgentMessage, attempt?: Promise<Delivery | 
   return row.previous?.status === "done" ? { ...answer, message: `It was finished, it's open again. ${answer.message}` } : answer;
 }
 
+async function beforeDeadline<T>(work: Promise<T>, deadline: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()));
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+// The first read and the explanation share one budget. A timeout isn't a legacy
+// comment without an intent: never wake blindly. The regular check owns pending requests.
+export async function commentReceipt(db: Db, commentId: string | undefined, reused: boolean) {
+  const deadline = performance.now() + 2_000;
+  const message = commentId ? await beforeDeadline(agentMessage(db, commentId), deadline) : undefined;
+  return {
+    message,
+    canWake: !reused && message !== null && canStartMessage(message),
+    answer<T>(response: T, attempt: Promise<Delivery | undefined>) {
+      if (reused && message?.state === "read") {
+        return { delivery: receipt("read", "The original request was already read. This repeat woke nobody."), ...response };
+      }
+      return messageAnswer(db, response, message ?? undefined, attempt, deadline);
+    },
+  };
+}
+
 // Delivery goes first: the tool may truncate a long answer. A slow enqueue
 // continues in the background. No exception here can un-save the comment.
-export async function messageAnswer<T>(db: Db, response: T, row?: AgentMessage, attempt?: Promise<Delivery | undefined>) {
+export async function messageAnswer<T>(db: Db, response: T, row?: AgentMessage, attempt?: Promise<Delivery | undefined>,
+  commentDeadline?: number) {
   if (!row) return response;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = commentDeadline ?? performance.now() + 5_000;
   const fallback = row.state === "waiting" ? receipt("queued", row.previous?.status === "done"
     ? "It was finished, it's open again. In line." : "In line.")
     : receipt(row.reason ?? "saved", "Message saved. No start confirmed.");
   try {
-    const delivery = await Promise.race([describe(db, row, attempt), new Promise<Delivery>(resolve => {
-      timer = setTimeout(() => resolve(fallback), 5000);
-    })]);
-    // Only what he really reads here counts. "In line" after five seconds isn't a refusal, even if one follows.
-    if (delivery !== fallback && (row.state === "returned" || delivery.message.includes(REFUSED))) {
-      await refusalReadInCall(db, row).catch(() => logger.warn({ commentId: row.commentId }, "refusal not marked as read in its call"));
+    const delivery = await beforeDeadline(describe(db, row, attempt), deadline);
+    if (!delivery) return commentDeadline === undefined ? { delivery: fallback, ...response } : response;
+    // A late refusal wasn't in the answer. Only acknowledge one we're actually returning.
+    if (row.state === "returned" || delivery.message.includes(REFUSED)) {
+      const mark = refusalReadInCall(db, row).catch(() => logger.warn({ commentId: row.commentId }, "refusal not marked as read in its call"));
+      if (commentDeadline === undefined) await mark;
+      else await beforeDeadline(mark, deadline);
     }
     return { delivery, ...response };
   } catch {
     logger.warn({ commentId: row.commentId }, "message receipt unavailable");
     return { delivery: fallback, ...response };
-  } finally { clearTimeout(timer); }
+  }
 }

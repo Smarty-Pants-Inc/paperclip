@@ -2,19 +2,30 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentTaskSessions, agentWakeupRequests, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentMessages, agents, agentTaskSessions, agentWakeupRequests, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
 describe("a peer asking for a second read", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
   const secret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+  const reviewAdapter = "plan_review";
+  const receivedSession = new Map<string, string | null>();
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
     server = await startRunnerApiTestServer({ humanSessions: true });
+    registerServerAdapter({ type: reviewAdapter, supportsLocalAgentJwt: false,
+      testEnvironment: async () => ({ adapterType: reviewAdapter, status: "pass", checks: [], testedAt: new Date().toISOString() }),
+      execute: async ({ runId, runtime, context }) => {
+        receivedSession.set(runId, runtime.sessionId);
+        await server.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, String(context.issueId)));
+        return { exitCode: 0, signal: null, timedOut: false, sessionId: "plan-review" };
+      } });
   }, 90_000);
   afterAll(async () => {
     try { await server?.close(); } finally {
+      unregisterServerAdapter(reviewAdapter);
       if (secret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
       else process.env.PAPERCLIP_AGENT_JWT_SECRET = secret;
     }
@@ -29,12 +40,24 @@ describe("a peer asking for a second read", () => {
     const { db } = server;
     const f = await server.fixture({ connectionScenario: "fresh" });
     const target = randomUUID(), taskId = randomUUID();
+    const keepSession = resume && sender !== "board";
     await db.insert(agents).values({ id: target, companyId: f.companyId, name: "Reviewer", status: "active",
-      adapterType: "process", adapterConfig: { command: "/usr/bin/true" } });
-    await db.insert(issues).values({ id: taskId, companyId: f.companyId, assigneeAgentId: target, title: "Check plan", status,
-      completedAt: status === "done" ? new Date() : null, cancelledAt: status === "cancelled" ? new Date() : null });
-    if (resume && sender !== "board") await db.insert(agentTaskSessions).values({ companyId: f.companyId,
-      agentId: target, taskKey: taskId, adapterType: "process", sessionDisplayId: "plan-review" });
+      adapterType: keepSession ? reviewAdapter : "process", adapterConfig: { command: "/usr/bin/true" } });
+    await db.insert(issues).values({ id: taskId, companyId: f.companyId, assigneeAgentId: target, title: "Check plan",
+      ...(keepSession ? { responsibleUserId: f.userId } : {}),
+      status: keepSession ? "todo" : status, completedAt: !keepSession && status === "done" ? new Date() : null,
+      cancelledAt: status === "cancelled" ? new Date() : null });
+    if (keepSession) {
+      // Let a real turn save its session and configuration. A display name alone cannot be resumed.
+      const heartbeat = heartbeatService(db);
+      const prior = await heartbeat.wakeup(target, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+        payload: { issueId: taskId }, contextSnapshot: { issueId: taskId } });
+      expect(prior).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      expect(await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, target)))
+        .toMatchObject([{ taskKey: taskId, sessionParamsJson: { sessionId: "plan-review" }, lastRunId: prior!.id }]);
+      expect((await db.select().from(issues).where(eq(issues.id, taskId)))[0]?.status).toBe("done");
+    }
     const body = { body: "Can you check the revised plan and reply?", ...(resume ? { resume: true } : {}) };
     const send = async () => {
       if (sender !== "board") return f.authority.execute({ tool: sender, callId: randomUUID(), arguments: sender === "comment_on_task"
@@ -45,7 +68,7 @@ describe("a peer asking for a second read", () => {
       return { ok: res.ok, status: res.status, data: await res.json() };
     };
     const result = await send();
-    const [saved] = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
+    const saved = (await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).find(c => c.body === body.body);
     expect(saved).toMatchObject(sender === "board" ? { authorUserId: f.userId } : { authorAgentId: f.agentId, createdByRunId: f.runId });
     expect(result).toMatchObject({ ok: true, status: 201, data: { id: saved!.id } });
     const wakes = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, target)))
@@ -60,8 +83,10 @@ describe("a peer asking for a second read", () => {
       expect(result).toMatchObject({ data: { delivery: { reason: expect.any(String), woken: expect.any(Boolean),
         message: reopened ? expect.stringMatching(/open again/i) : expect.any(String) } } });
       if (reopened) {
-        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, target));
-        expect(run).toMatchObject({ sessionIdBefore: "plan-review", contextSnapshot: { wakeCommentId: saved!.id } });
+        const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, target)))
+          .filter(run => run.contextSnapshot?.wakeCommentId === saved!.id);
+        expect(runs).toMatchObject([{ status: "succeeded", sessionIdBefore: "plan-review", contextSnapshot: { wakeCommentId: saved!.id } }]);
+        expect(receivedSession.get(runs[0]!.id)).toBe("plan-review");
       }
     }
     if (status !== "in_progress" && !reopened) {
@@ -101,30 +126,48 @@ describe("a peer asking for a second read", () => {
     await heartbeatService(db).drainActiveRunExecutions();
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: taskId, authorType: "agent", authorAgentId: target, body: "Checked." });
     await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, taskId));
+    const wakes = async () => (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, f.companyId))).map(w => w.id).sort();
+    const messages = () => db.select().from(agentMessages).where(eq(agentMessages.senderRunId, f.runId));
+    const original = await messages();
+    expect(original).toMatchObject([{ commentId: saved!.id, kind: "request", state: "read" }]);
+    const before = await wakes();
     const repeat = await send();
+    await heartbeatService(db).drainActiveRunExecutions();
     expect(repeat).toMatchObject(receipt);
-    expect(repeat).not.toHaveProperty("data.delivery");
     expect((await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).filter(c => c.body === text)).toHaveLength(1);
+    expect(await messages()).toEqual(original);
+    expect(await wakes()).toEqual(before);
+    expect(repeat).toMatchObject({ data: { delivery: { reason: "read", woken: false, message: expect.stringMatching(/already read/i) } } });
   }, 30_000);
 
-  it.each(["POST", "PATCH"])("returns the saved %s without a receipt while its lookup is still pending", async route => {
+  it.each([
+    ["POST", "message"], ["PATCH", "message"], ["POST", "task"], ["PATCH", "cancellation"],
+  ] as const)("returns the saved %s without a receipt while its lookup is still pending (%s)", async (route, lookup) => {
     const { db } = server;
     const f = await server.fixture({ connectionScenario: "fresh" });
     const taskId = randomUUID(), patch = route === "PATCH";
     await db.insert(issues).values({ id: taskId, companyId: f.companyId, title: "Check plan",
       ...(patch ? { status: "cancelled", cancelledAt: new Date() } : { status: "done", completedAt: new Date() }) });
-    // Stall only the second full task projection or the refused resume's cancellation history.
+    // Block the saved message or the detail used to describe it, not a concurrent wake check.
     const unsafe = db.$client.unsafe;
-    let reads = 0, blockedAt = 0, release!: () => void;
+    let messageId: unknown, lookupAt = 0, blocked = false, release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     db.$client.unsafe = ((...args: Parameters<typeof unsafe>) => {
-      const query = unsafe(...args);
-      if (Array.isArray(args[1]) && args[1].includes(taskId) && (patch
-        ? args[0].includes("issue.tree_cancel_status_updated") : args[0].includes("from chat_conversations c") && ++reads === 2)) {
-        blockedAt = performance.now();
-        return { values: () => gate.then(() => query.values()) };
+      const [query, params] = args;
+      if (!Array.isArray(params)) return unsafe(...args);
+      const messageRead = query.includes('from "agent_messages"') && query.includes('"sender_run_id"') && params.length === 1;
+      if (messageRead) {
+        messageId = params[0];
+        lookupAt = performance.now();
       }
-      return query;
+      if (lookup === "message" ? messageRead : lookupAt && params.includes(taskId) && (lookup === "task"
+        ? query.includes('"execution_state"') && query.includes('"cancelled_at" from "issues"')
+        : query.includes("issue.tree_cancel_status_updated"))) {
+        blocked = true;
+        return { values: () => gate.then(() => unsafe(...args).values()) };
+      }
+      return unsafe(...args);
     }) as typeof unsafe;
     const send = f.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
       operationId: patch ? "PATCH /api/issues/{id}" : "POST /api/issues/{id}/comments", pathParams: { id: taskId },
@@ -133,11 +176,15 @@ describe("a peer asking for a second read", () => {
     let answeredAt = 0;
     send.then(() => { answeredAt = performance.now(); }, () => { answeredAt = performance.now(); });
     try {
-      await expect.poll(() => blockedAt, { timeout: 5_000 }).toBeGreaterThan(0);
+      await expect.poll(() => blocked, { timeout: 5_000 }).toBe(true);
       const [saved] = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
       expect(saved).toMatchObject({ body: "Please check.", createdByRunId: f.runId });
+      expect(messageId).toBe(saved!.id);
+      expect(await db.execute(sql`select kind, state from agent_messages where comment_id = ${saved!.id}`))
+        .toMatchObject([{ kind: "note", state: "withdrawn" }]);
       await expect.poll(() => answeredAt, { timeout: 3_500 }).toBeGreaterThan(0);
-      expect(answeredAt - blockedAt).toBeGreaterThanOrEqual(1_900);
+      expect(answeredAt - lookupAt).toBeGreaterThanOrEqual(1_900);
+      expect(answeredAt - lookupAt).toBeLessThan(3_000);
       expect(await send).toMatchObject({ ok: true, status: patch ? 200 : 201,
         data: patch ? { comment: { id: saved!.id } } : { id: saved!.id } });
       expect(await send).not.toHaveProperty("data.delivery");

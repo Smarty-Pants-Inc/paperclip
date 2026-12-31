@@ -435,8 +435,8 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { messageAnswer, startAgentMessage, type Delivery } from "../services/agent-message-delivery.js";
-import { agentMessage, canStartMessage, type MessageTarget } from "../services/agent-messages.js";
+import { commentReceipt, startAgentMessage, type Delivery } from "../services/agent-message-delivery.js";
+import type { MessageTarget } from "../services/agent-messages.js";
 import { describeTaskCancellation, shouldWakeAssigneeForIssueComment, waitForClosedTaskNote, withClosedTaskNoteReceipt } from "../services/issue-comment-wakeup.js";
 import { refusedTaskAwaitsPerson } from "../services/refused-task-hold.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
@@ -18457,7 +18457,7 @@ export function issueRoutes(
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
-                  ...(isClosed && agentCommentUpdate ? { onRunCommentReused: () => { commentReused = true; } } : {}),
+                  ...(agentCommentUpdate ? { onRunCommentReused: () => { commentReused = true; } } : {}),
                   message: { before: beforeCommentUpdate, note: noteOnly, request: rawResume || reopenRequested,
                     closing: isClosedIssueStatus(req.body.status), held: commentWakeBlocked,
                     commentOnly: issueMutationAuthorizationReason === "allow_direct_parent_report",
@@ -19138,7 +19138,7 @@ export function issueRoutes(
           : await addCommentAndReceipt(db);
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
-        goalCommentSteered = !noteOnly && !refusedResume && await steerAutomaticGoalComment(issue, actor, comment);
+        goalCommentSteered = !commentReused && !noteOnly && !refusedResume && await steerAutomaticGoalComment(issue, actor, comment);
         const commentReferenceSummaryAfter =
           await issueReferencesSvc.listIssueReferenceSummary(issue.id);
         const commentReferenceDiff =
@@ -19286,7 +19286,8 @@ export function issueRoutes(
       });
 
       // Settled once the wakes are chosen, before the slow clean-up of a task that just ended. Unknown counts as woken.
-      const message = comment && actor.actorType === "agent" ? await agentMessage(db, comment.id) : undefined;
+      const { message, canWake, answer: answerComment } = await commentReceipt(db,
+        actor.actorType === "agent" ? comment?.id : undefined, commentReused);
       let settleNobodyWoken!: (value: boolean) => void;
       const nobodyWoken = new Promise<boolean>((resolve) => { settleNobodyWoken = resolve; });
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
@@ -19483,7 +19484,7 @@ export function issueRoutes(
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
-            !commentWakeBlocked && canStartMessage(message) &&
+            !commentWakeBlocked && canWake &&
             shouldWakeAssigneeForComment &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
@@ -19748,7 +19749,7 @@ export function issueRoutes(
       const peerNote = comment && actor.actorType === "agent" && isClosed && isClosedIssueStatus(issue.status) &&
         (existing.status === "done" || issue.status !== "done") &&
         !isConversation(issue) && !goalCommentSteered && !commentIsFromAssigneeRun && actor.actorId !== issue.assigneeAgentId;
-      const note = !message && !commentReused && (refusedResume || peerNote)
+      const note = message === undefined && !commentReused && (refusedResume || peerNote)
         ? waitForClosedTaskNote(nobodyWoken.then(none => none ? issue.status : null),
             refusedResume ? describeTaskCancellation(db, existing) : undefined)
         : null;
@@ -19756,8 +19757,8 @@ export function issueRoutes(
       const changes = issueResponse.changes ?? {};
       const [noteStatus, cancellation] = (await note) ?? [null, undefined] as const;
       const canResume = issueMutationAuthorizationReason !== "allow_direct_parent_report" && Boolean(issue.assigneeAgentId);
-      const answer = <T,>(response: T) => messageAnswer(db, withClosedTaskNoteReceipt(response, noteStatus, canResume, cancellation),
-        message, updateWakes.then(() => delivery));
+      const answer = <T,>(response: T) => answerComment(withClosedTaskNoteReceipt(response, noteStatus, canResume, cancellation),
+        updateWakes.then(() => delivery));
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
         res.json(await answer({
@@ -23610,7 +23611,7 @@ export function issueRoutes(
                 } : undefined,
           },
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
-          ...(isClosed && actor.actorType === "agent" ? { onRunCommentReused: () => { commentReused = true; } } : {}),
+          ...(actor.actorType === "agent" ? { onRunCommentReused: () => { commentReused = true; } } : {}),
         };
         const add = (dbOrTx: Db = db) =>
           svc.addComment(
@@ -23643,7 +23644,8 @@ export function issueRoutes(
         }) : await add();
       }
 
-      const message = actor.actorType === "agent" ? await agentMessage(db, comment.id) : undefined;
+      const { message, canWake, answer: answerComment } = await commentReceipt(db,
+        actor.actorType === "agent" ? comment.id : undefined, commentReused);
       if (actor.actorType === "agent" && reopened) await logActivity(db, {
         companyId: currentIssue.companyId, actorType: actor.actorType, actorId: actor.actorId,
         agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
@@ -23789,7 +23791,7 @@ export function issueRoutes(
           assigneeRunResult,
           revalidateRecoveryResult,
         ] = await Promise.allSettled([
-          !refusedResume && canStartMessage(message) && steerAutomaticGoalComment(currentIssue, actor, comment),
+          !refusedResume && canWake && steerAutomaticGoalComment(currentIssue, actor, comment),
           issueThreadInteractionService(
             db,
           ).expireRequestConfirmationsSupersededByComment(currentIssue, comment, {
@@ -24003,7 +24005,7 @@ export function issueRoutes(
         if (
           assigneeId &&
           !goalCommentSteered &&
-          !commentWakeBlocked && canStartMessage(message) &&
+          !commentWakeBlocked && canWake &&
           shouldWakeAssigneeForComment &&
           !wakeHeldByWorkspace
         ) {
@@ -24214,7 +24216,7 @@ export function issueRoutes(
 
 
       const peerNote = actor.actorType === "agent" && isClosed && !reopened && !isConversation(issue);
-      const note = !commentReused && peerNote
+      const note = message === undefined && !commentReused && peerNote
         ? waitForClosedTaskNote(unwokenStatus, refusedResume ? describeTaskCancellation(db, issue) : undefined)
         : null;
       const watchdogPromise = queueTaskWatchdogEvaluation(currentIssue, actor.runId);
@@ -24229,8 +24231,8 @@ export function issueRoutes(
       // The swarm marker comes from the request record committed with the comment.
       const [response] = await swarmMarkersPromise;
       // The comment is saved: an unknown wake outcome must not turn this answer into an error that the sender repeats.
-      if (message) {
-        res.status(201).json(await messageAnswer(db, response, message, unwokenStatus.then(() => delivery)));
+      if (message !== undefined) {
+        res.status(201).json(await answerComment(response, unwokenStatus.then(() => delivery)));
         return;
       }
       const [noteStatus, cancellation] = (await note) ?? [null, undefined] as const;
