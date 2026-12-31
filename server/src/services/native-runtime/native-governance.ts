@@ -299,12 +299,15 @@ export async function boardResponseWaitPresentsAnswer(input: {
   if (
     input.finalizationReasonCode !== "board_response_waiting" &&
     input.finalizationReasonCode !== "board_response_wait_superseded" &&
-    input.finalizationReasonCode !== "governed_response_waiting"
+    input.finalizationReasonCode !== "governed_response_waiting" &&
+    input.finalizationReasonCode !== "governance_response_continuation_queued"
   ) {
     return false;
   }
   if (!(await conversationTurnAnswered(input))) return false;
-  if (input.finalizationReasonCode === "governed_response_waiting") {
+  // Fork: the second one is a turn whose own card was answered before the turn had ended. The answer starts the next turn,
+  // but what this one wrote still answers the person who had asked.
+  if (["governed_response_waiting", "governance_response_continuation_queued"].includes(String(input.finalizationReasonCode))) {
     return Boolean(
       await readNativeBoardResponseWaitOrigin(input.db, {
         companyId: input.companyId,

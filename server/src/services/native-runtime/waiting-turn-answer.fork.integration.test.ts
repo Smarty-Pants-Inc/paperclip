@@ -79,7 +79,7 @@ const cases: Array<[string, Turn, Left]> = [
   // As before.
   ["a card of its own answers a person's message", { waits: "a message", card: "own", by: "a person" }, { onTask: [], comment: "not_applicable" }],
   ["a card of its own answers a person's message, and the yes comes before the turn has ended", { waits: "a message", card: "answered", by: "a person" },
-    { onTask: [SUMMARY], comment: "not_applicable" }],
+    { onTask: [ANSWER, SUMMARY], comment: "satisfied" }],
   ["only the summary, no closing message", { waits: "a message", card: "earlier", closing: null }, { onTask: [], comment: "not_applicable" }],
   ["a finished turn", { by: "an assignment" }, { onTask: [ANSWER], comment: "satisfied" }],
   ["a finished turn beside a card, refused once, still counts as missing its comment", { card: "earlier", by: "an assignment", refused: 1 },
