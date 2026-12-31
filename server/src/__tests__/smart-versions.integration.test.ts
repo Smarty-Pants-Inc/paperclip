@@ -425,6 +425,116 @@ async function holding(lock: string, values: unknown[] = []) {
   };
 }
 
+describe("somebody brings an older version back", () => {
+  /** The page does it as one edit, and names it so. */
+  async function bringsBack(w: Window, change: () => void) {
+    const edit = w.edit(change);
+    expect((await w.request({ ...edit, op: `restore:${edit.op}` })).t).toBe("ack");
+  }
+  const words = (w: Window, id: string) => prop(w, id, "prop:text") as Y.Text;
+  const texts = async (key: string) => (await revisions(key)).map((r) => [r.body, r.createdByUserId]);
+
+  it("Paperclip has what that replaced too, each in the name of who wrote it", async () => {
+    const { id, key } = await newSmart("Both stay");
+    const a = await ada.open(id);
+    const one = await line(a, "Old");
+    await go(a);
+    await reads(key, "Old\n");
+    const [c, b] = [await ada.open(id), await ben.open(id)];
+    await b.request(b.edit(() => words(b, one).insert(3, ", and new by Ben")));
+    await until("Ada has his words", () => words(c, one).length > 3);
+    await bringsBack(c, () => words(c, one).delete(3, 16));
+    await c.request(c.edit(() => words(c, one).insert(3, " and more")));
+    expect((await agentReads(key)).body).toBe("Old\n");
+    await go(b);
+    await go(c);
+    await reads(key, "Old and more\n");
+    expect(await texts(key)).toEqual([["Old and more\n", ada.id], ["Old, and new by Ben\n", ben.id], ["Old\n", ada.id], ["", ada.id]]);
+  });
+
+  it("several times without leaving, also if the process ends in between: each text that was replaced is there once", async () => {
+    const { id, key } = await newSmart("Back and forth");
+    const a = await ada.open(id);
+    const one = await line(a, "First");
+    await bringsBack(a, () => words(a, one).delete(0, 5));
+    await a.request(a.edit(() => words(a, one).insert(0, "Second")));
+    await bringsBack(a, () => { words(a, one).delete(0, 6); words(a, one).insert(0, "First"); });
+    await bringsBack(a, () => { words(a, one).delete(0, 5); words(a, one).insert(0, "Second"); });
+    a.ws.terminate();
+    await a.gone();
+    await crash();
+    await sql("update smart_updates set received_at = received_at - interval '5 minutes' where document_id = $1", [id]);
+    await crash();
+    await until("they are all saved", async () => (await revisions(key)).length > 1);
+    await lookedAt(id);
+    expect((await texts(key)).map(([body]) => body)).toEqual(["Second\n", "First\n", "Second\n", "First\n", ""]);
+  }, 60_000);
+
+  it("right before it is locked: both are there when it is", async () => {
+    const { id, key } = await newSmart("Back, then locked");
+    const a = await ada.open(id);
+    const one = await line(a, "Replaced");
+    await bringsBack(a, () => { words(a, one).delete(0, 8); words(a, one).insert(0, "Older"); });
+    await ben.ok("POST", `/api/issues/${task}/documents/${key}/lock`);
+    expect((await texts(key)).map(([body]) => body)).toEqual(["Older\n", "Replaced\n", ""]);
+  });
+
+  it("and it is what Paperclip has: no version is made, and an approval that waits for that text stays", async () => {
+    const { id, key } = await newSmart("Back to approve");
+    const a = await ada.open(id);
+    const one = await line(a, "Please approve this");
+    await go(a);
+    await reads(key, "Please approve this\n");
+    await lookedAt(id);
+    const asked = await approval(key);
+    const b = await ben.open(id);
+    await b.request(b.edit(() => words(b, one).insert(0, "Don't. ")));
+    await bringsBack(b, () => words(b, one).delete(0, 7));
+    await go(b);
+    await lookedAt(id);
+    expect([await asked.state(), (await revisions(key)).length]).toEqual(["pending", 2]);
+  });
+});
+
+describe("the page as it was", () => {
+  it("is the same after each edit, whether or not there's a whole copy to begin with; and only the edits after that are read", async () => {
+    const { id, key } = await newSmart("As it was");
+    const said: Record<string, unknown> = {};
+    const edits = async (w: Window, text: string) => {
+      await line(w, text);
+      const [{ seq }] = await sql("select max(seq) as seq from smart_updates where document_id = $1 and part = 'page'", [id]);
+      said[seq] = w.page.getMap("blocks").toJSON();
+    };
+    for (const round of ["One", "Two", "Three"]) {
+      const w = await ada.open(id);
+      for (const n of [1, 2, 3]) await edits(w, `${round} ${n}`);
+      await go(w);
+      await until("a version", async () => (await agentReads(key)).body.endsWith(`${round} 3\n`));
+    }
+    const was = async () => Object.fromEntries(await Promise.all(Object.keys(said).map(async (seq) => {
+      const page = new Y.Doc();
+      const answer = await ben.ask("GET", `/api/smarts/${id}/at/${seq}`);
+      if (answer.status === 200) Y.applyUpdate(page, answer.body);
+      return [seq, answer.status === 200 ? page.getMap("blocks").toJSON() : answer.status];
+    })));
+    expect(await was()).toEqual(said);
+    expect((await ada.ask("GET", `/api/smarts/${id}/at/1`)).status).toBe(404);
+
+    // An agent's own version holds its change and not what somebody was typing beside it. Nothing may begin with it.
+    const [last] = Object.keys(said).map(Number).sort((a, b) => b - a);
+    await sql("insert into smart_versions (document_id, upto_seq, title, body, state, by_agent_id, revision_id) select document_id, upto_seq, title, null, '\\x0000', $2, revision_id from smart_versions where document_id = $1 and upto_seq = $3", [id, randomUUID(), last]);
+    expect(await was()).toEqual(said);
+
+    // The edits that a whole copy covers aren't read: spoiled here, they change nothing from the first version on.
+    const [{ first }] = await sql("select min(upto_seq) as first from smart_versions where document_id = $1 and by_user_id is not null and upto_seq >= $2", [id, Math.min(...Object.keys(said).map(Number))]);
+    await sql("update smart_updates set update = '\\x0000', byte_size = 2 where document_id = $1 and part = 'page' and seq <= $2", [id, first]);
+    const later = Object.keys(said).filter((seq) => Number(seq) >= Number(first));
+    const now = await was();
+    expect(later.length).toBe(7);
+    for (const seq of later) expect(now[seq]).toEqual(said[seq]);
+  }, 60_000);
+});
+
 describe("the way past the rule that nobody saves a text beside a draft", () => {
   /** A finished version that waits to be saved. */
   async function waiting(id: string, text: string, by: { person: string } | { agent: string }) {

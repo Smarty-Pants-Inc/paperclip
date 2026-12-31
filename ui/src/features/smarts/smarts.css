@@ -116,6 +116,8 @@ database-datasource-note-renderer { display: none; }
 /* The page itself never moves sideways. */
 :where(.smarts) .stage .affine-page-viewport { overflow-x: hidden; }
 :where(.smarts) .past affine-drag-handle-widget { display: none; }
+/* An older version begins below the bar that brings it back, or its title would lie under it. */
+:where(.smarts) .past .affine-page-viewport { padding-top: calc(var(--sm-bar) + 52px); }
 :where(.smarts) .stage .affine-add-block-widget-container { margin-top: -4px; }
 .smarts[data-view='full'] { --sm-page-width: 804px; }
 

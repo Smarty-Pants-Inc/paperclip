@@ -108,6 +108,28 @@ revision, an approval of the old text ends in the same transaction. If a server 
 an older build has saved a text beside the draft, that text stays in the history,
 and the new revision says which one it replaces.
 
+## Bringing an older version back
+
+The page's history is read from the log of edits. Edits that follow each other
+closely are one version there. Whoever may write can bring one back.
+
+- **It is one new edit,** worked out on the page (`ui/src/features/smarts/restore.ts`)
+  and named `restore:`. It changes only what differs. Nothing is removed from the log.
+- **What it replaced ends a version,** however soon it came back, so both can be
+  chosen again.
+- **Paperclip gets both too.** With the next finished version, the process first makes
+  one of the text that was replaced, in the name of whoever wrote it. It reads that
+  from the log, so a restart in between loses nothing. If the text ends up as Paperclip
+  has it already, no version is made, and an approval that waits for it stays.
+- **Each comment goes back to its words,** if they are there once. If not, it stays in the
+  list with its quote, and finds them again when they come back.
+- **Without a connection nothing is restored,** and the page says so. A restore that
+  waited would come later, over what somebody has written meanwhile.
+- **An old version is put together from the nearest whole copy before it:** a finished
+  version of a person, or the stored copy. An agent's own version holds only its change,
+  so it is no place to begin.
+- **Paperclip's own address for restoring a revision** still refuses a Smart (`409`).
+
 ## Running it
 
 - **It needs people who sign in.** In `local_trusted` mode it doesn't start, and its

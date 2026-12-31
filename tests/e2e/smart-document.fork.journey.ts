@@ -169,7 +169,7 @@ const lines = (tab: Page) => tab.locator(".smarts .live affine-paragraph rich-te
 const saved = (tab: Page) => expect(tab.getByTestId("smart-save")).toHaveAttribute("data-state", "saved", { timeout: 20_000 });
 const slashMenu = (tab: Page) => tab.locator("affine-slash-menu").locator("icon-button");
 /** What the document holds, not what the screen shows. */
-const written = (tab: Page) => tab.locator(".smarts .live editor-host").evaluate(host =>
+const written = (tab: Page, where = ".live") => tab.locator(`.smarts ${where} editor-host`).evaluate(host =>
   (host as unknown as { store: { getBlocksByFlavour(kind: string): { model: { text: object } }[] } }).store.getBlocksByFlavour("affine:paragraph").map(block => String(block.model.text)));
 
 /**
@@ -739,19 +739,23 @@ test("a card or a table with pictures of another site asks nobody for them", asy
   expect(outside).toEqual([]);
 });
 
-test("an older version opens from the history and comes back", async ({ world, smart, open }) => {
-  const ada = await open(world.ada), ben = await open(world.ben);
-  await openSmart(ada, smart);
-  await toEndOf(ada, lines(ada).last());
-  await ada.keyboard.type("The plan.");
-  await saved(ada);
-  // Edits that follow each other closely are one version. So these were made a while ago.
+/** Edits that follow each other closely are one version. After this, what was typed so far is an older one. */
+async function madeAWhileAgo(world: World, smart: Smart) {
   const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(world.databaseUrl, { max: 1 });
   try {
     await sql`update smart_updates set received_at = received_at - interval '1 hour' where document_id = ${smart.id}`;
   } finally {
     await sql.end();
   }
+}
+
+test("an older version opens from the history and comes back", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("The plan.");
+  await saved(ada);
+  await madeAWhileAgo(world, smart);
   await openSmart(ben, smart);
   await toEndOf(ben, lines(ben).last());
   await ben.keyboard.type(" Changed by Ben.");
@@ -769,6 +773,137 @@ test("an older version opens from the history and comes back", async ({ world, s
   await ada.getByTestId("smart-restore").click();
   for (const tab of [ada, ben]) await expect.poll(() => written(tab)).toEqual(["The plan."]);
   await saved(ada);
+});
+
+const versionsOf = (tab: Page) => tab.locator(".smarts .version");
+async function openHistory(tab: Page) {
+  const panel = tab.locator(".smarts .panel");
+  if (await panel.count()) await panel.getByRole("button", { name: "Close" }).click();
+  await tab.getByTestId("smart-history").click();
+  await expect(versionsOf(tab).first()).toContainText("Now");
+}
+/** The bar over an older version leaves its title free. */
+const titleIsFree = (tab: Page) => expect.poll(async () => {
+  const [bar, title] = await Promise.all([tab.locator(".smarts .oldbar"), tab.locator(".smarts .past doc-title rich-text")].map(part => part.boundingBox()));
+  return Math.round(title!.y - bar!.y - bar!.height);
+}).toBeGreaterThan(0);
+/** The words on the page that carry a comment. */
+const wordsWithComment = (tab: Page) => tab.locator(".smarts .live editor-host").evaluate(host =>
+  (host as unknown as { store: { getAllModels(): { text?: { toDelta(): { insert: string; attributes?: object }[] } }[] } }).store.getAllModels()
+    .flatMap(model => model.text?.toDelta() ?? []).filter(part => Object.keys(part.attributes ?? {}).some(key => key.startsWith("comment-"))).map(part => part.insert));
+async function commentOn(tab: Page, line: Locator, words: string, comment: string) {
+  const from = (await line.innerText()).indexOf(words);
+  await line.click();
+  await tab.keyboard.press("Home");
+  await cursorAt(line, 0);
+  for (let n = 1; n <= from; n += 1) {
+    await tab.keyboard.press("ArrowRight");
+    await cursorAt(line, n);
+  }
+  for (let n = 1; n <= words.length; n += 1) {
+    await tab.keyboard.press("Shift+ArrowRight");
+    await cursorAt(line, from, n);
+  }
+  await tab.locator("editor-toolbar editor-icon-button[aria-label*='omment' i]").first().click();
+  await tab.getByTestId("smart-comment-text").last().fill(comment);
+  await tab.keyboard.press("Enter");
+  await expect(tab.locator(".smarts .panel")).toContainText(comment);
+}
+
+test("an older version and the one it replaced can both come back within the same minutes, with each comment on its words", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben);
+  await openSmart(ada, smart);
+  await openHistory(ada);
+  await expect(versionsOf(ada), "a new document has only what is there now").toHaveCount(1);
+  await ada.locator(".smarts .panel").getByRole("button", { name: "Close" }).click();
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("The plan is for Tuesday.");
+  await commentOn(ada, lines(ada).first(), "plan", "Which one?");
+  await saved(ada);
+  await madeAWhileAgo(world, smart);
+
+  await openSmart(ben, smart);
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type(" The party is on Friday.");
+  await commentOn(ben, lines(ben).first(), "party", "Who comes?");
+  await saved(ben);
+  const old = ["The plan is for Tuesday."], both = ["The plan is for Tuesday. The party is on Friday."];
+  await expect.poll(() => written(ada)).toEqual(both);
+
+  await openHistory(ada);
+  await expect(versionsOf(ada)).toHaveCount(2);
+  await versionsOf(ada).last().click();
+  await expect(ada.locator(".smarts .past")).not.toContainText("party");
+  await titleIsFree(ada);
+  await ada.getByTestId("smart-restore").click();
+  for (const tab of [ada, ben]) {
+    await expect.poll(() => written(tab)).toEqual(old);
+    await expect.poll(() => wordsWithComment(tab)).toEqual(["plan"]);
+  }
+  await expect(ben.locator(".smarts .panel"), "a comment whose words are gone stays in the list").toContainText("Who comes?");
+  await saved(ada);
+
+  await openHistory(ada);
+  await expect(versionsOf(ada), "what it replaced has a place of its own").toHaveCount(3);
+  await expect(versionsOf(ada).nth(1)).toContainText("Ben Example");
+  await versionsOf(ada).nth(1).click();
+  await expect(ada.locator(".smarts .past")).toContainText("The party is on Friday.");
+  await ada.getByTestId("smart-restore").click();
+  for (const tab of [ada, ben]) {
+    await expect.poll(() => written(tab)).toEqual(both);
+    await expect.poll(() => wordsWithComment(tab), "both are on their words again").toEqual(["plan", "party"]);
+  }
+  await openHistory(ada);
+  await versionsOf(ada).last().click();
+  await ada.getByTestId("smart-restore").click();
+  await expect.poll(() => written(ben)).toEqual(old);
+  await saved(ada);
+
+  // Whoever may only read sees the versions, and can't bring one back.
+  const vera = await open(world.vera);
+  await openSmart(vera, smart);
+  await openHistory(vera);
+  await versionsOf(vera).nth(1).click();
+  await expect(vera.locator(".smarts .past")).toContainText("The party is on Friday.");
+  await expect(vera.getByRole("button", { name: "Back to now" })).toBeVisible();
+  await expect(vera.getByTestId("smart-restore")).toHaveCount(0);
+
+  // Everybody goes. What agents and the ordinary view read is the older version, and what it replaced is there too.
+  for (const tab of [ada, ben, vera]) await tab.goto("about:blank");
+  const revisions = async () => (await ask(world.api, world.origin, "GET", `issues/${smart.task.id}/documents/${smart.key}/revisions`)).map((one: { body: string }) => one.body.trim());
+  await expect.poll(revisions, { timeout: 20_000 }).toEqual([old[0], both[0], old[0], both[0], ""]);
+});
+
+test("without a connection nothing is restored, and the page says so; what is typed meanwhile stays", async ({ world, smart, open }) => {
+  const ada = await open(world.ada);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("One.");
+  await saved(ada);
+  await madeAWhileAgo(world, smart);
+  await ada.keyboard.type(" Two.");
+  await saved(ada);
+  await openHistory(ada);
+  await versionsOf(ada).last().click();
+  await expect(ada.locator(".smarts .past")).toContainText("One.");
+
+  await ada.cut(true);
+  await expect(ada.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+  await ada.getByTestId("smart-restore").click();
+  await expect(ada.locator(".smarts .toast")).toContainText("nothing was restored");
+  await ada.getByRole("button", { name: "Back to now" }).click();
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type(" Three.");
+  await ada.cut(false);
+  await saved(ada);
+  const ben = await open(world.ben);
+  await openSmart(ben, smart);
+  for (const tab of [ada, ben]) expect(await written(tab)).toEqual(["One. Two. Three."]);
+
+  await openHistory(ada);
+  await versionsOf(ada).last().click();
+  await ada.getByTestId("smart-restore").click();
+  for (const tab of [ada, ben]) await expect.poll(() => written(tab), "with a connection it comes back").toEqual(["One."]);
 });
 
 test("with the switch off, documents open as before and nothing of the editor is loaded", async ({ world, smart, open }) => {
@@ -842,6 +977,36 @@ const phones: [string, BrowserContextOptions][] = [
   ["an Android phone with its keyboard open", { ...android, viewport: { width: 412, height: 480 }, screen: { width: 412, height: 480 } }],
   ["an iPhone", iphone],
 ];
+for (const [phone, options] of [phones[0]!, phones[2]!]) {
+  test(`on ${phone} an older version comes back from the menu, and so does the one it replaced`, async ({ world, smart, open }) => {
+    const ben = await open(world.ben);
+    await openSmart(ben, smart);
+    await toEndOf(ben, lines(ben).last());
+    await ben.keyboard.type("Before.");
+    await saved(ben);
+    await madeAWhileAgo(world, smart);
+    await ben.keyboard.type(" And after.");
+    await saved(ben);
+
+    const ada = await open(world.ada, options);
+    await ada.goto(smart.url);
+    await ada.getByRole("link", { name: `Open ${smart.key}.md` }).first().tap();
+    await ready(ada);
+    const bringBack = async (version: number, text: string) => {
+      await ada.getByRole("button", { name: "More", exact: true }).tap();
+      await ada.getByRole("menuitem", { name: "History" }).tap();
+      await versionsOf(ada).nth(version).tap();
+      await expect.poll(() => written(ada, ".past")).toEqual([text]);
+      await titleIsFree(ada);
+      await expect(ada.locator(".smarts .panel"), "the list makes room").toHaveCount(0);
+      await ada.getByTestId("smart-restore").tap();
+      for (const tab of [ada, ben]) await expect.poll(() => written(tab)).toEqual([text]);
+      await saved(ada);
+    };
+    await bringBack(1, "Before.");
+    await bringBack(1, "Before. And after.");
+  });
+}
 for (const [phone, options] of phones) {
   test(`on ${phone} a document covers the conversation, and every word and "/" arrives`, async ({ world, smart, open }) => {
     const ada = await open(world.ada, options);

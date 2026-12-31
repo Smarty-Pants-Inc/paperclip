@@ -35,7 +35,8 @@ export type Page = {
   title$: ReadonlySignal<string>;
   history: () => Promise<Version[]>;
   openVersion: (seq: string) => Promise<{ store: Store; editor: EditorElement }>;
-  restore: (old: Store) => Promise<void>;
+  /** False if it wasn't wanted any more once it could be done. */
+  restore: (old: Store, still: () => boolean) => Promise<boolean>;
 };
 
 const avatar = (p: Person) =>
@@ -134,6 +135,15 @@ export class Shell {
       this.say((err as Error).message);
     }
   }
+  private async restore(old: { store: Store }) {
+    try {
+      if (!(await this.page!.restore(old.store, () => this.old$.peek() === old))) return;
+      this.old$.value = null;
+      this.say("Restored. The version before it is still in the history.");
+    } catch (err) {
+      this.say((err as Error).message, 6_000);
+    }
+  }
   say(text: string, ms = 3_500) {
     this.note$.value = text;
     setTimeout(() => { if (this.note$.peek() === text) this.note$.value = ""; }, ms);
@@ -223,7 +233,7 @@ export class Shell {
         ${old ? html`<div class="oldbar" role="status">
           <span><b>${ago(old.version.to)}</b> ${old.version.people.map(nameOf).join(", ")}</span>
           <button class="quiet" @click=${() => this.look(null)}>Back to now</button>
-          ${may.write ? html`<button class="primary" data-testid="smart-restore" @click=${() => this.page!.restore(old.store).then(() => { this.old$.value = null; this.say("Restored. The version before it is still in the history."); }, (err: Error) => this.say(err.message))}>Restore</button>` : nothing}
+          ${may.write ? html`<button class="primary" data-testid="smart-restore" @click=${() => this.restore(old)}>Restore</button>` : nothing}
         </div>` : nothing}
         <div class="stage"><div class="live" ?hidden=${!!old}></div><div class="past" ?hidden=${!old}></div></div>
         ${this.panel$.value ? this.panel() : nothing}

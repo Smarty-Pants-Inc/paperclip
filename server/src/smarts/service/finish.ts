@@ -8,6 +8,10 @@
 //     pause, and at the latest LATEST_MS after that.
 //   - Right before the document is locked, and when Smarts are switched off.
 //
+// If somebody brought an older version back meanwhile, what that replaced becomes
+// a version of its own, right before the one that came back. So Paperclip has
+// both, and the replaced one is its newest only until the next one is saved.
+//
 // The times are those of the saved edits, so they are the same after a restart:
 // what isn't finished then is found in the log. Nothing is looked at while there
 // is nothing unfinished.
@@ -15,7 +19,7 @@ import { kindOf } from "./kind-of.ts";
 import { NoRoom } from "./own.ts";
 import { BlockTooLarge } from "./sections.ts";
 import { DocumentClosed, type SmartStore } from "./store.ts";
-import { textOf } from "./text.ts";
+import { type Text, textOf } from "./text.ts";
 
 const QUIET_MS = 5 * 60_000;
 const STEADY_MS = 30 * 60_000;
@@ -121,10 +125,7 @@ export class Finisher {
     this.unfinished.delete(documentId);
     try {
       await before();
-      const made = await this.withRight(async () => {
-        if (!(await this.store.hasUnfinished(documentId, this.page))) return false;
-        return textOf(this.store, documentId, this.page, (text) => this.store.saveVersion(documentId, this.page, text));
-      });
+      const made = await this.withRight(() => this.make(documentId));
       this.lost.delete(documentId);
       if (made) this.tell();
       return "finished";
@@ -139,5 +140,17 @@ export class Finisher {
       this.wait(documentId, again, AGAIN_MS);
       return "not now";
     }
+  }
+
+  /** A version of everything there is, and before it one of each text that an older version replaced. False if there was nothing to make one of. */
+  private async make(documentId: string): Promise<boolean> {
+    const save = (text: Text) => this.store.saveVersion(documentId, this.page, text);
+    let next = await this.store.nextVersion(documentId, this.page);
+    if (!next) return false;
+    // Typed, and then brought back to what Paperclip has: nothing has changed in the end, and an approval that waits for that text stays.
+    if (next.replaced !== null && (await textOf(this.store, documentId, this.page, async (text) => (await this.store.isSaved(documentId, text)) && (await save(text), true)))) return true;
+    let made = false;
+    for (; next?.replaced; next = await this.store.nextVersion(documentId, this.page)) made = (await textOf(this.store, documentId, this.page, save, next.replaced)) || made;
+    return (await textOf(this.store, documentId, this.page, save)) || made;
   }
 }
