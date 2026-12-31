@@ -16292,6 +16292,8 @@ export function issueService(db: Db) {
         headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
+        /** Revalidate the POST's initial status under the same lock as the comment insert. */
+        onLockedIssueStatus?: (status: string) => void;
       },
       dbOrTx: any = db,
     ): Promise<IssueComment> {
@@ -16343,6 +16345,7 @@ export function issueService(db: Db) {
       // sharing the fence with both question creation and Slack settlement.
       const issueQuery = dbOrTx
         .select({
+          status: issues.status,
           companyId: issues.companyId,
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
@@ -16352,8 +16355,9 @@ export function issueService(db: Db) {
         .where(eq(issues.id, issueId));
       // Caller-owned transactions (including chat and review comments) must
       // serialize with question creation before inserting the human comment.
-      const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
+      const issue = await (options?.onLockedIssueStatus || actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
         .then((rows: Array<{
+          status: string;
           companyId: string;
           projectId: string | null;
           executionPolicy: unknown;
@@ -16366,6 +16370,7 @@ export function issueService(db: Db) {
         companyId: issue.companyId, actorAgentId: actor.agentId, operation: "comment",
         issueId, texts: [body], lock: true,
       });
+      options?.onLockedIssueStatus?.(issue.status);
       const currentUserRedactionOptions = {
         // Keep every read on the caller's transaction connection. Re-entering
         // the outer pool here can deadlock when concurrent transactions fill

@@ -429,6 +429,8 @@ import {
 import { sanitizeSvgBuffer } from "./assets.js";
 import { streamStoredContent } from "./stream-stored-content.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
+import { cancelOnIssueCompletion, type PostCommitEffect } from "../modules/run-dispatch/index.js";
+import { completionConflict, lockQueuedCompletion, queuedCompletion } from "../services/queued-issue-completion.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
 import {
@@ -6571,7 +6573,7 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean; leaveFree?: boolean } = {},
+    options: { allowVisibleIssueWrite?: boolean; leaveFree?: boolean; completingQueuedRun?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6683,6 +6685,8 @@ export function issueRoutes(
     }
     const runId = requireAgentRunId(req, res);
     if (!runId) return false;
+    // Only this PATCH can retire the queued owner under lock instead of taking its checkout.
+    if (options.completingQueuedRun) return true;
     const ownership = await svc.assertCheckoutOwner(
       issue.id,
       actorAgentId,
@@ -16679,6 +16683,7 @@ export function issueRoutes(
       assigneeWillChange: boolean;
       /** The caller pauses an active Runner goal (and stops its run) before completing the task. */
       stopsGoalOnCompletion: boolean;
+      completingRunId?: string;
       /** Re-read the lock instead of trusting a snapshot taken earlier in the request. */
       refreshLock: boolean;
     },
@@ -16700,6 +16705,10 @@ export function issueRoutes(
       const run = await heartbeat.getRun(runId, { stateOnly: true });
       if (!run || run.companyId !== issue.companyId || run.id === actorRunId) continue;
       if (run.status !== "running" && run.status !== "queued") continue;
+      if (change.completingRunId === runId && requestedStatus === "done") {
+        if (run.status === "queued") continue;
+        throw completionConflict();
+      }
       if (change.stopsGoalOnCompletion && requestedStatus === "done" && issue.assigneeAgentId) {
         const goal = await runnerGoals.projection(issue.companyId, issue.id, issue.assigneeAgentId);
         // Terminalization pauses the goal and stops this run before the write.
@@ -16818,13 +16827,17 @@ export function issueRoutes(
         ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
       if (asksOwnAgent(req, existing)) await refuseEarlyWhilePersonWaits(existing, { status: req.body.status, blockedByIssueIds: req.body.blockedByIssueIds,
         assigneeAgentId: req.body.assigneeAgentId === null || isUuidLike(req.body.assigneeAgentId) ? req.body.assigneeAgentId : undefined }, req.actor.runId ?? null);
+      const queued = req.actor.type === "agent" && req.actor.agentId && req.body.status === "done" &&
+        (req.body.assigneeAgentId === undefined || req.body.assigneeAgentId === existing.assigneeAgentId) &&
+        (req.body.assigneeUserId === undefined || req.body.assigneeUserId === existing.assigneeUserId)
+        ? await queuedCompletion(db, existing, req.actor.agentId, req.actor.runId) : null;
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
         req,
         res,
         existing,
         // Fork: a priority alone may change a free task without taking it. Any other field takes it, also a new one, and so
         // does a priority while a review is under way: the policy step below may then hand the task on.
-        { allowVisibleIssueWrite: true, leaveFree: Object.keys(req.body).join() === "priority" && isPlainOwnWorkPatch(req.body, existing) },
+        { allowVisibleIssueWrite: true, completingQueuedRun: !!queued, leaveFree: Object.keys(req.body).join() === "priority" && isPlainOwnWorkPatch(req.body, existing) },
       );
       if (!issueMutationAccess) return;
       if ((req.body.comment || req.body.summary) && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -17856,10 +17869,12 @@ export function issueRoutes(
       const assigneeWillChange =
         nextAssigneeAgentId !== existing.assigneeAgentId ||
         nextAssigneeUserId !== existing.assigneeUserId;
+      if (queued && (assigneeWillChange || updateFields.status !== "done")) throw completionConflict();
       const checkedExecutionLock = await assertAgentStatusChangeKeepsLiveRunBound(req, existing, {
         requestedStatus: updateFields.status,
         assigneeWillChange,
         stopsGoalOnCompletion: true,
+        completingRunId: queued?.runId,
         refreshLock: true,
       });
       const isAgentReturningIssueToCreator =
@@ -18103,7 +18118,7 @@ export function issueRoutes(
         // active executor before releasing that binding, even without a goal.
         const mustStopNativeRun = req.actor.type === "board" &&
           runToStopForTerminalization?.runtimeMode === "native";
-        if (runToStopForTerminalization && (goalStopAction || mustStopNativeRun)) {
+        if (!queued && runToStopForTerminalization && (goalStopAction || mustStopNativeRun)) {
           const cancelled = await heartbeat.cancelRun(
             runToStopForTerminalization.id,
             "Cancelled before issue terminalization",
@@ -18415,11 +18430,44 @@ export function issueRoutes(
             validatedPatchCommentKvLabels !== undefined),
       );
       const agentCommentUpdate = Boolean(commentBody && actor.actorType === "agent");
+      // A comment-only status decision made on an open task can be stale at either insert.
+      // Do not reinterpret a deliberate close with a summary as a request to reopen.
+      const watchCommentClose = commentBody && !isClosed && !isConversation(existing) &&
+        updateFields.status === undefined && !assigneeWillChange && existing.assigneeAgentId &&
+        (actor.actorType === "user" || actor.actorId !== existing.assigneeAgentId);
+      const commentRace = { closed: null as "done" | "cancelled" | null, reopened: false };
+      const commentGuard = watchCommentClose ? {
+        onLockedIssueStatus(status: string) {
+          commentRace.closed = isClosedIssueStatus(status) ? status : null;
+          if (commentRace.closed && agentCommentUpdate && explicitMoveToTodoRequested) {
+            throw conflict("The task closed before your comment was saved. Nothing was posted. Read the task again before requesting a follow-up.", {
+              code: "issue_closed_before_comment",
+            });
+          }
+        },
+      } : {};
+      // addComment still holds the task lock. A person's implicit reopen belongs to this
+      // transaction, even when the board edit itself committed before the close.
+      const reopenForSavedComment = async (tx: Db) => {
+        if (commentRace.closed !== "done" || actor.actorType !== "user") return null;
+        const locked = await svc.getByIdForUpdate(id, tx);
+        if (!locked || locked.status !== "done" || !shouldImplicitlyMoveCommentedIssueToTodo({
+          issueStatus: locked.status, conversation: isConversation(locked), assigneeAgentId: locked.assigneeAgentId,
+          actorType: actor.actorType, actorId: actor.actorId, actorRunId: actor.runId,
+          checkoutRunId: locked.checkoutRunId, executionRunId: locked.executionRunId,
+          requestAddsExplicitBlockers: Boolean(req.body.blockedByIssueIds?.length),
+        })) return null;
+        const open = await svc.update(id, { status: "todo", actorUserId: actor.actorId }, tx);
+        if (!open) throw notFound("Issue not found");
+        return open;
+      };
       let commentReused = false;
       const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate
         ? patchActorSourceTrust ?? await sourceTrustForActorWrite(existing, actor)
         : undefined;
+      const dispatchEffects: PostCommitEffect[] = [];
       const shouldUseTransactionalIssueUpdate =
+        !!queued ||
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
         commentWithAdapterOverrides ||
@@ -18448,8 +18496,17 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
+            const locked = queued ? await svc.getByIdForUpdate(id, tx) : null;
+            if (queued && (!locked || locked.status !== existing.status)) throw completionConflict();
+            const retiring = queued && locked ? await lockQueuedCompletion(tx as unknown as Db, locked, queued) : null;
             const updated = await updateIssue(tx);
             if (!updated) return null;
+            if (retiring) {
+              if (updated.status !== "done" || updated.assigneeAgentId !== retiring.agentId) throw completionConflict();
+              const result = await cancelOnIssueCompletion(tx as unknown as Db, retiring, id);
+              if (result.outcome !== "cancelled") throw completionConflict();
+              dispatchEffects.push(...result.postCommitEffects);
+            }
             if (endPiHeldTurn) await requestHeldNativeConfigurationEnd(tx as unknown as Db, {
               companyId: updated.companyId, agentId: modelAssigneeId!, issueId: id,
             });
@@ -18481,10 +18538,16 @@ export function issueRoutes(
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
-                  ...(isClosed && agentCommentUpdate ? { onRunCommentReused: () => { commentReused = true; } } : {}),
+                  ...commentGuard,
+                  ...((isClosed || watchCommentClose) && agentCommentUpdate ? { onRunCommentReused: () => { commentReused = true; } } : {}),
                 },
                 tx,
               );
+              const open = await reopenForSavedComment(tx as unknown as Db);
+              if (open) {
+                Object.assign(updated, open, { changes: { ...updated.changes, ...open.changes } });
+                commentRace.reopened = true;
+              }
               if (actor.actorType === "user" && updated.assigneeAgentId && !["backlog", "done", "cancelled"].includes(updated.status)) await enqueueFastResponse(tx as unknown as Db, {
                 companyId: updated.companyId, issueId: updated.id, agentId: updated.assigneeAgentId, responsibleUserId: actor.actorId,
                 sourceCommentId: transactionalComment.id, sourceKey: `comment:${transactionalComment.id}`, acceptedAt: new Date(transactionalComment.createdAt),
@@ -18554,6 +18617,7 @@ export function issueRoutes(
       }
       for (const publication of postCommitActivityPublications)
         publishActivity(publication);
+      if (dispatchEffects.length) heartbeat.applyRunDispatchPostCommitEffects(dispatchEffects);
       await flushIssuePostCommitActions(postCommitIssueActions);
 
       if (enteringBlocked) {
@@ -18748,13 +18812,13 @@ export function issueRoutes(
           };
         }
       }
-      const reopened =
+      let reopened = commentRace.reopened || (
         commentBody &&
         effectiveMoveToTodoRequested &&
         (isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers)) &&
         previous.status !== undefined &&
-        issue.status === "todo";
-      const reopenFromStatus = reopened ? existing.status : null;
+        issue.status === "todo");
+      let reopenFromStatus = commentRace.reopened ? "done" : reopened ? existing.status : null;
       const scheduledRetrySupersededByComment =
         shouldResumeInProgressScheduledRetry &&
         previous.status !== undefined &&
@@ -19053,7 +19117,7 @@ export function issueRoutes(
         });
       }
 
-      if (issue.status === "done" && existing.status !== "done") {
+      if (issue.status === "done" && existing.status !== "done" && !watchCommentClose) {
         const tc = getTelemetryClient();
         if (tc && actor.agentId) {
           const actorAgent = await agentsSvc.getById(actor.agentId);
@@ -19079,7 +19143,7 @@ export function issueRoutes(
       }
 
       if (
-        issue.harnessKind === "skill_test" &&
+        issue.harnessKind === "skill_test" && !watchCommentClose &&
         existing.status !== issue.status &&
         (issue.status === "done" || issue.status === "cancelled")
       ) {
@@ -19143,18 +19207,33 @@ export function issueRoutes(
             clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
             mirrorToSlack: actor.actorType === "user",
             sourceTrust: await sourceTrustForActorWrite(issue, actor),
+            ...commentGuard,
           },
           tx as unknown as Db,
         );
-          if (actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)) await enqueueFastResponse(tx as unknown as Db, {
+          const open = await reopenForSavedComment(tx);
+          if (actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(open?.status ?? issue.status)) await enqueueFastResponse(tx as unknown as Db, {
             companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId, responsibleUserId: actor.actorId,
             sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt),
           });
-          return saved;
+          return { saved, open };
         };
-        comment ??= actor.actorType === "user" && issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)
-          ? await db.transaction(tx => addCommentAndReceipt(tx as unknown as Db))
-          : await addCommentAndReceipt(db);
+        if (!comment) {
+          const { saved, open } = actor.actorType === "user" && (watchCommentClose ||
+            (issue.assigneeAgentId && !["backlog", "done", "cancelled"].includes(issue.status)))
+            ? await db.transaction(tx => addCommentAndReceipt(tx as unknown as Db))
+            : await addCommentAndReceipt(db);
+          comment = saved;
+          if (open) {
+            Object.assign(issue, open, { changes: { ...issue.changes, ...open.changes } });
+            issueResponse = { ...issueResponse, ...issue };
+            reopened = true;
+            reopenFromStatus = "done";
+            await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+              agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId, action: "issue.updated",
+              entityType: "issue", entityId: id, details: { status: "todo", reopened, reopenedFrom: "done", source: "comment", identifier: issue.identifier } });
+          }
+        }
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
         goalCommentSteered = !refusedResume && await steerAutomaticGoalComment(issue, actor, comment);
@@ -19309,7 +19388,7 @@ export function issueRoutes(
       const nobodyWoken = new Promise<boolean>((resolve) => { settleNobodyWoken = resolve; });
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
-        if (refusedResume) return settleNobodyWoken(true);
+        if (refusedResume || (agentCommentUpdate && commentRace.closed)) return settleNobodyWoken(true);
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -19758,8 +19837,8 @@ export function issueRoutes(
 
       // The same receipt as on the comment route, for a peer's comment sent with a change of a task that had already ended.
       // A cancelled task set to done can still wake the chat that asked for it, so that change gets no receipt.
-      const peerNote = comment && actor.actorType === "agent" && isClosed && isClosedIssueStatus(issue.status) &&
-        (existing.status === "done" || issue.status !== "done") &&
+      const peerNote = comment && actor.actorType === "agent" && isClosedIssueStatus(issue.status) &&
+        (commentRace.closed || (isClosed && (existing.status === "done" || issue.status !== "done"))) &&
         !isConversation(issue) && !goalCommentSteered && !commentIsFromAssigneeRun && actor.actorId !== issue.assigneeAgentId;
       const note = !commentReused && (refusedResume || peerNote)
         ? waitForClosedTaskNote(nobodyWoken.then(none => none ? issue.status : null),
@@ -23418,6 +23497,9 @@ export function issueRoutes(
       // comment is inserted would leave an orphan comment without the corresponding state change.
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let fastResponseEnqueued = false;
+      let closedDuringPost: "done" | "cancelled" | null = null;
+      const peerPostingToOpenTask = !isClosed && !isConversation(issue) &&
+        actor.actorType === "agent" && actor.actorId !== issue.assigneeAgentId;
       let commentReused = false;
       if (shouldAutoApproveReviewComment) {
         const transition = applyIssueExecutionPolicyTransition({
@@ -23606,7 +23688,18 @@ export function issueRoutes(
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
-          ...(isClosed && actor.actorType === "agent" ? { onRunCommentReused: () => { commentReused = true; } } : {}),
+          ...(peerPostingToOpenTask ? {
+            onLockedIssueStatus(status: string) {
+              closedDuringPost = isClosedIssueStatus(status) ? status : null;
+              // Only a fresh request checks the permissions and blockers for reopening a closed task.
+              if (closedDuringPost && explicitMoveToTodoRequested) {
+                throw conflict("The task closed before your comment was saved. Nothing was posted. Read the task again before requesting a follow-up.", {
+                  code: "issue_closed_before_comment",
+                });
+              }
+            },
+          } : {}),
+          ...((isClosed || peerPostingToOpenTask) && actor.actorType === "agent" ? { onRunCommentReused: () => { commentReused = true; } } : {}),
         };
         const add = (dbOrTx: Db = db) =>
           svc.addComment(
@@ -23845,6 +23938,7 @@ export function issueRoutes(
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
       const unwokenStatus = (async () => {
         if (refusedResume) return "cancelled";
+        if (closedDuringPost) return closedDuringPost;
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -24211,7 +24305,7 @@ export function issueRoutes(
         return null;
       });
 
-      const peerNote = actor.actorType === "agent" && isClosed && !reopened && !isConversation(issue);
+      const peerNote = actor.actorType === "agent" && (isClosed || closedDuringPost) && !reopened && !isConversation(issue);
       const note = !commentReused && peerNote
         ? waitForClosedTaskNote(unwokenStatus, refusedResume ? describeTaskCancellation(db, issue) : undefined)
         : null;

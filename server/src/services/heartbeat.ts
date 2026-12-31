@@ -5808,6 +5808,7 @@ export function heartbeatService(
     list: listRuns,
 
     getRun: getRunForCaller,
+    applyRunDispatchPostCommitEffects,
 
     decorateActiveRunStatus: decorateHeartbeatRunRuntimeStatus,
     recordRuntimeProgress: recordCurrentHeartbeatRunRuntimeProgress,
