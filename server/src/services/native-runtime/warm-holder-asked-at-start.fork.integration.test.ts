@@ -4,7 +4,7 @@
 import { asc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
-import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -144,6 +144,29 @@ describeEmbeddedPostgres("a run that starts while another server holds its conve
     asked.stop();
     expect(asked.count()).toBe(0);
     expect(await closedRecord(first.id), "the other server still has its session").toBeUndefined();
+  }, 240_000);
+
+  boxIt("takes a request back when a Stop comes before it is sent", async () => {
+    const { first } = await heldElsewhere(), stop = new AbortController(), heard: string[] = [];
+    // What the other servers hear, in the order in which it was committed.
+    const listener = await t.db.$client.listen(DATABASE_WORK_CHANNEL, payload => {
+      heard.push(...[DELIVERY_QUEUES.nativeWarmOwnerHandover, "marker"].filter(topic => payload.includes(`"${topic}"`)));
+    });
+    // The Stop comes when the request is in its transaction, and the transaction has not committed.
+    const unsubscribe = subscribeDatabaseWork(t.db, DELIVERY_QUEUES.nativeWarmOwnerHandover, event => { if (event === "intent") stop.abort(); });
+    await waitAsAStart(first, stop.signal);
+    unsubscribe();
+    expect(stop.signal.aborted, "it was about to ask").toBe(true);
+    await expect.poll(async () => (await t.db.execute(sql`select pid from pg_stat_activity where datname = current_database()
+      and xact_start is not null and pid <> pg_backend_pid()`)).length, { timeout: 10_000 }).toBe(0);
+    await t.db.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, '{"topic":"marker"}')`);
+    await expect.poll(() => heard, { timeout: 10_000 }).toContain("marker");
+    expect(heard, "nobody was asked before the marker").toEqual(["marker"]);
+    // A start that nobody stops is heard.
+    await waitAsAStart(first);
+    expect(heard).toContain(DELIVERY_QUEUES.nativeWarmOwnerHandover);
+    expect(await closedRecord(first.id)).toBeDefined();
+    await listener.unlisten();
   }, 240_000);
 
   boxIt("does not ask for a conversation that it does not go on in", async () => {

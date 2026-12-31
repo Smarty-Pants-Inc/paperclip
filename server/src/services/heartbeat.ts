@@ -4016,7 +4016,9 @@ export function heartbeatService(
       try {
         // Fork: this start goes on in the saved conversation. Another server that still holds it closes it now, before this run touches
         // the box that server's Runner is in. A claimed retry or recovery asked when it was claimed.
-        if (issueId && preparedSession.taskSessionForRun?.lastRunId && preparedSession.taskResumeSessionId && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery) {
+        // A run that is bound to another conversation goes on in that one.
+        if (issueId && preparedSession.taskSessionForRun?.lastRunId && preparedSession.taskResumeSessionId && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
+          && (!run.nativeSessionId || run.nativeSessionId === preparedSession.taskResumeSessionId)) {
           const held = { lastRunId: preparedSession.taskSessionForRun.lastRunId, sessionId: preparedSession.taskResumeSessionId };
           await timePreparation("wait_warm_settled", () => waitForWarmHolder(db, { ...run, issueId }, held, executionControl.controller.signal));
         }

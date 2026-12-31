@@ -48,8 +48,13 @@ async function handOver(db: Db, run: StartingRun, continued: Continued, over: Ab
       if (!holder || over.aborted) return;
       asked = warmSessionClosedHint(holder);
       // Asked again at each re-check, as a waiting run asks: a hint can be lost, and a holder that still releases its turn
-      // leaves its session alone. A connection can come late: nobody is asked for a start that has gone on or was stopped.
-      await db.transaction(async tx => { if (!over.aborted) await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint(holder)); });
+      // leaves its session alone. The database can answer late: a request is sent as its transaction commits, and it is taken back
+      // when the start has gone on or was stopped by then.
+      await db.transaction(async tx => {
+        over.throwIfAborted();
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint(holder));
+        over.throwIfAborted();
+      });
       let timer: ReturnType<typeof setTimeout> | undefined;
       await new Promise<void>(resolve => {
         wake = resolve;
@@ -76,7 +81,7 @@ export async function waitForWarmHolder(db: Db, run: StartingRun, continued: Con
   const ended = new Promise<void>(resolve => over.signal.aborted ? resolve() : over.signal.addEventListener("abort", () => resolve(), { once: true }));
   try {
     await Promise.race([ended, handOver(db, run, continued, over.signal).catch(error => {
-      logger.warn({ ...boundedErrorFields(error), runId: run.id }, "could not ask the server that holds the conversation for it as the run starts");
+      if (!over.signal.aborted) logger.warn({ ...boundedErrorFields(error), runId: run.id }, "could not ask the server that holds the conversation for it as the run starts");
     })]);
   } finally {
     clearTimeout(bound);
