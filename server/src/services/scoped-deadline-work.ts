@@ -294,6 +294,25 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   const failures = new Map<string, { count: number; retryAt: number }>();
   const scopeFailures = new Map<string, { count: number; retryAt: number }>();
   const reconstructAfter = new Map<string, number>();
+  // Fork: cache only the first entry deadline, not whether its scope is
+  // available. Gates can move without an entry changing. If the winner
+  // moves later or leaves, find its replacement once, on demand.
+  const readyAt = (entry: Entry) => Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0);
+  let first: { id: string; at: number } | undefined;
+  function entryChanged(id: string) {
+    if (!first) return;
+    const entry = entries.get(id);
+    const at = entry && readyAt(entry);
+    if (at !== undefined && at <= first.at) first = { id, at };
+    else if (first.id === id) first = undefined;
+  }
+  function firstEntry() {
+    if (!first) for (const entry of entries.values()) {
+      const at = readyAt(entry);
+      if (!first || at < first.at) first = { id: entry.id, at };
+    }
+    return first;
+  }
   let earliest = 0;
   let lastCompany: string | null = null;
   // Hints are immutable strings, so a decoded scope can be reused while the
@@ -309,7 +328,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     if (!options.backstop) return null;
     try { return options.backstop(decode(hint)); } catch { return null; }
   }
-  const holdsIdle = (hint: string) => backstopAt(hint) === null;
+  // Fork: a single active hint holds idle, even with a long backlog.
+  function holdsIdle() {
+    for (const hint of dirty) if (backstopAt(hint) === null) return true;
+    return false;
+  }
   const gate = (hint: string) => Math.max(reconstructAfter.get(hint) ?? 0, backstopAt(hint) ?? 0);
   function forgetDecoded() {
     for (const hint of decodedScopes.keys()) if (!dirty.has(hint) && !scans.has(hint)) decodedScopes.delete(hint);
@@ -346,8 +369,17 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     let nextAt: number | null = null;
     for (const hint of dirty) {
       const at = Math.max(earliest, gate(hint), scopeFailures.get(hint)?.retryAt ?? 0);
+      // Fork: neither another hint nor an entry can beat the pass floor.
+      if (at === earliest) return earliest;
       if (nextAt === null || at < nextAt) nextAt = at;
     }
+    const candidate = firstEntry();
+    if (!candidate) return nextAt;
+    const at = Math.max(earliest, candidate.at);
+    if (nextAt !== null && nextAt <= at) return nextAt;
+    // No scope blocks an entry while all gates are in the future, except
+    // failed scopes. Keep the full matching path for those and overdue gates.
+    if (nextAt === null || (scopeFailures.size === 0 && nextAt > Date.now())) return at;
     const unavailable = matcher(dirtyScopes());
     for (const entry of entries.values()) {
       // An entry never runs before its due time, so most need no lookup. Only one
@@ -363,6 +395,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   function resetPass() {
     reset = false;
     dirty.clear(); versions.clear(); scans.clear(); entries.clear(); decodedScopes.clear();
+    first = undefined;
     failures.clear(); scopeFailures.clear(); reconstructAfter.clear();
     earliest = 0;
     lastRunFailed = false;
@@ -391,10 +424,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           if (until <= Date.now()) reconstructAfter.delete(hint);
         }
         const ready = [...dirty].filter(hint => Math.max(gate(hint), scopeFailures.get(hint)?.retryAt ?? 0) <= Date.now());
-        if (ready.length === 0 && ![...entries.values()].some(entry => Math.max(entry.dueAt, failures.get(entry.id)?.retryAt ?? 0) <= Date.now())) return;
+        if (ready.length === 0 && (firstEntry()?.at ?? Infinity) > Date.now()) return;
         earliest = Date.now() + (options.minimumPassIntervalMs ?? 1000);
         try { await options.beforePass?.(); } catch (error) {
           for (const hint of ready) failed(scopeFailures, hint);
+          first = undefined;
           for (const entry of entries.values()) if (entry.dueAt <= Date.now()) failed(failures, entry.id);
           throw error;
         }
@@ -439,12 +473,13 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
             for (const entry of result.rows ?? []) {
               const pending = entries.get(entry.id);
               entries.set(entry.id, pending && options.mergeEntry ? options.mergeEntry(pending, entry) : entry);
+              entryChanged(entry.id);
               indexEntry(entry);
               for (const { progress, scope: other } of progressScopes) if (options.matches(entry, other)) progress.seen.add(entry.id);
             }
             if (!result.complete) { dirty.add(hint); continue; }
             if (result.rows !== null && !result.keepUnseen) for (const entry of entriesIn(scope)) if (options.matches(entry, scope) && !scan.seen.has(entry.id)) {
-              entries.delete(entry.id); failures.delete(entry.id);
+              entries.delete(entry.id); failures.delete(entry.id); entryChanged(entry.id);
             }
             scans.delete(hint);
             const reconstructionInterval = typeof options.reconstructionIntervalMs === "function"
@@ -461,12 +496,14 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           }
         }
         forgetDecoded();
-        const unavailable = matcher(dirtyScopes());
-        const dueNow = Date.now();
-        const due = [...entries.values()].filter(entry => entry.dueAt <= dueNow
-          && (failures.get(entry.id)?.retryAt ?? 0) <= dueNow && !unavailable(entry))
-          .sort((a, b) => (options.priority?.(b) ?? 0) - (options.priority?.(a) ?? 0)
+        const due: Entry[] = [];
+        if ((firstEntry()?.at ?? Infinity) <= Date.now()) {
+          const unavailable = matcher(dirtyScopes());
+          const dueNow = Date.now();
+          for (const entry of entries.values()) if (readyAt(entry) <= dueNow && !unavailable(entry)) due.push(entry);
+          due.sort((a, b) => (options.priority?.(b) ?? 0) - (options.priority?.(a) ?? 0)
             || a.dueAt - b.dueAt || a.id.localeCompare(b.id));
+        }
         const batch = takeCompanyWorkBatch(due, options.batchSize ?? 25, lastCompany); lastCompany = batch.lastCompany;
         options.beforeChecks?.(batch.entries);
         const configuredKey = options.concurrentChecks?.key;
@@ -564,6 +601,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
             failures.delete(entry.id);
           } catch (error) { failed(failures, entry.id); errors.push(error); }
           finally {
+            entryChanged(entry.id);
             lastChecked.set(entry.id, Date.now());
           }
         };
@@ -639,7 +677,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     },
     // Retain scopes/deadlines for resume without retaining a settled write's
     // idle hold during drain. The coordinator still fences unresolved XIDs.
-    hasPending: async () => canRun() && [...dirty].some(holdsIdle),
+    hasPending: async () => canRun() && holdsIdle(),
     nextRunAt: next,
     nextRunAtOnError: next,
   });
@@ -652,7 +690,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   return { ...worker,
     reconciliationSnapshot: (): DeadlineReconciliationSnapshot => ({
       revision: `${ownerRevision}:${revision}`,
-      reconciled: !stopped && !running && !lastRunFailed && ![...dirty].some(holdsIdle) && scans.size === 0
+      reconciled: !stopped && !running && !lastRunFailed && !holdsIdle() && scans.size === 0
         && failures.size === 0 && scopeFailures.size === 0,
     }),
     wake() { if (carrying) { revision++; worker.wake(); } },
