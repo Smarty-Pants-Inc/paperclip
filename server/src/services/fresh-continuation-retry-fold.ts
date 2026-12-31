@@ -75,12 +75,15 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
     sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
     sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
   ))).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))) : new Set<string>();
-  // A system-cut run's input still waiting on its own saved wake (a pause keeps it) is that wake's to send.
-  if (systemCut && owed.length) for (const wake of await tx.select({ payload: agentWakeupRequests.payload })
+  // A system cut leaves waiting input to its own wake. After a failure, leave only acknowledged
+  // messages this run gave back to their wakes, or the continuation will send them too.
+  if ((systemCut || (input.unstopped && acknowledged.length)) && owed.length) for (const wake of await tx.select({ payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]), isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`))) {
-    for (const id of queuedCommentIdsFromWakePayload(wake.payload)) parked.add(id);
+    for (const id of queuedCommentIdsFromWakePayload(wake.payload)) {
+      if (systemCut || (wake.payload?.steeredWakeReleasedFromRun === source.id && acknowledged.includes(id))) parked.add(id);
+    }
   }
   return owed.filter(id => !parked.has(id));
 }
