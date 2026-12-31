@@ -72,6 +72,7 @@ export interface MaintenanceRuntimeSecrets {
 export interface MaintenanceServerOptions {
   /** Opt into separate request and run-owner processes on the same test database. */
   serverRole?: "api" | "controller";
+  assignedRecoveryAgents?: string[];
   runtimeSecrets?: Readonly<MaintenanceRuntimeSecrets>;
   childEntry?: URL;
   childPreload?: URL;
@@ -175,6 +176,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
           PAPERCLIP_SKILL_DEFAULT_CADENCE_GUARD_ORIGINS: JSON.stringify([options.githubOrigin, options.cloud?.s3Origin].filter(Boolean)),
         } : {}),
         PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, NODE_ENV: "production",
+        ...(runtimeSecrets ? { PAPERCLIP_SECRETS_MASTER_KEY: runtimeSecrets.PAPERCLIP_SECRETS_MASTER_KEY } : {}),
         PAPERCLIP_HOME: directory, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: "maintenance-test",
         PAPERCLIP_RUNNER_STATE_DIR: path.join(directory, "durable-sessions"),
         DATABASE_URL: proxy.url, DATABASE_POOL_MAX: options.databasePoolMax === undefined ? (configuration ? "4" : "6") : String(options.databasePoolMax), DATABASE_APPLICATION_NAME: "maintenance-integration-test",
@@ -186,6 +188,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         ...(configuration?.automaticBackups ? { PAPERCLIP_DB_BACKUP_IDLE_CHECKPOINT_ENABLED: configuration.automaticBackups.idleCheckpoint ? "1" : "0" } : {}),
         ...(configuration?.telemetryOrigin ? { PAPERCLIP_TELEMETRY_ENDPOINT: configuration.telemetryOrigin } : {}),
         ...(configuration?.otelOrigin ? { OTEL_EXPORTER_OTLP_ENDPOINT: configuration.otelOrigin, OTEL_EXPORTER_OTLP_PROTOCOL: "http/json" } : {}),
+        ...(options.assignedRecoveryAgents ? { PAPERCLIP_ASSIGNED_RECOVERY_AGENTS: options.assignedRecoveryAgents.join(",") } : {}),
         ...(options.serverRole ? {
           PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: options.serverRole,
           // The protocol observer opens one direct backend connection per client.

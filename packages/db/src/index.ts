@@ -72,6 +72,7 @@ export {
   prepareEmbeddedPostgresNativeRuntime,
 } from "./embedded-postgres-native.js";
 export { loadWithoutEmbeddedPostgresExitHooks } from "./embedded-postgres-lifecycle.js";
+export { assignmentRecoveryAgents } from "./assignment-recovery-agents.js";
 export { issueRelations } from "./schema/issue_relations.js";
 export { issueReferenceMentions } from "./schema/issue_reference_mentions.js";
 export * from "./schema/index.js";
