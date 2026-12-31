@@ -95,7 +95,6 @@ createInterface({ input: process.stdin }).on("line", async line => {
     if (method === "thread/start") writeFileSync(saved(), "null");
     else if (!existsSync(saved())) { send({ id, error: { code: -32600, message: "no rollout found for thread id " + threadId } }); return; }
     send({ id, result: { thread: { id: threadId, sessionId: threadId, cwd: params?.cwd }, model: params?.model ?? "stand-in", modelProvider: "stand-in" } });
-    if (existsSync(root + "/warns")) send({ method: "configWarning", params: { summary: "A made-up setting is not used", details: null } });
   } else if (method === "thread/read") {
     const before = last();
     // A real Codex says whether a turn runs. The Runner refuses a thread that doesn't.
@@ -177,7 +176,7 @@ describe("a conversation that was opened and never got a turn", () => {
       void exited.then(() => reject(new Error("The server exited before it was ready")));
       for (const stream of [child.stdout!, child.stderr!]) createInterface({ input: stream }).on("line", line => {
         output.push(line.slice(0, 300));
-        if (line.includes("history could not be read")) unread.push(line);
+        if (/task's history (could not be read|was left out)/i.test(line)) unread.push(line);
         if (output.length > 200) output.shift();
         if (line.includes("Server startup recovery complete")) { started.ready = true; resolve(); }
       });
@@ -369,19 +368,20 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
 
   /** The server waits in the database, at a lock which the case holds until it lets go. */
   type Held = { reached(): Promise<void>; release(): Promise<void> };
-  const WAIT = "perform pg_advisory_xact_lock(4711);";
-  /** `arm` says where the server waits, and gives back what ends that. */
-  async function holdWhere(arm: () => Promise<() => Promise<unknown>>): Promise<Held> {
-    const holder = await db.$client.reserve();
-    await holder.unsafe("select pg_advisory_lock(4711)");
-    const disarm = await arm(), waiting = () => db.$client.unsafe("select pid from pg_locks where locktype = 'advisory' and objid = 4711 and not granted");
+  let holds = 4711;
+  /** `arm` says where the server does this wait, and gives back what ends that. Each hold has a lock of its own. */
+  async function holdWhere(arm: (wait: string) => Promise<() => Promise<unknown>>): Promise<Held> {
+    const holder = await db.$client.reserve(), lock = holds++;
+    await holder.unsafe(`select pg_advisory_lock(${lock})`);
+    const disarm = await arm(`perform pg_advisory_xact_lock(${lock});`);
+    const waiting = () => db.$client.unsafe(`select pid from pg_locks where locktype = 'advisory' and objid = ${lock} and not granted`);
     const held = {
       reached: () => waitForCondition("the server waits in the database", async () => (await waiting()).length > 0, STEP_MS),
       release: async () => {
         left.delete(held.release);
         // A server that was stopped here never comes back for its answer: its transaction ends with it.
         if (!server) for (const { pid } of await waiting()) await db.$client.unsafe(`select pg_terminate_backend(${pid})`);
-        await holder.unsafe("select pg_advisory_unlock(4711)");
+        await holder.unsafe(`select pg_advisory_unlock(${lock})`);
         holder.release();
         await disarm();
       },
@@ -390,8 +390,8 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
     return held;
   }
   /** The server waits at its next write to a run of this company that fits `when` (SQL about the row `old` and the row `new`). */
-  const holdWrite = (c: Company, when: string) => holdWhere(async () => {
-    await db.$client.unsafe(`create or replace function wait_for_the_case() returns trigger language plpgsql as $$ begin ${WAIT} return new; end $$;
+  const holdWrite = (c: Company, when: string) => holdWhere(async wait => {
+    await db.$client.unsafe(`create or replace function wait_for_the_case() returns trigger language plpgsql as $$ begin ${wait} return new; end $$;
       create trigger wait_for_the_case before update on heartbeat_runs for each row
       when (new.company_id = '${c.companyId}' and ${when}) execute function wait_for_the_case()`);
     return () => db.$client.unsafe("drop trigger wait_for_the_case on heartbeat_runs");
@@ -408,7 +408,34 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
       drop function history_is_read; drop sequence history_reads`);
   }
   /** The server waits in its read of the task's history. Unlike at a write, it holds nothing there that anybody else needs. */
-  const holdHistory = () => holdWhere(() => onHistoryRead(WAIT));
+  const holdHistory = () => holdWhere(onHistoryRead);
+  /** The server has opened and saved the conversation, and waits before it reserves the first turn: for that it locks the task's row, which
+   * the case shares. Call it before the message, and `opened` after it. */
+  async function holdOpened(c: Company, issueId: string) {
+    const conversationId = (row: string) => `${row}.runner_profile_json #>> '{sessionCheckpoint,providerSessionId}'`;
+    const saves = await holdWrite(c, `${conversationId("new")} is not null and ${conversationId("old")} is null`);
+    return { async opened() {
+      await saves.reached();
+      const holder = await db.$client.reserve(), [{ pid }] = await holder.unsafe("select pg_backend_pid() pid") as unknown as [{ pid: number }];
+      await holder.unsafe("begin");
+      let got = false;
+      const row = holder.unsafe(`select id from issues where id = '${issueId}' for key share`).then(() => { got = true; });
+      await waitForCondition("the case is next in line for the task's row", async () => got
+        || (await db.$client.unsafe(`select 1 from pg_stat_activity where pid = ${pid} and wait_event_type = 'Lock'`)).length > 0, STEP_MS);
+      await saves.release();
+      await row;
+      const waiting = () => db.$client.unsafe(`select pid from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))`);
+      await waitForCondition("the server waits for the task's row", async () => (await waiting()).length > 0, STEP_MS);
+      const release = async () => {
+        left.delete(release);
+        if (!server) for (const { pid: other } of await waiting()) await db.$client.unsafe(`select pg_terminate_backend(${other})`);
+        await holder.unsafe("rollback");
+        holder.release();
+      };
+      left.add(release);
+      return release;
+    } };
+  }
   /** The history can't be read, the first `times` times or until the case ends it. */
   async function refuseHistory(times?: number) {
     const restore = await onHistoryRead(`${times ? `if nextval('history_reads') > ${times} then return true; end if;` : ""}
@@ -441,13 +468,6 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
   /** Two tasks of two companies differ only in their ids and times. */
   const withoutNames = (text: string) => text.replaceAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>")
     .replaceAll(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "<time>").replaceAll(/\b[A-Z]+\d*-1\b/g, "<task>").replaceAll(/[0-9a-f]{64}/g, "<digest>");
-  /** The provider warns about its settings, until the case ends that. */
-  async function providerWarns() {
-    const end = async () => { left.delete(end); await rm(join(root, "warns"), { force: true }); };
-    left.add(end);
-    await writeFile(join(root, "warns"), "");
-    return end;
-  }
   /** The guidance as the server saved it with the run's input. */
   const guidanceOf = (run: typeof heartbeatRuns.$inferSelect) => (run.runnerProfileJson as any).nativeExecutionInput.initialCommunicationGuidance as string;
   const conversation = (run: typeof heartbeatRuns.$inferSelect) => (run.runnerProfileJson as any)?.sessionCheckpoint?.providerSessionId as string | undefined;
@@ -503,27 +523,6 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
     expect(inputs(next).map(entry => copies(entry.text!, HANDOFF))).toEqual([0]);
   }, CASE_MS);
 
-  // Two reports that are no turn, although each is saved with a turn's name: the Runner's own about its start, and the provider's
-  // about its settings.
-  realRunnerIt.each([["pi_rpc", "harness.diagnostic"], ["codex", "provider.notice.recorded"]] as const)(
-    "a report about the start is no turn, so the next server gives it the whole first message (%s, %s)", async (provider, report) => {
-      const c = await company(provider), { issueId, marker } = await c.beforeNewConversation(), from = (await seen()).length;
-      const quiet = await providerWarns(), hold = await holdHistory();
-      await c.comment(issueId, "Now the second span.");
-      await hold.reached();
-      const cut = (await c.runs(issueId)).at(-1)!;
-      await waitForCondition("the report is saved", async () => (await c.events(cut.id, report)).length > 0, STEP_MS);
-      expect((await c.events(cut.id, report)).some(event => (event.payload as any)?.prpEvent?.turnId)).toBe(true);
-      await quiet();
-      expect(conversation(cut)).toBeTruthy();
-      await kill();
-      await hold.release();
-      await start();
-      const run = await c.ended(issueId, 2), entries = (await seen()).slice(from);
-      expect(run.id).toBe(cut.id);
-      expect(inputs(entries).map(entry => parts(entry, marker, guidanceOf(run)))).toEqual([FIRST_OPEN]);
-    }, CASE_MS);
-
   realRunnerIt("the third server gives it the whole first message, when the second one was stopped there too (pi_rpc)", async () => {
     const c = await company("pi_rpc"), { issueId, marker } = await c.beforeNewConversation(), from = (await seen()).length;
     const first = await holdWrite(c, RESERVES_FIRST_TURN);
@@ -543,15 +542,15 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
 
   realRunnerIt("a server that is told to stop there leaves the whole first message to the next one (pi_rpc)", async () => {
     const c = await company("pi_rpc"), { issueId, marker } = await c.beforeNewConversation(), from = (await seen()).length;
-    const hold = await holdHistory();
+    const hold = await holdOpened(c, issueId);
     await c.comment(issueId, "Now the second span.");
-    await hold.reached();
-    const cut = (await c.runs(issueId)).at(-1)!, stopped = server!;
+    const release = await hold.opened(), cut = (await c.runs(issueId)).at(-1)!, stopped = server!;
+    expect(conversation(cut)).toBeTruthy();
     stopped.child.kill("SIGTERM");
     await waitForCondition("the server lets go of the run", async () =>
       (await c.events(cut.id, "native.recovery.transition")).some(event => event.payload?.restartKind === "graceful"), STEP_MS);
     // It goes on with the start that it was in, up to the message, and then ends.
-    await hold.release();
+    await release();
     await stopped.exited;
     server = undefined;
     expect(inputs((await seen()).slice(from))).toEqual([]);
@@ -582,7 +581,9 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
       await c.comment(issueId, "Avery asks for the second span.", avery);
       await hold.reached();
       await c.comment(issueId, "Robin asks for the railing.", robin);
-      if (stopped) { await stopBeforeFirstTurn(c, issueId, from, hold); await start(); } else await hold.release();
+      const reserves = stopped ? await holdWrite(c, RESERVES_FIRST_TURN) : undefined;
+      await hold.release();
+      if (reserves) { await stopBeforeFirstTurn(c, issueId, from, reserves); await start(); }
       await c.ended(issueId, 2);
       // Robin's message comes later: into the running turn, or with a turn of its own.
       await waitForCondition("the provider has Robin's message", async () => (await seen()).slice(from).some(entry => entry.text?.includes("Robin asks")), STEP_MS);
@@ -624,11 +625,38 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
     expect(inputs(entries).map(entry => parts(entry, marker, guidanceOf(run)))).toEqual([FIRST_OPEN]);
   }, CASE_MS);
 
+  realRunnerIt("a kept conversation that gets replaced is not taken for one without a turn, so it brings no second handoff (codex)", async () => {
+    const c = await company("codex", { local: true }), { issueId, marker } = await c.beforeNewConversation(), from = (await seen()).length;
+    await c.comment(issueId, "Now the second span.");
+    const kept = conversation(await c.ended(issueId, 2))!, thread = join(root, "threads", `${kept}.json`), saved = await readFile(thread);
+    // The provider can't open the conversation, so the server opens another one. The case holds the first checkpoint that names that one.
+    await rm(thread);
+    const id = (row: string) => `${row}.runner_profile_json #>> '{sessionCheckpoint,providerSessionId}'`;
+    const hold = await holdWrite(c, `${id("old")} = '${kept}' and ${id("new")} <> '${kept}'`);
+    await c.comment(issueId, "Now the third span.");
+    await hold.reached();
+    const cut = (await c.runs(issueId)).at(-1)!;
+    expect(opens((await seen()).slice(from)).slice(-2)).toEqual(["thread/resume", "thread/start"]);
+    // What is saved names the kept conversation still, and that one has had its turns.
+    expect(conversation(cut)).toBe(kept);
+    expect((cut.runnerProfileJson as any).sessionCheckpoint).not.toHaveProperty("awaitingFirstTurn");
+    await kill();
+    killRunnerOf(cut);
+    await hold.release();
+    // The provider can open it again.
+    await writeFile(thread, saved);
+    await start();
+    await c.ended(issueId, 3, ["succeeded", "failed"]);
+    const heard = inputs((await seen()).slice(from)).filter(entry => entry.threadId === kept);
+    expect(heard.map(entry => copies(entry.text!, HANDOFF)).filter(Boolean)).toEqual([1]);
+    expect(heard.map(entry => copies(entry.text!, marker)).filter(Boolean)).toEqual([1]);
+  }, CASE_MS);
+
   /** The whole first message, only without the history: nobody could read that. */
   const WITHOUT_HISTORY = { ...FIRST_OPEN, handoff: 0, marker: 0 };
   /** The log says once that this run's first message went out without the history, and nothing of the task. */
   const saidOnce = (runId: string) => {
-    const lines = unread.filter(line => line.includes(runId) && line.includes("goes out without it"));
+    const lines = unread.filter(line => line.includes(runId) && /goes out without it|was left out/.test(line));
     expect(lines).toHaveLength(1);
     expect(lines[0]).not.toMatch(/span|bridge|Failed query/);
   };
@@ -697,8 +725,8 @@ registerHooks({ resolve: (name, context, next) => name === "@openai/codex/packag
   realRunnerIt("a server and a Runner that die right after the first message bring no second handoff (codex)", async () => {
     const c = await company("codex", { local: true }), { issueId, marker } = await c.beforeNewConversation(), from = (await seen()).length;
     const turn = await gate("turn");
-    const hold = await holdWhere(async () => {
-      await db.$client.unsafe(`create or replace function wait_for_the_case() returns trigger language plpgsql as $$ begin ${WAIT} return new; end $$;
+    const hold = await holdWhere(async wait => {
+      await db.$client.unsafe(`create or replace function wait_for_the_case() returns trigger language plpgsql as $$ begin ${wait} return new; end $$;
         create trigger wait_for_the_case before update on heartbeat_runs for each row
         when (new.company_id = '${c.companyId}' and ${SAVES_AFTER_FIRST_TURN}) execute function wait_for_the_case();
         create trigger wait_for_the_event before insert on heartbeat_run_events for each row

@@ -3198,8 +3198,8 @@ export async function executeNativeSession(
     throw error;
   }
   sessionOriginRunnerInstances.set(session, options.runnerInstanceId);
-  // Fork: until something is sent below, every checkpoint of this process says that the conversation waits for its first turn.
-  let awaitingFirstTurn = !recovered || openedWithoutTurn;
+  // Fork: whether a checkpoint of this process says that its conversation waits for its first turn. So far it is the saved conversation.
+  let awaitingFirstTurn = openedWithoutTurn;
   let sessionClosePromise: Promise<void> | null = null;
   let sessionQuarantined = false;
   const quarantineSession = (reason: string) => {
@@ -3350,6 +3350,8 @@ export async function executeNativeSession(
     if (reconciledRecoveryCheckpoint !== null) {
       await persistCheckpoint(reconciledRecoveryCheckpoint);
     }
+    // Fork: from here on it is the conversation that is open. One that replaced the saved one has had no turn, whatever that one had.
+    awaitingFirstTurn ||= !recovered;
     const checkpoint = async (signal?: AbortSignal, sourceSeq?: number, options?: { clearAwaitingProviderTurn?: boolean }) => {
       const snapshot = await session.snapshot(signal ? { signal, ...(sourceSeq === undefined ? {} : { sourceSeq }) } : undefined);
       signal?.throwIfAborted();
