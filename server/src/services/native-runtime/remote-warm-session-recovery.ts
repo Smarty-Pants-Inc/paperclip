@@ -26,8 +26,8 @@ export async function waitForLiveWarmSessionOwner(input: {
   db: Db;
   execution: NativeExecutionInput;
   priorRunId: string;
-  /** The verified suspended copy. A local-only checkpoint has no publication to compare. */
-  checkpointedAt: () => Promise<Date | { completedAt: Date; scopeDigest: string; manifestSha256: string; runnerInstanceId: string } | null>;
+  /** Verify against the execution that made the copy, not the next start's workspace and settings. */
+  checkpointedAt: (previous: unknown) => Promise<Date | { completedAt: Date; scopeDigest: string; manifestSha256: string; runnerInstanceId: string } | null>;
   now?: Date;
 }): Promise<void> {
   const { binding } = input.execution;
@@ -50,10 +50,10 @@ export async function waitForLiveWarmSessionOwner(input: {
     hasSavedSuspension: async () => {
       if (!finishedAt || !owner.controllerBootId || owner.leaseOwner) return false;
       // A projection can change while it is read. Missing proof leaves the live owner in charge.
-      const saved = await input.checkpointedAt().catch(() => null);
-      if (saved instanceof Date) return saved >= finishedAt;
+      const saved = await input.checkpointedAt(prior?.runnerProfileJson?.nativeExecutionInput).catch(() => null);
       const normalizedSessionId = input.execution.session.normalizedSessionId;
-      if (!saved || !normalizedSessionId) return false;
+      // A date alone can be the time of a live Runner's idle copy.
+      if (!saved || saved instanceof Date || !normalizedSessionId) return false;
       return isCurrentWarmTurnBackup(input.db, { ...saved, companyId: binding.companyId, issueId: binding.issueId,
         agentId: binding.agentId, normalizedSessionId, runId: input.priorRunId, controllerBootId: owner.controllerBootId,
         controllerGeneration: owner.controllerGeneration }).catch(() => false);

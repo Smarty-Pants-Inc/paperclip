@@ -190,6 +190,8 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  */
 export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string;
   controllerGeneration?: number;
+  /** When keeping an earlier copy, check that it still covers the conversation in the marking statement. */
+  requiredPublication?: SQLWrapper;
   closedBy?: { runId: string; at: Date; controllerGeneration?: number } }) {
   const { closedBy } = input;
   const holder = closedBy && closedBy.runId !== input.runId ? closedBy : null;
@@ -202,6 +204,7 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
       eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
       generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
+      input.requiredPublication ? exists(input.requiredPublication) : undefined,
       holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
         eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
         eq(held.controllerGeneration, holder.controllerGeneration))))));
