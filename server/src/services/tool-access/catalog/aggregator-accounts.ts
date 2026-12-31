@@ -232,7 +232,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     const endpoint = await resolvedRemoteEndpoint(connection, actor);
     const headers = { ...projectedConnectionHeaders(connection), ...(await resolveCredentialHeaders(connection, actor)) };
     const credentialKey = await composioCredentialKey(await getConnectionRow(connectionId), actor);
-    const send = (init: RequestInit) => requestRemoteHttpEndpoint(new URL(endpoint), { ...init, signal: AbortSignal.timeout(30_000) });
+    const send = (init: RequestInit) => requestRemoteHttpEndpoint(new URL(endpoint), { ...init, signal: AbortSignal.timeout(30_000) }, { ownAddress: true });
     let sessionHeaders = isModernMcpProtocolVersion(connection.config.mcpProtocolVersion)
       ? { ...headers, "MCP-Protocol-Version": connection.config.mcpProtocolVersion }
       : connection.config.mcpSessionRequired === true
@@ -557,7 +557,7 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
         return response.json();
       } });
     }
-    const send = (init: RequestInit) => requestRemoteHttpEndpoint(endpoint, { ...init, signal: AbortSignal.timeout(30_000) });
+    const send = (init: RequestInit) => requestRemoteHttpEndpoint(endpoint, { ...init, signal: AbortSignal.timeout(30_000) }, { ownAddress: true });
     let sessionHeaders = isModernMcpProtocolVersion(connection.config.mcpProtocolVersion)
       ? { ...headers, "MCP-Protocol-Version": connection.config.mcpProtocolVersion }
       : connection.config.mcpSessionRequired === true ? await getMcpHttpSession({ send, headers, scope: `${connection.id}:inventory:${actor.actorId}`, requestId: "paperclip-account-inventory" }) : headers;
