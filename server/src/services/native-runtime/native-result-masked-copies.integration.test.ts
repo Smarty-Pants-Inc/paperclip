@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, nativeRunFinalizations, nativeRunResults, statusDecisions,
@@ -14,6 +14,8 @@ import { acceptedNativeAdapterResult } from "./native-accepted-result-settlement
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
 import { nativeSha256 } from "./canonical.js";
 import { issueService } from "../issues.js";
+import { createRunOutputSecretStore } from "../run-secret-redaction.js";
+import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -25,10 +27,13 @@ suite("masked copies of a native run's result", () => {
   let db: ReturnType<typeof createDb>;
   const companyId = randomUUID(), agentId = randomUUID();
   beforeAll(async () => {
+    const isolated = createIsolatedTestHome();
+    vi.stubEnv("PAPERCLIP_HOME", isolated.home);
     temporary = await startEmbeddedPostgresTestDatabase("native-result-masked-copies-");
     db = createDb(temporary.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Masked copies", issuePrefix: `M${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "codex_local", status: "running" });
+    return () => { vi.unstubAllEnvs(); isolated.cleanup(); };
   }, 60_000);
   afterAll(async () => { await temporary?.cleanup(); });
 
@@ -39,7 +44,9 @@ suite("masked copies of a native run's result", () => {
   /** A native run through the real control-plane port: its final reply, then its accepted result. */
   async function completedRun(input: {
     result: Partial<PrpStructuredRunResult>;
-    finalReply: string;
+    finalReply: string | undefined;
+    driverKind?: string;
+    secret?: string;
     before?: (ids: { issueId: string; runId: string }) => Promise<void>;
   }) {
     const issueId = randomUUID(), runId = randomUUID(), contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -52,11 +59,14 @@ suite("masked copies of a native run's result", () => {
       canonicalSha256: "masked-copies-contract", createdByActorType: "system", createdByActorId: "test" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native",
       nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: runnerId, completionContractId: contractId,
-      completionContractSha256: "masked-copies-contract", contextSnapshot: { issueId }, finishedAt: new Date() });
+      completionContractSha256: "masked-copies-contract", driverKind: input.driverKind, contextSnapshot: { issueId }, finishedAt: new Date() });
     await input.before?.({ issueId, runId });
+    const secrets = input.secret
+      ? await createRunOutputSecretStore(db).registerAndResolveAll(companyId, runId, [input.secret])
+      : [];
     const port = new PaperclipControlPlanePort(db, { companyId, issueId, runId, agentId, sessionId,
       completionContractId: contractId, completionContractSha256: "masked-copies-contract",
-      sourceInstanceId: runnerId, controlPlaneSourceInstanceId: "masked-copies-control" });
+      sourceInstanceId: runnerId, controlPlaneSourceInstanceId: "masked-copies-control" }, { secrets });
     await port.openRun({ identity: { companyId, issueId, runId, agentId, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
     const result = { ...structuredClone(CONTROL_PLANE_CONFORMANCE_RESULT), evidence: [], verification: [], attentionRequests: [],
       ...input.result } as PrpStructuredRunResult;
@@ -66,8 +76,10 @@ suite("masked copies of a native run's result", () => {
       sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn-1", eventType, schemaVersion: 1, priority: 0,
       emittedAt: new Date().toISOString(), payload });
     await port.appendEvent(event(1, "run.result.proposed", result as unknown as Record<string, unknown>));
-    await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: input.finalReply }));
-    await port.completeRun({ result, terminal, callerResultId: `${runId}:result` });
+    if (input.finalReply !== undefined) {
+      await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: input.finalReply }));
+    }
+    await port.completeRun({ result, terminal, turnId: "turn-1", callerResultId: `${runId}:result` });
     return { issueId, runId };
   }
 
@@ -183,10 +195,11 @@ suite("masked copies of a native run's result", () => {
     expect(copy).toContain("[content omitted]");
   }, 120_000);
 
-  async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>) {
+  async function boardAnswer(answer: string | undefined, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>,
+    summary = answer, driverKind = "codex_app_server", secret?: string) {
     const { issueId, runId } = await completedRun({
-      finalReply: answer,
-      result: { reportedWorkDisposition: "yielded", summary: answer,
+      finalReply: answer, driverKind, secret,
+      result: { reportedWorkDisposition: "yielded", summary,
         continuation: { kind: "response_wake", summary: "Wait for the Board's reply.", idempotencyKey: "masked-copies-board" } },
       // A Board comment woke the run, and the agent posted its answer itself before yielding the same answer.
       before: async ({ issueId, runId }) => {
@@ -206,6 +219,56 @@ suite("masked copies of a native run's result", () => {
     expect(decision?.reasonCode).toBe("board_response_waiting");
     return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
   }
+
+  // The run keeps a report past 4,096 bytes as a preview: the whole characters that fit, then a marker.
+  const preview = (text: string) => {
+    const bytes = Buffer.from(text);
+    let end = 4_096;
+    while ((bytes[end]! & 0xc0) === 0x80) end -= 1;
+    return `${bytes.subarray(0, end).toString()}…[truncated]`;
+  };
+  const long = "Checked the migration. ".repeat(400).trim();
+  // A four-byte letter from byte 4,094, so that the 4,096th byte falls inside it.
+  const straddling = `${"a".repeat(4_094)}𝔸${" and the rest.".repeat(100)}`;
+  const question = "Shall I ship it on Friday?";
+  const otherReport = "Read the release notes. ".repeat(400).trim();
+  const marked = "The log line ends in …[truncated]";
+
+  it.each([
+    ["a long answer that is also the report, once", long, preview(long), long],
+    ["the same with a letter of several bytes at the cut, once", straddling, preview(straddling), straddling],
+    ["a short answer that is also the report, once", question, question, question],
+    ["a question that stands only in the report, after the message", "I checked it.", question, `I checked it.\n\n${question}`],
+    ["another long report, cut, after the message", long, preview(otherReport), `${long}\n\n${preview(otherReport)}`],
+    ["a report that ends in the marker by itself, after the message", long, marked, `${long}\n\n${marked}`],
+  ])("gives the Board %s", async (_case, message, summary, comment) => {
+    const posted = await boardAnswer(message, async () => {}, summary);
+    expect(posted.map(one => one.body)).toEqual([comment]);
+  }, 120_000);
+
+  describe.each(["muse_external", "openai_dot_mcp", "grok_bot_mcp"])("%s waiting for a Board reply", driverKind => {
+    const secret = "example-violet-waterfall";
+    it.each([
+      ["early", "I checked "],
+      ["across the preview boundary", "a".repeat(4_086)],
+    ])("posts the full answer once with a registered value %s masked", async (_where, prefix) => {
+      const answer = `${prefix}${secret}. ${long}`;
+      const posted = await boardAnswer(answer, async () => {}, preview(answer), driverKind, secret);
+      expect(posted).toHaveLength(1);
+      expect(posted[0]!.body).not.toContain(secret.slice(0, 10));
+      expect(posted[0]!.body).toBe(answer.replace(secret, "***REDACTED***"));
+    }, 120_000);
+
+    it.each([
+      ["a short answer", question, question, question],
+      ["a long answer", long, preview(long), long],
+      ["a letter across the cut", straddling, preview(straddling), straddling],
+      ["only the report if no final arrived", undefined, question, question],
+    ] as const)("posts %s once", async (_case, message, summary, expected) => {
+      const posted = await boardAnswer(message, async () => {}, summary, driverKind);
+      expect(posted.map(comment => comment.body)).toEqual([expected]);
+    }, 120_000);
+  });
 
   it("posts one comment when the agent already posted the answer it gives the Board", async () => {
     const answer = "The deploy key is set: TOKEN=ab is in place. Tell me when to ship.";
