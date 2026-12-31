@@ -1959,6 +1959,8 @@ async function retireWarmPredecessor(
     otherSandboxTarget?: AdapterExecutionTarget | null;
     /** Fork: the run that waits for this retirement: every road to it says who waits. */
     waiting?: RunWaitingForSave;
+    /** Fork: the run has not looked at the Runner in this sandbox yet: its recovery can still take that one over. */
+    beforeRecovery?: boolean;
   },
 ): Promise<WarmRetirementOutcome> {
   // A retirement the controller times is named by its caller. The others, such as the one taken while the next run
@@ -1974,6 +1976,8 @@ async function retireWarmPredecessorSteps(
     otherSandboxTarget?: AdapterExecutionTarget | null;
     /** Fork: the run that waits for this retirement: every road to it says who waits. */
     waiting?: RunWaitingForSave;
+    /** Fork: the run has not looked at the Runner in this sandbox yet: its recovery can still take that one over. */
+    beforeRecovery?: boolean;
   },
 ): Promise<WarmRetirementOutcome> {
   // Chaos cell SR1U: a sandbox owner whose stop stays unconfirmed even when
@@ -1990,7 +1994,7 @@ async function retireWarmPredecessorSteps(
     throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId,
       new Error("warm Runner stop unconfirmed (injected test fault)"));
   }
-  const { otherSandboxTarget, waiting, ...closeOptions } = options ?? {};
+  const { otherSandboxTarget, waiting, beforeRecovery, ...closeOptions } = options ?? {};
   const stop = waiting ? predecessorWaitStop(waiting.runId) : undefined;
   const closeArg = Object.keys(closeOptions).length > 0 ? closeOptions : undefined;
   const directoryWaitDeadline = Date.now() + warmRetirementDirectoryWait.timeoutMs;
@@ -2059,9 +2063,16 @@ async function retireWarmPredecessorSteps(
         }
         continue;
       }
+      const onOtherSandbox = otherSandboxTarget && isDifferentSandboxTarget(entry, otherSandboxTarget);
+      if (beforeRecovery && !onOtherSandbox && closeNeverReachedRunner(rejection)) {
+        logger.warn({ runId: entry.runId, providerLeaseId: entry.providerLeaseId ?? null },
+          "the sandbox stopped before its idle Runner received its close; the next run's recovery takes that Runner over");
+        await sayEnded("restored");
+        return "forgotten";
+      }
       await sayEnded("save_not_finished");
       entry.retirementUnproven = true;
-      if (otherSandboxTarget && isDifferentSandboxTarget(entry, otherSandboxTarget)) {
+      if (onOtherSandbox) {
         logger.warn(
           { err: error, runId: entry.runId, providerLeaseId: entry.providerLeaseId, nextProviderLeaseId: sandboxProviderLeaseId(otherSandboxTarget) },
           "forgetting warm predecessor on a different sandbox after close failed",
@@ -2072,6 +2083,16 @@ async function retireWarmPredecessorSteps(
       throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId ?? null, error);
     }
   }
+}
+
+/** Fork: another server can switch a sandbox off before this one's order to suspend reaches the idle Runner in it, as in an
+ * Emergency STOP. No later attempt of this transport can prove its close then, but the journal still owes the Runner that order.
+ * So the owner lets go, as at a restart: the next run's warm recovery proves the Runner, alive or gone, withdraws the order and
+ * goes on in the same conversation. */
+function closeNeverReachedRunner(error: unknown): boolean {
+  if (!(error instanceof NativeSessionCloseUnrecoverableError)) return false;
+  const { runnerSuspended, runnerRetained, suspensionState } = error.settlement ?? {};
+  return runnerRetained === true && runnerSuspended === false && record(suspensionState).commandStatus === "pending";
 }
 
 type RunWaitingForSave = { db?: Db; companyId: string; agentId: string; runId: string; /** The conversation it waits for is not its own. */ quiet?: boolean };
@@ -2664,7 +2685,7 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   const retire = async (reason: string) => {
     entry.closeOnReleaseReason = reason;
     try {
-      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target, waiting: input });
+      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target, waiting: input, beforeRecovery: true });
       forgetWarmNativeSession(id, entry);
     } finally {
       // Failed containment remains registered and cannot be adopted. The next
