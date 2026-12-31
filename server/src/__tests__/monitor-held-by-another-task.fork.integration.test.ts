@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunFinalizations, projects } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
 import type { IssueExecutionMonitorPolicy } from "@paperclipai/shared";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
@@ -41,11 +41,11 @@ describeEmbeddedPostgres("a due check on a task that a run on another task holds
     const task = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
     return {
       a, b, runId, due, db, heartbeat, task, userId,
-      setCheck: (id: string, limits: Partial<IssueExecutionMonitorPolicy> = {}, attempts = 0) =>
+      setCheck: (id: string, limits: Partial<IssueExecutionMonitorPolicy> = {}, attempts = 0, at = due) =>
         db.update(issues).set({
-          monitorNextCheckAt: due, monitorNotes: "Look again", monitorScheduledBy: "assignee", monitorAttemptCount: attempts,
+          monitorNextCheckAt: at, monitorWakeRequestedAt: null, monitorNotes: "Look again", monitorScheduledBy: "assignee", monitorAttemptCount: attempts,
           executionPolicy: { mode: "normal", commentRequired: true, stages: [],
-            monitor: { nextCheckAt: due.toISOString(), notes: "Look again", scheduledBy: "assignee", ...limits } },
+            monitor: { nextCheckAt: at.toISOString(), notes: "Look again", scheduledBy: "assignee", ...limits } },
         }).where(eq(issues.id, id)),
       // What a change to A from the run on B leaves behind (adoptUnownedCheckoutRun).
       hold: (id: string) => db.update(issues).set({ executionRunId: runId, checkoutRunId: runId, executionLockedAt: new Date() }).where(eq(issues.id, id)),
@@ -136,7 +136,8 @@ describeEmbeddedPostgres("a due check on a task that a run on another task holds
     });
   }
 
-  async function withIdleMonitor(f: Awaited<ReturnType<typeof seed>>, act: () => Promise<void>) {
+  async function withIdleMonitor(f: Awaited<ReturnType<typeof seed>>,
+    act: (worker: ReturnType<typeof registerDeadlineWork>) => Promise<void>) {
     const errors: unknown[] = [];
     const delivery = createDeliveryWorkCoordinator({ owner: f.db, canRun: () => true, onError: error => errors.push(error) });
     try {
@@ -150,7 +151,7 @@ describeEmbeddedPostgres("a due check on a task that a run on another task holds
       expect(monitors.reconciliationSnapshot().reconciled).toBe(true);
       expect(delivery.nextWakeAt()).toBeNull();
       expect(await f.wakes(f.a)).toEqual([]);
-      await act();
+      await act(monitors);
       expect(errors).toEqual([]);
     } finally {
       await delivery.stop();
@@ -205,6 +206,62 @@ describeEmbeddedPostgres("a due check on a task that a run on another task holds
         else process.env.PAPERCLIP_HIDDEN_SETTINGS = previous;
       }
     }, 20_000);
+
+  it.each(["archive", "replace"])("keeps the right check when a change wins during recovery: %s", async change => {
+    const f = await seed();
+    const { companyId, agentId } = fixture.current;
+    const previous = process.env.PAPERCLIP_HIDDEN_SETTINGS;
+    const projectId = randomUUID(), other = randomUUID();
+    const projectsSvc = projectService(f.db);
+    const children = () => f.db.select().from(issues).where(eq(issues.parentId, f.a));
+    const replacement = new Date(Date.now() + 120_000);
+    try {
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "tasks.privacy";
+      await f.db.insert(projects).values([projectId, other].map(id => ({
+        id, companyId, name: id, visibility: "private", archivedAt: new Date(),
+      })));
+      await f.db.update(issues).set({ projectId }).where(eq(issues.id, f.a));
+      await issueService(f.db).assertCheckoutOwner(f.a, agentId, f.runId);
+      await f.setCheck(f.a, { recoveryPolicy: "create_recovery_issue", timeoutAt: f.due.toISOString() });
+
+      await withIdleMonitor(f, async worker => {
+        await f.db.transaction(async tx => {
+          // A visibility edit on another project holds the company's privacy
+          // lock. Reopening this one starts the worker but not the child yet.
+          await projectService(tx as unknown as Db).update(other, { visibility: "open" });
+          const [owner] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+          await projectsSvc.update(projectId, { archivedAt: null });
+          await waitForCondition("child creation waiting for the privacy lock", async () => {
+            const waiting = await f.db.execute(sql`select 1 from pg_locks
+              where locktype = 'advisory' and not granted and ${owner!.pid}::int = any(pg_blocking_pids(pid))`);
+            return waiting.length > 0;
+          });
+          if (change === "archive") await projectsSvc.update(projectId, { archivedAt: new Date() });
+          else await f.setCheck(f.a, {}, 0, replacement);
+        });
+        await waitForCondition("the monitor worker to reconcile", () => worker.reconciliationSnapshot().reconciled);
+        expect(await f.task(f.a)).toMatchObject({
+          monitorNextCheckAt: change === "archive" ? f.due : replacement,
+          monitorWakeRequestedAt: null, executionRunId: f.runId,
+        });
+        expect(await children()).toHaveLength(0);
+        expect(await f.wakes(f.a)).toEqual([]);
+        if (change === "archive") {
+          await projectsSvc.update(projectId, { archivedAt: null });
+          await waitForCondition("recovery after reopening", async () => (await children()).length > 0);
+          expect((await f.task(f.a)).monitorNextCheckAt).toBeNull();
+        }
+      });
+      const created = await children();
+      expect(created).toHaveLength(change === "archive" ? 1 : 0);
+      if (created.length) {
+        expect((await f.wakes(created[0]!.id)).filter(wake => wake.reason === "issue_monitor_recovery_issue")).toHaveLength(1);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_HIDDEN_SETTINGS;
+      else process.env.PAPERCLIP_HIDDEN_SETTINGS = previous;
+    }
+  }, 45_000);
 
   it("does not merge a check into a running unscoped heartbeat", async () => {
     const f = await seed();
