@@ -15,6 +15,7 @@ import { issueTreeControlService } from "./issue-tree-control.js";
 import { messageWaitForPersonDecision, PERSON_BACKLOG_WAIT } from "./native-runtime/person-block.fork.js";
 import { saveHoldSql } from "./native-runtime/saved-work-under-way.fork.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
+import { columnPlaceholder, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
@@ -154,12 +155,12 @@ async function waitedForRun(tx: Db, wake: Wake, runId: string) {
     sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`))).length > 0;
 }
 
-/** Says in the task why a decision has not started the agent, once for each place where a person put the task. The decision stays saved and
- * goes when the task is open again. Any other act ends here: opening the task again is a newer one. No act may hold up another task's: every
- * one is looked at, and one that fails is reported after the rest. */
-export async function settleKeptActs(db: Db, scope: { companyId?: string; requestId?: string }, cutoff: Date | null) {
+type Placeholder = ReturnType<typeof sql.placeholder>;
+
+/** Acts that wait although no hold blocks their task any more, on a task that a person or a result has put aside since. */
+function keptActsQuery(db: Db, scope: { companyId?: string | Placeholder; requestId?: string | Placeholder }, cutoff: Date | ReturnType<typeof columnPlaceholder> | null) {
   const place = sql<string>`case when ${issues.assigneeAgentId} is distinct from ${agentWakeupRequests.agentId} then 'reassigned' else ${issues.status} end`;
-  const rows = await db.select({ id: agentWakeupRequests.id, companyId: issues.companyId, issueId: issues.id }).from(agentWakeupRequests)
+  return db.select({ id: agentWakeupRequests.id, companyId: issues.companyId, issueId: issues.id }).from(agentWakeupRequests)
     .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId), eq(issues.id, canonicalExecutionUuid(sql`${payload}->>'issueId'`))))
     .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
       eq(issueRecoveryActions.id, canonicalExecutionUuid(sql`${payload}#>>'{executionWait,recoveryActionId}'`)), inArray(issueRecoveryActions.status, ["resolved", "cancelled"])))
@@ -169,6 +170,21 @@ export async function settleKeptActs(db: Db, scope: { companyId?: string; reques
       sql`${payload}#>>'{executionWait,toldAt}' is distinct from ${place}`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(asc(agentWakeupRequests.requestedAt));
+}
+
+/** Every pass over the saved requests asks this, so it is built once for each scope and not each time. */
+const keptActsStatements = preparedStatements((db: Db, shape: `${"c" | "_"}${"r" | "_"}${"t" | "_"}`) => keptActsQuery(db, {
+  companyId: shape[0] === "c" ? sql.placeholder("companyId") : undefined, requestId: shape[1] === "r" ? sql.placeholder("requestId") : undefined,
+}, shape[2] === "t" ? columnPlaceholder("cutoff", agentWakeupRequests.requestedAt) : null).prepare(`heartbeat_kept_acts_${shape}`));
+
+/** Says in the task why a decision has not started the agent, once for each place where a person put the task. The decision stays saved and
+ * goes when the task is open again. Any other act ends here: opening the task again is a newer one. No act may hold up another task's: every
+ * one is looked at, and one that fails is reported after the rest. */
+export async function settleKeptActs(db: Db, scope: { companyId?: string; requestId?: string }, cutoff: Date | null) {
+  const rows = supportsPreparedStatements(db)
+    ? await keptActsStatements(db, `${scope.companyId ? "c" : "_"}${scope.requestId ? "r" : "_"}${cutoff ? "t" : "_"}`).execute({
+      ...(scope.companyId ? { companyId: scope.companyId } : {}), ...(scope.requestId ? { requestId: scope.requestId } : {}), ...(cutoff ? { cutoff } : {}) })
+    : await keptActsQuery(db, scope, cutoff);
   const failed: unknown[] = [];
   for (const row of rows) await db.transaction(transaction => settleKeptAct(transaction as unknown as Db, row)).catch(error => { failed.push(error); });
   if (failed.length) throw failed[0];
