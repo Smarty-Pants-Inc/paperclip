@@ -19,6 +19,15 @@ export const SANDBOXED_FRAME_DOCUMENT = "paperclip:sandboxed-frame-document";
 /** Host → board: the document has been written and its load has finished. */
 export const SANDBOXED_FRAME_WRITTEN = "paperclip:sandboxed-frame-written";
 
+/** The page that embeds the Browser Use live viewer for the board. */
+export const LIVE_BROWSER_FRAME_PATH = "/_paperclip/live-browser-frame";
+/** Frame → board: listening for the viewer's address. */
+export const LIVE_BROWSER_FRAME_READY = "paperclip:live-browser-frame-ready";
+/** Board → frame: the viewer's address. */
+export const LIVE_BROWSER_FRAME_OPEN = "paperclip:live-browser-frame-open";
+/** Frame → board: the viewer has loaded. */
+export const LIVE_BROWSER_FRAME_LOADED = "paperclip:live-browser-frame-loaded";
+
 export const SANDBOXED_FRAME_POLICY_MAX_LENGTH = 8_192;
 
 const DIRECTIVES = new Set([

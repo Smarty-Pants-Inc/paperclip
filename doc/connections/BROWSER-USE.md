@@ -12,8 +12,9 @@ Choose **Browser Use Cloud** (`browser-use-cloud`) in Apps, select agent access,
 Permissions. No OAuth registration, callback, Paperclip ID, or external connection
 broker is required. Cloud and self-hosted instances use the same server-side path.
 The instance needs outbound HTTPS to `api.browser-use.com`; browsers need access
-to `live.browser-use.com`. An operator-supplied CSP must permit that viewer origin
-in `frame-src`.
+to `live.browser-use.com`. The viewer is embedded by `/_paperclip/live-browser-frame`,
+the only page whose policy permits that origin; an operator-supplied CSP must keep it
+in that page's `frame-src`.
 
 The setup probe reads profiles without creating paid work. Existing personal and
 organization grants, audience restrictions, installations, policies, approvals,
