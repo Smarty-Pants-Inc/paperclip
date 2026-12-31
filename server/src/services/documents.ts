@@ -368,7 +368,7 @@ export function documentService(db: Db) {
       lockedDocumentStrategy?: "conflict" | "create_new_document";
       /** Fork: the agent's run doesn't hold the task. */
       leftFree?: boolean;
-    }, options: { initialTaskCreation?: boolean } = {}) => {
+    }, options: { initialTaskCreation?: boolean; /** The finished version of a Smart that this text is (smarts/not-smart.ts). */ finishedSmart?: string } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
         .select({
@@ -441,7 +441,7 @@ export function documentService(db: Db) {
           });
 
           if (existing) {
-            await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId));
+            await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId), options.finishedSmart ? { versionId: options.finishedSmart, text: input } : undefined);
             if (existing.lockedAt) {
               if (input.lockedDocumentStrategy === "create_new_document") {
                 const issueDocumentKeys = await tx
@@ -947,6 +947,8 @@ export function documentService(db: Db) {
       key: string;
       lockedByAgentId?: string | null;
       lockedByUserId?: string | null;
+      /** Fork: called once nobody can write the document beside this any more. If it throws, nothing is locked. */
+      check?: (tx: Pick<Db, "select">, documentId: string) => Promise<void>;
     }) => {
       const key = normalizeDocumentKey(input.key);
       return db.transaction(async (tx) => {
@@ -980,6 +982,7 @@ export function documentService(db: Db) {
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
+        await input.check?.(tx, existing.id);
 
         await tx
           .update(issueDocuments)

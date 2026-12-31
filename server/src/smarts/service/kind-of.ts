@@ -5,7 +5,8 @@
  */
 export function kindOf(err: unknown): string {
   if (!(err instanceof Error)) return typeof err;
-  const { code, constraint } = err as Error & { code?: unknown; constraint?: unknown };
+  // The server's own database layer wraps what the database said, and calls the constraint by another name.
+  const said = (err.cause instanceof Error ? err.cause : err) as Error & { code?: unknown; constraint?: unknown; constraint_name?: unknown };
   const at = /^\s+at .*\/smarts\/(service\/[\w.-]+:\d+)/m.exec(err.stack ?? "")?.[1];
-  return [err.name, code, constraint, at && `at ${at}`].filter(Boolean).join(" ");
+  return [err.name, said.code, said.constraint ?? said.constraint_name, at && `at ${at}`].filter(Boolean).join(" ");
 }
