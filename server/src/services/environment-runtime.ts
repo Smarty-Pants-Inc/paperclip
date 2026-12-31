@@ -352,7 +352,7 @@ import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEme
   stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
 import { conversationsGoBack } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
-import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnAfterSave, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -5277,14 +5277,17 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
   if (!Number.isFinite(completedAt)) return true;
-  if (completedAt < startedAt.getTime()) {
+  let savedThrough = completedAt;
+  if (completedAt < startedAt.getTime() || options.earlierRuns) {
     // Fork: a save that was kept because nothing had changed since is captured before the run's end, but holds everything up to its close.
     // Older stamps lack the scope that ties a later close to this copy. The early capture alone isn't enough.
     const scoped = readNativeHarnessBackupStamp(stamp, lease.providerLeaseId);
-    if (!scoped) return true;
     const { backupSavedThrough } = await import("./native-runtime/native-backup-saved-through.fork.js");
-    if (await backupSavedThrough(db, lease.companyId, scoped) < startedAt.getTime()) return true;
+    if (scoped) savedThrough = await backupSavedThrough(db, lease.companyId, scoped);
   }
+  if (savedThrough < startedAt.getTime()) return true;
+  // Fork: the save of the run before can end after this run's start and before its first turn. It doesn't hold that turn.
+  if (options.earlierRuns && await turnAfterSave(db, lease, savedThrough)) return true;
   return earlierOwed(); // that save holds the newest conversation
 }
 
