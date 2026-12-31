@@ -4,7 +4,7 @@ import { assertNoInitialAgentInteractionPermissions, preserveAgentInteractionPer
 import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
-import { agentAppearanceSchema, randomAgentAppearance } from "@paperclipai/shared";
+import { agentAppearanceSchema, appearanceForRole, randomAgentAppearance } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { agents, toolConnections, toolConnectionInstalls, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -92,7 +92,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     decision: assertClaudeOAuthBindingInvariant({ adapterType, nextConfig: adapterConfig }),
   });
   return { ...data, name: uniqueName,
-    appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
+    appearance: appearanceForRole(data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance), role),
     role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
 }
 
