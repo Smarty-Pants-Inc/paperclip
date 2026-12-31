@@ -17,7 +17,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
 import { preparedStatement, supportsPreparedStatements } from "../prepared-statements.js";
 import { effectivePersonStopPresses } from "./native-person-stop-delivery.js";
-import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
+import { isCompanyEmergencyStop, isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { steeredReplyCoversSql } from "../steered-reply-coverage.js";
 import { findHeartbeatRunCompletionComment, resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
@@ -33,11 +33,11 @@ const REMOTE_PROVIDER_PRE_LAUNCH_FAILURES: ReadonlySet<string> = new Set([
   "runner_remote_provider_launch_unprepared",
 ]);
 
-/** A manual Pause stopped this run before any provider work (#23245): its Runner may have
+/** A manual Pause, or the company's STOP, stopped this run before any provider work (#23245): its Runner may have
  * started, but the provider never opened a session or took a turn, so its input was never
  * sent. A person's Stop is different: it hands the input back to the composer. */
 async function manualPauseStoppedBeforeProviderWork(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect) {
-  if (run.status !== "cancelled" || !isManualOnlyPauseStop(run)) return false;
+  if (run.status !== "cancelled" || !(isManualOnlyPauseStop(run) || isCompanyEmergencyStop(run))) return false;
   const result = parseObject(run.resultJson);
   if (result.personStop !== undefined || result.cancelledByActorType !== undefined) return false;
   const [work] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(

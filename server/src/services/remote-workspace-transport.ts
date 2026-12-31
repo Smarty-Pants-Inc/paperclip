@@ -22,7 +22,13 @@ import {
   sandboxSyncTimeoutMsForBytes,
   type SandboxSyncOperation,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
+import {
+  COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES,
+  COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES,
+  inspectWorkspaceArchiveFile,
+  REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
+  workspaceArchiveFormat,
+} from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
@@ -312,7 +318,7 @@ const TRANSPORT_FAILURE_LABELS: Array<[RegExp, string]> = [
   [/daytona_sandbox_not_found/i, "daytona_sandbox_not_found"],
   [/sandbox lease \S+ is no longer active/i, "sandbox_lease_inactive"],
   // The provider was still stopping, archiving, or starting the sandbox.
-  [/state change in progress|\bis still [a-z_]+ at its start deadline\b/i, "sandbox_state_transition"],
+  [/state change in progress|\bis still [a-z_]+ at its start deadline\b|\bis still settling cancelled work\b/i, "sandbox_state_transition"],
   [/\b(?:EACCES|EPERM|permission denied)\b/i, "permission_denied"],
   [/\b(?:not (?:started|running)|is stopped|state[^A-Za-z]{1,4}stopped|stopped sandbox|failed to resolve container ip|is the sandbox started)\b/i, "sandbox_not_running"],
   [/\b(?:timed? ?out|timeout|ETIMEDOUT)\b/i, "transport_timeout"],
@@ -396,9 +402,14 @@ function remoteWorkspaceTreeSizeLimit() {
 
 /**
  * The unchanged-tree record. After a full capture whose tree did not change while it ran, the sandbox keeps
- * the capture's receipt, its manifest, and a fingerprint of the tree's metadata: for every entry below the
- * workspace except `.paperclip-runtime`, its path, mode, size, modification and change times (ns), device,
- * inode, link count and link target. The fingerprint covers more than the capture reads (Git internals,
+ * the capture's receipt, its manifest, and a fingerprint of the tree's metadata: for every file and link below
+ * the workspace except `.paperclip-runtime` and Git's FETCH_HEAD (never saved), its path, mode, size,
+ * modification and change times (ns), device, inode, link count and link target; for a folder its path and
+ * mode, which is all the archive keeps of it; for a repository's index what it says, without the times it
+ * keeps of the checked-out files. Whether the tree changed while the capture ran is decided with
+ * the folders' times as well: a folder moved away and back leaves its files as they were, but the capture
+ * may have missed them. No record is written while a process has a file of the workspace mapped for shared
+ * writing: its next change need not move the file's times. The fingerprint covers more than the capture reads (Git internals,
  * dependency trees), so it can only call a tree changed that the capture would call unchanged, never the
  * reverse. The record is kept only when no entry changed in the 2 s before the walk (as Git treats racily
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
@@ -406,11 +417,13 @@ function remoteWorkspaceTreeSizeLimit() {
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
-const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
+/** Exported for its own test. */
+export const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
 const ensureCaptureCacheDir=async root=>{let p=root;for(const s of ['.paperclip-runtime','workspace-capture-cache']){p=path.join(p,s);
   await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe_capture_cache');}return p;};
-const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
-  const top=await fs.lstat(root,{bigint:true});hash.update(['.',top.mode,top.dev,top.ino].join('\0')+'\n');const rootReal=await fs.realpath(root);
+const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),whole=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
+  const add=(line,times)=>{hash.update(line.join('\0')+'\n');whole.update([...line,...times].join('\0')+'\n');};
+  const top=await fs.lstat(root,{bigint:true});add(['.',top.mode,top.dev,top.ino],[]);const rootReal=await fs.realpath(root);
   const inside=async p=>{const real=await fs.realpath(p).catch(()=>null);return real!==null&&(real===rootReal||real.startsWith(rootReal+path.sep));};
   // Git state the capture reads but this walk cannot see (a linked worktree's admin directory, a shared common
   // directory or alternate objects elsewhere, a link inside Git storage) makes the tree uncoverable: no record, no reuse.
@@ -419,14 +432,30 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     if(name==='commondir'&&s.isFile())return await inside(path.resolve(dir,(await fs.readFile(abs,'utf8')).trim()));
     if(name==='alternates'&&s.isFile()&&path.basename(dir)==='info'&&path.basename(path.dirname(dir))==='objects')return s.size===0n;
     return true;};
+  // Git's index holds, beside what is staged, the time and inode of every checked-out file. After a restore none fits, and the next
+  // "git status" writes it anew. So it counts by what it says: entries, stages and flags, and what is staged against HEAD.
+  const indexSays=async repo=>{const git=args=>require('node:util').promisify(require('node:child_process').execFile)('git',
+      ['-C',repo,'-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','protocol.allow=never',...args],{encoding:'buffer',maxBuffer:268435456,
+       timeout:Math.max(1,until-Date.now()),env:{PATH:process.env.PATH,GIT_OPTIONAL_LOCKS:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'}});
+    const says=crypto.createHash('sha256').update((await git(['ls-files','-s','-v','-t','-z'])).stdout);
+    if(await git(['rev-parse','-q','--verify','HEAD^{commit}']).then(()=>true,()=>false))says.update((await git(['diff-index','--cached','--raw','-z','HEAD','--'])).stdout);
+    return says.digest('hex');};
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
-    const s=await fs.lstat(abs,{bigint:true});entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
-    hash.update([r,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink,s.isSymbolicLink()?await fs.readlink(abs):''].join('\0')+'\n');
+    const s=await fs.lstat(abs,{bigint:true}),folder=s.isDirectory(),of=[s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink];entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
+    // The digest counts a folder by its name and mode only, as the saved archive does: its times also move when a file in it comes
+    // and goes (every "git status" does that in .git), and whatever is in it has its own line. The whole digest counts them.
+    if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git')&&!r.split('/').includes('refs'))continue;
+    const says=name==='index'&&s.isFile()&&path.basename(dir)==='.git'?await indexSays(path.dirname(dir)).catch(()=>null):null;
+    if(says)add([r,s.mode,'index',says],of);else if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,s.isSymbolicLink()?await fs.readlink(abs):''],[]);
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');
-  const now=(await fs.lstat(mark,{bigint:true})).ctimeNs;return {digest:hash.digest('hex'),entries,settled:newest<now-2000000000n};};
+  const now=(await fs.lstat(mark,{bigint:true})).ctimeNs;return {digest:hash.digest('hex'),whole:whole.digest('hex'),entries,settled:newest<now-2000000000n};};
+// A process that has a file of the workspace mapped shared and writable can go on changing it without a new time on the file.
+const mappedForWriting=async root=>{const real=await fs.realpath(root);for(const pid of await fs.readdir('/proc').catch(()=>[])){if(!/^\d+$/.test(pid))continue;
+  const maps=await fs.readFile('/proc/'+pid+'/maps','utf8').catch(()=>'');
+  for(const line of maps.split('\n')){const m=/^\S+ .w.s \S+ \S+ \d+ +(\/.*)$/.exec(line);if(m&&m[1].startsWith(real+'/')&&!m[1].startsWith(real+'/.paperclip-runtime/'))return true;}}return false;};
 const readCaptureCache=async root=>{const dir=captureCacheDir(root),record=path.join(dir,'record.json'),manifest=path.join(dir,'manifest.pcws');
   const st=await fs.lstat(dir).catch(()=>null);if(!st||st.isSymbolicLink()||!st.isDirectory())return null;
   const r=await fs.lstat(record).catch(()=>null),m=await fs.lstat(manifest).catch(()=>null);
@@ -941,6 +970,11 @@ export async function captureRemoteWorkspaceArchive(input: {
    * manifest is fetched (`archiveBodySkipped`); the returned archive then holds no file bodies.
    */
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  /**
+   * Only new captures in the sandbox may compress. A retry keeps its existing archive;
+   * the server's read-only fallback always writes v1.
+   */
+  compressFiles?: boolean;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1068,6 +1102,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  compressFiles?: boolean;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -1110,7 +1145,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive${input.compressFiles ? ",...process.argv.slice(5)" : ""}],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1120,7 +1155,7 @@ async function captureSandboxWorkspaceArchive(input: {
     result=await readPair(canonical,'captured',true);if(!result)throw Error('capture_missing');
     // Keep this receipt for a later save of the same, unchanged tree. Failing to keep it costs nothing.
     if(before?.settled){const after=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);
-     if(after?.digest===before.digest)await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
+     if(after?.whole===before.whole&&!await mappedForWriting(root).catch(()=>true))await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
@@ -1139,8 +1174,10 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
-  const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
+  // Keep both the capture program and its argument list unchanged when compression is off.
+  const args = ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)];
+  if (input.compressFiles) args.push(String(COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES), String(COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES));
+  const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {

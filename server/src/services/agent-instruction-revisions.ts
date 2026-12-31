@@ -2,6 +2,7 @@ import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js"
 import { requestHeldNativeConfigurationEnd } from "./native-runtime/held-native-turn.js";
 import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
@@ -416,6 +417,7 @@ export function agentInstructionRevisionService(db: Db) {
       const [restoredInput] = "restoreRevisionId" in input
         ? await tx.select().from(revisions).where(and(owner(input, input.entryFile), eq(revisions.id, input.restoreRevisionId))) : [];
       const submittedContent = (bytes ?? (restoredInput ? Buffer.from(restoredInput.contentBase64, "base64") : Buffer.alloc(0))).toString("utf8");
+      await lockAgentChange(tx, input.agentId);
       await assertAgentInteraction(tx, { companyId: input.companyId, actorAgentId: actor.type === "agent" ? actor.agentId : null,
         operation: "configure", targetAgentId: input.agentId, lockAgentIds: extractAgentMentionIds(submittedContent), lock: "update" });
       const state = await lockTarget(tx, input, actor.type === "plugin" ? undefined : actor);

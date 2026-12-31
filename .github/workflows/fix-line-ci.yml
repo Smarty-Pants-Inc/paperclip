@@ -13,7 +13,7 @@ name: Fix-line CI
 # 120 minutes.
 on:
   push:
-    branches: [fix-line, future-line]
+    branches: [fix-line, future-line, daily]
   workflow_dispatch:
   # count-start.yml runs this suite on a pull request.
   workflow_call:
@@ -31,8 +31,9 @@ env:
 
 # A run in progress finishes: fix-line takes merges every few minutes, and cancelling the running suite on each
 # push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
+# On daily every landing is a version that may be installed, so each commit has a group of its own and none replaces another.
 concurrency:
-  group: fix-line-ci-${{ github.ref }}
+  group: fix-line-ci-${{ github.ref }}${{ github.ref == 'refs/heads/daily' && format('-{0}', github.sha) || '' }}
   # future-line moves on every fix-line landing, so only its newest tip runs; fix-line never cancels.
   cancel-in-progress: ${{ github.ref == 'refs/heads/future-line' }}
 

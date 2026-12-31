@@ -37,6 +37,9 @@ describe("a task that waits for its environment provider", () => {
   const typedTimeout = () => new ReusableSandboxResumeError({ provider: "stand-in", providerLeaseId: "saved-sandbox",
     cause: new JsonRpcCallError({ code: -32000, message: "The sandbox did not answer", data: environmentResumeErrorData({ code: "ETIMEDOUT" }) }) });
   const RESUME_OUTAGE = refusedResume("Service unavailable", 503);
+  const settling = "The stopped Daytona sandbox is still settling cancelled work. Retry shortly.";
+  const resumeSettling = () => new ReusableSandboxResumeError({ provider: "daytona", providerLeaseId: "saved-sandbox",
+    cause: new JsonRpcCallError({ code: -32000, message: settling }) });
 
   async function fixture() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
@@ -109,6 +112,8 @@ describe("a task that waits for its environment provider", () => {
     { refusal: "because it limits requests", answer: refusedResume("Too many requests", 429) },
     { refusal: "with a typed timeout", answer: typedTimeout },
     { refusal: "while the sandbox still changes its state", answer: refusedResume("Sandbox state change in progress", 400) },
+    { refusal: "while Daytona settles cancelled work", answer: resumeSettling },
+    { refusal: "while Daytona settles cancelled work with conflict status", answer: refusedResume(settling, 409) },
   ])("goes on waiting when the provider refuses the resume $refusal", async ({ answer }) => {
     const f = await fixture();
     await f.start(outage, outage, outage);
@@ -133,21 +138,25 @@ describe("a task that waits for its environment provider", () => {
     expect(await f.holds()).toEqual([]);
   }, 120_000);
 
-  it("tries again when the time of the sandbox's last writer is over, not before", async () => {
+  it.each([
+    { refusal: "outage", cause: Object.assign(new Error("Service unavailable"), { status: 503 }) },
+    { refusal: "settling", cause: new Error("Resume refused", { cause: new Error(settling) }) },
+  ])("tries again when the time of the sandbox's last writer is over, not before ($refusal)", async ({ cause }) => {
     const f = await fixture();
     await f.start(outage, outage, outage);
     const deadline = new Date(Date.now() + 7 * 60_000);
     await f.next(() => new ReusableSandboxResumeError({ provider: "stand-in", providerLeaseId: "saved-sandbox", retryNotBefore: deadline,
-      cause: Object.assign(new Error("Service unavailable"), { status: 503 }) }));
+      cause }));
     expect(await f.waiting()).toMatchObject({ reason: "environment_provider_wait", attempt: 2 });
     expect((await f.runs()).find(run => run.status === "scheduled_retry")?.scheduledRetryAt).toEqual(deadline);
   }, 120_000);
 
-  it("asks a person when the resume is still refused after thirty minutes", async () => {
+  it.each([{ refusal: "outage", answer: RESUME_OUTAGE }, { refusal: "settling", answer: resumeSettling }])(
+    "asks a person when the resume is still refused after thirty minutes ($refusal)", async ({ answer }) => {
     const f = await fixture();
     await f.start(outage, outage, outage);
     await f.waited(ENVIRONMENT_PROVIDER_WAIT.ceilingMs + 1_000);
-    await f.next(RESUME_OUTAGE);
+    await f.next(answer);
     expect(await f.waiting()).toMatchObject({ reason: undefined });
     expect(await f.handedOver()).toEqual({ status: "blocked", holds: ["board"] });
   }, 120_000);

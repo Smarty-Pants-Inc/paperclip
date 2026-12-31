@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { agentsApi } from "../api/agents";
 import { queryKeys } from "../lib/queryKeys";
+import type { AgentWithHolds } from "../lib/agent-status-presentation";
 import { formatDateTime } from "../lib/utils";
 import {
   AGENT_DETAIL_STALE_TIME_MS,
@@ -105,8 +106,9 @@ export function useAgentLifecycleStatus(agent?: Agent, options?: { initialDataUp
           initialDataUpdatedAt: resolvedInitialDataUpdatedAt,
         }
       : {}),
-    select: current => ({ status: current.status, pauseReason: current.pauseReason, pausedAt: current.pausedAt, lifecycleState: current.lifecycleState,
-      lifecycleHolds: current.lifecycleHolds, lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError,
+    select: (current: AgentWithHolds) => ({ status: current.status, pauseReason: current.pauseReason, pausedAt: current.pausedAt,
+      lifecycleState: current.lifecycleState, lifecycleHolds: current.lifecycleHolds,
+      lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError,
       lifecycleEnvironmentRetryAt: current.lifecycleEnvironmentRetryAt,
       lifecycleEnvironmentRetryStatus: current.lifecycleEnvironmentRetryStatus }),
     refetchInterval: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),

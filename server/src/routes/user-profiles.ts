@@ -1,5 +1,7 @@
 import { withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
 import { issueDisplayStatusSql } from "../services/issue-display-status.js";
+import { textAsUuid } from "../database-id-filter.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { Router } from "express";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -335,6 +337,7 @@ export function userProfileRoutes(db: Db) {
 
     const row = await resolveCompanyUser(db, companyId, userSlug);
     if (!row) throw notFound("User not found");
+    const readable = await issueReadSqlCondition(db, req.actor); // Fork: the profile names only tasks its reader may open.
     const canonicalSlug = userSlugCandidates(row)[0] ?? row.principalId;
     const userId = row.userId ?? row.principalId;
 
@@ -362,6 +365,7 @@ export function userProfileRoutes(db: Db) {
         .where(
           and(
             eq(issues.companyId, companyId),
+            readable,
             visibleIssueCondition(),
             dashboardConversationCondition(req.actor), // Fork: a link thread is listed only to its own readers.
             userIssueInvolvementSql(companyId, userId),
@@ -384,6 +388,7 @@ export function userProfileRoutes(db: Db) {
         .where(
           and(
             eq(activityLog.companyId, companyId),
+            sql`(${activityLog.entityType} <> 'issue' or exists (select 1 from ${issues} where ${issues.id} = ${textAsUuid(activityLog.entityId)} and ${readable}))`,
             eq(activityLog.actorType, "user"),
             eq(activityLog.actorId, userId),
             // As the company feed: a person's own private entries (their links, say) show to them only.

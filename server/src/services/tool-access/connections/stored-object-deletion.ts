@@ -3,6 +3,7 @@ import { assets, heartbeatRuns, runnerApiResponseReservations, storedObjectDelet
 import { isRunLogStoreType, type RunLogStore } from "../../run-log-store.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import type { StorageService } from "../../../storage/types.js";
+import { companyConversationCopiesSql } from "../../native-runtime/conversation-copies.fork.js";
 
 const OBJECT_BATCH_SIZE = 50;
 const OBJECT_RETRY_MS = 30_000;
@@ -43,7 +44,9 @@ export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: stri
     select asset.company_id, ${assetKindSql}, null, asset.object_key from ${assets} asset where asset.company_id = ${companyId}
     union all
     select company_id, 'saved_response', null, pending_delete_object_key from ${runnerApiResponseReservations}
-      where company_id = ${companyId} and pending_delete_object_key is not null`);
+      where company_id = ${companyId} and pending_delete_object_key is not null
+    union all
+    ${companyConversationCopiesSql(companyId)}`);
 }
 
 // Rows known not to be traces: only those queued as "file". A row queued as "asset" (before this kind existed) may be a

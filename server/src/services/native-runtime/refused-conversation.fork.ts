@@ -49,7 +49,7 @@ export async function assertNoRefusedTextForAgent(db: Db, before: Pick<Issue, "s
  * a new one that only goes on with that turn for the same person (the server's own continuation, or a Retry of it). Another
  * conversation can belong to somebody else.
  */
-export async function refusedTurnGoesOn(db: Db, task: { companyId: string; issueId: string; agentId: string }, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId" | "retryOfRunId" | "responsibleUserId">) {
+export async function refusedTurnGoesOn(db: Db, task: { companyId: string; issueId: string; agentId: string }, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId" | "retryOfRunId" | "nativeSessionId" | "responsibleUserId">) {
   const last = await lastTurnRefused(db, task);
   if (!last) return () => false;
   const samePerson = last.responsibleUserId !== null && last.responsibleUserId === run.responsibleUserId;

@@ -26,6 +26,8 @@ export interface CodexCommittedOutput {
   itemId?: string;
   /** Its position among the canonical events the driver made of its Runner event. */
   ordinal: number;
+  /** On a terminal redelivery, reuse the original transcript identity; not part of the wire event. */
+  original?: { sourceEventId: string; sourceSeq: number; emittedAt: string };
 }
 
 /**

@@ -394,6 +394,12 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           eq(owner.companyId, chatActions.companyId),
           sql`${owner.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
           sql`${agentWakeupRequests.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
+          // Without a visible queued notice, only an unstarted deferred owner can qualify.
+          // Screen a company sweep against possible receipts before probing each comment;
+          // the exact publication, outbound link and removal tests still decide below.
+          scope && !scope.issueId ? sql`((${owner.runId} is null and ${owner.status} = 'deferred_issue_execution')
+            or ${payloadCommentId} in (select comment_id from chat_publications
+              where company_id = ${scope.companyId} and state = 'published' and idempotency_key like 'wake:%:queued:%'))` : undefined,
           or(
             and(
               isNull(owner.runId),

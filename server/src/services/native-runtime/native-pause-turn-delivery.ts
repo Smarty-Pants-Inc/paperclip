@@ -59,13 +59,13 @@ export async function recordPausedReply(db: Db, target: NativeCommandOwnerTarget
   return request?.turnId === turnId && !!request.dispatchedAt && change(db, { ...target, request }, "stopped");
 }
 
-async function deliver(db: Db, target: Target) {
+async function deliver(db: Db, target: Target, signal: AbortSignal) {
   const { companyId, runId, request: { turnId } } = target;
   if (!turnId || !activeNativeExecutionRunIds.has(runId) || await readActiveNativeTurn(db, companyId, runId) !== turnId) return;
   const { interruptNativeTurn } = await import("./native-session-executor.js");
   let claimed = false;
   const sent = await interruptNativeTurn({ runId, expectedTurnId: turnId, reason: "person_stop",
-    pause: { generation: target.owner.generation, claim: async () => claimed = await change(db, target, "dispatch") },
+    pause: { generation: target.owner.generation, claim: async () => claimed = !signal.aborted && await change(db, target, "dispatch") },
   }).catch(error => {
     if (!claimed) throw error;
     return null;
@@ -76,8 +76,9 @@ async function deliver(db: Db, target: Target) {
 }
 
 /** A claimed request is never resent, including after controller replacement.
- * The lifecycle worker owns the deadline even when the owner disappears. */
-export async function deliverOwnedPauseTurnStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal) {
+ * The lifecycle worker owns the deadline even when the owner disappears.
+ * `apart` takes each delivery instead of waiting for it: a provider that hangs must not hold back the next agent's Pause. */
+export async function deliverOwnedPauseTurnStops(db: Db, runIds: string[], bootId: string, signal: AbortSignal, apart?: (delivery: Promise<void>) => void) {
   const rows = await db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     generation: nativeRunFinalizations.controllerGeneration, request: sql<PauseTurnRequest>`${pauseRequest}` })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
@@ -85,8 +86,9 @@ export async function deliverOwnedPauseTurnStops(db: Db, runIds: string[], bootI
       inArray(heartbeatRuns.id, runIds), eq(heartbeatRuns.status, "running"), eq(nativeRunFinalizations.controllerBootId, bootId),
       gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`), requestLive,
       sql`${pauseRequest}->>'state' = 'pending' and ${pauseRequest}->>'turnId' is not null and ${pauseRequest}->'dispatchedAt' is null`));
-  await Promise.all(rows.map(({ runId, companyId, generation, request }) => {
-    signal.throwIfAborted();
-    return deliver(db, { companyId, runId, owner: { bootId, generation }, request });
-  }));
+  signal.throwIfAborted();
+  const deliveries = rows.map(({ runId, companyId, generation, request }) =>
+    deliver(db, { companyId, runId, owner: { bootId, generation }, request }, signal));
+  if (apart) deliveries.forEach(apart);
+  else await Promise.all(deliveries);
 }

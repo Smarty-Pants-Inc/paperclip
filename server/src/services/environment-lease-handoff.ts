@@ -153,6 +153,7 @@ export async function supersedeReusableSandboxLease(db: Db, lease: Lease, input:
   supersededByRunId: string;
   supersededByProviderLeaseId?: string | null;
   manifestSha256?: string;
+  guard?: ReturnType<typeof and>;
 }): Promise<boolean> {
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId) return false;
   const { reusableSandboxLease: scope, ...metadata } = lease.metadata ?? {};
@@ -164,7 +165,7 @@ export async function supersedeReusableSandboxLease(db: Db, lease: Lease, input:
       reusableSandboxLease: scope ?? null, supersededAt: new Date().toISOString(),
     } },
     updatedAt: new Date(),
-  }).where(and(
+  }).where(and(input.guard,
     eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id),
     eq(environmentLeases.status, lease.status), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
     eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId),

@@ -5,17 +5,11 @@ import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { cn, formatDateTime } from "@/lib/utils";
 import { deriveMonitorState, formatMonitorOffset, useMonitorCountdown } from "@/lib/issue-monitor";
-import { formatRetryReason } from "@/lib/runRetryState";
+import { CONTINUATION_WAIT_LABEL, formatRetryReason, isContinuationReason, TOOL_CALL_LIMIT } from "@/lib/runRetryState";
 import type { IssueScheduledRetry } from "@paperclipai/shared";
 import { useRetryNowMutation, type RetryNowError } from "../hooks/useRetryNowMutation";
 import { Badge } from "@/components/ui/badge";
 import { describeError } from "@/api/errors";
-
-const MAX_TURN_CONTINUATION = "max_turns_continuation";
-
-function isContinuationReason(reason: string | null | undefined) {
-  return reason === MAX_TURN_CONTINUATION;
-}
 
 function shortRunId(runId: string | null | undefined) {
   return typeof runId === "string" && runId.length >= 8 ? runId.slice(0, 8) : runId ?? "";
@@ -39,6 +33,8 @@ const ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS = new Set([
   "agent_directory_wait",
   "interrupted_preparation",
   "server_restart",
+  // The turn goes on by itself within seconds.
+  TOOL_CALL_LIMIT,
 ]);
 
 export function IssueScheduledRetryCard({
@@ -65,7 +61,8 @@ export function IssueScheduledRetryCard({
     return null;
   }
 
-  const continuation = isContinuationReason(scheduledRetry.scheduledRetryReason);
+  const continuation = isContinuationReason(reasonCode);
+  const toolLimit = reasonCode === TOOL_CALL_LIMIT;
   const relative = dueAtIso ? formatMonitorOffset(dueAtIso) : null;
   const absolute = scheduledRetry.scheduledRetryAt
     ? formatDateTime(scheduledRetry.scheduledRetryAt)
@@ -79,7 +76,7 @@ export function IssueScheduledRetryCard({
       : null;
 
   const manualQuotaWait = reasonCode === "provider_limit_wait" && !dueAtIso;
-  const badgeLabel = manualQuotaWait ? "Retry paused" : continuation ? "Continuation scheduled" : "Retry scheduled";
+  const badgeLabel = toolLimit ? reason : manualQuotaWait ? "Retry paused" : continuation ? "Continuation scheduled" : "Retry scheduled";
   const titleAction = continuation ? "Automatic continuation" : "Automatic retry";
   let titleSuffix: string;
   if (relative === "now") {
@@ -89,10 +86,11 @@ export function IssueScheduledRetryCard({
   } else {
     titleSuffix = "pending schedule";
   }
-  const title = manualQuotaWait ? "The provider hasn't said when this quota resets. Retry now, or reply, to check again." : `${titleAction} ${titleSuffix}`;
+  const title = toolLimit ? CONTINUATION_WAIT_LABEL
+    : manualQuotaWait ? "The provider hasn't said when this quota resets. Retry now, or reply, to check again." : `${titleAction} ${titleSuffix}`;
 
   const helperIdle = manualQuotaWait ? "Checks the quota now" : continuation
-    ? "Pulls continuation forward immediately"
+    ? "Requests an earlier start"
     : "Pulls retry forward immediately";
   const isError = retryNow.isError || retryNow.lastError !== null;
   const isSuccessTransient = retryNow.isSuccess
@@ -113,7 +111,7 @@ export function IssueScheduledRetryCard({
             {attempt !== null ? (
               <span className="text-muted-foreground">Attempt {attempt}</span>
             ) : null}
-            {reason ? (
+            {reason && !toolLimit ? (
               <span className="text-muted-foreground">{reason}</span>
             ) : null}
           </div>
@@ -124,7 +122,7 @@ export function IssueScheduledRetryCard({
               {absolute && scheduledRetry.retryOfRunId ? <span>{" · "}</span> : null}
               {scheduledRetry.retryOfRunId ? (
                 <span>
-                  Replaces run{" "}
+                  {continuation ? "Continues run " : "Replaces run "}
                   <Link
                     to={`/agents/${scheduledRetry.agentId}/runs/${scheduledRetry.retryOfRunId}`}
                     className="font-mono text-foreground hover:underline"
@@ -137,7 +135,7 @@ export function IssueScheduledRetryCard({
           ) : null}
           {scheduledRetry.error ? (
             <div className="mt-1 text-xs text-muted-foreground">
-              {!manualQuotaWait && <span>Paperclip will retry automatically.</span>}
+              {!manualQuotaWait && !continuation && <span>Paperclip will retry automatically.</span>}
               {" "}
               <button
                 type="button"
@@ -177,7 +175,7 @@ export function IssueScheduledRetryCard({
             {retryNow.isPending ? (
               <span className="inline-flex items-center gap-1.5">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                Retrying…
+                {continuation ? "Continuing…" : "Retrying…"}
               </span>
             ) : isSuccessTransient ? (
               <span className="inline-flex items-center gap-1.5">
@@ -187,13 +185,13 @@ export function IssueScheduledRetryCard({
             ) : (
               <span className="inline-flex items-center gap-1.5">
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                Retry now
+                {continuation ? "Continue now" : "Retry now"}
               </span>
             )}
           </Button>
           <span className="text-right text-xs text-muted-foreground sm:max-w-(--sz-12rem)">
             {retryNow.isPending
-              ? manualQuotaWait ? "Checking quota" : "Promoting scheduled retry"
+              ? manualQuotaWait ? "Checking quota" : continuation ? "Starting continuation" : "Promoting scheduled retry"
               : isSuccessTransient
                 ? retryNow.data?.outcome === "already_promoted"
                   ? "Already promoted — run starting"

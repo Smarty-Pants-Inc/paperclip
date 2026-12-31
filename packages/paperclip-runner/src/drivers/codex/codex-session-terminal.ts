@@ -231,10 +231,8 @@ export function mapTerminalTurn(
       payload.status = status;
       payload.error = { ...record(payload.error), providerFailure };
     }
-    const sourceSequenceBefore = state.sourceSequence;
-    state.emit(eventType, payload, { turnId });
-    const terminalSourceSeq = state.sourceSequence;
-    if (terminalSourceSeq > sourceSequenceBefore) state.terminalTurnSourceSeqs.set(turnId, terminalSourceSeq);
+    const terminalSourceSeq = state.emit(eventType, payload, { turnId });
+    if (terminalSourceSeq !== undefined) state.terminalTurnSourceSeqs.set(turnId, terminalSourceSeq);
     finalize(state, status);
     if (status === "failed" && isNativeRestartInterruption(turn.error) && state.result === null &&
         (!state.dispositionOnlyRecoveryConsumed || state.dispositionOnlyRecoveryTurnId === turnId)) {
@@ -262,7 +260,7 @@ export function mapTerminalTurn(
       state.terminal = false;
       state.dispositionOnlyRecoveryAvailable = true;
     }
-    if (state.awaitingProviderTurn) state.captureBoundary(terminalSourceSeq);
+    if (state.awaitingProviderTurn && terminalSourceSeq !== undefined) state.captureBoundary(terminalSourceSeq);
   }
 
 function replayFingerprint(state: CodexSessionState, value: unknown): string {

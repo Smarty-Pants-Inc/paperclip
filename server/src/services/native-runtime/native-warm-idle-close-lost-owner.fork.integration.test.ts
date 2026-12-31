@@ -47,7 +47,7 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
       return actual.createNativeSessionBackend(input, { ...options, codexTransportFactory: () => state.transport as ProviderTransport });
     } };
 });
-import { WARM_IDLE_CLOSE_MAX_RETRIES, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
+import { WARM_IDLE_CLOSE_MAX_RETRIES, closeIdleWarmNativeSessionsForRestart, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   readNativeSessionIdleWork, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 import { RemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -63,7 +63,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
   async function idleOwnerSupersededBySuccessor(label: string, successorKind: Successor, idleTimeoutMs: number,
-    options: { transientCloseFailures?: number; lastingCloseFailure?: Error; successorLater?: boolean } = {}) {
+    options: { transientCloseFailures?: number; lastingCloseFailure?: Error; successorLater?: boolean; silentOwner?: boolean } = {}) {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
     const [contract] = await fixture.db.select().from(completionContracts).where(and(
@@ -152,8 +152,12 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     expect(owner.exitCode).toBe(0);
     expect(readNativeSessionIdleWork()).toBe("present");
     ownerFinished = true;
-    await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 1_000_000, eventType: "turn.completed",
+    if (!options.silentOwner) await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 1_000_000, eventType: "turn.completed",
       sourceInstanceId: fixture.native.runnerInstanceId, sourceEventId: `owner-terminal-${fixture.runId}`, sourceSeq: 1_000_000 });
+    // The higher sequence has an earlier transaction timestamp, before the successor's launch.
+    if (successorKind === "events_before_owner_finished") await fixture.db.insert(heartbeatRunEvents).values({
+      companyId, runId: fixture.runId, agentId, seq: 1_000_001, eventType: "session.closed", createdAt: new Date(Date.now() - 120_000),
+      sourceInstanceId: fixture.native.runnerInstanceId, sourceEventId: `owner-close-${fixture.runId}`, sourceSeq: 1_000_001 });
     const ownerFinishedAt = new Date(Date.now() + (successorKind === "owner_clock_ahead" ? 10 * 60_000 : -1_000));
     await fixture.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ownerFinishedAt })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, fixture.runId)));
@@ -186,7 +190,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     const binding = (runId: string) => ({ companyId, issueId: fixture.issueId, runId });
     const sessionId = execution.session.normalizedSessionId!;
     return {
-      closeFailures, get completedCloses() { return completedCloses; }, runnerForceKill, sandboxCommands, ownerRunId: fixture.runId,
+      db: fixture.db, closeFailures, get completedCloses() { return completedCloses; }, runnerForceKill, sandboxCommands, ownerRunId: fixture.runId,
       storedRecords: () => readStoredTaskRecords(fixture.db, { companyId, issueId: fixture.issueId }),
       /** The successor saves a checkpoint, as its own controller does once its Runner reports. */
       saveSuccessorCheckpoint: async () => {
@@ -234,6 +238,23 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
       },
     };
   }
+
+  realProcessIt("checks only the owner's run and keeps it when the Runner has no sourced events", async () => {
+    const owner = await idleOwnerSupersededBySuccessor("WARM-PORT-SILENT", "own_runner", 60_000, { silentOwner: true });
+    const { options } = owner.db.$client;
+    const debug = options.debug;
+    const queries: string[] = [];
+    options.debug = (_connection, query) => { queries.push(query); };
+    try {
+      expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 0, failed: 1 });
+      expect(readNativeSessionIdleWork()).toBe("present");
+      expect(queries.some(query => query.includes("launch.created_at"))).toBe(false);
+      expect(queries.find(query => query.includes("owner_event"))).toMatch(/group by owner_event\.run_id/i);
+    } finally {
+      options.debug = debug;
+      await owner.release();
+    }
+  }, 45_000);
 
   const timing = { ...warmIdleCloseRetryTiming };
   afterAll(() => { Object.assign(warmIdleCloseRetryTiming, timing); });

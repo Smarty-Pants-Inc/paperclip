@@ -185,6 +185,17 @@ export function executionStartedEventPredicate() {
       "session.resumed", "session.updated", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started"]));
 }
 
+/** Fork: the claim on the run is still the one the server's own retry (native-finalization-reconciler.ts, ":resume:") took before
+ * it is prepared. An executor that takes it over counts the attempt in the same write, and refuses to under a recorded Stop. Any
+ * trace of a Runner on the run says no. The caller has committed the Stop's intent, or holds the coordinator's lock. */
+export function retryStillPreparedCondition() {
+  return sql`(coalesce(${nativeRunFinalizations.attempt} = 0 and ${nativeRunFinalizations.leaseOwner} like '%:resume:%', false)
+    and not exists (select 1 from ${heartbeatRunEvents} where ${and(eq(heartbeatRunEvents.companyId, nativeRunFinalizations.companyId),
+      eq(heartbeatRunEvents.runId, nativeRunFinalizations.runId), executionStartedEventPredicate())})
+    and not exists (select 1 from ${nativeRunnerCheckpoints} where ${nativeRunnerCheckpoints.companyId} = ${nativeRunFinalizations.companyId}
+      and ${nativeRunnerCheckpoints.runId} = ${nativeRunFinalizations.runId}))`;
+}
+
 /** Both dispatch cancellation policies require this same retained-evidence
  * proof. Each caller still owns its terminal status and admission receipt. */
 export function noRetainedExecutionPredicate() {

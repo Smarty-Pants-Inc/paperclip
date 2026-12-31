@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   chatConversations,
@@ -127,9 +127,7 @@ export const candidateRecoveryActionsStatements = preparedStatements((db: Db, sh
   const isSingle = shape === "single_all" || shape === "single_restore";
   const restoreOnly = shape === "single_restore" || shape === "multi_restore";
   return db
-    // Fork: also whether any board pause is active in the company, so a read without one asks nothing more about it.
-    .select({ ...getTableColumns(issueRecoveryActions), anyActivePauseHold: sql<boolean>`exists (select 1 from issue_tree_holds hold
-      where hold.company_id = ${sql.placeholder("companyId")} and hold.status = 'active' and hold.mode = 'pause')` })
+    .select()
     .from(issueRecoveryActions)
     .where(and(
       eq(issueRecoveryActions.companyId, sql.placeholder("companyId")),
@@ -167,8 +165,12 @@ export const blockerWakeupsStatements = preparedStatements((db: Db, shape: Singl
       commentId: sql<string | null>`${agentWakeupRequests.payload}->>'commentId'`,
       wakeCommentId: sql<string | null>`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentId}'`,
       wakeCommentIds: sql<unknown>`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}'`,
+      pauseKey: sql<string | null>`case when ${agentWakeupRequests.payload}#>'{executionWait,savedAtPauseStop}' = 'true'::jsonb
+        then ${agentWakeupRequests.idempotencyKey} end`,
       taskRetrySourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
       executionWaitReason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
+      recoveryActionId: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}'`,
+      requestedByActorType: agentWakeupRequests.requestedByActorType,
     })
     .from(agentWakeupRequests)
     .where(and(

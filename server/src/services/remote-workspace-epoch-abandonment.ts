@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { executionWorkspaces, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
@@ -8,8 +8,24 @@ import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspace-abandoned-epoch.v1";
-export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 30;
-export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+/** Written by earlier versions when a set-aside entry reached its age limit. Nobody decided that, so it ends no hold. */
+export const ABANDONED_WORKSPACE_FILES_RELEASED_BY_AGE = "retention_expired";
+
+type AbandonedReceipt = Record<string, unknown> & { epoch?: unknown; runId?: unknown; abandonedAt?: unknown;
+  location: { providerLeaseId: string; remoteCwd?: unknown } };
+
+/** Whether set-aside files are still held: until a release that somebody decided, however old they are. */
+export function abandonedWorkspaceFilesHeldByReceipt(receipt: unknown): receipt is AbandonedReceipt {
+  const value = receipt as { schema?: unknown; released?: { reason?: unknown } | null; location?: { providerLeaseId?: unknown } } | null;
+  return value?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && typeof value.location?.providerLeaseId === "string"
+    && (value.released == null || value.released.reason === ABANDONED_WORKSPACE_FILES_RELEASED_BY_AGE);
+}
+
+/** The same question in SQL, for one element of `remoteWorkspaceAbandonedEpochs`. */
+export function abandonedWorkspaceFilesReceiptHeldSql(receipt: SQL): SQL {
+  return sql`(${receipt}->>'schema' = ${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA}
+    and (coalesce(jsonb_typeof(${receipt}->'released'), 'null') = 'null' or ${receipt}->'released'->>'reason' = ${ABANDONED_WORKSPACE_FILES_RELEASED_BY_AGE}))`;
+}
 
 /**
  * Ends an epoch whose unsaved files cannot be verified, without applying them.
@@ -40,16 +56,10 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   const abandoned = { schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: current.epoch, runId: input.runId,
     snapshotId: current.snapshotId, location, providerRef: workspace.providerRef,
     ...(workspace.metadata?.nativeWorkspaceMigration !== undefined ? { nativeWorkspaceMigration: workspace.metadata.nativeWorkspaceMigration } : {}),
-    abandonedAt: new Date().toISOString(), retainUntil: new Date(Date.now() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() };
-  const held = (receipt: unknown) => {
-    const value = receipt as { schema?: unknown; released?: unknown; location?: { providerLeaseId?: unknown } } | null;
-    return value?.schema === REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA && value.released == null
-      && typeof value.location?.providerLeaseId === "string";
-  };
-  const sameRoot = (receipt: unknown) => {
-    const value = receipt as { location?: { providerLeaseId?: unknown; remoteCwd?: unknown } };
-    return held(receipt) && value.location?.providerLeaseId === location.providerLeaseId && value.location?.remoteCwd === location.remoteCwd;
-  };
+    abandonedAt: new Date().toISOString() };
+  const held = abandonedWorkspaceFilesHeldByReceipt;
+  const sameRoot = (receipt: unknown) => held(receipt)
+    && receipt.location.providerLeaseId === location.providerLeaseId && receipt.location.remoteCwd === location.remoteCwd;
   const kept = [...prior.filter(receipt => !sameRoot(receipt)), abandoned];
   const releasedHistory = kept.filter(receipt => !held(receipt)).slice(-20);
   const metadata: Record<string, unknown> = { ...workspace.metadata, remoteWorkspace: next,

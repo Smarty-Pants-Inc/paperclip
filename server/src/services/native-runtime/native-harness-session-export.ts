@@ -21,7 +21,8 @@
 // text it failed on. Only the fixed codes below leave this module.
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, readdir, realpath, rmdir, unlink, type FileHandle } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readdir, realpath, rmdir, unlink, type FileHandle } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -597,7 +598,6 @@ async function stageRow(input: {
   }
   const encrypted = join(staging, `${row.backupId}.pchn`), staged = join(staging, `${row.backupId}.jsonl`);
   let key: Buffer | undefined;
-  let handle: FileHandle | undefined;
   let keep = false;
   try {
     key = typeof wrapped.key === "string" ? Buffer.from(wrapped.key, "base64") : Buffer.alloc(0);
@@ -605,7 +605,49 @@ async function stageRow(input: {
     if (key.length !== 32) return refuse("export_key_invalid");
     await receivePinned(input.read({ companyId: ref.companyId, objectKey: ref.objectKey, versionId: row.objectVersionId }),
       ref, row.objectVersionId, encrypted, { signal, idleMs: input.idleMs, maxMs: input.maxMs });
-    handle = await open(encrypted, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const { found, projected } = await projectSession({ encrypted, ref, wrapped, key, signal }, async body => {
+      const observer = sessionObserver();
+      const file = await open(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try {
+        await pipeline(body, observer.transform, writeTo(file), { signal });
+        await file.sync();
+      } finally { await file.close(); }
+      return observer.result();
+    });
+    if (projected.bytes <= 0) return refuse("export_session_header_invalid");
+    const sessionId = headerSessionId(projected.head);
+    checkSession(found, binding, sessionId);
+    if (sessionId !== row.sessionId) return refuse("export_session_mapping_conflict");
+    keep = true;
+    return { row, rowStatus: selected.backup.status as RowStatus, binding, staged, agent: binding.agentId, sessionId,
+      bytes: projected.bytes, sha256: projected.sha256, lastEntryAt: await lastEntryAt(staged, projected.last), entries: projected.entries };
+  } catch (error) {
+    if (signal.aborted && !(error instanceof NativeHarnessSessionExportError && error.code !== "export_failed")) return refuse("export_stopped");
+    throw error;
+  } finally {
+    key?.fill(0);
+    await unlinkOwn(encrypted);
+    if (!keep) await unlinkOwn(staged);
+  }
+}
+
+type SessionBinding = Pick<Binding, "runId" | "issueId" | "nativeIssueId" | "nativeSessionId" | "runnerInstanceId">;
+function checkSession(found: Manifest, binding: SessionBinding, sessionId: string) {
+  if (found.providerSessionId !== sessionId
+    || found.providerBackendSessionId != null && found.providerBackendSessionId !== sessionId) refuse("export_session_identity_conflict");
+  if (binding.nativeIssueId !== binding.issueId || binding.nativeSessionId !== found.normalizedSessionId
+    || binding.runnerInstanceId !== found.runnerInstanceId) refuse("export_run_binding_mismatch");
+}
+
+/** Both readers authenticate the whole object before parsing any entry. Handoff additionally
+ * needs the same Runner state and process marker as a read from the stopped sandbox. */
+async function projectSession<T>(input: {
+  encrypted: string; ref: NativeHarnessObjectReference; wrapped: NativeHarnessObjectKeyRecord; key: Buffer;
+  signal: AbortSignal; runner?: SessionBinding;
+}, read: (body: AsyncIterable<Buffer>) => Promise<T>) {
+  const { encrypted, ref, wrapped, key, signal, runner } = input;
+  const handle = await open(encrypted, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
     const held = await handle.stat();
     // Pass 1: authenticate every byte and the recorded plaintext size and digest; keep nothing.
     const plain = createHash("sha256"); let plainBytes = 0;
@@ -616,7 +658,7 @@ async function stageRow(input: {
     const again = createHash("sha256"); let againBytes = 0;
     const guard = nativeHarnessArchiveGuard(), extract = tar.extract();
     let manifest: Manifest | null = null, member: string | null = null;
-    let session: ReturnType<ReturnType<typeof sessionObserver>["result"]> | null = null;
+    let session: T | null = null, stateMatches = false, markerMatches = false;
     extract.on("entry", (header, body, next) => {
       body.on("error", () => undefined);
       void (async () => {
@@ -634,13 +676,17 @@ async function stageRow(input: {
           member = `runner/pi-sessions/${createHash("sha256").update(manifest.normalizedSessionId).digest("hex")}/session.jsonl`;
         } else if (member && name === member) {
           if (session) refuse("export_archive_invalid");
-          const observer = sessionObserver();
-          const file = await open(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-          try {
-            await pipeline(body, observer.transform, writeTo(file), { signal });
-            await file.sync();
-          } finally { await file.close(); }
-          session = observer.result();
+          session = await read(body);
+        } else if (runner && (name === "runner/runner-state.json" || name === "runner/runner-process.identity")) {
+          if ((header.size ?? 0) > 2 * 1024 * 1024) refuse("export_run_binding_mismatch");
+          const parts: Buffer[] = [];
+          for await (const part of body) parts.push(part as Buffer);
+          const text = fatalText(Buffer.concat(parts));
+          if (name === "runner/runner-state.json") {
+            const state = JSON.parse(text);
+            stateMatches = state.runId === runner.runId && state.normalizedSessionId === runner.nativeSessionId
+              && state.runnerInstanceId === runner.runnerInstanceId;
+          } else markerMatches = text.split("\n")[3] === runner.runnerInstanceId;
         } else {
           if (!member && PI_SESSION_MEMBER.test(name)) refuse("export_archive_order_unexpected");
           for await (const _ of body) { /* drained unread */ }
@@ -653,30 +699,59 @@ async function stageRow(input: {
     if (after.ino !== held.ino || after.size !== held.size || after.mtimeMs !== held.mtimeMs) refuse("export_scratch_changed");
     assertNativeHarnessPlaintext({ sha256: again.digest("hex"), byteSize: againBytes }, wrapped);
     guard.finish();
-    const found = manifest as Manifest | null, projected = session as ReturnType<ReturnType<typeof sessionObserver>["result"]> | null;
+    const found = manifest as Manifest | null, projected = session as T | null;
     if (!found) return refuse("export_archive_invalid");
     if (!projected) return refuse("export_session_missing");
-    if (projected.bytes <= 0) return refuse("export_session_header_invalid");
-    const sessionId = headerSessionId(projected.head);
-    // The session must be the one Paperclip recorded for this backup's run.
-    if (found.providerSessionId !== sessionId
-      || found.providerBackendSessionId !== null && found.providerBackendSessionId !== undefined && found.providerBackendSessionId !== sessionId) {
-      return refuse("export_session_identity_conflict");
-    }
-    if (binding.nativeIssueId !== binding.issueId || binding.nativeSessionId !== found.normalizedSessionId
-      || binding.runnerInstanceId !== found.runnerInstanceId) return refuse("export_run_binding_mismatch");
-    if (sessionId !== row.sessionId) return refuse("export_session_mapping_conflict");
-    keep = true;
-    return { row, rowStatus: selected.backup.status as RowStatus, binding, staged, agent: binding.agentId, sessionId,
-      bytes: projected.bytes, sha256: projected.sha256, lastEntryAt: await lastEntryAt(staged, projected.last), entries: projected.entries };
-  } catch (error) {
-    if (signal.aborted && !(error instanceof NativeHarnessSessionExportError && error.code !== "export_failed")) return refuse("export_stopped");
-    throw error;
+    if (runner && (!stateMatches || !markerMatches)) return refuse("export_run_binding_mismatch");
+    return { found, projected };
+  } finally { await handle.close(); }
+}
+
+/** A fresh handoff reads the current save, not an operator's pinned export. Only ciphertext
+ * touches scratch; no restore, cache, provider artifacts or plaintext export directory. */
+export async function readSavedConversation(input: {
+  backup: typeof nativeHarnessBackups.$inferSelect; runner: SessionBinding; providerSessionId: string;
+  storage: Pick<StorageService, "getObject">; cipher: { decrypt(material: never): string }; signal: AbortSignal; headBytes: number; tailBytes: number;
+}) {
+  const { backup, runner, signal } = input;
+  if (backup.status !== "current" || backup.runId !== runner.runId || backup.issueId !== runner.issueId
+    || !runner.runnerInstanceId || !runner.nativeSessionId) return refuse("export_run_binding_mismatch");
+  const ref = reference(backup), wrapped = unwrapNativeHarnessObjectKey(ref, input.cipher);
+  const scratch = await mkdtemp(join(tmpdir(), "pc-conversation-")), encrypted = join(scratch, "object");
+  let key: Buffer | undefined;
+  try {
+    key = Buffer.from(wrapped.key, "base64");
+    wrapped.key = "";
+    if (key.length !== 32) return refuse("export_key_invalid");
+    signal.throwIfAborted();
+    const object = await input.storage.getObject(ref.companyId, ref.objectKey, { signal });
+    await receiveObject(object, ref, encrypted, signal);
+    const { found, projected } = await projectSession({ encrypted, ref, wrapped, key, signal, runner }, async body => {
+      // Hold the prefix and a rolling suffix only. Drain the entire member so the
+      // archive guard and the second authentication still cover the omitted middle.
+      const head: Buffer[] = [], tail: Buffer[] = [];
+      let headSize = 0, tailSize = 0;
+      for await (const part of body) {
+        const take = Math.min(input.headBytes - headSize, part.length);
+        if (take) { head.push(part.subarray(0, take)); headSize += take; }
+        if (take === part.length) continue;
+        tail.push(part.subarray(take));
+        tailSize += part.length - take;
+        while (tailSize > input.tailBytes) {
+          const first = tail[0]!, drop = Math.min(first.length, tailSize - input.tailBytes);
+          if (drop === first.length) tail.shift();
+          else tail[0] = first.subarray(drop);
+          tailSize -= drop;
+        }
+      }
+      return Buffer.concat([...head, ...tail]);
+    });
+    checkSession(found, runner, input.providerSessionId);
+    return projected;
   } finally {
     key?.fill(0);
-    await handle?.close();
     await unlinkOwn(encrypted);
-    if (!keep) await unlinkOwn(staged);
+    await rmdir(scratch);
   }
 }
 

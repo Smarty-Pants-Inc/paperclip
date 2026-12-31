@@ -49,6 +49,7 @@ import {
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { withoutUnreadableTasks } from "./task-reader-gate.fork.js";
 
 const listRequirementsQuerySchema = z.object({
   responsibilityId: z.string().uuid().optional(),
@@ -431,7 +432,7 @@ export function coordinationRoutes(
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     const overview = await getResponsibilityCoordinationOverview(db, id, actor);
-    res.json(overview);
+    res.json(await withoutUnreadableTasks(db, req, overview));
   });
 
   router.put("/responsibilities/:id/standards", async (req, res) => {

@@ -1,4 +1,5 @@
 import type { ActivityPublication } from "../../types/activity-publication.js";
+import { lockAgentChange } from "../../lib/agent-start-gate.js";
 import { AgentLifecycleConflict } from "./domain/policy.js";
 import { hireApprovalService as approvalRecords, type HireDecisionTarget } from "./adapters/approvals.js";
 import { agents, companies } from "@paperclipai/db";
@@ -135,8 +136,10 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
     async updateConfiguration(id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
       const existing = await records.getById(id);
       if (!existing) return null;
-      const agent = await effects.transaction(db, existing.companyId, (tx, publications) =>
-        updateAgentConfiguration(tx, effects, id, data, options, publications));
+      const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
+        await lockAgentChange(tx, id);
+        return updateAgentConfiguration(tx, effects, id, data, options, publications);
+      });
       scheduleAgentLifecycle(db, id);
       return agent;
     },
@@ -147,6 +150,7 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       const first = ordered[0] ? await records.getById(ordered[0].id) : null;
       if (!first) return [];
       const updated = await effects.transaction(db, first.companyId, async (tx, publications) => {
+        await lockAgentChange(tx, ordered.map(item => item.id));
         const done: Array<Awaited<ReturnType<typeof updateAgentConfiguration>>> = [];
         for (const item of ordered) done.push(await updateAgentConfiguration(tx, effects, item.id, item.data, options, publications));
         return done;
@@ -161,6 +165,8 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       const existing = await records.getById(id);
       if (!existing) return null;
       const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
+        // A manager's retirement can already take the target row in beforeLock.
+        await lockAgentChange(tx, id);
         await beforeLock?.(tx);
         await updateAgentConfiguration(tx, effects, id, data, options, publications);
         await createLifecycleStore(tx, effects).change(id, command, { reason: reason ?? (command === "resume" ? "user" : "manual") });

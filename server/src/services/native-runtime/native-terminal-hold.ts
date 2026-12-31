@@ -96,19 +96,23 @@ export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<
     || identity.issueId !== binding.issueId || identity.agentId !== binding.agentId || identity.sessionId !== run.nativeSessionId
     || typeof checkpoint?.sessionId !== "string" || !checkpoint.sessionId
     || typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId) return null;
+  if (await previousStartCrashed(db, binding, run.nativeSessionId)) return null;
+  return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
+}
+
+export async function previousStartCrashed(db: Pick<Db, "select">, binding: RunBinding, nativeSessionId: string) {
   const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
-    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, nativeSessionId),
     sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
       where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) return null;
-  return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
+  return previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
 }
 
 /** Admission holds the task lock. Serialize the handoff with a session reset;
  * a historical checkpoint alone must never grant a wake. */
-export async function crashSourceStillSaved(tx: Db, binding: RunBinding) {
+export async function crashSourceStillSaved(tx: Pick<Db, "select">, binding: RunBinding) {
   const [saved] = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions).innerJoin(heartbeatRuns, and(
     eq(heartbeatRuns.companyId, agentTaskSessions.companyId), eq(heartbeatRuns.agentId, agentTaskSessions.agentId),
     eq(heartbeatRuns.id, agentTaskSessions.lastRunId), eq(heartbeatRuns.nativeIssueId, binding.issueId),

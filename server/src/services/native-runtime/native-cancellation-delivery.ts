@@ -3,6 +3,8 @@ import { controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } f
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { durableNativeResponsesEnabled, notifyNativeCommand, subscribeNativeCommandOwnerAttachment, waitForNativeCommandAck } from "./native-command-delivery.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { logger } from "../../middleware/logger.js";
+import { trackIdleWork } from "../task-admission.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-active-runs.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deliverOwnedPersonStops, personStopsHeldHere, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
@@ -10,14 +12,18 @@ import { deliverOwnedPauseTurnStops } from "./native-pause-turn-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseTtlMs, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
+import { retryStillPreparedCondition } from "../pre-dispatch-execution-evidence.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
 
 /** The run names a controller that can still acknowledge: this boot, or one
- * that is neither fenced nor stopped. Fenced and stopped cannot change back. */
+ * that is neither fenced nor stopped. Fenced and stopped cannot change back.
+ * Fork: a controller that only prepares a retry has no executor to acknowledge
+ * with. Such a run is stopped by the accepting process, as one never claimed. */
 export function nativeCancellationOwnerCondition(bootId: string) {
-  return sql`${nativeRunFinalizations.controllerBootId} is not null and (${nativeRunFinalizations.controllerBootId} = ${bootId}
+  return sql`${nativeRunFinalizations.controllerBootId} is not null and not ${retryStillPreparedCondition()}
+    and (${nativeRunFinalizations.controllerBootId} = ${bootId}
     or not exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
       and (${controllerInstances.fencedAt} is not null or ${controllerInstances.stoppedAt} is not null)))`;
 }
@@ -153,14 +159,21 @@ export function registerNativeCancellationDelivery(db: Db, coordinator: ReturnTy
       const stopped = crossProcessWorkEnabled() ? ids : ids.filter(id => !personStopsHeldHere.has(id));
       if (stopped.length) personStopRecheck = await deliverOwnedPersonStops(db, stopped, identity.bootId, signal, options.personStopRunCancellation);
     },
+    // A held Stop waits for its turn to be published, or an owed run cancellation
+    // failed; recheck until it binds or is requested.
     hasPending: async () => personStopRecheck,
   });
-  // Never put a budget, archive or termination behind a provider's Pause RPC.
+  // Never put a budget, archive or termination behind a provider's Pause RPC, and no Pause behind another one's.
+  const pauses = new AbortController();
   const pause = crossProcessWorkEnabled() && !options.onlyHeldStops ? coordinator.register(DELIVERY_QUEUES.nativePause, {
-    retryMs: 1000, runDuringDrain: true,
-    async run(signal) {
+    retryMs: 1000, runDuringDrain: true, onStop: () => pauses.abort(),
+    async run() {
       const ids = [...activeNativeExecutionRunIds];
-      if (ids.length) await deliverOwnedPauseTurnStops(db, ids, currentControllerBootId(), signal);
+      if (ids.length) await deliverOwnedPauseTurnStops(db, ids, currentControllerBootId(), pauses.signal, delivery => void trackIdleWork(delivery).catch(() => {
+        // Nothing was sent. The request still stands, so look again.
+        logger.warn("a Pause could not be delivered to its turn: trying again");
+        setTimeout(() => pause?.wake(), 1000).unref();
+      }));
     },
     hasPending: async () => false,
   }) : null;

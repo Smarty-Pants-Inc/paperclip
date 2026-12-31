@@ -38,15 +38,17 @@ const failures = {
     message: '404 {"error":{"code":"model_not_found"}}', retryability: "requires_action" } },
 };
 
-describeEmbeddedPostgres("a provider refused the first task turn", () => {
+const flag = "This content was flagged for possible cybersecurity risk.";
+
+describeEmbeddedPostgres("a provider refused a task turn", () => {
   const fixture = nativeRestartFixture();
-  const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
-    "ordinary", "overload", "other turn"] as const;
+  const continues = ["flag after output", "ordinary", "overload", "other turn"] as const;
   // A first flag never starts work on a task that something else holds, or that another run has taken over.
   const heldFlags = { "flag, blocked": "blocked", "flag, backlog": "backlog", "flag, in review": "in_review",
     "flag, paused": "in_progress", "flag, taken over": "in_progress" } as const;
   const heldNames = Object.keys(heldFlags) as (keyof typeof heldFlags)[];
-  it.each(["policy", "flag", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop", "flag again", ...heldNames] as const)("commits one decision: %s", async scenario => {
+  it.each(["policy", "flag", "zero output", "earlier turn", "after output", "second call", "after tool", "after text", "reasoning", "usage report",
+    "incomplete usage", ...continues, "model", "new owner", "board block", "subtask block", "Stop", "flag again", ...heldNames] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
@@ -80,6 +82,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() });
     await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
     const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" || scenario === "flag" ? failures[scenario]
+      : scenario === "flag after output" ? { ...failures.policy, message: flag, providerFailure: { ...failures.policy.providerFailure, message: flag } }
       : scenario.startsWith("flag") ? failures.flag : failures.policy;
     let sourceSeq = 0;
     const append = async (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
@@ -103,7 +106,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       await append("turn.completed", {}, "earlier");
     }
     await append("turn.started", {});
-    if (scenario === "after output" || scenario === "usage report") await usage(1, 5_246);
+    if (scenario === "after output" || scenario === "flag after output" || scenario === "usage report") await usage(1, 5_246);
     if (scenario === "zero output" || scenario === "incomplete usage") await usage(1, 0);
     if (scenario === "second call") await usage(2, 0);
     if (scenario === "reasoning") await append("item.delta", { kind: "reasoning", channel: "summary", text: "Checking" });
@@ -124,6 +127,8 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
     if (scenario === "new owner") await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: userId }).where(eq(issues.id, issueId));
     const board = { owner: "board" as const, action: "Wait for sign-off." };
     if (scenario === "board block") await db.update(issues).set({ status: "blocked", unblockDescriptor: board }).where(eq(issues.id, issueId));
+    // A block that asks nobody: without the refusal's card a person would never learn that only they can go on.
+    if (scenario === "subtask block") await db.update(issues).set({ status: "blocked", unblockDescriptor: null, blockedTransitionAt: new Date() }).where(eq(issues.id, issueId));
     if (scenario === "Stop") {
       const [running] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(await admitPersonStop(db, running!, { pressedAt: new Date().toISOString(), userId, requestId: null }))
@@ -159,7 +164,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       expect(decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
       expect(retries).toHaveLength(1);
       expect(task!.status).toBe("in_progress");
-      if (scenario === "after output") {
+      if (scenario === "flag after output") {
         expect(retries[0]?.payload).toMatchObject({ retryCause: "native_run_failed" });
         const [blocked] = await db.update(issues).set({ status: "blocked", unblockDescriptor: board }).where(eq(issues.id, issueId)).returning();
         expect(await taskInterruptionPresentation(db, blocked!)).toMatchObject({ canRetry: true });
@@ -188,7 +193,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
     expect(await taskInterruptionPresentation(db, task!)).toMatchObject({ canRetry: false,
       providerFailure: { providerCode: "provider_policy_refusal" } });
     expect.soft(decision.reasonCode).toBe("provider_policy_refusal");
-    expect.soft(task!.unblockDescriptor?.action ?? "").toMatch(/provider refused the task.s text.*change .*text or .*model.*fresh session/i);
+    expect.soft(task!.unblockDescriptor?.action ?? "").toMatch(/^The AI provider refused this work\. Write on the task what to change.*choose another model/);
     expect(task!.unblockDescriptor?.action ?? "").not.toMatch(/retry/i);
     const feed = await attentionService(db).list(companyId, { userId, view: "all" });
     expect(feed.items.filter(item => item.subject.id === issueId && item.sourceKind === "blocker_attention" &&
