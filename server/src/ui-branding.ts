@@ -285,7 +285,7 @@ function readPage(html: string) {
   const start = dom.nodeLocation(document.documentElement)?.startOffset; // none: the page has no <html> tag to mark
   dom.window.close();
   const ids = start === undefined ? [] : list.split(",").map((entry) => entry.split(":")[0]!.trim()).filter((id) => UI_THEME_ID.test(id));
-  const offer = ` data-ui-themes="${list.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`;
+  const offer = ` data-ui-themes="${list.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"` + (isTruthyEnvValue(process.env.PAPERCLIP_UI_FLOAT) ? " data-ui-float" : "");
   const skipped = html.length - source.length;
   return (lastParsedPage = { html, ids, offer, at: skipped + (start ?? 0) + "<html".length, tagAt: skipped + tagStart });
 }

@@ -1,0 +1,389 @@
+/* The shared parts of the Float look. Every value comes from tokens.css. */
+.fl-page,
+.fl-btn,
+.fl-round,
+.fl-seg,
+.fl-group,
+.fl-sheet,
+.fl-menu,
+.fl-undo,
+.fl-empty {
+  font: 400 var(--float-text) var(--float-font);
+  overflow-wrap: anywhere;
+  letter-spacing: normal;
+  color: var(--float-fg);
+}
+.fl-group,
+.fl-round,
+.fl-menu,
+.fl-seg button[aria-pressed="true"] { color: var(--float-card-fg); }
+.dark .fl-seg button[aria-pressed="true"] { color: inherit; }
+.fl-group .fl-empty h2 { color: var(--float-card-fg); }
+.fl-page :focus-visible,
+.fl-btn:focus-visible,
+.fl-round:focus-visible,
+.fl-sheet :focus-visible,
+.fl-undo :focus-visible {
+  outline: 2px solid var(--float-ring);
+  outline-offset: 2px;
+}
+.fl-glass {
+  background: var(--float-glass);
+  backdrop-filter: var(--float-blur);
+  box-shadow: inset 0 0 0 1px var(--float-glass-line), var(--float-shadow-2);
+}
+
+/* The page and its left edge */
+.fl-page {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--float-page-w);
+  margin: 0 auto;
+  padding: var(--float-page-top) var(--float-page-x) var(--float-page-end);
+}
+.fl-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+.fl-title[data-picture] { align-items: center; }
+.fl-title-text { flex: 1 0 min(100%, 6lh); min-width: 0; }
+.fl-title h1 {
+  margin: 0;
+  font: 700 var(--float-title) var(--float-font);
+  letter-spacing: var(--float-title-track);
+  overflow-wrap: anywhere;
+}
+.fl-title p { margin: 0; font: 400 var(--float-lead) var(--float-font); color: var(--float-muted-fg); }
+.fl-title-aside { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; max-width: 100%; margin-inline-start: auto; }
+.fl-h {
+  flex-wrap: wrap;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 20px 0 8px;
+  font: 600 var(--float-heading) var(--float-font);
+  letter-spacing: normal;
+}
+.fl-bar + .fl-h { padding-top: 4px; }
+.fl-h > span { flex: none; max-width: 100%; margin-inline-start: auto; font-weight: 500; color: var(--float-muted-fg); }
+.fl-foot { margin: 0; padding: 10px 0; font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); }
+/* The switch between views at the left, what one can do at the right. On a phone the button stands below. */
+.fl-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+
+/* A group of rows */
+.fl-group {
+  overflow: hidden;
+  border-radius: var(--float-r-group);
+  background: var(--float-card);
+  box-shadow: var(--float-edge), var(--float-shadow-1);
+}
+.fl-item + .fl-item { border-top: 1px solid var(--float-hairline); }
+.fl-item-line { display: flex; flex-wrap: wrap; align-items: center; }
+.fl-row {
+  box-sizing: border-box;
+  display: flex;
+  /* Wrap separate actions before the title has less than four letters' width beside the icon, the gaps and the chevron. */
+  flex: 1 0 min(100%, 8.2lh);
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: var(--float-row-h);
+  padding: var(--float-row-y) var(--float-row-x);
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  text-decoration: none;
+}
+.fl-page .fl-row:focus-visible, .fl-sheet .fl-row:focus-visible { outline-offset: -2px; border-radius: var(--float-r-group); }
+button.fl-row { cursor: pointer; }
+/* Switch both colors together: the muted surface takes page ink, not card ink. */
+.fl-item[data-open="false"] :is(a, button).fl-row:hover { background: var(--float-muted); color: var(--float-fg); }
+.fl-row-icon { display: grid; flex: none; place-items: center; }
+.fl-kind { display: grid; flex: none; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: var(--float-accent); color: var(--float-primary); }
+.fl-kind[data-tone="problem"] { background: color-mix(in oklab, var(--float-problem) 14%, transparent); color: var(--float-problem-text); }
+.fl-row-main { display: grid; flex: 1; min-width: 0; }
+/* A row stays a row: its title is one line, on a phone at most two (below), and the line under it is one until the row
+   is opened. What doesn't fit ends in dots. A closed row inside an open one keeps its single line. */
+.fl-row-main b { overflow: hidden; font: 600 var(--float-row-title) var(--float-font); text-overflow: ellipsis; white-space: nowrap; }
+.fl-row-main small { overflow: hidden; font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); text-overflow: ellipsis; white-space: nowrap; }
+.fl-item[data-open="true"] > :where(:not(.fl-fold)) .fl-row-main small { white-space: normal; }
+/* Keep the icon and chevron outside the wrapping pair. The end takes its natural width or a new line,
+   never the last few letters' space. A time hidden on a phone still occupies its original 12px gap. */
+.fl-row-text { display: flex; flex: 1; min-width: 0; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.fl-row-text .fl-row-main { flex-basis: min(5lh, 100% - 12px); }
+.fl-row-end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; margin-inline-start: auto; font: 400 var(--float-small) var(--float-font); color: var(--float-muted-fg); }
+.fl-row-end time { font-family: inherit; }
+.fl-row-aside { display: flex; flex-wrap: wrap; max-width: 100%; margin-inline-start: auto; align-items: center; gap: 4px; padding-right: 8px; }
+.fl-row-aside .fl-round { background: none; box-shadow: none; }
+.fl-chev { flex: none; color: var(--float-muted-fg); transition: transform var(--float-fast) var(--float-ease); }
+.fl-item[data-open="true"] > :where(:not(.fl-fold)) .fl-chev { transform: rotate(90deg); }
+.fl-fold { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--float-med) var(--float-ease); }
+.fl-item[data-open="true"] > .fl-fold { grid-template-rows: 1fr; }
+.fl-fold > div { min-height: 0; overflow: hidden; }
+.fl-fold-in { padding: 2px 14px 14px; font: 400 var(--float-lead) var(--float-font); }
+.fl-count { display: inline-grid; flex: none; max-width: 100%; place-items: center; min-width: 20px; min-height: 20px; box-sizing: border-box; padding: 0 6px; border-radius: var(--float-r-full); background: var(--float-primary); color: var(--float-primary-fg); font: 600 var(--float-small) var(--float-font); }
+
+/* The switch between views */
+.fl-seg {
+  display: inline-flex;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 2px;
+  flex-wrap: wrap;
+  overflow: hidden;
+  border-radius: calc(var(--float-seg) / 2 + 2px);
+  background: var(--float-muted);
+  box-shadow: inset 0 0 0 1px var(--float-hairline);
+}
+.fl-seg button {
+  flex: none;
+  max-width: 100%;
+  min-height: var(--float-seg);
+  padding: 0 var(--float-seg-x);
+  border: 0;
+  border-radius: calc(var(--float-seg) / 2);
+  background: none;
+  color: inherit;
+  font: 400 var(--float-note) var(--float-font);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background var(--float-fast);
+}
+.fl-seg button[aria-pressed="true"] { background: var(--float-pressed); font-weight: 600; box-shadow: var(--float-shadow-1); }
+.fl-page .fl-seg button:focus-visible, .fl-sheet .fl-seg button:focus-visible { outline-offset: -2px; }
+
+/* Buttons */
+.fl-btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  min-height: var(--float-control);
+  max-width: 100%;
+  padding: 0 var(--float-control-x);
+  border: 0;
+  border-radius: calc(var(--float-control) / 2);
+  background: var(--float-muted);
+  font-size: var(--float-control-text);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: normal;
+  cursor: pointer;
+  transition: background var(--float-fast);
+}
+.fl-btn > svg { flex: none; }
+.fl-btn:hover { background: var(--float-selected); }
+.fl-btn[data-kind="main"] { background: var(--float-primary); color: var(--float-primary-fg); }
+.fl-btn[data-kind="main"]:hover { background: color-mix(in oklab, var(--float-primary) 92%, white); }
+.fl-btn[data-kind="danger"] { color: var(--float-problem-text); }
+.fl-round {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--float-round);
+  height: var(--float-round);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--float-card);
+  box-shadow: var(--float-edge), var(--float-shadow-1);
+  cursor: pointer;
+}
+.fl-round:hover { background: var(--float-muted); color: var(--float-fg); }
+/* Written out: a rule that ends in a list, like :is(…), is tried on every element of the page. */
+.fl-btn[aria-disabled="true"],
+.fl-btn:disabled,
+.fl-round:disabled,
+.fl-seg button:disabled,
+.fl-row:disabled,
+.fl-sheet-head button:disabled { opacity: 0.45; cursor: default; }
+
+/* The small window. On a phone it comes up from below. */
+.fl-scrim { position: fixed; inset: 0; z-index: 50; background: var(--float-scrim); }
+.fl-scrim[data-state="open"] { animation: fl-fade var(--float-sheet-time); }
+.fl-scrim[data-state="closed"] { animation: fl-gone var(--float-sheet-time) forwards; }
+.fl-sheet {
+  position: fixed;
+  z-index: 50;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 460px;
+  max-width: calc(100% - 32px);
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  outline: 0;
+  border-radius: var(--float-r-sheet);
+  background: var(--float-bg);
+  box-shadow: var(--float-edge), var(--float-shadow-sheet);
+  transform: translate(-50%, -50%);
+}
+.fl-sheet[data-state="open"] { animation: fl-window var(--float-sheet-time) var(--float-ease-sheet); }
+.fl-sheet[data-state="closed"] { animation: fl-window-out var(--float-sheet-time) var(--float-ease-sheet) forwards; }
+/* Cancel and Done stay in sight: the fields scroll in a box of their own. Only a head so tall by itself that it would
+   leave them no height one can use scrolls along with them: parts.tsx marks that window with data-tall. */
+.fl-sheet form { margin: 0; }
+.fl-sheet > form { display: flex; flex-direction: column; min-height: 0; }
+.fl-sheet[data-tall] > form { flex: none; }
+.fl-sheet[data-tall] > form > .fl-sheet-body { flex: none; overflow: visible; }
+.fl-sheet-head { display: grid; container-type: inline-size; flex: none; grid-template-columns: minmax(var(--float-sheet-side, max-content), 1fr) minmax(0, auto) minmax(var(--float-sheet-side, max-content), 1fr); align-items: center; gap: 8px; padding: 12px 12px 6px; }
+.fl-sheet-head h2 { margin: 0; font: 600 var(--float-text) var(--float-font); letter-spacing: normal; text-align: center; }
+.fl-sheet-head[data-tight] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.fl-sheet-head[data-tight] h2 { grid-area: 2 / 1 / 3 / -1; }
+.fl-sheet-head button { justify-self: start; width: max-content; max-width: calc(50cqi - 8px); overflow-wrap: anywhere; min-height: var(--float-sheet-btn); padding: 0 12px; border: 0; border-radius: calc(var(--float-sheet-btn) / 2); background: none; color: var(--float-primary); font: 500 var(--float-text) var(--float-font); cursor: pointer; }
+.fl-sheet-head button:not(:disabled):hover { background: var(--float-muted); }
+.fl-sheet-head button[type="submit"] { justify-self: end; background: var(--float-primary); color: var(--float-primary-fg); font-weight: 600; }
+.fl-sheet-head button[type="submit"]:not(:disabled):hover { background: color-mix(in oklab, var(--float-primary) 92%, white); }
+.fl-sheet-body { min-height: 0; padding: 8px 16px 20px; overflow: auto; overscroll-behavior: contain; }
+/* The control goes to a line of its own when less than its reading width is left beside the name. That hangs on the name,
+   the width and the size of the letters, never on the value: a field must not jump while somebody types. */
+.fl-field { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; min-height: var(--float-row-h); padding: 4px var(--float-row-x); box-sizing: border-box; }
+.fl-field:has(input:is([type="date"], [type="time"], [type="datetime-local"], [type="month"], [type="week"])) { container-type: inline-size; }
+.fl-field + .fl-field { border-top: 1px solid var(--float-hairline); }
+.fl-field > span { max-width: 100%; overflow-wrap: anywhere; }
+.fl-field input,
+.fl-field select,
+.fl-field textarea {
+  flex: 1 0 auto;
+  min-width: min(100%, max(120px, 8em));
+  max-width: 100%;
+  min-height: max(var(--float-control), 1lh);
+  padding: 0;
+  border: 0;
+  background-color: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: 400 var(--float-field-text)/var(--float-field-line) var(--float-font);
+  text-align: right;
+}
+.fl-field input,
+.fl-field select { flex-basis: 0; }
+/* These are as wide as their format, whatever date is in them, and nobody can scroll one. */
+.fl-field input:is([type="date"], [type="time"], [type="datetime-local"], [type="month"], [type="week"]) { flex-basis: auto; }
+/* Keep the native editor, its format, focus order and picker. Break between parts. Reserve the second
+   line even while empty: a month name (or the time after a date) can be wider than the placeholder.
+   Line heights follow the browser's minimum font size as well as the page's type. */
+.fl-field input::-webkit-datetime-edit-fields-wrapper { white-space: normal; }
+@container (width < 11lh) {
+  .fl-field input[type="datetime-local"] { min-height: max(var(--float-control), 2lh); }
+}
+@container (width < 8lh) {
+  .fl-field input:is([type="month"], [type="week"]) { min-height: max(var(--float-control), 2lh); }
+}
+@container (width < 6.5lh) {
+  .fl-field input[type="date"] { min-height: max(var(--float-control), 2lh); }
+}
+.fl-field select { --native-select-caret-inset: 0px; padding-right: 20px; text-align-last: right; }
+.fl-sheet .fl-field :focus-visible, .fl-page .fl-field :focus-visible { outline: 0; } /* the whole line shows it */
+.fl-field:focus-within { border-radius: var(--float-r-group); box-shadow: inset 0 0 0 2px var(--float-ring); }
+
+/* A menu beside what was pressed */
+.fl-menu {
+  z-index: 50;
+  box-sizing: border-box;
+  min-width: var(--float-menu-w);
+  max-width: calc(100vw - 24px);
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  padding: 5px;
+  overflow: auto;
+  border-radius: var(--float-r-menu);
+  background: var(--float-card);
+  box-shadow: var(--float-edge), var(--float-shadow-2);
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin);
+}
+.fl-menu[data-state="open"] { animation: fl-grow var(--float-fast) var(--float-ease); }
+.fl-menu h3 { margin: 0; padding: 8px 12px 4px; font: 600 var(--float-small) var(--float-font); letter-spacing: normal; color: var(--float-muted-fg); }
+.fl-menu p { margin: 5px 12px 0; padding: 9px 0 5px; border-top: 1px solid var(--float-hairline); font: 400 var(--float-note) var(--float-font); color: var(--float-muted-fg); }
+.fl-menu :is([role="menuitem"], [role="menuitemcheckbox"]) { display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; min-height: var(--float-menu-item); padding: 0 12px; border-radius: var(--float-r-item); outline: 0; color: inherit; text-decoration: none; cursor: pointer; user-select: none; }
+.fl-menu :is([role="menuitem"], [role="menuitemcheckbox"])[data-highlighted] { background: var(--float-muted); }
+.fl-menu :is([role="menuitem"], [role="menuitemcheckbox"])[data-highlighted]:not([data-danger]) { color: var(--float-fg); }
+.fl-menu :is([role="menuitem"], [role="menuitemcheckbox"])[data-disabled] { opacity: 0.45; cursor: default; }
+.fl-menu :is([role="menuitem"], [role="menuitemcheckbox"]) > span { flex: 1; min-width: 0; }
+.fl-menu svg { flex: none; color: var(--float-muted-fg); }
+.fl-menu [data-danger], .fl-menu [data-danger] svg { color: var(--float-problem-text); }
+
+/* What was done, with Undo */
+.fl-undo {
+  position: fixed;
+  z-index: 45;
+  bottom: var(--float-undo-bottom);
+  left: var(--float-undo-middle);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  flex-wrap: wrap;
+  width: max-content;
+  min-height: var(--float-undo);
+  max-width: calc(100% - 32px);
+  padding: calc((var(--float-undo) - var(--float-undo-btn)) / 2);
+  padding-left: 16px;
+  border-radius: calc(var(--float-undo) / 2);
+  background: var(--float-fg);
+  color: var(--float-bg);
+  box-shadow: var(--float-shadow-2);
+  transform: translateX(-50%);
+  animation: fl-fade var(--float-med);
+}
+.fl-undo > svg { flex: none; }
+/* It lies over the page, which says the same in full, so it stays low: one line that ends in dots. The buttons stand
+   beside it, and below it only when too few letters would be left. `lh` follows a browser's smallest letters, `em` doesn't. */
+.fl-undo > span { flex: 1 1 2.5lh; min-width: 0; max-width: max-content; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fl-undo > span + button { margin-inline-start: auto; }
+.fl-undo button { display: flex; flex: none; align-items: center; justify-content: center; gap: 5px; min-width: var(--float-undo-btn); min-height: var(--float-undo-btn); padding: 0 10px; border: 0; border-radius: var(--float-r-full); background: none; color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
+.fl-undo button:hover { background: color-mix(in oklab, var(--float-bg) 14%, transparent); }
+.fl-undo button:focus-visible { outline-color: currentColor; outline-offset: -2px; }
+
+/* Nothing here, and not here yet */
+.fl-empty { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 6px; padding: 90px 20px; color: var(--float-muted-fg); text-align: center; }
+.fl-empty h2 { margin: 8px 0 0; font: 600 var(--float-empty-title) var(--float-font); letter-spacing: normal; color: var(--float-fg); }
+.fl-empty p { max-width: 44ch; margin: 0; }
+.fl-empty .fl-btn { margin-top: 10px; }
+.fl-loading { animation: fl-fade var(--float-med) 0.2s backwards; }
+.fl-bone { display: block; border-radius: var(--float-r-row); background: var(--float-muted); animation: fl-breathe 1.6s ease-in-out infinite; }
+.fl-loading .fl-row-main { gap: 6px; padding: 3px 0; }
+
+@media (width < 48rem) {
+  .fl-title[data-picture] { gap: 12px; }
+  .fl-row-end time { display: none; }
+  .fl-row-main b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
+  .fl-seg { display: flex; }
+  .fl-seg button { flex: 1 0 auto; min-width: 44px; }
+  .fl-bar > .fl-seg { flex: 1 0 100%; }
+  .fl-sheet {
+    top: auto;
+    /* Above the keyboard: the part of the screen that it leaves free. */
+    bottom: max(0px, calc(100dvh - var(--mobile-entity-picker-visual-viewport-height)));
+    left: 0;
+    width: 100%;
+    max-width: none;
+    max-height: calc(var(--mobile-entity-picker-visual-viewport-height) - 24px);
+    border-radius: var(--float-r-sheet) var(--float-r-sheet) 0 0;
+    transform: none;
+  }
+  .fl-sheet[data-state="open"] { animation-name: fl-up; }
+  .fl-sheet[data-state="closed"] { animation-name: fl-down; }
+  .fl-sheet-body { padding-bottom: max(44px, calc(env(safe-area-inset-bottom, 0px) + 20px)); }
+}
+
+@keyframes fl-fade { from { opacity: 0; } }
+@keyframes fl-grow { from { opacity: 0; transform: scale(0.96); } }
+@keyframes fl-window { from { opacity: 0; transform: translate(-50%, -50%) scale(0.96); } }
+@keyframes fl-up { from { transform: translateY(100%); } }
+@keyframes fl-gone { to { opacity: 0; } }
+@keyframes fl-window-out { to { opacity: 0; transform: translate(-50%, -50%) scale(0.97); } }
+@keyframes fl-down { to { transform: translateY(100%); } }
+@keyframes fl-breathe { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) {
+  .fl-bone, .fl-loading, .fl-undo { animation: none; }
+}
