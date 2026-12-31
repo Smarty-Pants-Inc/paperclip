@@ -33,6 +33,7 @@ import { sendPrimaryAgentMessage } from "../services/primary-agent-messages.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { LOCAL_BOARD_USER_ID, listPrimaryAgents, primaryAgentService } from "../services/primary-agent.js";
 import { assertBoard, assertCompanyAccess, hasCompanyAccess, isProfileLockedBoardKey } from "./authz.js";
+import { personLinkExchangeHandlers, personLinkHandlers } from "./person-links.js";
 
 /** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
 function displayNameOrNull(name: string | null, email: string | null): string | null {
@@ -409,5 +410,22 @@ export function primaryAgentLinkExchangeRoutes(db: Db) {
     }
     res.status(outcome.answer.status).json(outcome.answer.json);
   });
+  return router;
+}
+
+/** Link my accounts: the page's own routes, for the person signed in. */
+export function personLinkRoutes(db: Db) {
+  const router = Router(), page = personLinkHandlers(db);
+  router.get("/person-links/notices", page.notice);
+  router.get("/person-links", page.overview);
+  router.post("/person-links/:kind", page.act);
+  return router;
+}
+
+/** The signed calls of the other server of a linked account, mounted before the actor middleware like the exchange above. */
+export function personLinkExchangeRoutes(db: Db) {
+  const router = Router(), exchange = personLinkExchangeHandlers(db);
+  router.get("/person-links/exchange/key", exchange.key);
+  router.post("/person-links/exchange/:kind", exchange.call);
   return router;
 }

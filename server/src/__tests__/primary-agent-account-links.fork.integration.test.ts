@@ -9,7 +9,7 @@ import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles,
-  primaryAgentAccountLinks, primaryAgentLinks, userCompanyPreferences, type Db,
+  authSessions, personLinks as rounds, primaryAgentAccountLinks, primaryAgentLinks, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { errorHandler } from "../middleware/index.js";
@@ -420,7 +420,8 @@ type Answer = { status: number; body: any };
     const callsOut = () => vi.mocked(guardedRemoteHttpFetch).mock.calls.filter(([url]) => String(url).startsWith(`${birch}/`)).length;
     for (const list of [undefined, "", "https://birch.example", "http://birch.example.invalid", "https://birch.example.invalid.evil.example"]) {
       if (list !== undefined) vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", list);
-      expect((await tries()).map((res) => [res.status, res.body?.code]), String(list)).toEqual(Array(3).fill([422, "peer_server_not_approved"]));
+      expect((await tries()).map((res) => [res.status, res.body?.code]), String(list))
+        .toEqual([[422, "peer_server_not_approved"], [403, "round_required"], [403, "round_required"]]);
       expect([await half(), await calledByBirch(), callsOut()], String(list)).toEqual([undefined, [404, "no_link"], 0]);
     }
     const withoutList = await allAnswers();
@@ -440,8 +441,9 @@ type Answer = { status: number; body: any };
       const before = callsOut();
       expect([await calledByBirch(), await mine("stop"), await mine("restart"), await mine("stop")]).toEqual([[404, "no_link"], 200, 200, 200]);
       // The account exchange reads the list too.
-      const code = "the right code", claim = (await one.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.peerServer, birch)))[0]!;
-      await one.db.update(primaryAgentAccountLinks).set({ claimTokenHash: createHash("sha256").update(code).digest("hex") }).where(eq(primaryAgentAccountLinks.id, claim.id));
+      const code = "the right code";
+      await one.db.insert(primaryAgentAccountLinks).values({ companyId: ids.acorn, userId: ids.lena, peerServer: birch, peerCompanyId: birchCompany,
+        peerUserId: "lena-there", claimTokenHash: createHash("sha256").update(code).digest("hex"), claimExpiresAt: new Date(Date.now() + 600_000) });
       expect(await calledByBirch("account_link", JSON.stringify({ kind: "account_link", generation: 0, claimToken: code }))).toEqual([403, "claim_invalid"]);
       expect(callsOut() - before).toBe(0);
     } finally {
@@ -496,7 +498,7 @@ type Answer = { status: number; body: any };
     const otherServer = await linkOwn(ids.acorn, ids.lena, { peer: { server: "https://other.example.test", companyId: ids.aspen, userId: ids.lena } });
     vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "");
     expect([otherPerson.status, otherPerson.body?.code, self.status, self.body?.code, otherServer.status, otherServer.body?.code])
-      .toEqual([403, "not_link_person", 422, "self_link", 422, "claim_required"]);
+      .toEqual([403, "not_link_person", 422, "self_link", 403, "round_required"]);
     for (const userId of [ids.lena, ids.ben, ids.cara, ids.dina, ids.finn]) {
       expect(await rawCount("primary_agent_links", "user_id", userId)).toBe(0);
     }
@@ -693,16 +695,47 @@ type Answer = { status: number; body: any };
 
   const accountLinks = (companyId: string) => `/api/companies/${companyId}/primary-agent-account-links`;
   const personLinks = (companyId: string) => `/api/companies/${companyId}/primary-agent-links/me`;
-  const makeClaim = (server: Started, userId: string, companyId: string, body: unknown) =>
-    call(server, "POST", `${accountLinks(companyId)}/claims`, asSession(userId), body);
-  const linkWithClaim = (server: Started, userId: string, companyId: string, body: unknown) =>
-    call(server, "POST", accountLinks(companyId), asSession(userId), body);
+  const proofs = new Map<string, { id: string; cookie: string }>();
+  type CompanyRequest = { peer: { server: string; companyId: string; userId: string }; claimToken?: string };
+  async function inRound(server: Started, userId: string, action: string, body: object, cookie = "") {
+    return call(server, "POST", "/api/person-links/" + action, { ...asSession(userId), cookie }, body);
+  }
+  const makeClaim = (server: Started, userId: string, local: string, body: CompanyRequest) => {
+    const proof = proofs.get(userId)!;
+    return inRound(server, userId, "claim", { id: proof.id, local, remote: body.peer.companyId }, proof.cookie);
+  };
+  const linkWithClaim = (server: Started, userId: string, local: string, body: CompanyRequest) => {
+    const proof = proofs.get(userId)!;
+    return inRound(server, userId, "redeem", { id: proof.id, local, remote: body.peer.companyId, claimToken: body.claimToken }, proof.cookie);
+  };
+
+  async function roundPress(server: Started, userId: string, action: string, body: object, cookie = "") {
+    const res = await fetch(server.base + "/api/person-links/" + action, {
+      method: "POST", headers: { ...asSession(userId), cookie, origin: server.base, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(res.status, action).toBe(200);
+    return { result: await res.json() as any, cookie: res.headers.getSetCookie()[0]?.split(";")[0] ?? "" };
+  }
+
+  // The cap and key-publication cases exercise a peer with no interactive
+  // browser. Supply only the previously confirmed selection as fixture data.
+  async function selectedFixture(userId: string, server: string, otherId: string, remote: string[]) {
+    const id = randomUUID(), cookie = randomUUID();
+    await two.db.insert(rounds).values({ id, userId, sessionId: "session-" + userId, deciding: false,
+      peer: server, otherId, state: "linked", cookieHash: createHash("sha256").update(cookie).digest("hex"),
+      deadline: new Date(Date.now() + 900_000), selection: remote.map(companyId => ({ local: ids.bluebird, remote: companyId })),
+    });
+    proofs.set(userId, { id, cookie: "person-link-" + id + "=" + cookie });
+  }
 
   /** One made-up person's account on one server: active member with a chosen primary agent. */
   async function localAccount(server: Started, companyId: string, label: string) {
     const userId = randomUUID();
     const agentId = randomUUID();
     await person(server.db, userId);
+    await server.db.insert(authSessions).values({ id: "session-" + userId, userId, token: randomUUID(),
+      expiresAt: new Date(Date.now() + 3_600_000), createdAt: new Date(), updatedAt: new Date() });
     await member(server.db, companyId, userId);
     await agent(server.db, companyId, agentId, `${label}'s agent`);
     await primary(server.db, companyId, userId, agentId);
@@ -710,11 +743,23 @@ type Answer = { status: number; body: any };
   }
 
   /** A made-up pair of accounts for one person: one on server one, one on server two. */
-  async function pair(label: string) {
-    return {
-      one: await localAccount(one, ids.acorn, `${label} in Acorn`),
-      two: await localAccount(two, ids.bluebird, `${label} in Bluebird`),
-    };
+  async function pair(label: string, include?: (a: string,b: string) => Promise<{local:string;remote:string}[]>) {
+    const a = await localAccount(one, ids.acorn, `${label} in Acorn`);
+    const b = await localAccount(two, ids.bluebird, `${label} in Bluebird`);
+    const choices = [{local:ids.bluebird,remote:ids.acorn}, ...await include?.(a.userId,b.userId) ?? []];
+    const start = await roundPress(one, a.userId, "start", { account: a.userId, peer: two.base, companies: [...new Set(choices.map(c => c.remote))] });
+    const round = start.result.round;
+    const visit = await roundPress(two, b.userId, "visit", { peer: one.base, round });
+    const id = visit.result.id;
+    const bound = await roundPress(one, a.userId, "bind", { round, ...visit.result }, start.cookie);
+    await roundPress(two, b.userId, "read", { id, code: bound.result.code }, visit.cookie);
+    const answer = await roundPress(two, b.userId, "confirm", {
+      id, account: b.userId, other: a.userId, companies: choices,
+    }, visit.cookie);
+    expect(answer.result.state).toBe("linked");
+    proofs.set(a.userId, { id, cookie: bound.cookie });
+    proofs.set(b.userId, { id, cookie: visit.cookie });
+    return { one: a, two: b };
   }
 
   /**
@@ -897,7 +942,7 @@ type Answer = { status: number; body: any };
 
   it("a claim token is bound to the signed-in user it was minted for", async () => {
     const owner = await pair("BoundOwner");
-    const other = await localAccount(one, ids.acorn, "Someone else in Acorn");
+    const other = (await pair("Someone else in Acorn")).one;
     const claim = await makeClaim(two, owner.two.userId, ids.bluebird, {
       peer: { server: one.base, companyId: ids.acorn, userId: owner.one.userId },
     });
@@ -1105,8 +1150,10 @@ type Answer = { status: number; body: any };
   it("another person's half is never shown in a refusal, and the other server is not asked", async () => {
     const p = await linked("Owner of the half");
     const other = await localAccount(one, ids.acorn, "A colleague");
-    const refused = await linkWithClaim(one, other.userId, ids.acorn, bodyFor(p, "made-up-token"));
-    expect({ status: refused.status, body: refused.body }).toEqual({ status: 409, body: { error: expect.any(String), code: "peer_conflict", link: null } });
+    const proof = proofs.get(p.one.userId)!;
+    const refused = await inRound(one, other.userId, "redeem", { id: proof.id, local: ids.acorn, remote: ids.bluebird, claimToken: "made-up-token" }, proof.cookie);
+    expect(refused.status).toBe(403);
+    expect(refused.body.link).toBeUndefined();
     expect(JSON.stringify(refused.body)).not.toContain(p.one.userId);
   }, 120_000);
 
@@ -1229,6 +1276,7 @@ type Answer = { status: number; body: any };
       const local = await localAccount(two, ids.bluebird, "Bound"), neighbour = await localAccount(two, ids.bluebird, "Neighbour");
       await alsoIn(two, cedar, local.userId);
       const from = `made-up-${randomUUID()}`;
+      await selectedFixture(local.userId, peer.base, from, [peer.companyId]);
       const claim = await makeClaim(two, local.userId, ids.bluebird, { peer: { server: peer.base, companyId: peer.companyId, userId: from } });
       const envelope = { kind: "account_link", generation: 0, claimToken: claim.body.claimToken };
       const wrong = {
@@ -1251,9 +1299,12 @@ type Answer = { status: number; body: any };
       expect([right.status, Object.keys(right.body).sort()]).toEqual([200, ["accountLinkId", "claimExpiresAt", "generation", "linkId", "ok", "state"]]);
 
       // What the person themselves sends from here, with the code in the wrong place.
-      const p = await pair("Mixed up");
-      await alsoIn(one, birch, p.one.userId);
-      await alsoIn(two, cedar, p.two.userId);
+      const p = await pair("Mixed up", async (a,b) => {
+        await alsoIn(one,birch,a);
+        await alsoIn(two,cedar,b);
+        // Select all three so the code itself must still reject a mix-up.
+        return [{local:ids.bluebird,remote:birch},{local:cedar,remote:ids.acorn}];
+      });
       const code = await claimFor(p);
       const elsewhere = [
         await linkWithClaim(one, p.one.userId, birch, bodyFor(p, code)),
@@ -1337,18 +1388,20 @@ type Answer = { status: number; body: any };
   it("storage: a person keeps at most 64 claims in a company, and unused ones go a day after they expire", async () => {
     const local = await localAccount(two, ids.bluebird, "Collector");
     const mint = (companyId: string) => makeClaim(two, local.userId, ids.bluebird, { peer: { server: one.base, companyId, userId: "someone" } });
-    const first = randomUUID();
+    const remote = Array.from({ length: 65 }, () => randomUUID());
+    const first = remote[0]!;
+    await selectedFixture(local.userId, one.base, "someone", remote);
     const answers = [(await mint(first)).status];
-    for (let n = 2; n <= 64; n += 1) answers.push((await mint(randomUUID())).status);
+    for (let n = 1; n < 64; n++) answers.push((await mint(remote[n]!)).status);
     expect(new Set(answers)).toEqual(new Set([201]));
-    const over = await mint(randomUUID());
+    const over = await mint(remote[64]!);
     expect([over.status, over.body?.code]).toEqual([409, "link_limit"]);
     expect((await mint(first)).status, "a new code for the same pair takes no slot").toBe(201);
     const mine = eq(primaryAgentAccountLinks.userId, local.userId);
     await two.db.update(primaryAgentAccountLinks).set({ claimExpiresAt: new Date(Date.now() - 23 * 60 * 60 * 1000) }).where(mine);
-    expect((await mint(randomUUID())).status).toBe(409);
+    expect((await mint(remote[64]!)).status).toBe(409);
     await two.db.update(primaryAgentAccountLinks).set({ claimExpiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000) }).where(mine);
-    expect((await mint(randomUUID())).status).toBe(201);
+    expect((await mint(remote[64]!)).status).toBe(201);
     expect(await two.db.select().from(primaryAgentAccountLinks).where(mine)).toHaveLength(1);
   }, 120_000);
 
@@ -1356,6 +1409,7 @@ type Answer = { status: number; body: any };
     const peer = await fakePeer();
     const local = await localAccount(two, ids.bluebird, "Waiting");
     const fromUser = `made-up-${randomUUID()}`;
+    await selectedFixture(local.userId, peer.base, fromUser, [peer.companyId]);
     try {
       const claim = await makeClaim(two, local.userId, ids.bluebird, { peer: { server: peer.base, companyId: peer.companyId, userId: fromUser } });
       const use = () => peer.send(two, ids.bluebird, local.userId, fromUser, { kind: "account_link", generation: 0, claimToken: claim.body.claimToken });
@@ -1386,6 +1440,7 @@ type Answer = { status: number; body: any };
     const peer = await fakePeer();
     const local = await localAccount(two, ids.bluebird, "Holding");
     const fromUser = `made-up-${randomUUID()}`;
+    await selectedFixture(local.userId, peer.base, fromUser, [peer.companyId]);
     const code = () => makeClaim(two, local.userId, ids.bluebird, { peer: { server: peer.base, companyId: peer.companyId, userId: fromUser } });
     const use = (claimToken: string) => peer.send(two, ids.bluebird, local.userId, fromUser, { kind: "account_link", generation: 0, claimToken });
     const claims = () => two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.userId, local.userId));
@@ -1422,6 +1477,7 @@ type Answer = { status: number; body: any };
     const local = await localAccount(two, ids.bluebird, "Keys");
     const fromUser = `made-up-${randomUUID()}`;
     try {
+      await selectedFixture(local.userId, peer.base, fromUser, [peer.companyId]);
       const claim = await makeClaim(two, local.userId, ids.bluebird, { peer: { server: peer.base, companyId: peer.companyId, userId: fromUser } });
       const hello = (generation: number) => peer.send(two, ids.bluebird, local.userId, fromUser, { kind: "hello", generation });
       expect((await peer.send(two, ids.bluebird, local.userId, fromUser, { kind: "account_link", generation: 0, claimToken: claim.body.claimToken })).status).toBe(200);

@@ -71,6 +71,9 @@ const MINIMAL_WORKTREE_EXCLUDED_TABLES = [
   "workspace_runtime_services",
 ];
 
+/** Fork: the server's own key for Link my accounts. No copy takes it, in either seed mode, beside what its plan leaves out. */
+export const PERSON_LINK_KEY_TABLES = ["person_link_signing_keys"];
+
 const MINIMAL_WORKTREE_NULLIFIED_COLUMNS: Record<string, string[]> = {
   issues: ["checkout_run_id", "execution_run_id"],
 };

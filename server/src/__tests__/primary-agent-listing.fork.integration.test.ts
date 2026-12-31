@@ -3,11 +3,11 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, authUsers, companies, companyMemberships, createDb, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, authSessions, authUsers, companies, companyMemberships, createDb, userCompanyPreferences } from "@paperclipai/db";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
-import { primaryAgentRoutes } from "../routes/primary-agent.js";
+import { personLinkRoutes, primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -37,6 +37,7 @@ if (!support.supported) console.warn(`Primary agent listing tests unavailable: $
     // Mounted as the server mounts them (server/src/app.ts).
     result.use("/api", primaryAgentRoutes(db));
     result.use("/api", primaryAgentListingRoutes(db));
+    result.use("/api", personLinkRoutes(db));
     result.use(errorHandler);
     return result;
   };
@@ -106,6 +107,28 @@ if (!support.supported) console.warn(`Primary agent listing tests unavailable: $
     ];
     for (const identity of refused) {
       await setListing(c.id, identity, { listed: true }).expect(403);
+    }
+    // 27-4i: the same roles, and ordinary Cloud sessions too, have no
+    // accepted freshness rule for personal links. Exercise both mutations,
+    // not just a missing resource or a rejected origin. Each one names a live
+    // session of Bea's own, so only the kind of sign-in is left to refuse.
+    const sessionId = randomUUID();
+    await db.insert(authSessions).values({ id: sessionId, userId: "bea", token: randomUUID(), createdAt: new Date(), updatedAt: new Date(), expiresAt: new Date(Date.now() + 600_000) });
+    const own = await request(app(signedIn(c.id, "bea", { sessionId }))).get("/api/person-links").expect(200);
+    expect(own.body.account.id).toBe("bea");
+    await request(app(signedIn(c.id, "bea", { sessionId }))).get("/api/person-links").set("authorization", "Bearer " + randomUUID()).expect(403);
+    for (const kind of [...refused, signedIn(c.id, "bea", { source: "cloud_tenant" })]) {
+      const identity: Actor = { ...kind, userId: "bea", sessionId };
+      const caller = request(app(identity));
+      await caller.get("/api/person-links").expect(403);
+      for (const [action, body] of [
+        ["start", { account: "bea", peer: "https://other.example.test", companies: [] }],
+        ["unlink", { id: randomUUID() }],
+        ["rotate", { step: "emergency" }],
+      ] as const) {
+        const response = await caller.post("/api/person-links/" + action).send(body).expect(403);
+        expect(response.body.code, action + ":" + identity.source).toBe("signed_in_person_required");
+      }
     }
     // A person who is not an active member of this company, and a member of another company.
     await setListing(c.id, { ...signedIn(c.id, "bea"), memberships: [{ companyId: c.id, membershipRole: "operator", status: "suspended" }] }, { listed: true }).expect(403);

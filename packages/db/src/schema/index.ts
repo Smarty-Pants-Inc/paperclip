@@ -296,6 +296,7 @@ export {
   type PrimaryAgentLinkMadeByKind,
   type PrimaryAgentLinkPeerRefusal,
 } from "./primary_agent_links.js";
+export * from "./person_links.js";
 export { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
 export { primaryAgentLinkMessages } from "./primary_agent_link_messages.js";
 

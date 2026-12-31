@@ -80,6 +80,7 @@ import {
   formatShellExports,
   generateWorktreeColor,
   isWorktreeSeedMode,
+  PERSON_LINK_KEY_TABLES,
   WORKTREE_SEED_PHASES,
   resolveSuggestedWorktreeName,
   resolveWorktreeSeedPlan,
@@ -1702,7 +1703,7 @@ async function seedWorktreeDatabase(input: {
       filenamePrefix: `${input.instanceId}-seed`,
       backupEngine: resolveWorktreeSeedBackupEngine(seedPlan),
       includeMigrationJournal: true,
-      excludeTables: seedPlan.excludedTables,
+      excludeTables: [...seedPlan.excludedTables, ...PERSON_LINK_KEY_TABLES],
       nullifyColumns: seedPlan.nullifyColumns,
     });
     input.onPhase?.("snapshot", "succeeded", `Created ${path.basename(backup.backupFile)}.`);

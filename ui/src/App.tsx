@@ -1,5 +1,6 @@
 import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
+import { PersonLinkNotice } from "./components/PersonLinkNotice";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { lazy as lazyScreen, Suspense, useContext, useEffect, type ReactNode } from "react";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
@@ -53,6 +54,7 @@ import { lazyPage as lazy } from "./lib/lazy-page";
 import { loadAgentChat, loadInbox, loadIssueDetail, loadIssues, preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 
 // Fork: a screen outside the layout keeps React's `lazy`; a page inside it uses `lazyPage` (see lib/lazy-page.tsx).
+const PersonLinks = lazyScreen(() => import("./pages/PersonLinks"));
 const AuthPage = lazyScreen(() => import("./pages/Auth").then((module) => ({ default: module.AuthPage })));
 const BoardClaimPage = lazyScreen(() => import("./pages/BoardClaim").then((module) => ({ default: module.BoardClaimPage })));
 const CliAuthPage = lazyScreen(() => import("./pages/CliAuth").then((module) => ({ default: module.CliAuthPage })));
@@ -865,6 +867,7 @@ export function App() {
   const routeTree = (
     <>
         <Route path="oauth-handoff" element={<PaperclipCloudOAuthHandoffPage />} />
+        <Route path="link-accounts" element={<PersonLinks />} />
         <Route path="auth" element={<AuthPage />} />
         <Route path="board-claim/:token" element={<BoardClaimPage />} />
         <Route path="mcp-connect/:id" element={<McpConnectPage />} />
@@ -974,6 +977,8 @@ export function App() {
       </TranscriptEntryFocusProvider>
       <OnboardingWizardVariant />
       {queryClient ? <AppSessionOverlays /> : null}
+      {queryClient && userId && userId !== "local-board" && pathname !== "/link-accounts" &&
+        <PersonLinkNotice key={userId} userId={userId} />}
     </AnnouncementVisitProvider>
   );
 }

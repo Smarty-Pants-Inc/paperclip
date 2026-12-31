@@ -1401,9 +1401,10 @@ type Answer = { status: number; body: any };
     const own = paths[`${company}/primary-agent-account-links`].post, claim = paths[`${company}/primary-agent-account-links/claims`].post;
     expect.soft(own.responses[403]?.description).toContain("not_link_person");
     for (const op of [own, claim]) expect.soft(op.description, op.summary).toContain("422 self_link, invalid_peer_server");
-    // What the other server answers does not always come through as it was said, and a success is not an open link.
-    expect.soft(own.description).toContain("429 invalid_answer");
-    expect.soft(own.responses[429]?.description).toContain("invalid_answer");
+    // Another server needs a round of Link my accounts, so none of its answers come through here. A success is not an open link.
+    for (const op of [own, claim]) expect.soft(op.description, op.summary).toContain("403 round_required");
+    for (const op of [own, claim]) expect.soft(op.responses[403]?.description, op.summary).toContain("round_required");
+    expect.soft(own.responses[502]).toBeUndefined();
     expect.soft(own.description).toContain("does not say that the link is open");
     // How long an older or unused claim stays is not promised.
     expect.soft(claim.description).toContain("Rely only on the newest claim");

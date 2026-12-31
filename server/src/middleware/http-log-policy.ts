@@ -170,6 +170,7 @@ export function isPrivateChatMessageHttpRequest(url: string | undefined): boolea
  * including validation failures: only the method, a fixed route name and the status.
  */
 const PRIMARY_AGENT_LINK_HTTP_PATHS = [
+  /^\/api\/person-links(?:\/|$)/i,
   /^\/api\/primary-agent-link-exchange(?:\/|$)/i,
   /^\/api\/companies\/[^/]+\/primary-agent-links(?:\/|$)/i,
   /^\/api\/companies\/[^/]+\/primary-agent-account-links(?:\/|$)/i,
@@ -185,6 +186,7 @@ export function isPrivatePrimaryAgentLinkHttpRequest(url: string | undefined): b
 /** The fixed name a private link request is logged under. */
 export function primaryAgentLinkLogUrl(url: string | undefined): string {
   const pathname = normalizePath(url ?? "").replace(/^https?:\/\/[^/]*/i, "");
+  if (/^\/api\/person-links/i.test(pathname)) return "/api/person-links";
   if (/^\/api\/primary-agent-link-exchange/i.test(pathname)) return "/api/primary-agent-link-exchange";
   if (/^\/api\/agents\/me\//i.test(pathname)) return "/api/agents/me/primary-agent-links";
   if (/^\/api\/companies\/[^/]+\/primary-agent-account-links/i.test(pathname)) return "/api/companies/:companyId/primary-agent-account-links";

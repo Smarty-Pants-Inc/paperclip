@@ -97,7 +97,7 @@ export function baselineSecurityHeadersMiddleware(
     res.setHeader("X-Paperclip-Response", "tenant");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
-    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader("Referrer-Policy", /^\/link-accounts\/?$/i.test(req.path) ? "no-referrer" : "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", BASELINE_PERMISSIONS_POLICY);
     if (isTrustedHttpsRequest(req, getEnv())) {
       res.setHeader("Strict-Transport-Security", STRICT_TRANSPORT_SECURITY_VALUE);

@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { isIP } from "node:net";
-import { and, eq, lt } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import { primaryAgentAccountLinks, primaryAgentLinkSeenStatements, primaryAgentLinks, type Db } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_ASSERTION_HEADER,
@@ -112,7 +112,8 @@ export const PRIMARY_AGENT_LINK_SERVERS_ENV = "PAPERCLIP_PRIMARY_AGENT_LINK_SERV
  */
 export function primaryAgentLinkServerApproved(db: Db, peerServer: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if (peerServer === primaryAgentLinkOwnOrigin(db)) return true;
-  if (primaryAgentLinksAllowInsecureLoopback(env) && isLoopbackHost(new URL(peerServer).hostname)) return true;
+  if (primaryAgentLinksAllowInsecureLoopback(env) && !env[PRIMARY_AGENT_LINK_SERVERS_ENV]?.trim()
+    && isLoopbackHost(new URL(peerServer).hostname)) return true;
   return (env[PRIMARY_AGENT_LINK_SERVERS_ENV] ?? "").split(",").some((entry) => primaryAgentLinkOrigin(entry, env) === peerServer);
 }
 
@@ -206,7 +207,7 @@ export function evictPrimaryAgentLinkKeySetCache(scope?: { peerServer: string; p
   }
 }
 
-async function readAnswerText(response: Response, limit: number): Promise<string | null> {
+export async function readAnswerText(response: Response, limit: number): Promise<string | null> {
   const reader = response.body?.getReader();
   if (!reader) return "";
   const chunks: Uint8Array[] = [];
@@ -224,7 +225,7 @@ async function readAnswerText(response: Response, limit: number): Promise<string
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function guardedFetchOptions() {
+export function guardedFetchOptions() {
   return {
     allowPrivateNetwork: primaryAgentLinksAllowInsecureLoopback(),
     connectTimeoutMs: CONNECT_TIMEOUT_MS,
@@ -335,10 +336,14 @@ function readStatement(db: Db, assertion: string): UnverifiedStatement {
   };
 }
 
+/** Same condition as the two live routing indexes. Historical rows remain
+ * addressable by ID but never anchor an incoming statement or reserve a login. */
+export const attachedHalf = sql`${primaryAgentLinks.endedReason} is distinct from 'account_unlinked'`;
+
 async function findHalf(db: Db, statement: UnverifiedStatement) {
   const listed = primaryAgentLinkServerApproved(db, statement.peerServer);
   const [link] = await db.select().from(primaryAgentLinks).where(and(
-    eq(primaryAgentLinks.companyId, statement.claims.to_company),
+    attachedHalf, eq(primaryAgentLinks.companyId, statement.claims.to_company),
     eq(primaryAgentLinks.peerServer, statement.peerServer),
     eq(primaryAgentLinks.peerCompanyId, statement.peerCompanyId),
     eq(primaryAgentLinks.peerUserId, statement.peerUserId),

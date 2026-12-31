@@ -5,7 +5,7 @@ import {
 } from "./company-routes";
 import { DASHBOARD_HOME_PATH } from "./company-home";
 
-const GLOBAL_SEGMENTS = new Set(["auth", "invite", "board-claim", "cli-auth", "docs"]);
+const GLOBAL_SEGMENTS = new Set(["link-accounts", "auth", "invite", "board-claim", "cli-auth", "docs"]);
 
 export function isRememberableCompanyPath(path: string): boolean {
   const pathname = path.split("?")[0] ?? "";

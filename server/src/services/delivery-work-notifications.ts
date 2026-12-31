@@ -182,6 +182,7 @@ export const DELIVERY_QUEUES = {
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
   savedConversationReading: "saved-conversation-reading",
+  personLinks: "person-links",
   claimLeaseExpiry: "claim-lease-expiry",
   scheduledBoardPosts: "scheduled-board-posts",
   managedChannelPools: "managed-channel-pools",

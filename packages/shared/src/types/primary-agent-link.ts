@@ -13,11 +13,11 @@ export const PRIMARY_AGENT_LINK_STATES = ["open", "waiting_for_peer", "stopped",
 export type PrimaryAgentLinkState = (typeof PRIMARY_AGENT_LINK_STATES)[number];
 
 /** The four stops stored on a half. */
-export const PRIMARY_AGENT_LINK_STOP_KINDS = ["person", "admin", "membership_ended", "primary_agent_replaced"] as const;
+export const PRIMARY_AGENT_LINK_STOP_KINDS = ["person", "admin", "membership_ended", "primary_agent_replaced", "account_unlinked"] as const;
 export type PrimaryAgentLinkStopKind = (typeof PRIMARY_AGENT_LINK_STOP_KINDS)[number];
 
-/** The two stored ends; only a new make with a later `checkedAt` remakes an ended half. */
-export const PRIMARY_AGENT_LINK_ENDED_REASONS = ["membership_ended", "primary_agent_replaced"] as const;
+/** An account unlink can be undone only by both logins confirming again. */
+export const PRIMARY_AGENT_LINK_ENDED_REASONS = ["membership_ended", "primary_agent_replaced", "account_unlinked"] as const;
 export type PrimaryAgentLinkEndedReason = (typeof PRIMARY_AGENT_LINK_ENDED_REASONS)[number];
 
 /**
@@ -29,12 +29,14 @@ export const PRIMARY_AGENT_LINK_BLOCKS = [
   "admin_stopped",
   "membership_ended",
   "primary_agent_replaced",
+  "account_unlinked",
   "links_disabled",
   "kill_switch_on",
   "company_setting_off",
   "member_inactive",
   "no_primary_agent",
   "needs_reissue",
+  "server_not_listed",
 ] as const;
 export type PrimaryAgentLinkBlock = (typeof PRIMARY_AGENT_LINK_BLOCKS)[number];
 
@@ -44,6 +46,7 @@ export const PRIMARY_AGENT_LINK_STORED_BLOCKS: readonly PrimaryAgentLinkBlock[] 
   "admin_stopped",
   "membership_ended",
   "primary_agent_replaced",
+  "account_unlinked",
 ];
 
 /** The coarse answer one half gives the other when it refuses: never the exact reason. */
@@ -98,6 +101,7 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   // The person's own routes.
   signedInPersonRequired: "signed_in_person_required",
   claimRequired: "claim_required",
+  personLinkRequired: "person_link_required",
   // The exchange between servers.
   assertionInvalid: "assertion_invalid",
   noLink: "no_link",

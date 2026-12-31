@@ -4,6 +4,7 @@ import {
   companies,
   companyMemberships,
   primaryAgentAccountLinks,
+  type personLinks,
   primaryAgentLinkAuditEvents,
   primaryAgentLinks,
   userCompanyPreferences,
@@ -32,11 +33,13 @@ import {
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { companyPress, type CompanyPress } from "./person-link-companies.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { admitLinkAudit, boundedLinkField, linkCompanyIds, linkCutoffActorId, linkCutoffActors, requireClaimSlot, requireLinkSlot } from "./primary-agent-link-storage.js";
 import { setPrimaryAgentLinkSettingsAfterCommitHook, setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import {
   PrimaryAgentLinkTrustError,
+  attachedHalf,
   evictPrimaryAgentLinkKeySetCache,
   primaryAgentLinkIssuer,
   primaryAgentLinkOrigin,
@@ -245,7 +248,7 @@ async function assertBindable(tx: Db, companyId: string, userId: string, setting
 async function recordEnd(tx: Db, row: PrimaryAgentLinkRow, reason: PrimaryAgentLinkEndedReason, at: Date) {
   const [updated] = await tx.update(primaryAgentLinks)
     .set({ endedAt: at, endedReason: reason, updatedAt: at })
-    .where(and(halfIn(row.companyId, row.id), isNull(primaryAgentLinks.endedReason)))
+    .where(and(halfIn(row.companyId, row.id), reason === "account_unlinked" ? attachedHalf : isNull(primaryAgentLinks.endedReason)))
     .returning();
   if (!updated) return row;
   await advanceGenerations(tx, row.companyId, [row.id], reason);
@@ -289,6 +292,9 @@ async function evaluateRow(
   if (!endedReason && membership !== "active") blocks.push("member_inactive");
   if (!endedReason && membership === "active" && !current) blocks.push("no_primary_agent");
   if (link.reissueNeededAt) blocks.push("needs_reissue");
+  if (!link.localIssuer.startsWith(link.peerServer + "/") && !primaryAgentLinkServerApproved(db, link.peerServer)) {
+    blocks.push("server_not_listed");
+  }
   return {
     usable: blocks.length === 0,
     blocks,
@@ -335,7 +341,7 @@ function stoppedByOf(link: PrimaryAgentLinkRow, blocks: PrimaryAgentLinkBlock[])
   if (link.adminStoppedAt) return { kind: "admin", at: link.adminStoppedAt };
   if (link.endedReason && link.endedAt) return { kind: link.endedReason, at: link.endedAt };
   const computedEnd = blocks.find((block): block is PrimaryAgentLinkEndedReason =>
-    block === "membership_ended" || block === "primary_agent_replaced");
+    block === "membership_ended" || block === "primary_agent_replaced" || block === "account_unlinked");
   return computedEnd ? { kind: computedEnd, at: new Date() } : null;
 }
 
@@ -344,7 +350,19 @@ const iso = (value: Date | null | undefined) => value ? value.toISOString() : nu
 async function adminView(db: Db, evaluation: PrimaryAgentLinkEvaluation): Promise<PrimaryAgentLink> {
   const { link, blocks } = evaluation;
   const admin = link.adminStoppedByUserId;
-  const byUserId = admin ? (await linkCutoffActors(db, link.companyId, [admin]))(admin, link.id) : admin;
+  let byUserId = admin;
+  if (admin?.startsWith("activity:")) {
+    // An inherited stop may refer to the original half's activity receipt.
+    // Only resolve against a member of this exact group with the same receipt.
+    const resolve = await linkCutoffActors(db, link.companyId, [admin]);
+    const sources = await db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(
+      groupOf(link), eq(primaryAgentLinks.adminStoppedByUserId, admin),
+    ));
+    for (const source of sources) {
+      byUserId = resolve(admin, source.id);
+      if (byUserId !== admin) break;
+    }
+  }
   const stoppedBy = stoppedByOf(link, blocks);
   return {
     id: link.id,
@@ -418,7 +436,7 @@ function personView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLinkFor
     blocks,
     stoppedBy: stoppedByOf(link, blocks)?.kind ?? null,
     peerRefusal: link.peerRefusal ?? null,
-    canRestart: link.personStoppedAt !== null,
+    canRestart: link.endedReason !== "account_unlinked" && link.personStoppedAt !== null,
     canStop: link.personStoppedAt === null,
     threadIssueId: link.threadIssueId,
     peerConfirmedAt: iso(link.peerConfirmedAt),
@@ -849,18 +867,16 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, claims, envel
     // The company first, as on every other road: the person may be using a code of the other server here at this moment,
     // which writes the same half and the same claim in the other order.
     await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, claim.companyId)).for("no key update");
+    const remember = await companyPress(tx, claim, { claim: claim.id });
     const thisClaim = and(eq(primaryAgentAccountLinks.companyId, claim.companyId), eq(primaryAgentAccountLinks.id, claim.id));
     const [current] = await tx.select().from(primaryAgentAccountLinks).where(thisClaim).for("update");
     if (!current) {
       return { answer: { status: 404, json: { error: "The claim token is not valid.", code: CODES.claimInvalid } } };
     }
-    // The half too, when there is one: a hello or a stop may hold it without the company's lock.
-    const [existing] = await tx.select().from(primaryAgentLinks).where(and(
-      eq(primaryAgentLinks.companyId, current.companyId),
-      eq(primaryAgentLinks.userId, current.userId),
-      eq(primaryAgentLinks.peerServer, current.peerServer),
-      eq(primaryAgentLinks.peerCompanyId, current.peerCompanyId),
-    )).for("update");
+    // Lock live and historical halves in one ordered pass before checking
+    // time and expiry: a concurrent Stop may hold one without the company.
+    const history = await unlinkedHistory(tx, current);
+    const existing = history.live ?? history.same;
     // Every lock is held now. The statement was verified before the wait for them: it, and the claim below, must still be current.
     if (Math.floor(Date.now() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
       return { answer: { status: 401, json: { error: "The signed statement was refused.", code: CODES.assertionInvalid } } };
@@ -888,6 +904,9 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, claims, envel
     } catch (error) {
       return refused(error);
     }
+    if (!existing && history.full) {
+      return { answer: { status: 409, json: { error: "Account link limit reached.", code: CODES.linkLimit } } };
+    }
     const accepted = () => tx.update(primaryAgentAccountLinks).set({ acceptedAt: now, updatedAt: now })
       .where(thisClaim);
     const answerFor = (half: PrimaryAgentLinkRow, blocks: PrimaryAgentLinkBlock[]) => ({
@@ -904,17 +923,18 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, claims, envel
       if (!theirs || existing.peerUserId !== current.peerUserId) {
         return { answer: { status: 409, json: { error: "A link for this person and this other company already exists.", code: CODES.peerConflict } } };
       }
+      await remember({ linkId: existing.id });
       if (existing.accountLinkId === null) await tx.update(primaryAgentLinks).set({ accountLinkId: current.id, updatedAt: now }).where(halfIn(existing.companyId, existing.id));
       const evaluation = await evaluateRow(tx, existing, { record: true, settings });
       await accepted();
       if (!evaluation.link.endedReason) return { answer: answerFor(evaluation.link, evaluation.blocks) };
-      const { half, publication } = await remakePersonHalf(tx, evaluation.link, { primaryAgentId, actor, now });
+      const { half, publication } = await remakePersonHalf(tx, evaluation.link, { primaryAgentId, actor, now }, history.stops);
       const after = await evaluateRow(tx, half, { record: false, settings });
       return { created: half, publication, answer: answerFor(half, after.blocks) };
     }
     const [taken] = await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(
       eq(primaryAgentLinks.companyId, current.companyId),
-      eq(primaryAgentLinks.peerCompanyId, current.peerCompanyId),
+      eq(primaryAgentLinks.peerCompanyId, current.peerCompanyId), attachedHalf,
       or(
         eq(primaryAgentLinks.userId, current.userId),
         and(eq(primaryAgentLinks.peerServer, current.peerServer), eq(primaryAgentLinks.peerUserId, current.peerUserId)),
@@ -933,11 +953,12 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, claims, envel
       return refused(error);
     }
     const [created] = await tx.insert(primaryAgentLinks).values({
-      companyId: current.companyId, userId: current.userId, primaryAgentId,
+      ...history.stops, companyId: current.companyId, userId: current.userId, primaryAgentId,
       peerServer: current.peerServer, peerCompanyId: current.peerCompanyId, peerUserId: current.peerUserId,
       checkedAt: now, localIssuer: primaryAgentLinkIssuer(own, current.companyId),
       madeByUserId: current.userId, madeByKind: "person", accountLinkId: current.id,
     }).returning();
+    await remember({ linkId: created!.id });
     await accepted();
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: current.companyId, linkId: created!.id, event: "link_made", userId: current.userId,
@@ -969,12 +990,57 @@ function accountLinkRefusal(answer: PrimaryAgentLinkExchangeAnswer) {
   return new HttpError(answer.status >= 400 && answer.status < 500 ? answer.status : 502, text[code] ?? "The other server refused the account link.", { code });
 }
 
+type StopGroup = Pick<PrimaryAgentLinkRow, "companyId" | "userId" | "peerCompanyId">;
+
+// No server or remote login in this predicate: the restriction belongs to
+// this person in this company, for the other company. Keep the same lock
+// order for every opening and lift, under the company's write lock.
+function groupOf(target: StopGroup) {
+  return and(eq(primaryAgentLinks.companyId, target.companyId), eq(primaryAgentLinks.userId, target.userId),
+    eq(primaryAgentLinks.peerCompanyId, target.peerCompanyId));
+}
+
+function stopGroup(tx: Db, target: StopGroup) {
+  return tx.select().from(primaryAgentLinks).where(groupOf(target)).orderBy(primaryAgentLinks.id).for("update");
+}
+
+function sharedStops(rows: PrimaryAgentLinkRow[]) {
+  let personStoppedAt: Date | null = null;
+  let adminStoppedAt: Date | null = null;
+  let adminStoppedByUserId: string | null = null;
+  for (const row of rows) {
+    if (row.personStoppedAt && (!personStoppedAt || row.personStoppedAt > personStoppedAt)) {
+      personStoppedAt = row.personStoppedAt;
+    }
+    if (row.adminStoppedAt && (!adminStoppedAt || row.adminStoppedAt > adminStoppedAt)) {
+      adminStoppedAt = row.adminStoppedAt;
+      adminStoppedByUserId = row.adminStoppedByUserId;
+    }
+  }
+  return { personStoppedAt, adminStoppedAt, adminStoppedByUserId };
+}
+
+// An ended half keeps its thread but no longer reserves either login.
+// A stop on it affects the next opening, not an already-open sibling.
+async function unlinkedHistory(tx: Db, target: StopGroup & { peerServer: string; peerUserId: string }) {
+  const group = await stopGroup(tx, target);
+  const ended = group.filter(row => row.endedReason === "account_unlinked");
+  return {
+    live: group.find(row => row.endedReason !== "account_unlinked" && row.peerServer === target.peerServer),
+    full: ended.length >= 8,
+    same: ended.find(row => row.peerServer === target.peerServer && row.peerUserId === target.peerUserId),
+    stops: sharedStops(group),
+  };
+}
+
 /** Opens a person's own ended half again after a new claim, for their current primary agent. It clears no stop. */
 async function remakePersonHalf(
   tx: Db, row: PrimaryAgentLinkRow, input: { primaryAgentId: string; actor: PrimaryAgentLinkActor; now: Date },
+  stops?: ReturnType<typeof sharedStops>,
 ) {
+  stops ??= sharedStops(await stopGroup(tx, row));
   await tx.update(primaryAgentLinks).set({
-    endedAt: null, endedReason: null, primaryAgentId: input.primaryAgentId, checkedAt: input.now, peerRefusal: null, peerRefusalAt: null,
+    ...stops, endedAt: null, endedReason: null, primaryAgentId: input.primaryAgentId, checkedAt: input.now, peerRefusal: null, peerRefusalAt: null,
     madeByUserId: row.userId, madeByKind: "person", madeAt: input.now, updatedAt: input.now,
   }).where(halfIn(row.companyId, row.id));
   await advanceGenerations(tx, row.companyId, [row.id], "link_remade", { clearConfirmation: true });
@@ -986,7 +1052,32 @@ async function remakePersonHalf(
   return { half: half!, publication: (await linkActivity(tx, half!, input.actor, "primary_agent_link.remade")).publication };
 }
 
-/** Links of a person's primary agents across companies: make, read, stop, restart and re-issue a half. */
+/** Unlink owns only the selected person-made halves, never an admin half or
+ * an unrelated legacy half. Cancel waiting deliveries before removing their
+ * authority. The account transaction already holds the step lock. */
+export async function endPersonCompanyLinks(tx: Db, row: typeof personLinks.$inferSelect) {
+  for (const item of [...row.selection].sort((a, b) =>
+    a.local.localeCompare(b.local) || (a.linkId ?? "").localeCompare(b.linkId ?? "") || a.remote.localeCompare(b.remote))) {
+    if (item.linkId) {
+      const [half] = await tx.select().from(primaryAgentLinks).where(and(
+        attachedHalf, halfIn(item.local, item.linkId), eq(primaryAgentLinks.userId, row.userId),
+        eq(primaryAgentLinks.peerServer, row.peer), eq(primaryAgentLinks.peerCompanyId, item.remote),
+        eq(primaryAgentLinks.peerUserId, row.otherId!), eq(primaryAgentLinks.madeByKind, "person"),
+      )).for("update");
+      if (half) {
+        await recordEnd(tx, half, "account_unlinked", new Date());
+      }
+    }
+    if (item.linkId || item.claimId) {
+      await tx.delete(primaryAgentAccountLinks).where(and(
+        eq(primaryAgentAccountLinks.companyId, item.local), eq(primaryAgentAccountLinks.userId, row.userId),
+        eq(primaryAgentAccountLinks.peerServer, row.peer), eq(primaryAgentAccountLinks.peerCompanyId, item.remote),
+        eq(primaryAgentAccountLinks.peerUserId, row.otherId!),
+      ));
+    }
+  }
+}
+
 export function primaryAgentLinkService(db: Db) {
   async function view(companyId: string, linkId: string): Promise<PrimaryAgentLink | null> {
     const evaluation = await evaluatePrimaryAgentLink(db, companyId, linkId, { record: false });
@@ -1016,6 +1107,15 @@ export function primaryAgentLinkService(db: Db) {
     return boundedLinkField(peerServer);
   }
 
+  /** The server that a person's own link names. Outside a round of Link my accounts it can only be this one. */
+  function personPeerServer(value: string, press?: CompanyPress) {
+    const named = primaryAgentLinkOrigin(value);
+    if (!press && named && named !== primaryAgentLinkOwnOrigin(db)) {
+      throw forbidden("Use Link my accounts.", { code: "round_required" });
+    }
+    return parsePeerServer(value);
+  }
+
   function ownOriginOrRefuse() {
     const own = primaryAgentLinkOwnOrigin(db);
     if (!own) throw unprocessable("This server has no public address links may use.", { code: CODES.noPublicOrigin });
@@ -1036,11 +1136,11 @@ export function primaryAgentLinkService(db: Db) {
      * and the company settings on, gets a random 32-byte token bound to this user, this company and the peer
      * origin. Only its SHA-256 hash and a short expiry are stored; the raw token is returned once.
      */
-    async createAccountLinkClaim(companyId: string, actorUserId: string, input: CreateAccountLinkClaim) {
+    async createAccountLinkClaim(companyId: string, actorUserId: string, input: CreateAccountLinkClaim, press?: CompanyPress) {
       boundedLinkField(actorUserId);
       const [company] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
       if (!company) throw notFound("Company not found");
-      const peerServer = parsePeerServer(input.peer.server);
+      const peerServer = personPeerServer(input.peer.server, press);
       const own = primaryAgentLinkOwnOrigin(db);
       const peerCompanyId = input.peer.companyId.toLowerCase();
       if (own && peerServer === own && peerCompanyId === companyId) {
@@ -1056,6 +1156,9 @@ export function primaryAgentLinkService(db: Db) {
         // hold the half. A full lock would deadlock with them.
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         const settings = await readLinkSettings(tx);
+        const remember = press ? await companyPress(tx, {
+          companyId, userId: actorUserId, peerServer, peerCompanyId, peerUserId: input.peer.userId,
+        }, press) : null;
         await assertBindable(tx, companyId, actorUserId, settings);
         const [existing] = await tx.select().from(primaryAgentAccountLinks).where(and(
           eq(primaryAgentAccountLinks.companyId, companyId),
@@ -1075,6 +1178,7 @@ export function primaryAgentLinkService(db: Db) {
             peerUserId: input.peer.userId, claimTokenHash: tokenHash, claimExpiresAt: expiresAt,
             acceptedAt: null, endedAt: null, endedReason: null, updatedAt: now,
           }).where(and(eq(primaryAgentAccountLinks.companyId, companyId), eq(primaryAgentAccountLinks.id, existing.id))).returning();
+          await remember?.({ claimId: updated!.id });
           return { row: updated! } as const;
         }
         await requireClaimSlot(tx, companyId, actorUserId, now);
@@ -1082,6 +1186,7 @@ export function primaryAgentLinkService(db: Db) {
           companyId, userId: actorUserId, peerServer, peerCompanyId, peerUserId: input.peer.userId,
           claimTokenHash: tokenHash, claimExpiresAt: expiresAt, createdAt: now, updatedAt: now,
         }).returning();
+        await remember?.({ claimId: created!.id });
         return { row: created! } as const;
       });
       if ("otherAccount" in outcome) {
@@ -1101,10 +1206,10 @@ export function primaryAgentLinkService(db: Db) {
      * and leaves both servers as they were. When the answer is lost after the peer's hello, the link stands; without
      * a hello the person asks the peer for a new claim and links again; the same way opens a half that ended (a replaced primary agent, a membership that came back).
      */
-    async linkOwnAccount(companyId: string, actorUserId: string, input: MakeOwnAccountLink): Promise<MakeOwnAccountLinkResult & { link?: PrimaryAgentLink }> {
+    async linkOwnAccount(companyId: string, actorUserId: string, input: MakeOwnAccountLink, press?: CompanyPress): Promise<MakeOwnAccountLinkResult & { link?: PrimaryAgentLink }> {
       boundedLinkField(actorUserId);
       const own = ownOriginOrRefuse();
-      const peerServer = input.peer.server === undefined ? own : parsePeerServer(input.peer.server);
+      const peerServer = input.peer.server === undefined ? own : personPeerServer(input.peer.server, press);
       if (peerServer === own) {
         const peerCompanyId = input.peer.companyId.toLowerCase();
         if (peerCompanyId === companyId) {
@@ -1127,7 +1232,7 @@ export function primaryAgentLinkService(db: Db) {
           const now = new Date();
           const localCompany = companyRows.find((row) => row.id === companyId)!;
           const peerCompany = companyRows.find((row) => row.id === peerCompanyId)!;
-          const existing = await tx.select().from(primaryAgentLinks).where(or(
+          const existing = await tx.select().from(primaryAgentLinks).where(and(attachedHalf, or(
             and(
               eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.userId, actorUserId),
               eq(primaryAgentLinks.peerServer, peerServer), eq(primaryAgentLinks.peerCompanyId, peerCompanyId),
@@ -1136,7 +1241,7 @@ export function primaryAgentLinkService(db: Db) {
               eq(primaryAgentLinks.companyId, peerCompanyId), eq(primaryAgentLinks.userId, actorUserId),
               eq(primaryAgentLinks.peerServer, peerServer), eq(primaryAgentLinks.peerCompanyId, companyId),
             ),
-          )).orderBy(primaryAgentLinks.companyId, primaryAgentLinks.id).for("update");
+          ))).orderBy(primaryAgentLinks.companyId, primaryAgentLinks.id).for("update");
           const localExisting = existing.find((row) => row.companyId === companyId) ?? null;
           const peerExisting = existing.find((row) => row.companyId === peerCompanyId) ?? null;
           for (const row of [localExisting, peerExisting]) {
@@ -1180,10 +1285,13 @@ export function primaryAgentLinkService(db: Db) {
             primaryAgentId: string; existing: PrimaryAgentLinkRow | null; needsWrite: boolean;
           }): Promise<Half> => {
             const { sideCompanyId, peerSideCompanyId, peerLabel, issuer, primaryAgentId, existing: row, needsWrite } = inputHalf;
+            const stops = needsWrite ? sharedStops(await stopGroup(tx, {
+              companyId: sideCompanyId, userId: actorUserId, peerCompanyId: peerSideCompanyId,
+            })) : {};
             if (!row) {
               await requireLinkSlot(tx, sideCompanyId, peerSideCompanyId);
               const [inserted] = await tx.insert(primaryAgentLinks).values({
-                companyId: sideCompanyId, userId: actorUserId, primaryAgentId, peerServer,
+                ...stops, companyId: sideCompanyId, userId: actorUserId, primaryAgentId, peerServer,
                 peerCompanyId: peerSideCompanyId, peerUserId: actorUserId, peerCompanyLabel: peerLabel,
                 checkedAt: now, localIssuer: issuer, madeByUserId: actorUserId, madeByKind: "person",
                 accountLinkId,
@@ -1204,7 +1312,7 @@ export function primaryAgentLinkService(db: Db) {
             }
             const previousEndedReason = row.endedReason;
             const [updated] = await tx.update(primaryAgentLinks).set({
-              endedAt: null, endedReason: null, primaryAgentId, checkedAt: now, localIssuer: issuer,
+              ...stops, endedAt: null, endedReason: null, primaryAgentId, checkedAt: now, localIssuer: issuer,
               peerCompanyLabel: peerLabel ?? row.peerCompanyLabel, peerUserId: actorUserId,
               peerRefusal: null, peerRefusalAt: null, madeByUserId: actorUserId, madeByKind: "person",
               accountLinkId, madeAt: now, updatedAt: now,
@@ -1252,19 +1360,18 @@ export function primaryAgentLinkService(db: Db) {
       const issuer = primaryAgentLinkIssuer(own, companyId);
       const now = new Date();
       const asUser: PrimaryAgentLinkActor = { actorType: "user", actorId: actorUserId };
+      if (!press) throw forbidden("Use Link my accounts.", { code: "round_required" });
+      const target = { companyId, userId: actorUserId, peerServer, peerCompanyId, peerUserId: input.peer.userId };
       const nearOutcome = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         const settings = await readLinkSettings(tx);
+        const remember = await companyPress(tx, target, press);
         await assertBindable(tx, companyId, actorUserId, settings);
-        const [existing] = await tx.select().from(primaryAgentLinks).where(and(
-          eq(primaryAgentLinks.companyId, companyId),
-          eq(primaryAgentLinks.userId, actorUserId),
-          eq(primaryAgentLinks.peerServer, peerServer),
-          eq(primaryAgentLinks.peerCompanyId, peerCompanyId),
-        )).for("update");
+        const history = await unlinkedHistory(tx, target);
+        const existing = history.live ?? history.same;
         if (existing) {
-          if (existing.peerUserId !== input.peer.userId) {
+          if (existing.peerUserId !== input.peer.userId || existing.madeByKind !== "person") {
             return { conflict: await adminView(tx, await evaluateRow(tx, existing, { record: false, settings })) } as const;
           }
           // An ended half stays ended until the other server has accepted the claim: a refusal changes nothing here.
@@ -1273,7 +1380,7 @@ export function primaryAgentLinkService(db: Db) {
         }
         const [taken] = await tx.select().from(primaryAgentLinks).where(and(
           eq(primaryAgentLinks.companyId, companyId),
-          eq(primaryAgentLinks.peerCompanyId, peerCompanyId),
+          eq(primaryAgentLinks.peerCompanyId, peerCompanyId), attachedHalf,
           or(
             eq(primaryAgentLinks.userId, actorUserId),
             and(eq(primaryAgentLinks.peerServer, peerServer), eq(primaryAgentLinks.peerUserId, input.peer.userId)),
@@ -1282,13 +1389,15 @@ export function primaryAgentLinkService(db: Db) {
         if (taken) {
           return { taken: taken.userId === actorUserId ? await adminView(tx, await evaluateRow(tx, taken, { record: false, settings })) : null } as const;
         }
+        if (history.full) throw conflict("Account link limit reached.", { code: CODES.linkLimit });
         const currentAgent = await currentPrimaryAgentId(tx, companyId, actorUserId);
         await requireLinkSlot(tx, companyId, peerCompanyId);
         const [created] = await tx.insert(primaryAgentLinks).values({
-          companyId, userId: actorUserId, primaryAgentId: currentAgent, peerServer, peerCompanyId,
+          ...history.stops, companyId, userId: actorUserId, primaryAgentId: currentAgent, peerServer, peerCompanyId,
           peerUserId: input.peer.userId, peerCompanyLabel: input.peer.companyName?.trim() || null,
           checkedAt: now, localIssuer: issuer, madeByUserId: actorUserId, madeByKind: "person",
         }).returning();
+        await remember({ linkId: created!.id });
         return { near: created!, created: true } as const;
       });
       if ("conflict" in nearOutcome && nearOutcome.conflict) throw new PrimaryAgentLinkConflict(nearOutcome.conflict);
@@ -1318,8 +1427,10 @@ export function primaryAgentLinkService(db: Db) {
         const tx = rawTx as unknown as Db;
         // The company first: the other server may be using this person's own claim here at this moment.
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        const remember = await companyPress(tx, target, press);
         const [locked] = await tx.select().from(primaryAgentLinks).where(halfIn(companyId, near.id)).for("update");
         if (!locked) throw notFound("Link not found");
+        await remember({ linkId: locked.id });
         const finishedAt = new Date();
         if (claimId) {
         const own = [
@@ -1392,7 +1503,7 @@ export function primaryAgentLinkService(db: Db) {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         const settings = await readLinkSettings(tx);
         const [existing] = await tx.select().from(primaryAgentLinks).where(and(
-          eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.userId, input.userId),
+          attachedHalf, eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.userId, input.userId),
           eq(primaryAgentLinks.peerServer, peerServer), eq(primaryAgentLinks.peerCompanyId, peerCompanyId),
         )).for("update");
         if (existing) {
@@ -1401,13 +1512,17 @@ export function primaryAgentLinkService(db: Db) {
           }
           const evaluation = await evaluateRow(tx, existing, { record: true, settings });
           const row = evaluation.link;
+          if (peerServer !== own && row.madeByKind === "person" && row.endedReason) {
+            throw conflict("The person must link their accounts again.", { code: CODES.personLinkRequired });
+          }
           if (!(row.endedReason && row.endedAt && checkedAt > row.endedAt)) {
             return { linkId: row.id, created: false, remade: false, publications: [] as ActivityPublication[] };
           }
           const current = await assertBindable(tx, companyId, input.userId, settings);
           const now = new Date();
+          const stops = sharedStops(await stopGroup(tx, row));
           const [remade] = await tx.update(primaryAgentLinks).set({
-            endedAt: null, endedReason: null, primaryAgentId: current, checkedAt, localIssuer: issuer,
+            ...stops, endedAt: null, endedReason: null, primaryAgentId: current, checkedAt, localIssuer: issuer,
             peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: boundedLinkField(madeBy), madeAt: now, peerRefusal: null, peerRefusalAt: null,
             updatedAt: now,
           }).where(halfIn(row.companyId, row.id)).returning();
@@ -1420,17 +1535,24 @@ export function primaryAgentLinkService(db: Db) {
           return { linkId: row.id, created: false, remade: true, publications: [publication] };
         }
         const [taken] = await tx.select().from(primaryAgentLinks).where(and(
-          eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.peerCompanyId, peerCompanyId),
+          attachedHalf, eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.peerCompanyId, peerCompanyId),
           or(
             eq(primaryAgentLinks.userId, input.userId),
             and(eq(primaryAgentLinks.peerServer, peerServer), eq(primaryAgentLinks.peerUserId, input.peer.userId)),
           ),
         )).limit(1);
         if (taken) return { conflict: await adminView(tx, await evaluateRow(tx, taken, { record: false, settings })) };
+        const history = await unlinkedHistory(tx, {
+          companyId, userId: input.userId, peerCompanyId, peerServer, peerUserId: input.peer.userId,
+        });
+        if (peerServer !== own && history.same) {
+          throw conflict("The person must link their accounts again.", { code: CODES.personLinkRequired });
+        }
+        if (history.full) throw conflict("Account link limit reached.", { code: CODES.linkLimit });
         const current = await assertBindable(tx, companyId, input.userId, settings);
         await requireLinkSlot(tx, companyId, peerCompanyId);
         const [created] = await tx.insert(primaryAgentLinks).values({
-          companyId, userId: input.userId, primaryAgentId: current, peerServer, peerCompanyId,
+          ...history.stops, companyId, userId: input.userId, primaryAgentId: current, peerServer, peerCompanyId,
           peerUserId: input.peer.userId, peerCompanyLabel: label, checkedAt, localIssuer: issuer, madeByUserId: boundedLinkField(madeBy),
         }).returning();
         await recordPrimaryAgentLinkAudit(tx, {
@@ -1513,7 +1635,7 @@ export function primaryAgentLinkService(db: Db) {
       publishAll([result.publication]);
       if (result.changed) {
         if (input.kind === "admin") evictPrimaryAgentLinkKeySetCache({ peerServer: result.row.peerServer, peerCompanyId: result.row.peerCompanyId });
-        await sendStopNotice(db, result.row);
+        if (result.row.endedReason !== "account_unlinked") await sendStopNotice(db, result.row);
       }
       return (await view(companyId, linkId))!;
     },
@@ -1526,24 +1648,33 @@ export function primaryAgentLinkService(db: Db) {
       const asUser: PrimaryAgentLinkActor = { actorType: "user", actorId: input.actorUserId };
       const result = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
+        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
         const row = await lockedHalf(tx, companyId, linkId, input.kind === "person" ? input.personUserId : undefined);
-        const stopped = input.kind === "person" ? row.personStoppedAt : row.adminStoppedAt;
-        if (!stopped) return { publication: null, changed: false };
+        if (row.endedReason === "account_unlinked") throw forbidden("An unlinked account cannot be restarted.");
+        const personal = input.kind === "person";
+        const stopped = (half: PrimaryAgentLinkRow) => personal ? half.personStoppedAt : half.adminStoppedAt;
+        if (!stopped(row)) return [];
+        const affected = (await stopGroup(tx, row)).filter(stopped);
         const now = new Date();
-        const [updated] = await tx.update(primaryAgentLinks).set(input.kind === "person"
+        const ids = affected.map(half => half.id);
+        await tx.update(primaryAgentLinks).set(personal
           ? { personStoppedAt: null, updatedAt: now }
           : { adminStoppedAt: null, adminStoppedByUserId: null, updatedAt: now })
-          .where(halfIn(row.companyId, row.id)).returning();
-        await advanceGenerations(tx, row.companyId, [row.id], input.kind === "person" ? "person_restarted" : "admin_restarted");
-        await recordPrimaryAgentLinkAudit(tx, {
-          companyId, linkId: row.id, event: "link_restarted", stopKind: input.kind, userId: row.userId,
-          primaryAgentId: row.primaryAgentId, localGeneration: row.stopGeneration + 1, ...asUser,
-        });
-        const { publication } = await linkActivity(tx, updated!, asUser, "primary_agent_link.restarted", { stopKind: input.kind });
-        return { publication, changed: true };
+          .where(and(groupOf(row), inArray(primaryAgentLinks.id, ids)));
+        await advanceGenerations(tx, row.companyId, ids, personal ? "person_restarted" : "admin_restarted");
+        const publications: ActivityPublication[] = [];
+        for (const half of affected) {
+          await recordPrimaryAgentLinkAudit(tx, {
+            companyId, linkId: half.id, event: "link_restarted", stopKind: input.kind, userId: half.userId,
+            primaryAgentId: half.primaryAgentId, localGeneration: half.stopGeneration + 1, ...asUser,
+          });
+          const { publication } = await linkActivity(tx, half, asUser, "primary_agent_link.restarted", { stopKind: input.kind });
+          publications.push(publication);
+        }
+        return publications;
       });
-      publishAll([result.publication]);
-      if (result.changed) await announcePrimaryAgentLinkState(db, companyId, linkId);
+      publishAll(result);
+      if (result.length) await announcePrimaryAgentLinkState(db, companyId, linkId);
       return (await view(companyId, linkId))!;
     },
 
@@ -1567,6 +1698,7 @@ export function primaryAgentLinkService(db: Db) {
         const moving = peerServer !== undefined && peerServer !== row.peerServer;
         let current: string | null = null;
         if (moving) {
+          if (row.madeByKind === "person") throw forbidden("A person chooses their own account.");
           if (!checkedAt || checkedAt <= row.checkedAt) {
             throw unprocessable("A new address for the other server needs a checkedAt later than the link's.", { code: CODES.checkedAtRequired });
           }
@@ -1574,7 +1706,7 @@ export function primaryAgentLinkService(db: Db) {
             throw unprocessable("A company cannot be linked to itself.", { code: CODES.selfLink });
           }
           const [taken] = await tx.select().from(primaryAgentLinks).where(and(
-            eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.peerCompanyId, row.peerCompanyId),
+            attachedHalf, eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.peerCompanyId, row.peerCompanyId),
             eq(primaryAgentLinks.peerServer, peerServer), ne(primaryAgentLinks.id, row.id),
             or(eq(primaryAgentLinks.userId, row.userId), eq(primaryAgentLinks.peerUserId, row.peerUserId)),
           )).limit(1);

@@ -11,13 +11,11 @@ and each half governs both directions at its own end.
 A signed-in person links their own accounts in two companies on one server in
 one call (`POST /api/companies/{companyId}/primary-agent-account-links`): both
 halves are checked and written in one transaction and confirmed by the
-automatic `hello`. Across two servers they make a one-time code on one of them
-(`POST .../primary-agent-account-links/claims`, valid for ten minutes) and give it
-to the same call on the other. The other server says `hello` before it answers: once
-that has arrived the link stands, even when the answer is lost. When neither
-arrives, or when a link has ended because the person's primary agent changed or their membership came back,
-they make a new code and call again: a half that exists stays as it is, an ended
-one opens again, and a stop is never lifted. A success does not say
+automatic `hello`. Across two servers use **Link my accounts** instead. Neither
+direct company route accepts a cross-server request: `403 round_required`. The page makes and uses
+each one-time code only within the confirmed round. The other server says
+`hello` before it answers: once that arrives the company link stands, even when
+the answer is lost. A stop is never lifted by making a link again. A success does not say
 that the link is open: read its `state`, which can be `stopped`. A `4xx` refusal of the other
 server is passed on with its status, and with its code when this server knows it, else as
 `invalid_answer`: so its limit of changes arrives as `429 invalid_answer`. When it gives
@@ -39,6 +37,123 @@ older version of the server that saves the settings can turn links on again.
 Only an instance admin changes the guard or the kill switch. A Cloud
 experimental-settings manager cannot change the guard, and an assistant
 connection cannot change either.
+
+## Link my accounts
+
+Open **Link my accounts** in the account menu or go to `/link-accounts`, even
+if you have no company. Check your login, give the other server's full origin
+and choose the companies to include. Press **Link**. Your browser visits the
+other server and returns automatically to check it holds both sessions. Check
+both exact logins, leave only the companies you want checked, and press **Link**
+there. Sign in on each server's own site; after 15 minutes the button asks for
+your password too. These steps accept a local authenticated session only, not
+the implicit board, an agent, a support login, an API key, a Cloud handoff or a
+sign-in without a password.
+
+The whole round lasts 15 minutes from your first press. Both servers must list
+each other and have links enabled. Nothing on this page changes the list or a
+switch. With no companies selected the accounts alone are linked. A company
+that is off, lacks a main agent or has reached its limit does not undo the
+account link. New memberships are not added automatically. Email never
+chooses the login. Up to 64 company combinations can be selected per round.
+If there are more, the first 64 start checked. The page marks the ones left
+out. Uncheck one before adding another.
+Only the browser carries company names for display; servers exchange IDs.
+A name from another server stays on its own line: blanks become one space and
+it ends after 100 characters. Why a company was not linked is said in this
+page's own words; the other server gives only a code.
+
+When a link is confirmed or ended, each server shows a short notice to its
+own login, even without a company. Follow **Review account links** to see the
+local list. Dismissing the notice in the session that made the change hides
+it only there. Other sessions, including new ones, still see it until another
+session dismisses it. Only a digest of the changing session ID is kept in
+the notice audit. Waiting is not
+permission to send messages. The starting server decides. If an answer goes
+missing the servers ask about that same link ID; a timeout is not a refusal.
+When the deadline passes, you can unlink even if the other side still has
+not answered. **Unlink** accepts your existing session without a password.
+It takes effect locally immediately. Failed deliveries retry after 30 seconds,
+2 minutes, 10 minutes, 1 hour, then every 6 hours until acknowledged. Unsettled
+links use the same backoff after the round deadline, even off the list. To undo all links for this login on this server,
+check the list and confirm **Unlink this account from everything**. Earlier
+company links without an account link have Stop, not Unlink.
+
+The two logins and the company links have distinct records. Unlink ends the
+associated halves with `account_unlinked`, advances their generations, cancels
+waiting messages that never left, and releases their thread assignments. A
+message that left without an answer stays `not_confirmed` with the reason
+`may_have_arrived`. It is not sent over an ended link or to a replacement
+login. History remains.
+The same two logins reuse their thread; a different login starts a new one.
+For this login and these two companies, the latest outstanding personal
+stop and the latest outstanding administrator stop carry over independently,
+including from older ended links. A stop on an ended link affects the next
+opening, not a different link already open. Restart on the live link clears
+that kind of stop across its history and records each lift. An account-unlinked
+half cannot itself be restarted. For other ends, such as a replaced primary
+agent, lifting a stop does not remove the end. An administrator trying to remake a person’s ended
+cross-server link receives `409 person_link_required`. The person must link
+again. Administrative remakes on one server keep the usual checks. A person can
+have eight such historical halves with one other company before a new login
+there is refused. Unlink is not subject to this limit. On an older build an
+administrator can remake an ended half with a later check time; this does
+not reopen the other half, so messages cannot pass through that link.
+
+### Server signing key and trust
+
+The server has a separate ES256 key encrypted by the same local provider as
+company keys. It signs only approval, one read of a press, finish, status,
+cancel and unlink. It cannot sign messages, connection tokens or acts. No
+answer is signed. The receiving server checks the purpose, destination,
+lifetime, single-use statement ID and pinned public key. Initial trust comes
+from the operator-listed HTTPS address. Exchange requests are limited to
+128 KiB. An address change or a failed check never silently replaces a pin.
+
+A signed call between servers that is not accepted is answered five seconds
+after it came in. On a first contact the other server has those five seconds to
+read this server's key; a key that arrives later is saved for the next try. At
+most 256 such calls wait. One more ends the wait of the oldest. The answers of
+this exchange carry no `Server-Timing` header.
+
+A freshly signed-in instance admin can POST `{"step":"begin"}` and then
+`{"step":"complete"}` to `/api/person-links/rotate`. Completion uses the
+current key to announce its successor to listed pinned peers before switching.
+An unacknowledged successor leaves the current key active. So does one that
+this server cannot open or that does not match its ID: `complete` then answers
+`{"rotated":false}`, and only the emergency change replaces it. Rotation also
+works while the guard is off or the kill switch is on, locally or remotely.
+Accepting a successor does not enable links. For an exposed, missing or damaged
+key use `{"step":"emergency"}` instead, in this order:
+
+1. On **every** server linked to the affected server, take the affected
+   server off the operator list and start the server that takes calls. It
+   forgets only the unlisted pins. It does not end the links.
+2. On the affected server make the emergency change.
+3. Only then restore the entry on each other server and start it again.
+   Its next exchange reads the new public key from the listed origin.
+   Restoring the entry too soon may trust the stolen key again.
+
+A missing or empty list at startup forgets **all** pins. Invalid entries do
+not count. Every restored address is trusted anew. Standby and command-line
+processes do not reset pins. The insecure loopback option is for isolated
+tests only; supply an explicit nonempty list to test removal.
+
+With the server key and a link ID an intruder could end the link. Where
+automatic company links exist they could cause unusable company links to be
+made. Control of the server address alone can falsely answer that no link
+exists; this exchange does not treat ordinary HTTP errors as that answer.
+Control of both could let someone invent companies, publish their keys and
+act as already-linked people in those companies to the extent the receiving
+server permits. This version permits messages and stops, not reading or
+changing an agent. Neither key nor address replaces the two local presses
+for a new person. The kill switch, the list, stops and Unlink limit exposure.
+
+Each login can start or receive 60 visits an hour, with 20 open steps. A visit
+to an address that this server does not accept counts too. Failed
+or cancelled steps expire from storage after a day. An unanswered Unlink
+stays pending. The local account audit retains at most 4,096 recent outcomes
+per login, without names, addresses, cookies or codes.
 
 ## What is trusted, and what is not
 
@@ -161,7 +276,7 @@ A server's address for links is an origin only, over https, on a name: not an IP
 literal and not `localhost`. A link may name only this server itself or one that
 its operator listed in `PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS`, as comma-separated
 origins; without that list links stay inside the server. Any other server gets
-`422 peer_server_not_approved` when a link, a claim or a move names it, and
+`422 peer_server_not_approved` when an administrator's link or a move names it, and
 `404 no_link` when it calls. A server taken off the list is not called and not
 answered from then on. On an isolated TEST box, and only there, setting
 `PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK=true` also allows http on

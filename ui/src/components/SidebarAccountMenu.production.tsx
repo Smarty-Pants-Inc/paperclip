@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import {
   BookOpen,
+  Link2,
   Flag,
   LogOut,
   type LucideIcon,
@@ -298,6 +299,9 @@ export function SidebarAccountMenu({
                   onClick={closeNavigationChrome}
                 />
               ) : null}
+              {deploymentMode === "authenticated" && (
+                <MenuAction label="Link my accounts" description="Connect your logins on two servers." icon={Link2} topLevel href="/link-accounts" onClick={closeNavigationChrome} />
+              )}
               <MenuAction
                 label="Documentation"
                 description="Open Paperclip docs in a new tab."

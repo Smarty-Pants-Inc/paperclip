@@ -14,6 +14,7 @@ export function primaryAgentLinkStateText(link: PrimaryAgentLinkForPerson): stri
   if (link.state === "stopped") {
     if (link.stoppedBy === "person") return "Stopped by you";
     if (link.stoppedBy === "admin") return "Stopped by an admin";
+    if (link.stoppedBy === "account_unlinked") return "Ended: accounts unlinked";
     if (link.stoppedBy === "membership_ended") return "Ended: membership";
     if (link.stoppedBy === "primary_agent_replaced") return "Ended: primary agent changed";
     return "Stopped on the other side";

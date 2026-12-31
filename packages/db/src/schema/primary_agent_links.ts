@@ -5,7 +5,7 @@ import { companies } from "./companies.js";
 import { issues } from "./issues.js";
 import { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
 
-export type PrimaryAgentLinkEndedReason = "membership_ended" | "primary_agent_replaced";
+export type PrimaryAgentLinkEndedReason = "membership_ended" | "primary_agent_replaced" | "account_unlinked";
 export type PrimaryAgentLinkMadeByKind = "admin" | "person";
 export type PrimaryAgentLinkPeerRefusal = "stopped" | "paused";
 
@@ -75,14 +75,16 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
   personPeerCompanyUq: uniqueIndex("primary_agent_links_person_peer_company_uq")
-    .on(table.companyId, table.userId, table.peerServer, table.peerCompanyId),
+    .on(table.companyId, table.userId, table.peerServer, table.peerCompanyId)
+    .where(sql`${table.endedReason} is distinct from 'account_unlinked'`),
   peerLoginUq: uniqueIndex("primary_agent_links_peer_login_uq")
-    .on(table.companyId, table.peerServer, table.peerCompanyId, table.peerUserId),
+    .on(table.companyId, table.peerServer, table.peerCompanyId, table.peerUserId)
+    .where(sql`${table.endedReason} is distinct from 'account_unlinked'`),
   threadUq: uniqueIndex("primary_agent_links_thread_uq").on(table.threadIssueId),
   companyPersonIdx: index("primary_agent_links_company_person_idx").on(table.companyId, table.userId),
   endedReasonCheck: check(
     "primary_agent_links_ended_reason_check",
-    sql`${table.endedReason} is null or ${table.endedReason} in ('membership_ended', 'primary_agent_replaced')`,
+    sql`${table.endedReason} is null or ${table.endedReason} in ('membership_ended', 'primary_agent_replaced', 'account_unlinked')`,
   ),
   peerRefusalCheck: check(
     "primary_agent_links_peer_refusal_check",

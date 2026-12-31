@@ -1550,6 +1550,9 @@ const PUBLIC_OPERATIONS = new Set([
   // The other server of a primary agent link reads a company's link key set and calls the exchange with a signed statement.
   "GET /oidc/companies/{companyId}/primary-agent-links/jwks.json",
   "POST /api/primary-agent-link-exchange",
+  // The other server of a linked account reads this server's public key and calls with a signed message.
+  "GET /api/person-links/exchange/key",
+  "POST /api/person-links/exchange/{kind}",
 ]);
 
 const BOARD_ONLY_PREFIXES = [
@@ -1913,6 +1916,9 @@ function isVoiceSessionOperation(path: string) { return /^\/api\/companies\/\{co
 /** Board operations that only a person signed in through the browser may call: a board key is refused too. */
 const SESSION_BOUND_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/primary-agent/me/listing",
+  "GET /api/person-links",
+  "GET /api/person-links/notices",
+  "POST /api/person-links/{kind}",
 ]);
 
 /** A sentence added to an operation's registered description, kept apart so a change to that registration merges cleanly. */
@@ -2662,17 +2668,77 @@ for (const [action, summary] of [
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/primary-agent-account-links", tags: ["primary-agent-links"],
   summary: "Link my own accounts in two companies",
-  description: `${primaryAgentLinkPersonNote} With peer.server omitted, or this server's own origin, both halves are checked and written together: peer.userId must be the caller, who must be an active member with a primary agent in both companies. With another server, claimToken is required: the person mints it signed in on that server, which checks it before it writes its half; a refused claim removes a half this call made. Answers 201 when a half was made, else 200. Never clears a stored stop. 403 not_link_person for another person's account on this server. 409 peer_conflict (with the existing link, or link null when the account is linked with somebody else) or link_limit, 422 self_link, invalid_peer_server, peer_server_not_approved, claim_required, no_public_origin, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large. When the other server refuses, its 4xx status is passed on, with its code when this server knows it: 401 assertion_invalid, 403 or 404 claim_invalid, 404 no_link, 409 claim_replayed, claim_expired, peer_conflict, link_limit or paused, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin. Any other code of its becomes invalid_answer: its limit of changes arrives here as 429 invalid_answer, while 429 link_change_limit is this server's own. 502 unreachable or invalid_answer when it gives no usable answer, a 5xx included. A success does not say that the link is open: a stop that stands on either side stays. Treat a code not named here by its status. Read link.state, or links[].state on one server: open, waiting_for_peer, stopped, paused or needs_reissue.`,
+  description: `${primaryAgentLinkPersonNote} With peer.server omitted, or this server's own origin, both halves are checked and written together: peer.userId must be the caller, who must be an active member with a primary agent in both companies. Another server is refused with 403 round_required: accounts on two servers are linked with Link my accounts. Answers 201 when a half was made, else 200. Never clears a stored stop. 403 not_link_person for another person's account on this server. 409 peer_conflict (with the existing link, or link null when the account is linked with somebody else) or link_limit, 422 self_link, invalid_peer_server, no_public_origin, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large. A success does not say that the link is open: a stop that stands on either side stays. Treat a code not named here by its status. Read links[].state: open, waiting_for_peer, stopped, paused or needs_reissue.`,
   request: { params: primaryAgentLinkParams, body: jsonBody(makeOwnAccountLinkSchema) },
-  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: { ...r.unauthorized, description: "Not signed in, or assertion_invalid: the other server refused this server's signed statement" }, 403: { ...r.forbidden, description: "signed_in_person_required, not_link_person, or claim_invalid from the other server" }, 404: { ...r.notFound, description: "Company not found, or claim_invalid or no_link from the other server" }, 409: { ...r.conflict, description: "peer_conflict, link_limit (a company at capacity, here or on the other server, or a half's 4,096 recorded changes), or the other server's claim_replayed, claim_expired or paused" }, 422: { ...r.unprocessable, description: "Cannot link these accounts: one of the codes above" }, 429: { ...linkChangeLimit, description: `${linkChangeLimit.description} With the code invalid_answer: a limit of the other server.` }, 502: { description: "The other server gave no usable answer: unreachable or invalid_answer" } },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: { ...r.forbidden, description: "signed_in_person_required, not_link_person or round_required" }, 404: { ...r.notFound, description: "Company not found" }, 409: { ...r.conflict, description: "peer_conflict or link_limit (a company at capacity, or a half's 4,096 recorded changes)" }, 422: { ...r.unprocessable, description: "Cannot link these accounts: one of the codes above" }, 429: linkChangeLimit },
 });
 
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/primary-agent-account-links/claims", tags: ["primary-agent-links"],
   summary: "Mint a claim for linking my account here from another server",
-  description: `${primaryAgentLinkPersonNote} A single-use token for the named account and company on the other server, valid for at most 10 minutes and shown only in this answer; this server stores its hash. After a lost answer or an end the person makes a new claim and links again. Rely only on the newest claim for the same two companies: an older or unused one may be removed at any time. 409 peer_conflict when the person already has a link there, or a used claim, for another account than the one named; link_limit at 64 claims of one person in a company. 422 self_link, invalid_peer_server, peer_server_not_approved, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or link_field_too_long.`,
+  description: `${primaryAgentLinkPersonNote} Another server is refused with 403 round_required: Link my accounts makes and uses these tokens within its own round. A single-use token for the named account and company, valid for at most 10 minutes and shown only in this answer; this server stores its hash. After a lost answer or an end the person makes a new claim and links again. Rely only on the newest claim for the same two companies: an older or unused one may be removed at any time. 409 peer_conflict when the person already has a link there, or a used claim, for another account than the one named; link_limit at 64 claims of one person in a company. 422 self_link, invalid_peer_server, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or link_field_too_long.`,
   request: { params: primaryAgentLinkParams, body: jsonBody(createAccountLinkClaimSchema) },
-  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: { ...r.conflict, description: "peer_conflict (another account over there is linked, or named in a used claim) or link_limit (64 claims)" }, 422: { ...r.unprocessable, description: "Cannot make a claim: one of the codes above" } },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: { ...r.forbidden, description: "signed_in_person_required or round_required" }, 404: r.notFound, 409: { ...r.conflict, description: "peer_conflict (another account over there is linked, or named in a used claim) or link_limit (64 claims)" }, 422: { ...r.unprocessable, description: "Cannot make a claim: one of the codes above" } },
+});
+
+const personLinkNote = "Link my accounts, for the person signed in, in a browser session and for their own account only: agents, keys, assistant connections, support logins and the implicit local board are refused with 403.";
+
+registry.registerPath({
+  method: "get", path: "/api/person-links", tags: ["primary-agent-links"],
+  summary: "My linked accounts on other servers",
+  description: `${personLinkNote} The person's account and companies here, whether this sign-in is recent enough to confirm a link (fresh), whether links are on (enabled), and their linked accounts and open steps. legacy lists links that were made without linking the accounts.`,
+  responses: { 200: r.ok(), 403: r.forbidden, 503: r.serverError },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/person-links/notices", tags: ["primary-agent-links"],
+  summary: "The newest notice about my linked accounts",
+  description: `${personLinkNote} One notice at a time, or null: an account of theirs was linked, or a link ended. It names no company and no other account.`,
+  responses: { 200: r.ok(), 403: r.forbidden, 503: r.serverError },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/person-links/{kind}", tags: ["primary-agent-links"],
+  summary: "One step of linking my accounts on two servers",
+  description: `${personLinkNote} The request must come from this server's own page (Origin). start, visit, bind, read, confirm, claim and redeem are the steps of one round, in one browser, within 15 minutes; confirming on each server links both accounts and the main agents of the companies left ticked. start, confirm and rotate need a recent sign-in. cancel gives up an open step, unlink ends a linked account and every link that rests on it, dismiss closes a notice. rotate changes this server's own key for these links and is for instance administrators. Each kind takes exactly its own fields. Each login has 60 starts and visits an hour. 403 without a detail when a step does not fit; claim and redeem also pass on the refusals of the link between two companies, with their code.`,
+  request: {
+    params: z.object({ kind: z.enum(["start", "visit", "bind", "read", "confirm", "claim", "redeem", "rotate", "cancel", "unlink", "dismiss"]) }),
+    body: jsonBody(z.object({
+      peer: z.string().optional().describe("start, visit: the other server's origin"),
+      account: z.string().optional().describe("start, confirm: my account id here"),
+      other: z.string().optional().describe("confirm: the account id shown for the other server"),
+      companies: z.array(z.unknown()).max(64).optional().describe("start: company ids; confirm: pairs of local and remote"),
+      round: z.string().optional().describe("visit, bind"),
+      deadline: z.string().optional().describe("visit"),
+      id: z.string().optional().describe("bind, read, confirm, claim, redeem, cancel, unlink"),
+      challenge: z.string().optional().describe("bind"),
+      code: z.string().optional().describe("read"),
+      local: z.string().optional().describe("claim, redeem: my company here"),
+      remote: z.string().optional().describe("claim, redeem: my company there"),
+      claimToken: z.string().optional().describe("redeem"),
+      step: z.enum(["begin", "complete", "emergency"]).optional().describe("rotate"),
+      event: z.string().optional().describe("dismiss: the notice"),
+    })),
+  },
+  responses: { 200: r.ok(), 201: r.ok(), 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: r.tooManyRequests, 503: r.serverError },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/person-links/exchange/key", tags: ["primary-agent-links"],
+  summary: "This server's public key for linked accounts",
+  description: "Server to server. The public half of the key with which this server signs its calls about linked accounts, for the servers that it links with.",
+  responses: { 200: r.ok(), 403: r.forbidden, 503: r.serverError },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/person-links/exchange/{kind}", tags: ["primary-agent-links"],
+  summary: "A signed call from the other server of a linked account",
+  description: "Server to server. Authenticated only by the signature of the calling server's own key over the message, which names both servers, the time, a number used once and the request. A call that is not accepted gets 403.",
+  request: {
+    params: z.object({ kind: z.enum(["approval", "read", "finish", "status", "cancel", "unlink"]) }),
+    body: jsonBody(z.object({ message: z.string(), signature: z.string() }).strict()),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 403: r.forbidden, 413: r.payloadTooLarge, 415: { description: "The body is not JSON" }, 503: r.serverError },
 });
 
 registry.registerPath({

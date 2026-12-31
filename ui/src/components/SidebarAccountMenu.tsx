@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import {
   BookOpen,
+  Link2,
   Flag,
   LogOut,
   Settings,
@@ -304,6 +305,9 @@ export function SidebarAccountMenu({
                   onClick={closeNavigationChrome}
                 />
               ) : null}
+              {deploymentMode === "authenticated" && (
+                <MenuAction label="Link my accounts" icon={Link2} topLevel href="/link-accounts" onClick={closeNavigationChrome} />
+              )}
               <MenuAction
                 label="Documentation"
                 icon={BookOpen}

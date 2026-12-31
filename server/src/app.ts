@@ -217,7 +217,9 @@ import { recentTaskRoutes } from "./routes/recent-tasks.js";
 import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
-import { primaryAgentLinkExchangeRoutes, primaryAgentLinkRoutes, primaryAgentRoutes } from "./routes/primary-agent.js";
+import { initializePersonLinks } from "./services/person-link-exchange.js";
+import { personLinkDelivery } from "./services/person-links.js";
+import { personLinkExchangeRoutes, personLinkRoutes, primaryAgentLinkExchangeRoutes, primaryAgentLinkRoutes, primaryAgentRoutes } from "./routes/primary-agent.js";
 import { configurePrimaryAgentLinkOrigin, purgeExpiredLinkStatements } from "./services/primary-agent-link-trust.js";
 import { primaryAgentListingRoutes } from "./routes/primary-agent-listing.js";
 import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
@@ -586,8 +588,8 @@ export async function createApp(
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
   const serverTiming = apiServerTiming();
-  // Fork: only pages of this server read the header; the link exchange answers another server.
-  app.use("/api", (req, res, next) => /^\/primary-agent-link-exchange\/?$/i.test(req.path) ? next() : serverTiming(req, res, next));
+  // Fork: only pages of this server read the header; the link exchanges answer another server.
+  app.use("/api", (req, res, next) => /^\/(?:person-links\/exchange(?:\/|$)|primary-agent-link-exchange\/?$)/i.test(req.path) ? next() : serverTiming(req, res, next));
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
   // Authenticated internal peer-to-peer mesh endpoint. Mounted after
@@ -646,6 +648,17 @@ export async function createApp(
   let dotPrincipalOAuth: ReturnType<typeof createPublicMcpOAuth> | null = null;
   const dotPrincipalHttp = createDotPrincipalHttp(() => dotPrincipalOAuth, { db });
   app.use(dotPrincipalHttp.bodyParser);
+  // Apply the smaller limit to the complete exchange path, including unknown
+  // purposes and mixed case, before the general JSON parser sees any bytes.
+  const exchangeJson = express.json({ limit: "128kb", inflate: false });
+  app.use("/api/person-links/exchange", (req, res, next) => {
+    if (req.method === "GET" && !req.headers["content-length"] && !req.headers["transfer-encoding"]) return next();
+    if (!req.is("application/json")) return res.sendStatus(415);
+    exchangeJson(req, res, (error?: { status?: number }) => {
+      if (error) return res.sendStatus(error.status === 413 ? 413 : 400);
+      next();
+    });
+  });
   const jsonBodyParser = express.json({ limit: DEFAULT_JSON_BODY_LIMIT, verify: captureRawBody });
   // File tickets authenticate before parsing bytes; JSON attachments and computer file upload streams must remain raw bytes too.
   const isRawComputerTransferPut = (req: ExpressRequest) =>
@@ -773,6 +786,15 @@ export async function createApp(
     logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link statement sweep failed");
   });
   app.use("/api", primaryAgentLinkExchangeRoutes(db));
+  if (!isWarmStandby()) await initializePersonLinks(db).catch(() => logger.warn("Account link exchange unavailable"));
+  app.use("/api/person-links", async (_req, res, next) => {
+    if (isWarmStandby()) return res.sendStatus(503);
+    try {
+      await initializePersonLinks(db);
+      next();
+    } catch { res.sendStatus(503); }
+  });
+  app.use("/api", personLinkExchangeRoutes(db));
   if (opts.deploymentMode === "local_trusted") app.use("/api", localOperatorCredential().signInRoutes());
   // Internal OpenRouter trial inference proxy (authenticated strictly by
   // ephemeral per-run `pctrial_` bearer token, not board cookies or agent API
@@ -1099,6 +1121,7 @@ export async function createApp(
   apiDispatch.use(resourceMembershipRoutes(db));
   apiDispatch.use(primaryAgentRoutes(db, primaryPolicy));
   apiDispatch.use(primaryAgentLinkRoutes(db));
+  apiDispatch.use(personLinkRoutes(db));
   apiDispatch.use(primaryAgentListingRoutes(db));
   apiDispatch.use(workspacePreferenceRoutes(db));
   apiDispatch.use(inboxDismissalRoutes(db));
@@ -1614,6 +1637,7 @@ export async function createApp(
   const importSpoolCleanup = registerImportSpoolCleanupWork(db, deliveryWork,
     resolveDefaultImportTransferSpoolRoot(), () => !isWarmStandby() && !isIdleTaskDrainActive());
   registerBrowserUseCleanup(deliveryWork, browserUse, () => !isIdleTaskDrainActive());
+  deliveryWork.register(DELIVERY_QUEUES.personLinks, personLinkDelivery(db));
   deliveryWork.register(DELIVERY_QUEUES.claimLeaseExpiry, createClaimLeaseExpiryWorker(db).deliveryTask);
   deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db, { deploymentMode: opts.deploymentMode }).deliveryTask);
   deliveryWork.register(

@@ -53,6 +53,7 @@ import { readNativeReviewAssignmentContext } from "./native-runtime/native-revie
 import { nativeRunKeyScope } from "./native-runtime/native-skill-test-scope.js";
 import {
   PrimaryAgentLinkTrustError,
+  attachedHalf,
   registerPrimaryAgentLinkExchangeKind,
   sendPrimaryAgentLinkEnvelope,
   sha256Hex,
@@ -438,7 +439,7 @@ async function settleOutbound(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow
  */
 registerPrimaryAgentLinkStopHandler(async (tx, { companyId, linkIds, reason }) => {
   if (linkIds.length === 0) return;
-  if (reason === "primary_agent_replaced" || reason === "membership_ended") {
+  if (reason === "primary_agent_replaced" || reason === "membership_ended" || reason === "account_unlinked") {
     // The agent that was replaced lets go of the thread at once: it reads it no more, and a run that still waits for it is
     // not started. The next message after the link is made again gives the thread to the person's current primary agent.
     await tx.update(issues).set({ assigneeAgentId: null, updatedAt: new Date() }).where(and(
@@ -804,12 +805,13 @@ export async function listPrimaryAgentLinksForAgent(db: Db, actor: PrimaryAgentL
   const context = await liveRun(db, actor);
   const person = await bindPerson(db, actor, context, scope, false);
   const rows = await db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(
-    eq(primaryAgentLinks.companyId, actor.companyId), eq(primaryAgentLinks.userId, person),
+    attachedHalf, eq(primaryAgentLinks.companyId, actor.companyId), eq(primaryAgentLinks.userId, person),
   )).orderBy(asc(primaryAgentLinks.madeAt), asc(primaryAgentLinks.id));
   const links: PrimaryAgentLinkForAgent[] = [];
   for (const { id } of rows) {
     const evaluation = await evaluatePrimaryAgentLink(db, actor.companyId, id, { record: false });
-    if (!evaluation || evaluation.link.primaryAgentId !== actor.agentId) continue;
+    // Unlink can commit between the index lookup and the live evaluation.
+    if (!evaluation || evaluation.link.endedReason === "account_unlinked" || evaluation.link.primaryAgentId !== actor.agentId) continue;
     const { link, blocks } = evaluation;
     const stopped = blocks.some((block) => PRIMARY_AGENT_LINK_STORED_BLOCKS.includes(block));
     const state: PrimaryAgentLinkForAgent["state"] = stopped ? "stopped"

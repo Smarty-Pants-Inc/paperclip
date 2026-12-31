@@ -1,0 +1,28 @@
+// Sign only for a disposable fixture with its own in-memory master key.
+// Leave the material on its own instance; return no key or statement to the test runner.
+import { createDecipheriv, createPrivateKey, randomUUID, sign } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { personLinkSigningKeys, type Db } from "@paperclipai/db";
+
+type Site = { origin: string; db: Db };
+export async function makeRequest(from: Site, to: Site, request: Record<string, unknown>) {
+  const [original] = await from.db.select().from(personLinkSigningKeys).where(eq(personLinkSigningKeys.slot,"active"));
+  const key = await (await fetch(from.origin + "/api/person-links/exchange/key")).json();
+  const box = original!.privateKeyMaterial as Record<string,string>;
+  const decoder = createDecipheriv("aes-256-gcm",Buffer.from(process.env.PAPERCLIP_SECRETS_MASTER_KEY!,"hex"),Buffer.from(box.iv!,"base64"));
+  decoder.setAuthTag(Buffer.from(box.tag!,"base64"));
+  const signingKey = createPrivateKey(Buffer.concat([decoder.update(Buffer.from(box.ciphertext!,"base64")), decoder.final()]));
+  const bytes = Buffer.from(JSON.stringify({
+    purpose:"paperclip.person-links.v1", from:from.origin, to:to.origin, nonce:randomUUID(),
+    at:Date.now(), kid:key.kid, key, request,
+  }));
+  const signature = sign("sha256",bytes,{ key:signingKey, dsaEncoding:"ieee-p1363" });
+  return async (kind = String(request.kind)) => {
+    const answer = await fetch(to.origin + "/api/person-links/exchange/" + kind, {
+      method:"POST", headers:{ "content-type":"application/json" },
+      body:JSON.stringify({ message:bytes.toString("base64url"),signature:signature.toString("base64url") }),
+    });
+    const data = await answer.json();
+    return { status:answer.status, state:data.state, fields:Object.keys(data).sort() };
+  };
+}
