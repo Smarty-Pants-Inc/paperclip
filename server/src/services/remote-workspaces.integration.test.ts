@@ -533,10 +533,12 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       // full of an earlier run's files: it leaves reuse, and the bounded retry
       // restores on a new sandbox.
       const preload = path.join(root, "full-disk.cjs");
-      await fs.writeFile(preload, `const fs=require('node:fs'),open=fs.promises.open;
+      await fs.writeFile(preload, `const fs=require('node:fs'),open=fs.promises.open,writeFileSync=fs.writeFileSync,restoring=process.argv.includes('restore');
+const full=()=>{throw Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC'})};
 fs.promises.open=async(...args)=>{const handle=await open.apply(fs.promises,args);
- if(process.argv.includes('restore'))handle.writeFile=async()=>{throw Object.assign(Error('ENOSPC: no space left on device, write'),{code:'ENOSPC'})};
+ if(restoring)handle.writeFile=async()=>full();
  return handle;};
+fs.writeFileSync=(file,...args)=>restoring&&typeof file==='number'?full():writeFileSync(file,...args);
 require('node:module').syncBuiltinESMExports();`);
       const run = second.runner!.execute.bind(second.runner);
       vi.spyOn(second.runner!, "execute").mockImplementation(async command => run(command.args?.[1]?.includes("remote_workspace_restore_failed")
