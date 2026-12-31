@@ -46,6 +46,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition, askedBeforeAnswer } from "./issue-question-context.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
@@ -706,10 +707,13 @@ async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: ty
     inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
   if (approval) return "approval_pending";
   // Fork: an answer that waits here for its run gets past the questions that it gets past at its own start. Only one that this continuation
-  // hands on counts: an answer to another agent would lift the wait and then stay where it is.
+  // hands on counts. Another request would lift the wait, and the agent would get a turn without the answer: one for another agent, one that
+  // is kept for the person's next message, one that starts no run by itself, and the one that shows a new card to the agent.
   const owedAnswer = exists(tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(waitingPersonReceipt(companyId, issue.id),
-    eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId),
-    sql`${agentWakeupRequests.payload}->>'interactionId' = answer.id::text`)));
+    eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId), notStopHeldAnswer,
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+    sql`${agentWakeupRequests.payload}->>'interactionId' = answer.id::text and ${agentWakeupRequests.payload}->>'interactionStatus' = answer.status
+      and ${agentWakeupRequests.requestedByActorId} = answer.resolved_by_user_id`)));
   const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
     eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition(),

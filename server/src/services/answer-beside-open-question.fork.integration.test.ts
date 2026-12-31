@@ -22,7 +22,7 @@ import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type Wake
 import { createHeartbeatRunState } from "./heartbeat/run-state.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { deliverNativeQuestionResponse } from "./native-runtime/native-question-bridge.js";
-import { questionResponseDeliveryService } from "./question-response-delivery.js";
+import { answerCustody, questionResponseDeliveryService, questionResponseDeliveryValues } from "./question-response-delivery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 type Card = Partial<typeof issueThreadInteractions.$inferInsert>;
@@ -207,4 +207,34 @@ describe.skipIf(!support.supported)("a person's answer beside an open question, 
       await work();
       expect([await later(f), await statusOf(f), await recoverySaid(f)]).toEqual([[], "blocked", ["question_pending"]]);
     }, 60_000);
+
+  // Two saved requests name an answered card and still bring nobody that answer. Neither may lift the wait, or the agent gets a turn without it.
+  const waitsAsBefore = async (f: Task) => {
+    await work();
+    expect([await later(f), await statusOf(f), await recoverySaid(f)]).toEqual([[], "blocked", ["question_pending"]]);
+  };
+
+  it("the answer was on its way into the turn that broke, and is kept for the person's next message: the older question stops recovery, as before", async () => {
+    const f = await heldTask([{ status: "answered", result: { version: 1, ...ANSWER }, resolvedAt: new Date(Date.now() - 60_000), resolvedByUserId: userId },
+      { createdAt: new Date(Date.now() - 120_000) }], { gone: false, code: "native_session_interrupted", passes: 0 });
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.ids[0]!));
+    await db.insert(issueQuestionResponseDeliveries).values({ ...questionResponseDeliveryValues(card as unknown as Parameters<typeof questionResponseDeliveryValues>[0]),
+      status: "reserved", deliveryMode: "steered", targetRunId: f.runId });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    await db.transaction(tx => answerCustody.release(tx, run!));
+    expect(await waitOf(f.ids[0]!)).toEqual([["deferred_issue_execution", "person_stop_answer"]]);
+    await waitsAsBefore(f);
+    expect(await waitOf(f.ids[0]!)).toEqual([["deferred_issue_execution", "person_stop_answer"]]);
+  }, 60_000);
+
+  it("a card for the agent waits to be shown to it, and its answer needs no turn: the older question stops recovery, as before", async () => {
+    const f = await heldTask([{}], { gone: false, code: "native_session_interrupted", passes: 0 });
+    const card = (await person().post(`/api/issues/${f.issueId}/interactions`).send({ kind: "ask_user_questions", title: "Seen?", addresseeAgentId: agentId, continuationPolicy: "none",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{ id: "q", prompt: "Seen the frost warning?", required: true, answerMode: "single_select",
+        options: [{ id: "north", label: "Seen" }] }] } } }).expect(201)).body.id as string;
+    await expect.poll(() => waitOf(card)).toEqual([["deferred_issue_execution", expect.any(String)]]);
+    await person().post(`/api/issues/${f.issueId}/interactions/${card}/respond`).send(ANSWER).expect(200);
+    expect(await db.select().from(issueQuestionResponseDeliveries)).toEqual([]);
+    await waitsAsBefore(f);
+  }, 60_000);
 });
