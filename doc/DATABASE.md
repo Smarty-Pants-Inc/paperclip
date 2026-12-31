@@ -280,12 +280,15 @@ fails with that error, `prepared statement does not exist` (26000), or a
 duplicate statement name (42P05), the client stops preparing that text for the
 rest of the process and retries once without preparation. A pooled statement
 is retried on its own. When the failed statement is the first one that the
-transaction ran (after `SET TRANSACTION` only), the client rolls back, begins
-again with the same options, repeats the `SET TRANSACTION` statements, and runs
-the statement unprepared on the same connection. The transaction callback does
-not run again and receives the result. A later statement in a transaction, or a
-statement in a savepoint, is not retried, so that transaction or savepoint fails
-once for each affected text in each process. `preparedStatementStats(db)`
+transaction ran (after `SET TRANSACTION` only) and no other statement of the
+transaction is waiting, the client rolls back, begins again with the same
+options, repeats the `SET TRANSACTION` statements, and runs the statement
+unprepared on the same connection. The transaction callback does not run again
+and receives the result. A later statement in a transaction, or a statement in a
+savepoint or on a reserved connection, is not retried, so that transaction or
+savepoint fails once for each affected text in each process. A statement that is
+read through a cursor or a row callback, or that is only described, is not
+retried either. `preparedStatementStats(db)`
 reports the first-come slots taken (`texts`, demoted texts included), the pinned
 texts held (`pinned`, not counting the long one), and the unprepared, demoted,
 retried, and restarted counts.

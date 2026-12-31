@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // The real server, started as its own process. The test reads the line it writes about its places for prepared
 // statements, with the interval set to one second in place of ten minutes.
@@ -17,8 +17,6 @@ const DEADLINE_MS = 60_000;
 
 type Counts = Record<string, number> | null;
 type Line = { msg?: string; preparedStatements?: Record<string, Counts> };
-
-const support = await getEmbeddedPostgresTestSupport();
 
 async function startServer(connectionString: string, extra: Record<string, string>) {
   const home = await mkdtemp(join(tmpdir(), "prepared-report-"));
@@ -91,7 +89,7 @@ async function startServer(connectionString: string, extra: Record<string, strin
   };
 }
 
-describe.skipIf(!support.supported)("the prepared statement counts a real server process writes", () => {
+describe("the prepared statement counts a real server process writes", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
 
