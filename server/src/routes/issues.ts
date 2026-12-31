@@ -73,6 +73,7 @@ import { recordCompletedHandoffRead, recordCompletedHandoffReads, recordHandoffC
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
+import { boundRunIssueId, runTaskContextColumn } from "../services/run-task-binding.js";
 import {
   getConversationByAgentRefWithReadState,
   listConversationsWithReadState,
@@ -6598,6 +6599,14 @@ export function issueRoutes(
   const asksOwnAgent = (req: Request, issue: { assigneeAgentId: string | null }) =>
     req.actor.type === "agent" && Boolean(req.actor.agentId) && req.actor.agentId === issue.assigneeAgentId;
 
+  /** Fork: only a run that works on another task may write here without taking this one. Every other run asks for it as with any write. */
+  const worksOnAnotherTask = async (runId: string, issue: { id: string; companyId: string }) => {
+    const [run] = await db.select({ nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, contextSnapshot: runTaskContextColumn })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, issue.companyId)));
+    const task = run ? boundRunIssueId(run) : null;
+    return task !== null && task !== issue.id;
+  };
+
   async function assertAgentIssueMutationAllowed(
     req: Request,
     res: Response,
@@ -6725,11 +6734,12 @@ export function issueRoutes(
     }
     const runId = requireAgentRunId(req, res);
     if (!runId) return false;
+    const leaveFree = options.leaveFree === true && await worksOnAnotherTask(runId, issue);
     const ownership = await svc.assertCheckoutOwner(
       issue.id,
       actorAgentId,
       runId,
-      ...(options.leaveFree ? [{ leaveFree: true }] : []),
+      ...(leaveFree ? [{ leaveFree }] : []),
     );
     if ("taken" in ownership && ownership.taken) takenBy.set(req, { companyId: issue.companyId, issueId: issue.id, runId, only: ownership.taken });
     if (ownership.adoptedFromRunId) {
@@ -6752,7 +6762,7 @@ export function issueRoutes(
       });
     }
     // Keep the boundary's authorization reason for the activity receipt, even without a checkout.
-    return options.leaveFree && !ownership.checkoutRunId
+    return leaveFree && !ownership.checkoutRunId
       ? { ...boundaryDecision, leftFree: true as const }
       : boundaryDecision;
   }
@@ -13798,7 +13808,9 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      // Fork: a document may be saved without taking a free task. The save asks again whether the task is still this agent's.
+      const access = await assertAgentIssueMutationAllowed(req, res, issue, { leaveFree: true });
+      if (!access) return;
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -13834,6 +13846,7 @@ export function issueRoutes(
         sourceTrust,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
+        ...(access !== true && "leftFree" in access ? { leftFree: true } : {}),
       });
       const doc = result.document;
       const redirectedFromLockedDocument =
@@ -24956,7 +24969,10 @@ export function issueRoutes(
       if (issue.conversationAgentId && req.actor.type === "board" && req.actor.userId !== issue.conversationUserId) {
         throw forbidden("Only the conversation owner can upload attachments");
       }
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      // Fork: a file may be added without taking a free task, since it changes nothing that is there. The save asks again whether the task is still
+      // this agent's.
+      const access = await assertAgentIssueMutationAllowed(req, res, issue, { leaveFree: true });
+      if (!access) return;
       if (
         !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
       )
@@ -25049,6 +25065,7 @@ export function issueRoutes(
           createdByAgentId: actor.agentId,
           createdByUserId: actor.actorType === "user" ? actor.actorId : null,
           createdByRunId: actor.runId,
+          ...(access !== true && "leftFree" in access ? { leftFree: true } : {}),
         });
       } catch (err) {
         // A known 4xx means the registration transaction definitely rejected
