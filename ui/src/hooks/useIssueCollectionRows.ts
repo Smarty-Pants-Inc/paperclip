@@ -44,8 +44,10 @@ export function useIssueCollectionRows(
   }, [wholeIssues, pages.issues]);
   const rowsMissing = whole !== undefined && wholeIssues === undefined;
   const drawsWhole = whole !== undefined && (need === "every_row" || need === "every_row_first");
+  // A large project's board reads its own columns. While they load it shows and counts these rows, never one page.
+  const showsWhole = drawsWhole || view.viewMode === "board";
   return {
-    issues: (drawsWhole ? wholeIssues : undefined) ?? pages.issues,
+    issues: (showsWhole ? wholeIssues : undefined) ?? pages.issues,
     tieBreak: drawsWhole && view.viewMode === "list" && view.sortField === "updated" && view.sortDir === "desc" ? newestFirstTieBreak : undefined,
     lookupIssues,
     detailsFailure: !drawsWhole && whole?.error ? whole : undefined,

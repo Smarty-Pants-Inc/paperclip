@@ -25,24 +25,24 @@ function testDatabase() {
  * A project whose oldest task, on no first page, is another person's only one. The rows go straight into the
  * throwaway server's database: its API knows a single person and gives every task the present time.
  */
-async function createProject(request: APIRequestContext, { tieNewest = false } = {}) {
+async function createProject(request: APIRequestContext, { tieNewest = false, taskCount = TASK_COUNT } = {}) {
   const company = await json(await request.post("/api/companies", { data: { name: "Whole project views" } }));
   const project = await json(await request.post(`/api/companies/${company.id}/projects`, { data: { name: "Many tasks", status: "in_progress" } }));
   const sql = testDatabase();
   try {
     const now = Date.now();
-    await sql`insert into issues ${sql(Array.from({ length: TASK_COUNT }, (_, age) => {
-      const oldest = age === TASK_COUNT - 1;
+    await sql`insert into issues ${sql(Array.from({ length: taskCount }, (_, age) => {
+      const oldest = age === taskCount - 1;
       const time = new Date(now - ((tieNewest && age === 0 ? 1 : age) + 5) * 60_000);
       return {
         id: randomUUID(), company_id: company.id, project_id: project.id, status: "backlog", priority: "medium",
         title: oldest ? OLDEST : `Task ${String(age).padStart(3, "0")}`,
         created_by_user_id: oldest ? "other-person" : "local-board",
-        issue_number: TASK_COUNT - age, identifier: `${company.issuePrefix}-${TASK_COUNT - age}`,
+        issue_number: taskCount - age, identifier: `${company.issuePrefix}-${taskCount - age}`,
         created_at: time, updated_at: time,
       };
     }))}`;
-    await sql`update companies set issue_counter = ${TASK_COUNT} where id = ${company.id}`;
+    await sql`update companies set issue_counter = ${taskCount} where id = ${company.id}`;
   } finally { await sql.end(); }
   return { company, project, route: `/${company.issuePrefix}/projects/${project.id}/issues` };
 }
@@ -381,6 +381,30 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
       expect(columnReads).toEqual([]);
     });
 
+    test("a large project's board counts every task while its columns load, opened from the list and saved", async ({ page, request }) => {
+      const { project, route } = await createProject(request, { taskCount: 620 });
+      const everyTask = page.getByText(/^Showing \d+ of 620$/);
+      const onePage = page.getByText(/^Showing \d+ of 100$/);
+      const isColumnRead = (params: URLSearchParams) => params.has("displayStatus");
+      const release = await holdReads(page, project.id, isColumnRead);
+      try {
+        await openProject(page, route);
+        await expect(taskRow(page, "Task 001")).toBeVisible();
+        for (const open of [
+          () => page.getByRole("button", { name: "Board view" }).click(),
+          () => page.reload(),
+        ]) {
+          const held = page.waitForRequest((read) => isListRead(project.id, isColumnRead)(new URL(read.url())));
+          await open();
+          await held;
+          await expect(everyTask).toBeVisible();
+          await expect(onePage).toHaveCount(0);
+        }
+      } finally { release(); }
+      // Then each column shows its first 200.
+      await expect(page.getByText(/^Showing \d+ of 200$/)).toBeVisible();
+    });
+
     for (const [size, taskCount] of [["one page", 60], ["more than one page", TASK_COUNT]] as const) {
       test(`the board finds a word that is only in a description, in a project of ${size}`, async ({ page, request }) => {
         const { project, route } = await createProject(request);
@@ -413,6 +437,26 @@ for (const [style, enableStreamlinedUi] of [["current", true], ["old-style", fal
         expect(columnReads).toEqual([]);
       });
     }
+
+    test("a board whose full read fails shows one Retry and no columns, and recovers", async ({ page, request }) => {
+      const { project, route } = await createProject(request);
+      await openProject(page, route);
+      await expect(taskRow(page, "Task 001")).toBeVisible();
+      await page.getByRole("button", { name: "Board view" }).click();
+      const newest = page.getByText("Task 001", { exact: true });
+      await expect(newest).toBeVisible();
+      let fail = true;
+      await page.route(isListRead(project.id, (params) => params.get("sortField") === "id"),
+        (read) => fail ? read.abort("connectionreset") : read.continue());
+      await page.reload();
+      const retry = page.getByRole("button", { name: "Retry loading tasks" });
+      await expect(retry).toHaveCount(1, { timeout: 60_000 });
+      await expect(newest).toHaveCount(0);
+      fail = false;
+      await retry.click();
+      await expect(newest).toBeVisible();
+      await expect(retry).toHaveCount(0);
+    });
 
     if (enableStreamlinedUi) {
       test("a board search whose read of the descriptions fails keeps title matches and offers Retry", async ({ page, request }) => {

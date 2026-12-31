@@ -2532,7 +2532,7 @@ export function IssuesList({
           )}
         </>
       ))}
-      {viewState.viewMode === "board" && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
+      {viewState.viewMode === "board" && !waitingForCollection && (hasMoreIssues || isLoadingMoreIssues || loadMoreIssuesError) ? pagination : null}
     </div>
   );
 }
