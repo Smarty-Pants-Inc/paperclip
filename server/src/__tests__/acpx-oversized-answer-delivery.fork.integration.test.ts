@@ -26,6 +26,7 @@ import { DurablePrpControlPlane, type PrpEvent } from "../vendor/paperclip-runne
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { connectSyntheticRunner } from "./helpers/synthetic-prp-runner.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import {
   deliverNativeQuestionResponse,
@@ -49,7 +50,10 @@ afterAll(async () => {
   await temporary?.cleanup();
 });
 
-it("an oversized combined answer is delivered at most once and settles with a notice", async () => {
+it.each([
+  ["an oversized combined answer is delivered at most once and settles with a notice", true],
+  ["resolves an in-flight native input request before creating a continuation", false],
+] as const)("%s", async (_title, oversized) => {
   const companyId = randomUUID();
   const agentId = randomUUID();
   const issueId = randomUUID();
@@ -66,7 +70,7 @@ it("an oversized combined answer is delivered at most once and settles with a no
   await db.insert(agents).values({ id: agentId, companyId, name: "ACPX worker", role: "engineer", status: "running",
     adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-5.4" },
     runtimeConfig: {}, permissions: {} });
-  await db.insert(issues).values({ id: issueId, companyId, identifier: "ACPX-OVERSIZED", title: "Answer an oversized question",
+  await db.insert(issues).values({ id: issueId, companyId, identifier: oversized ? "ACPX-OVERSIZED" : "ACPX-RESOLVED", title: "Answer an oversized question",
     status: "in_progress", priority: "medium", workMode: "standard", assigneeAgentId: agentId, responsibleUserId: userId });
   await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
     nativeIssueId: issueId, issueId, runnerInstanceId, nativeSessionId: normalizedSessionId,
@@ -88,6 +92,11 @@ it("an oversized combined answer is delivered at most once and settles with a no
     expectedRunnerVersion: build.version,
     expectedRunnerDigest: build.digest,
     onCommittedEvent: async (event: PrpEvent) => {
+      if (!oversized) {
+        await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: event.eventType,
+          payload: { prpEvent: event }, nativeSource: { sourceInstanceId: event.sourceInstanceId, sourceSeq: event.sourceSeq,
+            sourceEventId: event.sourceEventId, protocolSchemaVersion: event.schemaVersion, canonicalPayload: { ...event } } });
+      }
       if (event.eventType === "runtime_request.created") {
         projected = await projectNativeRuntimeRequest({ db, binding, event });
       }
@@ -133,14 +142,13 @@ it("an oversized combined answer is delivered at most once and settles with a no
     expect(projected).not.toBeNull();
     expect(projected!).toMatchObject({ kind: "ask_user_questions", status: "pending", sourceRunId: runId });
 
-    // The person answers every question: each answer is within the portable response's 100,000-character
-    // limit, but their combined text is over the 522,240-byte PRP command cap.
+    // Only the large variant exceeds the combined PRP command cap.
     const answers = Array.from({ length: 6 }, (_, index) => ({
       questionId: `part-${index + 1}`,
       optionIds: [],
-      otherText: text(`part-${index + 1}`, 100_000),
+      otherText: text(`part-${index + 1}`, oversized ? 100_000 : 32),
     }));
-    expect(Buffer.byteLength(answers.reduce((sum, answer) => sum + answer.otherText, ""), "utf8")).toBeGreaterThan(522_240);
+    if (oversized) expect(Buffer.byteLength(answers.reduce((sum, answer) => sum + answer.otherText, ""), "utf8")).toBeGreaterThan(522_240);
     const answered = await issueThreadInteractionService(db).answerQuestions(
       { id: issueId, companyId },
       projected!.id,
@@ -154,6 +162,26 @@ it("an oversized combined answer is delivered at most once and settles with a no
       heartbeat: heartbeatService(db),
       resolveNativeQuestion: (candidate) => deliverNativeQuestionResponse(db, candidate),
     });
+    if (!oversized) {
+      const read = () => db.select().from(issueQuestionResponseDeliveries)
+        .where(eq(issueQuestionResponseDeliveries.interactionId, projected!.id));
+      expect(await deliveries.deliver(projected!.id)).toMatchObject({ status: "reserved", mode: "steered", targetRunId: runId });
+      expect(await read()).toMatchObject([{ acknowledgedAt: null }]);
+      const command = await runner.nextCommand();
+      const { payload } = command.payload as { payload: { requestId: string; response: Record<string, unknown> } };
+      expect(payload.requestId).toBe("acpx-request-oversized");
+      expect(JSON.stringify(payload.response)).toContain(answers[0]!.otherText);
+      runner.answer(command, {});
+      await runner.sendEvent(identity, 2, "runtime_request.resolved", { ...payload, turnId: identity.turnId, action: "submit" });
+      const delivered = await read();
+      expect(delivered).toMatchObject([{ status: "delivered", targetRunId: runId, targetTurnId: identity.turnId, acknowledgedAt: expect.any(Date) }]);
+      await deliveries.deliver(projected!.id);
+      expect(await read()).toEqual(delivered);
+      expect(attemptedCommands).toEqual([{ type: "request.resolve", commandId: `question_${projected!.id}` }]);
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+        .toEqual([{ id: runId }]);
+      return;
+    }
     for (let attempt = 0; attempt < 8; attempt += 1) await deliveries.deliver(projected!.id);
 
     const [delivery] = await db.select().from(issueQuestionResponseDeliveries)
