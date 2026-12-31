@@ -312,6 +312,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableStatusCards: parsed.data.enableStatusCards ?? false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
       enableRecords: parsed.data.enableRecords ?? false,
+      enableSmarts: parsed.data.enableSmarts ?? false,
       enableDecisions: parsed.data.enableDecisions ?? false,
       enableFastResponses: parsed.data.enableFastResponses ?? false,
       enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,

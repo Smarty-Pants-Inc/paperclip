@@ -504,6 +504,11 @@ export function withUncachedMembershipReads<T>(work: () => Promise<T>): Promise<
   return uncachedReads.run(true, work);
 }
 
+/** Inside `withUncachedMembershipReads`. The sign-in that a permission belongs to is read from the database then too. */
+export function readsPermissionsUncached(): boolean {
+  return uncachedReads.getStore() === true;
+}
+
 function readFromBucket<T>(
   db: object,
   selectBucket: (store: MembershipReadCacheStore) => CacheBucket<T>,
