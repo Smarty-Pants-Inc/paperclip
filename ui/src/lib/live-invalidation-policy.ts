@@ -526,7 +526,7 @@ export function shouldRefreshStarPromptDone(
  * Patch an agent's status directly into the cached company roster so frequent
  * `agent.status` socket events do not refetch the entire `/agents` list.
  * Returns false (triggering a fallback invalidation) when the roster is not
- * cached yet or the agent is unknown.
+ * cached yet, the agent is unknown, or we need fresh lifecycle holds.
  */
 export function applyAgentStatusToList(
   queryClient: QueryClient,
@@ -543,6 +543,8 @@ export function applyAgentStatusToList(
   if (index === -1) return false;
   const current = existing[index]!;
   if (current.status === status) return true;
+  // A status-only event can't tell the sidebar whether Pause or Resume is available.
+  if (status === "paused" || current.status === "paused") return false;
   const next = existing.slice();
   next[index] = { ...current, status: status as Agent["status"] };
   queryClient.setQueryData<Agent[]>(listKey, next);

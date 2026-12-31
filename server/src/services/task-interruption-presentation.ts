@@ -1,4 +1,4 @@
-import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
@@ -88,6 +88,8 @@ const resourceWaitRetryReasons = new Set<string>([WORKSPACE_BUSY_RETRY_REASON, A
 
 // A due same-run resume dispatches within seconds; past this, offer Retry.
 const NATIVE_RESUME_DISPATCH_GRACE_MS = 2 * 60_000;
+// A planned continuation can wait for a free place for hours. Its hour has passed then, but nothing is broken.
+const CONTINUATION_REASONS = new Set<string>([NATIVE_TOOL_CALL_LIMIT_CODE, "max_turns_continuation"]), CONTINUATION_GRACE_MS = 12 * 60 * 60_000;
 // A queued-message Interrupt waits for the stopped run's cleanup before its
 // successor starts. Past this, a hand-off that never started offers Retry.
 const QUEUED_INTERRUPT_HANDOFF_GRACE_MS = 5 * 60_000;
@@ -646,7 +648,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     nextRetryAt: new Date(retryAt).toISOString(), canRetry: !preparationPending && !nativeResumeAt && run.status !== "scheduled_retry",
     ...(system?.nextAttemptAt && recoveryStep ? { recoveryStep } : {}) };
   const dispatchDueAt = nativeResumeAt ?? (run.status === "scheduled_retry" ? run.scheduledRetryAt?.getTime() : undefined);
-  if (dispatchDueAt && !system && now - dispatchDueAt < NATIVE_RESUME_DISPATCH_GRACE_MS)
+  if (dispatchDueAt && !system && now - dispatchDueAt < (!nativeResumeAt && CONTINUATION_REASONS.has(run.scheduledRetryReason ?? "")
+    ? CONTINUATION_GRACE_MS : NATIVE_RESUME_DISPATCH_GRACE_MS))
     return { ...base, state: "working" };
   if (recoveryRunning) return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
   const providerRecoveryAt = run.providerRecoveryAt?.getTime();
@@ -1382,9 +1385,15 @@ export async function taskInterruptionPresentations(
     projectionInputs.set(issue.id, projectionInput);
     result.set(issue.id, finishPresentation(issue, projectTaskInterruption(issue, projectionInput, now)));
   }
-  const offered = [...result].flatMap(([issueId, presentation]) =>
-    (presentation?.canRetry || presentation?.canRetryWithModel)
-      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(runMap.get(issueId)?.resultJson)) ? [issueId] : []);
+  // A saved message normally means delivery is under way. After a hard Pause it can instead be parked behind
+  // the cancelled turn's no-replay hold. Ask the existing restore check whether the chat owner can continue it.
+  const offered = [...result].flatMap(([issueId, presentation]) => {
+    const input = projectionInputs.get(issueId);
+    const parked = presentation?.state === "working" && !presentation.retryRefusal && input?.run?.status === "cancelled"
+      && input.owedInput && input.wait?.queuedComment && !input.retryWait && !input.freshContinuation && !input.run.nativeResumeAt;
+    return (presentation?.canRetry || presentation?.canRetryWithModel || parked)
+      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(input?.run?.resultJson)) ? [issueId] : [];
+  });
   const disclosures = [...result.entries()].flatMap(([issueId, presentation]) =>
     (presentation?.providerFailure || presentation?.workspaceFailure || presentation?.setupFailure) && presentation.observedRunId
       ? [{ issueId, id: presentation.observedRunId, providerFailureRunId: runMap.get(issueId)?.providerFailureRunId ?? presentation.observedRunId,
@@ -1414,7 +1423,14 @@ export async function taskInterruptionPresentations(
               }
               continue;
             }
-            if (blocker.canRetry) continue;
+            if (blocker.canRetry) {
+              if (!presentation.canRetry && presentation.state === "working" && blocker.runStatus === "cancelled"
+                  && blocker.runId === presentation.observedRunId) {
+                presentation.state = "failed";
+                presentation.canRetry = true;
+              }
+              continue;
+            }
             presentation.canRetry = false;
             delete presentation.canRetryWithModel;
             delete presentation.retryAction;

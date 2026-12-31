@@ -86,6 +86,8 @@ describe("workspace recovery after a hold closes", () => {
     await adoptHistoricalWorkspaceRecoveries(db);
     const [candidate] = await retainedWorkspaceCandidates(db);
     expect(candidate.action).toMatchObject({ sourceIssueId: f.issueId, status: "resolved", outcome: null });
+    // The sweep runs many times a minute: of the run it loads only the id.
+    expect(candidate.run).toEqual({ id: f.input.runId });
     await recoverRetainedWorkspace({ ...f.input, actionId: candidate.action.id });
     expect(readSystemRecovery((await action(candidate.action.id)).evidence)?.state).toBe("complete");
   });

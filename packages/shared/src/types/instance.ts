@@ -40,6 +40,8 @@ export interface InstanceGeneralSettings {
   executionMode?: InstanceExecutionMode;
   /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
   reasoningDisplayDefault?: ReasoningDisplay;
+  /** Ordinary run slots per model maker across all controllers. Omitted makers are unlimited. */
+  runSlotsByModel?: { claude?: number; claudeHelpers?: number; gpt?: number };
   /**
    * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
    * this server in both directions while it is set; absent or `false` means off.

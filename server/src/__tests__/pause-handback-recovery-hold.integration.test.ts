@@ -11,6 +11,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { heartbeatService } from "../services/heartbeat.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -261,6 +263,44 @@ describe.skipIf(!support.supported)("a Pause hand-back while its stopped run's n
       remoteCwd: "/workspace", epoch: 1, state: "saved", snapshotId: snapshot!.id } } }).where(eq(heartbeatRuns.id, f.runId));
     await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, f.issueId));
   }
+
+  it.each(["manual Pause", "person Stop", "company stop"] as const)("pairs the parked message's Retry advice with the page offer after %s", async cut => {
+    const f = await seedPausedChat();
+    const { companyId, agentId, issueId, runId, userId } = f;
+    const action = await recordSavedNoReplayHold(f);
+    await verifySavedFiles(f, action.id);
+    // The turn had begun. Its files are back, but the unknown effects still prevent automatic replay.
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    await breakProof(f, "dispatched");
+    await breakProof(f, "provider-event");
+    if (cut === "person Stop") await breakProof(f, "person-stop");
+    if (cut === "company stop") await db.update(heartbeatRuns).set({ errorCode: "company_emergency_stop",
+      resultJson: sql`${heartbeatRuns.resultJson} || '{"pauseStop":{"holds":["company_paused"],"companyPauseReason":"emergency_stop"}}'::jsonb`,
+    }).where(eq(heartbeatRuns.id, runId));
+    const sent = new Date(f.stoppedAt.getTime() - 1_000);
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Please include May.", createdAt: sent }).returning();
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", reason: "issue_commented",
+      status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: userId, requestedAt: sent,
+      payload: { issueId, commentId: message!.id, _paperclipWakeContext: { issueId, wakeCommentId: message!.id, wakeCommentIds: [message!.id] },
+        executionWait: { reason: "execution_recovery", recoveryActionId: action.id } } });
+    await resume(f);
+    expect(await runsAfterStop(f)).toEqual([]);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const blocker = await getExecutionBlocker(db, companyId, issueId);
+    const page = await taskInterruptionPresentation(db, issue!);
+    const offered = cut === "manual Pause";
+    const [notice] = await db.select({ body: issueComments.body }).from(issueRecoveryActions).innerJoin(issueComments,
+      sql`${issueComments.id}::text = ${issueRecoveryActions.evidence}->>'savedPersonWakeNoticeCommentId'`)
+      .where(and(eq(issueRecoveryActions.id, action.id), eq(issueComments.issueId, issueId)));
+    expect(notice?.body).toContain("Your message is saved");
+    expect(blocker).toMatchObject({ runId, savedMessageCount: 1, workspaceRepairRequired: false, workspaceRecovery: { status: "recovered" } });
+    expect.soft(await retryNotices(f)).toHaveLength(offered ? 1 : 0);
+    expect.soft(blocker?.canRetry).toBe(offered);
+    expect.soft(page).toMatchObject({ observedRunId: runId, canRetry: offered, ...(offered ? { state: "failed" } : {}) });
+    if (offered) expect(await requestTaskRetry({ db, companyId, issueId, actorId: userId, observedRunId: runId, idempotencyKey: randomUUID() }))
+      .toMatchObject({ accepted: true, observedRunId: runId });
+  }, 60_000);
 
   it("with a second message sent after the stop and a hold that never clears, adds no waiting row per pass", async () => {
     const f = await seedPausedChat();

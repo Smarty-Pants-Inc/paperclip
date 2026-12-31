@@ -715,7 +715,28 @@ export function assertExpectedExecutionStageMatch(input: {
   }
 }
 
+export function isIssueReopen(from: string, to?: string) {
+  return (from === "done" || from === "cancelled") && !!to && to !== "done" && to !== "cancelled";
+}
+
+// Return null for other transitions. A reopen ends the entire review cycle,
+// but a status-only write must leave the monitor that shares its storage alone.
+export function reviewPatchOnReopen(issue: Pick<IssueLike, "status" | "executionState">, nextStatus?: string) {
+  if (!isIssueReopen(issue.status, nextStatus)) return null;
+  const state = issue.executionState;
+  const review = parseIssueExecutionState(state);
+  if (!state || !review || (review.status === "idle" && review.completedStageIds.length === 0)) return {};
+  return {
+    executionState: state.monitor || "monitorDeferral" in state
+      ? { ...state, ...blankExecutionState(), monitor: state.monitor, changesRequestedCount: 0 }
+      : null,
+  };
+}
+
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {
+  const reopenPatch = input.policy && reviewPatchOnReopen(input.issue, input.requestedStatus);
+  if (reopenPatch) return { patch: reopenPatch };
+
   const patch: Record<string, unknown> = {};
   const existingState = parseIssueExecutionState(input.issue.executionState);
   const currentAssignee = assigneePrincipal(input.issue);
@@ -738,16 +759,6 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
       }
     }
-    return { patch };
-  }
-
-  if (
-    (input.issue.status === "done" || input.issue.status === "cancelled") &&
-    requestedStatus &&
-    requestedStatus !== "done" &&
-    requestedStatus !== "cancelled"
-  ) {
-    patch.executionState = null;
     return { patch };
   }
 

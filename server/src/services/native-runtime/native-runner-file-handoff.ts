@@ -339,6 +339,9 @@ export async function readVerifiedWorkspaceFile(
   input: NativeRunnerFileHandoffInput,
 ): Promise<VerifiedWorkspaceFile> {
   const filename = requiredText(input.filename, "filename", 500);
+  if (typeof input.contentRef === "string" && /(^|\/)\.paperclip\/earlier-conversations(\/|$)/i.test(path.posix.normalize(input.contentRef.trim()))) {
+    throw new Error("paperclip_runner_file_handoff_path_denied");
+  }
   if (path.basename(filename) !== filename || filename.includes("\\")) {
     throw new Error("paperclip_runner_file_handoff_invalid_filename");
   }

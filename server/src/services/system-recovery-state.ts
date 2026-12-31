@@ -74,11 +74,18 @@ export const systemRecoverySchema = z.object({
     code: z.enum(recoveryFailureCodes),
     retryClass: z.enum(recoveryRetryClasses),
     evidenceFingerprint: z.string(),
+    /** Same UTC format as the lease receipt; older waits have only the action's write time. */
+    failedAt: z.string().optional(),
     sourceVerification: workspaceSourceVerificationFailureSchema.optional(),
     cause: recoveryFailureCauseSchema.optional(),
     refusal: recoveryRefusalSchema.optional().catch(undefined),
   }).nullable(),
   preservationOperationIds: z.array(z.string().uuid()),
+  // One committed remote capture and the exact stop-only request made on its reopened lease.
+  savedStop: z.object({
+    leaseId: z.string().uuid(), requestId: z.string().uuid(), operationId: z.string().uuid(),
+    proof: z.enum(["lineage_ended", "needs_recapture", "after_stop"]),
+  }).optional(),
   freshAttemptRunId: z.string().uuid().nullable(),
   /** The workspace capture policy this generation saves with. Absent on
    * generations written before the field existed; those used version 1. */
@@ -116,6 +123,22 @@ export function reserveSystemRecoveryAttempt(state: SystemRecoveryState, now = D
     attempts: state.attempts + 1, retriesUsed: state.retriesUsed + (state.attempts > 0 ? 1 : 0), nextAttemptAt: null };
 }
 
+/** Fork: a provider outage spent this save. Its files are still in their sandbox, but nothing asks for them again by itself. */
+export function spentProviderSave(state: SystemRecoveryState | null | undefined) {
+  return state?.state === "exhausted" && !state.freshAttemptRunId && state.failure?.retryClass === "retry_transient"
+    && (state.failure.code === "export_interrupted" || state.failure.code === "provider_unavailable");
+}
+
+/** Fork: the save a person's message starts anew. A wait the provider asked for counts into one recovery window from now, and a
+ * longer one is not waited for (null). The last failure stays, so a window that ends without a try still reads as spent. */
+export function renewSpentSave(spent: SystemRecoveryState, now = Date.now()): SystemRecoveryState | null {
+  const wait = spent.providerCooldownAt !== null && spent.providerCooldownAt > now ? spent.providerCooldownAt : null;
+  if (wait !== null && wait >= now + SYSTEM_RECOVERY_WINDOW_MS) return null;
+  return { ...createSystemRecovery(spent.sourceRunId), revision: spent.revision + 1, failure: spent.failure,
+    preservationOperationIds: spent.preservationOperationIds, providerCooldownAt: spent.providerCooldownAt,
+    nextAttemptAt: wait, deadlineAt: wait === null ? null : now + SYSTEM_RECOVERY_WINDOW_MS };
+}
+
 /** The caller persists this timestamp. A restart must not recalculate jitter. */
 export function failSystemRecovery(
   state: SystemRecoveryState, failure: SystemRecoveryFailure,
@@ -127,7 +150,10 @@ export function failSystemRecovery(
   const retryNumber = state.retriesUsed + 1;
   const entropy = createHash("sha256").update(`${state.generationId}:${retryNumber}`).digest().readUInt32BE(0) / 0xffffffff;
   const delay = infrastructureRetryDelayMs(retryNumber, entropy);
-  const nextAttemptAt = options.immediate ? now : Math.max(now + delay, options.retryAfterAt ?? 0);
+  // Fork: a time the provider named is the time of the next try. If it names one again at that try, the growing delay is
+  // the least wait, so a provider that keeps naming the next seconds does not use up the few tries at once.
+  const nextAttemptAt = options.immediate ? now
+    : Math.max(options.retryAfterAt !== undefined && state.providerCooldownAt === null ? now : now + delay, options.retryAfterAt ?? 0);
   const retryable = ["retry_transient", "recheck_evidence"].includes(failure.retryClass);
   const retry = retryable && retryNumber <= SYSTEM_RECOVERY_MAX_RETRIES && nextAttemptAt < deadlineAt;
   const sourceVerification = workspaceSourceVerificationFailureSchema.safeParse(failure.sourceVerification);
@@ -138,6 +164,7 @@ export function failSystemRecovery(
     state: retry ? failure.retryClass === "recheck_evidence" ? "awaiting_evidence" : "scheduled" : "exhausted",
     nextAttemptAt: retry ? nextAttemptAt : null,
     failure: { code: failure.code, retryClass: failure.retryClass,
+      ...(failure.code === STOP_PROOF_WAIT_CODE ? { failedAt: new Date(now).toISOString() } : {}),
       ...(sourceVerification.success ? { sourceVerification: sourceVerification.data } : {}),
       ...(cause.success ? { cause: cause.data } : {}),
       ...(refusal.success ? { refusal: refusal.data } : {}),
@@ -205,6 +232,8 @@ export function stopProofRearmPending(state: SystemRecoveryState, evidence: Reco
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
   // R53: a refused Git-state Retry already restored the saved files; only a message continues.
   if (evidence?.gitStateRestored !== undefined) return GIT_STATE_RESTORED_TEXT;
+  if (state.failure?.cause?.label === "saved_stop_pending")
+    return "A copy of the files was saved, but the computer's stop could not be confirmed. Press Retry to check again.";
   // Another Retry cannot release a copyback owner that stopped without reporting.
   if (state.failure?.code === "copyback_stop_unconfirmed")
     return "Recovery of saved work is waiting for the previous server's file copy to stop. "
@@ -263,6 +292,10 @@ function unrecoverableSavedFilesReason(failure: RecoveryFailure) {
 }
 
 export function unrecoverableSavedFilesNotice(failure: RecoveryFailure) {
+  // Fork: a spent provider save. A message, not only Retry, continues without its files.
+  if (failure.retryClass === "retry_transient")
+    return `${UNRECOVERED_FILES_NOTICE_PREFIX} the sandbox that holds them did not hand them over. `
+      + "The agent continues without them, from the last work that was saved. Its completed actions stay recorded and are not repeated.";
   return `${UNRECOVERED_FILES_NOTICE_PREFIX} ${unrecoverableSavedFilesReason(failure)}. `
     + "Retry continued this task in a new workspace from its recorded work: comments, documents, attachments and pushed commits. "
     + "Files that run did not save or push are not included. Its completed actions stay recorded and are not repeated.";

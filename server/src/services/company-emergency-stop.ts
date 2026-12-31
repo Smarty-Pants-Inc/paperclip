@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { and, count, desc, eq, gt, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -8,6 +9,8 @@ import {
   environmentLeases,
   heartbeatRuns,
   nativeRunFinalizations,
+  outsideDatabaseRequestFence,
+  sandboxCreationOperations,
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
@@ -19,11 +22,19 @@ import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notific
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { environmentService } from "./environments.js";
+import { httpErrorCode } from "./heartbeat/run-stop-errors.js";
+import { mapWithConcurrency } from "./issue-comment-stats.js";
+import { trackIdleWork } from "./task-admission.js";
+import { sandboxWakeUnsettledForCompany } from "./own-sandbox-stop.fork.js";
+import { keptSandboxRunning } from "./sandbox-stop-and-retain.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
+import { EMERGENCY_STOP_REASON } from "./governance-pause-stop.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { keptByCompanyStopSql, saveCompanyStopMessages } from "./pause-turn-before-cancel.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -31,9 +42,11 @@ const TERMINAL_BROWSER_SESSION_STATUSES = ["stopped", "closed", "failed", "cance
 const TERMINAL_BROWSER_RUN_STATUSES = ["completed", "succeeded", "stopped", "failed", "cancelled"] as const;
 const TERMINAL_FINALIZATION_PHASES = ["done", "completed", "failed", "cancelled", "terminal"] as const;
 const UNCONFIRMED_LEASES_LIMIT = 25;
+// Allow twice the five-minute provider timeout for a late reply, even after the run ends.
+const SANDBOX_CREATION_GRACE_MS = 10 * 60_000;
 
 export interface EmergencyStopDependencies {
-  cancelRun?: (runId: string, reason?: string, options?: { errorCode?: string }) => Promise<unknown>;
+  cancelRun?: (runId: string, reason?: string, options?: { errorCode?: string; nativeAckWaitMs?: number; finishRecordedStop?: boolean }) => Promise<unknown>;
   releaseLease?: (
     leaseId: string,
     status: "released" | "pending_cleanup",
@@ -58,9 +71,12 @@ export function unconfirmedCompanyLease(companyId: string) {
 
 export async function getCompanyStopStatus(db: Db, companyId: string): Promise<CompanyStopStatus> {
   const checkedAt = new Date();
-  const unconfirmedLeaseWhere = unconfirmedCompanyLease(companyId);
+  const unfinishedRun = inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]);
+  const recentCreation = gt(sandboxCreationOperations.createdAt, new Date(checkedAt.getTime() - SANDBOX_CREATION_GRACE_MS));
+  // Fork: a wake that is on its way counts here, and not where a company is deleted.
+  const unconfirmedLeaseWhere = or(unconfirmedCompanyLease(companyId), sandboxWakeUnsettledForCompany(db, companyId));
 
-  const [company, runCounts, browserSessionRow, controllerLeaseRow, activeLeaseRows, receiptRow] = await Promise.all([
+  const [company, runCounts, browserSessionRow, controllerLeaseRow, pendingCreations, activeLeaseRows, receiptRow] = await Promise.all([
     db
       .select({
         id: companies.id,
@@ -80,12 +96,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         running: sql<number>`count(*) filter (where ${heartbeatRuns.status} = 'running')::int`,
       })
       .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
-        ),
-      )
+      .where(and(eq(heartbeatRuns.companyId, companyId), unfinishedRun))
       .then((rows) => rows[0] ?? { queued: 0, scheduledRetry: 0, running: 0 }),
     db
       .select({ value: count() })
@@ -109,6 +120,20 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
         ),
       )
       .then((rows) => rows[0] ?? { value: 0 }),
+    // Cleanup can keep retrying an unanswered request. Only its original creation time and run matter here.
+    db
+      .select({
+        total: count(),
+        blocking: sql<number>`count(*) filter (where ${recentCreation} or ${heartbeatRuns.id} is not null)::int`,
+      })
+      .from(sandboxCreationOperations)
+      .leftJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.companyId, sandboxCreationOperations.companyId),
+        eq(heartbeatRuns.id, sandboxCreationOperations.runId),
+        unfinishedRun,
+      ))
+      .where(and(eq(sandboxCreationOperations.companyId, companyId), eq(sandboxCreationOperations.state, "pending")))
+      .then(([counts]) => counts),
     db
       .select({
         id: environmentLeases.id,
@@ -163,6 +188,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeRuns === 0 &&
     activeBrowserSessions === 0 &&
     activeControllerLeases === 0 &&
+    pendingCreations.blocking === 0 &&
     liveProviderSandboxes === 0 &&
     unconfirmedLeaseCount === 0;
 
@@ -181,6 +207,7 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     activeControllerLeases,
     liveProviderSandboxes,
     terminationReceipts,
+    olderPendingCreationCount: pendingCreations.total - pendingCreations.blocking,
     unconfirmedLeaseCount,
     unconfirmedLeases: activeLeaseRows.map((lease) => ({
       leaseId: lease.id,
@@ -193,6 +220,94 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
     verifiedStopped,
     checkedAt,
   };
+}
+
+const PRESS_ANSWER_MS = 3_000;
+
+/**
+ * The STOP takes the company's row, then its agents and requests; a comment or event being written holds one of those and waits for the
+ * company. PostgreSQL then gives one of the two up, often the STOP. Rolled back whole, it goes again by itself.
+ */
+function retryStopTransaction<T>(transaction: () => Promise<T>): Promise<T> {
+  return retryTransientLockContention(transaction, 6);
+}
+
+/**
+ * A start admitted in the instant of the press may still have been writing its run. The harder lock waits until each of those is written and
+ * nothing new can follow. It only reads while it holds the lock, so nobody can wait for it in a circle. Its sandbox is the STOP worker's.
+ */
+async function lateStarts(db: Db, companyId: string, known: { id: string }[]) {
+  const seen = new Set(known.map(({ id }) => id));
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`set local lock_timeout = '5s'`);
+    const [company] = await tx.select({ pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)).for("update");
+    // Somebody has resumed already: what runs now is meant to.
+    if (company?.pauseReason !== "emergency_stop") return [];
+    return (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]))))
+      .filter(({ id }) => !seen.has(id));
+  });
+}
+
+// Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
+async function endRunsAndLeases(db: Db, companyId: string, stopMessage: string, captured: {
+  runsToCancel: { id: string }[]; activeLeases: { id: string; providerLeaseId: string | null; leftToHolder: boolean }[];
+}, deps: EmergencyStopDependencies) {
+  const { cancelRun } = deps;
+  if (cancelRun) {
+    const cancelledHere = async (run: { id: string }, error: unknown) => {
+      logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
+      await retryStopTransaction(async () => db
+        .update(heartbeatRuns)
+        .set({
+          status: "cancelled",
+          error: stopMessage,
+          errorCode: "company_emergency_stop",
+          finishedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(heartbeatRuns.id, run.id),
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
+          ),
+        )).catch((err: unknown) => logger.warn({ err, companyId, runId: run.id }, "Emergency STOP direct run cancellation failed"));
+    };
+    // Fork: every server hears of its Stops first. Only then are the answers waited for, all at the same time.
+    const unanswered = (await mapWithConcurrency(captured.runsToCancel, 16, async run => {
+      try { await retryTransientLockContention(async () => cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop", nativeAckWaitMs: 0 }), 3); }
+      catch (error) {
+        if (httpErrorCode(error) === "native_stop_pending") return [run];
+        await cancelledHere(run, error);
+      }
+      return [];
+    })).flat();
+    await Promise.all(unanswered.map(async run => {
+      try { await retryTransientLockContention(async () => cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop", finishRecordedStop: true }), 3); }
+      catch (error) { await cancelledHere(run, error); }
+    }));
+  }
+
+  const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
+  for (const lease of captured.activeLeases) {
+    if (lease.leftToHolder) continue;
+    try {
+      if (lease.providerLeaseId) {
+        await releaseLease(lease.id, "pending_cleanup", {
+          failureReason: "company_emergency_stop",
+          cleanupStatus: "pending",
+        });
+      } else {
+        await releaseLease(lease.id, "released", {
+          failureReason: "company_emergency_stop",
+          cleanupStatus: "success",
+        });
+      }
+    } catch (error) {
+      logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
+    }
+  }
 }
 
 export async function emergencyStopCompany(
@@ -209,20 +324,60 @@ export async function emergencyStopCompany(
   const now = new Date();
   const normalizedReason = input.reason?.trim() || null;
   const stopMessage = normalizedReason
-    ? `Cancelled by company Emergency STOP: ${normalizedReason}`
-    : "Cancelled by company Emergency STOP";
+    ? `${EMERGENCY_STOP_REASON}: ${normalizedReason}`
+    : EMERGENCY_STOP_REASON;
 
-  const captured = await db.transaction(async (tx) => {
+  // Pending cleanups already have a worker. A sandbox kept between turns is stopped by
+  // its holder or the emergency worker, never by a direct release from the button.
+  const capture = async (tx: Db, runsToCancel: { id: string }[], browserSessionsStopped: number, repeated = false) => {
+    const activeLeases = await tx.select({
+      id: environmentLeases.id,
+      providerLeaseId: environmentLeases.providerLeaseId,
+      leftToHolder: sql<boolean>`coalesce(${keptSandboxRunning()}, false)`,
+    }).from(environmentLeases).where(and(
+      unconfirmedCompanyLease(companyId), inArray(environmentLeases.status, ["active", "retained"]),
+    ));
+    await logActivity(tx, {
+      companyId,
+      actorType: input.actor.actorType,
+      actorId: input.actor.actorId,
+      agentId: input.actor.agentId ?? null,
+      runId: input.actor.runId ?? null,
+      action: "company.emergency_stopped",
+      entityType: "company",
+      entityId: companyId,
+      details: {
+        stopReason: normalizedReason,
+        ...(repeated ? { repeated: true } : {}),
+        runsTargeted: runsToCancel.length,
+        browserSessionsStopped,
+        environmentLeasesTargeted: activeLeases.length,
+      },
+    });
+    return { runsToCancel, activeLeases };
+  };
+
+  const captured = await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
-      .select({ id: companies.id, status: companies.status })
+      .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
       .where(eq(companies.id, companyId))
-      .for("update");
+      // Not the harder lock: every comment and event refers to the company, so it would wait for each one being written and make each wait.
+      .for("no key update");
     if (!existing) throw notFound("Company not found");
     if (input.refuseIfArchived && existing.status === "archived") {
       throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
     }
 
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.emergencyStop, companyId);
+    // Decide under the same lock as Resume, even when another server got the first press.
+    // Don't restart the holder's deadline or sweep messages handed back by that stop.
+    if (existing.status === "paused" && existing.pauseReason === "emergency_stop") {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);
+      return capture(tx as unknown as Db, [], 0, true);
+    }
     await notifyRunDispatch(tx, { companyId });
     await notifyGitHubCompanyChange(tx, companyId);
     await notifyDeferredExecutionEligibility(tx, { companyId });
@@ -250,7 +405,8 @@ export async function emergencyStopCompany(
 
     await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, companyId, "paused");
 
-    // Cancel pending unstarted wakeup requests so nothing promotes after commit.
+    // Cancel pending unstarted wakeup requests so nothing promotes after commit. A person's messages wait for the Resume.
+    await saveCompanyStopMessages(tx as unknown as Db, companyId);
     await tx
       .update(agentWakeupRequests)
       .set({
@@ -264,6 +420,7 @@ export async function emergencyStopCompany(
           eq(agentWakeupRequests.companyId, companyId),
           inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
           isNull(agentWakeupRequests.runId),
+          sql`not ${keptByCompanyStopSql}`,
         ),
       );
 
@@ -339,8 +496,6 @@ export async function emergencyStopCompany(
       )
       .returning({ id: browserUseSessions.id });
 
-    const cancelledBrowserSessions = [...providerBrowserSessions, ...localOnlyBrowserSessions];
-
     await tx
       .update(browserUseRuns)
       .set({
@@ -353,92 +508,18 @@ export async function emergencyStopCompany(
         ),
       );
 
-    // Collect active and retained environment leases (Daytona sandboxes) to terminate post-commit.
-    const activeLeases = await tx
-      .select({
-        id: environmentLeases.id,
-        providerLeaseId: environmentLeases.providerLeaseId,
-      })
-      .from(environmentLeases)
-      .where(
-        and(
-          eq(environmentLeases.companyId, companyId),
-          or(
-            eq(environmentLeases.status, "active"),
-            and(
-              eq(environmentLeases.status, "retained"),
-              or(isNotNull(environmentLeases.providerLeaseId), sql`coalesce(${environmentLeases.cleanupStatus}, '') <> 'success'`),
-            ),
-          ),
-        ),
-      );
+    return capture(tx as unknown as Db, runsToCancel, providerBrowserSessions.length + localOnlyBrowserSessions.length);
+  }));
 
-    await logActivity(tx as unknown as Db, {
-      companyId,
-      actorType: input.actor.actorType,
-      actorId: input.actor.actorId,
-      agentId: input.actor.agentId ?? null,
-      runId: input.actor.runId ?? null,
-      action: "company.emergency_stopped",
-      entityType: "company",
-      entityId: companyId,
-      details: {
-        stopReason: normalizedReason,
-        runsTargeted: runsToCancel.length,
-        browserSessionsStopped: cancelledBrowserSessions.length,
-        environmentLeasesTargeted: activeLeases.length,
-      },
-    });
-
-    return { runsToCancel, activeLeases };
-  });
-
-  // Post-commit external cancellation & lease teardown (never hold DB locks across provider I/O).
-  if (deps.cancelRun) {
-    for (const run of captured.runsToCancel) {
-      try {
-        await deps.cancelRun(run.id, stopMessage, { errorCode: "company_emergency_stop" });
-      } catch (error) {
-        logger.warn({ err: error, companyId, runId: run.id }, "Emergency STOP run cancellation failed; falling back to direct DB cancellation");
-        await db
-          .update(heartbeatRuns)
-          .set({
-            status: "cancelled",
-            error: stopMessage,
-            errorCode: "company_emergency_stop",
-            finishedAt: new Date(),
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(heartbeatRuns.id, run.id),
-              eq(heartbeatRuns.companyId, companyId),
-              inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
-            ),
-          );
-      }
-    }
-  }
-
-  const releaseLease = deps.releaseLease ?? environmentService(db).releaseLease;
-  for (const lease of captured.activeLeases) {
-    try {
-      if (lease.providerLeaseId) {
-        await releaseLease(lease.id, "pending_cleanup", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "pending",
-        });
-      } else {
-        await releaseLease(lease.id, "released", {
-          failureReason: "company_emergency_stop",
-          cleanupStatus: "success",
-        });
-      }
-    } catch (error) {
-      logger.warn({ err: error, companyId, leaseId: lease.id }, "Emergency STOP environment lease release failed");
-    }
-  }
-
+  // Fork: the person gets an answer after PRESS_ANSWER_MS at the latest, and it says what is not confirmed yet. A server that is
+  // gone takes 20 s to be given up.
+  const ended = outsideDatabaseRequestFence(() => trackIdleWork((async () => {
+    await endRunsAndLeases(db, companyId, stopMessage, captured, deps);
+    const late = await lateStarts(db, companyId, captured.runsToCancel);
+    if (late.length) await endRunsAndLeases(db, companyId, stopMessage, { runsToCancel: late, activeLeases: [] }, deps);
+  })()));
+  await Promise.race([ended, delay(PRESS_ANSWER_MS, undefined, { ref: false })]);
+  void ended.catch(error => logger.error({ err: error, companyId }, "Emergency STOP could not end its runs and leases"));
   return getCompanyStopStatus(db, companyId);
 }
 
@@ -450,7 +531,7 @@ export async function emergencyResumeCompany(
   const now = new Date();
   const normalizedReason = input.reason?.trim() || null;
 
-  await db.transaction(async (tx) => {
+  await retryStopTransaction(() => db.transaction(async (tx) => {
     const [existing] = await tx
       .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
@@ -466,6 +547,8 @@ export async function emergencyResumeCompany(
       );
     }
 
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.emergencyStop, companyId);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     await notifyMuseContactVerification(tx, { companyId });
     await notifyRunDispatch(tx, { companyId, everyTask: true });
     await notifyGitHubCompanyChange(tx, companyId);
@@ -486,6 +569,8 @@ export async function emergencyResumeCompany(
       .set({
         status: "active",
         pauseReason: null,
+        // Fork: as any Resume. An agent can still be ending for a while, and his tasks must not be put to a person meanwhile.
+        lastResumedAt: sql`clock_timestamp()`,
         pausedAt: null,
         stopReason: null,
         stoppedAt: null,
@@ -508,7 +593,7 @@ export async function emergencyResumeCompany(
         previousPauseReason: existing.pauseReason,
       },
     });
-  });
+  }));
 
   return getCompanyStopStatus(db, companyId);
 }
