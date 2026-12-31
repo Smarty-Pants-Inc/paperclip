@@ -87,7 +87,7 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     const runs = await json(await page.request.get(`/api/issues/${chat.id}/live-runs`));
     for (const run of runs) await page.request.post(`/api/heartbeat-runs/${run.id}/cancel`, { data: {} });
   };
-  return { dir, waitFor, send, stop, editor, expectSteered, conversation };
+  return { companyId: company.id as string, dir, waitFor, send, stop, editor, expectSteered, conversation };
 }
 
 test("a text sent while the reply starts stays in the feed until steered", async ({ page }) => {
@@ -413,12 +413,12 @@ async function stopWithWaiting(page: Page, messages: string[]) {
 
 /** Lets the server check every waiting message now, as it does by itself every 30 seconds: the end of an operator's drain
  * asks for it. Done when it has been at each of this chat's. */
-async function serverChecksWaiting(page: Page, chatId: string) {
+async function serverChecksWaiting(page: Page, companyId: string, chatId: string) {
   const config = JSON.parse(readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const sql = createRequire(resolve("packages/db/package.json"))("postgres")(config.database.connectionString, {
     max: 1, connection: { default_transaction_read_only: "on" } });
   const checked = async (): Promise<number[]> => (await sql`select updated_at from agent_wakeup_requests
-    where payload->>'issueId' = ${chatId} and status = 'deferred_issue_execution' order by id`).map((row: { updated_at: Date }) => row.updated_at.getTime());
+    where company_id = ${companyId} and payload->>'issueId' = ${chatId} and status = 'deferred_issue_execution' order by id`).map((row: { updated_at: Date }) => row.updated_at.getTime());
   try {
     const before = await checked();
     expect(before.length).toBeGreaterThan(1);
@@ -439,7 +439,7 @@ test("Send now after Stop goes out although the server checked the waiting messa
     const revisions: string[] = [];
     await page.route("**/queued-comments/interrupt", async (route) => {
       revisions.push(route.request().postDataJSON().revision);
-      await serverChecksWaiting(page, id);
+      await serverChecksWaiting(page, chat.companyId, id);
       revisions.push((await json(await page.request.get(chat.queue))).revision);
       await route.continue();
     });
