@@ -131,6 +131,7 @@ import { chatPinnedMessageBeaconHandler, type ChatPinnedMessageBeaconRouteOption
 import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery } from "../services/agent-chat-delivery.js";
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
+import { pendingTaskNote } from "../services/person-task-input.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
@@ -19620,6 +19621,11 @@ export function issueRoutes(
         };
 
         const waitsForUnblock = assigneeChanged && await handoverWaits(req, issue);
+        const savedNote = !comment && actor.actorType === "user" && !actor.runId &&
+          !isConversation(issue) && issue.assigneeAgentId && !isClosedIssueStatus(issue.status) &&
+          ((assigneeChanged && !existing.assigneeAgentId) || (statusChangedFromClosedToTodo && existing.status === "cancelled"))
+          ? await pendingTaskNote(db, issue.companyId, issue.id, actor.actorId, existing.cancelledAt)
+          : undefined;
         if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
         } else if (
@@ -19638,7 +19644,7 @@ export function issueRoutes(
             reason: "issue_assigned",
             payload: {
               issueId: issue.id,
-              ...(comment ? { commentId: comment.id } : {}),
+              ...(comment ? { commentId: comment.id } : savedNote ? { commentId: savedNote } : {}),
               mutation: "update",
               ...(resumeRequested === true
                 ? { resumeIntent: true, followUpRequested: true }
@@ -19689,6 +19695,7 @@ export function issueRoutes(
             reason: "issue_status_changed",
             payload: {
               issueId: issue.id,
+              ...(savedNote ? { commentId: savedNote } : {}),
               mutation: "update",
               ...(resumeRequested === true
                 ? { resumeIntent: true, followUpRequested: true }

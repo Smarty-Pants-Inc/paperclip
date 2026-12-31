@@ -801,6 +801,7 @@ const LEFT_QUEUE_GRACE_MS = 8_000;
 const justWaited = (leftAt: number | null | undefined) => leftAt === null || (leftAt !== undefined && Date.now() - leftAt < LEFT_QUEUE_GRACE_MS);
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  onRestoreTask?: () => void;
   composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
@@ -1299,16 +1300,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     setPendingComposerAssignee(null);
   }, [currentAssigneeValue, issueId]);
 
-  const reassignForRunnerGoal = useCallback(
+  const reassignTask = useCallback(
     async (reassignment: {
       assigneeAgentId: string | null;
       assigneeUserId: string | null;
-    }) => {
+    }, deferWakeForGoal = false) => {
       if (!issueId)
         throw new Error("The task is not available for reassignment.");
       await issuesApi.update(issueId, {
         ...reassignment,
-        deferWakeForGoal: true,
+        ...(deferWakeForGoal ? { deferWakeForGoal: true } : {}),
       });
       await queryClient.invalidateQueries({
         queryKey: queryKeys.issues.detail(issueId),
@@ -7428,6 +7429,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           assigneeAdapterOverrides={assigneeAdapterOverrides}
                           onPendingAssigneeChange={setPendingComposerAssignee}
                           issueStatus={issueStatus}
+                          onRestoreTask={props.onRestoreTask}
                           mobile={isMobile}
                           draftKey={draftKey}
                           queuedEdit={queuedEdit}
@@ -7442,7 +7444,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             ? props.onboardingWelcomeAnimation.onComplete : undefined}
                           runnerGoalCapability={runnerGoal.data?.capability ?? null}
                           onRunnerGoalCommand={runnerGoal.executeComposerCommand}
-                          onRunnerGoalReassign={reassignForRunnerGoal}
+                          onRunnerGoalReassign={(value) => reassignTask(value, true)}
+                          onAssignNote={reassignTask}
                           pendingTakeover={
                             pendingReminderInputs.length > 0
                               ? {

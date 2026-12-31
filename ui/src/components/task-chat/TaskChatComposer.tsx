@@ -57,6 +57,7 @@ import { describeError, errorCopy, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
+import { extractAgentMentionIds } from "@/lib/interrupt-handoff";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
   ArrowUp,
@@ -219,6 +220,8 @@ interface TaskChatComposerProps {
   suggestedAssigneeValue?: string;
   onPendingAssigneeChange?: (value: string | null) => void;
   issueStatus?: string;
+  onRestoreTask?: () => void;
+  onAssignNote?: (value: CommentReassignment) => Promise<void>;
   /** Mobile document-flow host: 16px editor text so iOS doesn't zoom on focus. */
   mobile?: boolean;
   /** Storage key used to restore, persist, and clear this task's text draft. */
@@ -428,6 +431,8 @@ export function TaskChatComposer({
   suggestedAssigneeValue,
   onPendingAssigneeChange,
   issueStatus,
+  onRestoreTask,
+  onAssignNote,
   mobile = false,
   draftKey,
   queuedEdit = null,
@@ -480,6 +485,8 @@ export function TaskChatComposer({
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
   const localRunSettingsRef = useRef(localRunSettings);
   const runSettings = creation ? creation.runSettings : localRunSettings;
+  const openAssignees = useRef<(() => void) | null>(null);
+  const [startNotice, setStartNotice] = useState<{ key?: string; reason: "cancelled" | "mention" | "unassigned" } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [interruptNoticeDraftKey, setInterruptNoticeDraftKey] = useState<string | undefined | null>(null);
   const showInterruptNotice = interruptNoticeDraftKey === draftKey;
@@ -946,6 +953,24 @@ export function TaskChatComposer({
   function updatePendingAssignee(value: string | null) {
     setPendingAssignee(value);
     onPendingAssigneeChange?.(value);
+  }
+
+  const noteAssignee = pendingAssignee ? parseAssigneeValue(pendingAssignee) : undefined;
+  async function assignNote() {
+    if (!onAssignNote || !noteAssignee?.assigneeAgentId || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setActionError(null);
+    try {
+      await onAssignNote(noteAssignee);
+      updatePendingAssignee(null);
+      setStartNotice(null);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not assign this task.");
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
   }
 
   function changeMode(mode: IssueWorkMode) {
@@ -1482,6 +1507,7 @@ export function TaskChatComposer({
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
     setInterruptNoticeDraftKey(null);
+    setStartNotice(null);
     submittingRef.current = true;
     setSubmitting(true);
     let attemptId: string | null = null;
@@ -1570,6 +1596,13 @@ export function TaskChatComposer({
       }
       if (mountedTaskKey.current !== draftKey) return;
       if (savedComment?.chatInterrupt?.status === "not_applied" && isCurrentAccount()) setInterruptNoticeDraftKey(draftKey);
+      if (!conversationMode && isCurrentAccount()) {
+        // A mention never changes the recipient. Don't say nobody started if
+        // the assigned agent could still have received this comment.
+        const other = extractAgentMentionIds(fullBody).some(id => id !== assigneeAgentId);
+        const reason = noteOnly && !reopen ? "cancelled" : other ? "mention" : !assigneeAgentId ? "unassigned" : null;
+        if (reason) setStartNotice({ key: draftKey, reason });
+      }
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
       setAttachments((current) =>
@@ -2119,6 +2152,22 @@ export function TaskChatComposer({
             </p>
           ) : null}
 
+          {startNotice && startNotice.key === draftKey && !queuedEdit && !conversationMode &&
+            (startNotice.reason !== "cancelled" || noteOnly) ? (
+            <div role="status" data-testid="task-comment-start-notice" className="flex flex-wrap items-center justify-between gap-2 px-1 text-sm text-muted-foreground">
+              <span>{startNotice.reason === "cancelled" ? "Note saved. No agent started. This task is cancelled."
+                : startNotice.reason === "mention" ? "Message saved. A mention does not start an agent."
+                : "Note saved. No agent started. No agent is assigned."}</span>
+              {startNotice.reason === "cancelled" ? onRestoreTask && (
+                <Button type="button" size="sm" variant="outline" onClick={onRestoreTask}>Restore</Button>
+              ) : showAssignee && onAssignNote && noteAssignee?.assigneeAgentId ? (
+                <Button type="button" size="sm" variant="outline" disabled={disabled || submitting} onClick={assignNote}>Assign task</Button>
+              ) : showAssignee && companyId && modelAgents ? (
+                <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => openAssignees.current?.()}>Choose an agent</Button>
+              ) : null}
+            </div>
+          ) : null}
+
           {visibleAttachments.length > 0 ? (
             <AttachmentGroup
               className={cn("mb-1 px-1", visibleAttachments.some((item) => item.status === "error") && "flex-wrap")}
@@ -2238,6 +2287,7 @@ export function TaskChatComposer({
 
             {(showAssignee || showConversationModel) && !queuedEdit && companyId && modelAgents ? (
               <ComposerRunSettingsPicker
+                openAssigneesRef={openAssignees}
                 companyId={companyId}
                 assigneeValue={assigneeValue}
                 currentAssigneeValue={currentAssigneeValue}

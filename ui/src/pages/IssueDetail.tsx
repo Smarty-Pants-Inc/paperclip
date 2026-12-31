@@ -1612,6 +1612,7 @@ type IssueDetailChatTabProps = {
   assigneeUserId: string | null;
   onResumeFromBacklog?: () => Promise<void> | void;
   resumeFromBacklogPending?: boolean;
+  onRestoreTask?: () => void;
   onResumeAssignee?: () => Promise<void> | void;
   resumeAssigneePending?: boolean;
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
@@ -1750,6 +1751,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   assigneeUserId,
   onResumeFromBacklog,
   resumeFromBacklogPending,
+  onRestoreTask,
   onResumeAssignee,
   resumeAssigneePending,
   onTryAgainNoLiveExecutionPath,
@@ -3554,6 +3556,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             assigneeUserId={assigneeUserId}
             onResumeFromBacklog={onResumeFromBacklog}
             resumeFromBacklogPending={resumeFromBacklogPending}
+            onRestoreTask={onRestoreTask}
             onResumeAssignee={onResumeAssignee}
             resumeAssigneePending={resumeAssigneePending}
             onTryAgainNoLiveExecutionPath={canReadConversationDetails ? onTryAgainNoLiveExecutionPath : undefined}
@@ -10690,6 +10693,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     updateIssue.isPending &&
                     updateIssue.variables?.status === "todo"
                   }
+                  onRestoreTask={issue.status === "cancelled" && !conversation && !activePauseHold && !updateIssue.isPending
+                    ? () => handleIssueStatusChange("todo") : undefined}
                   onResumeAssignee={
                     issue.assigneeAgentId && !viewingOthersPrimaryConversation ? handleResumeAssignee : undefined
                   }
