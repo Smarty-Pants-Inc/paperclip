@@ -797,7 +797,7 @@ export function boardAuthService(db: Db) {
         if (choice) {
           agent = await prepareOwnComputerAgentInTransaction(tx, publications, {
             companyId: targetCompanyId, userId, actor: authActor, choice,
-            name: requestedName, role: normalizeAgentRole(challenge.requestedAgentRole),
+            ownerName: access.user.name,
           });
         } else {
           const existingCompanyAgents = await tx

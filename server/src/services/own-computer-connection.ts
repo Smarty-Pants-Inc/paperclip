@@ -80,7 +80,7 @@ export async function personsOwnAgentId(db: Pick<Db, "select">, companyId: strin
  * afterwards, or neither does.
  */
 export async function prepareOwnComputerAgentInTransaction(tx: ExternalAdmissionTransaction, publications: ActivityPublication[], input: {
-  companyId: string; userId: string; name: string; role: string;
+  companyId: string; userId: string; ownerName: string | null;
   actor: AuthorizationActor; choice: NonNullable<ResolveCliAuthChallenge["ownComputer"]>;
 }) {
   const txDb = tx as unknown as Db;
@@ -133,7 +133,8 @@ export async function prepareOwnComputerAgentInTransaction(tx: ExternalAdmission
       throw conflict("This organization approves new agents first. Ask an owner to create your agent, then connect again.", { code: "board_approval_required" });
     }
     const hired = await requestAgentHireInTransaction(txDb, publications, input.companyId, {
-      name: input.name, role: input.role, adapterType: "paperclip_runner", adapterConfig: { ...RUNNER_CONFIG },
+      name: input.ownerName?.trim() ? `${input.ownerName.trim()}'s Smarty` : "My Smarty",
+      role: "general", adapterType: "paperclip_runner", adapterConfig: { ...RUNNER_CONFIG },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, status: "idle",
     }, { createdByUserId: input.userId });
     await grantHiredAgentMembership(accessService(txDb), input.companyId, hired.id, input.userId);
