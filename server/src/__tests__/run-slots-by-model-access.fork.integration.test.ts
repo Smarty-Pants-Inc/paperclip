@@ -57,10 +57,11 @@ describe("admin delegation of instance model slots", () => {
 
   it("merges individual keys across both endpoints and audits the actor and exact transition", async () => {
     await board().get(path).expect(200, {});
-    await board().patch(path).send({ claude: 4, gpt: 2 }).expect(200, { claude: 4, gpt: 2 });
+    const initial = { claude: 4, gpt: 2, claudeHelpers: 0 };
+    await board().patch(path).send(initial).expect(200, initial);
     await delegate();
-    await agent().get(path).expect(200, { claude: 4, gpt: 2 });
-    await agent().patch(path).send({ claudeHelpers: 0, gpt: null }).expect(200, { claude: 4, claudeHelpers: 0 });
+    await agent().get(path).expect(200, initial);
+    await agent().patch(path).send({ gpt: null }).expect(200, { claude: 4, claudeHelpers: 0 });
     const changed = await board().patch(general).send({ runSlotsByModel: { claude: null, gpt: 3 } }).expect(200);
     expect(changed.body.runSlotsByModel).toEqual({ claudeHelpers: 0, gpt: 3 });
     await agent().get(path).expect(200, { claudeHelpers: 0, gpt: 3 });
@@ -68,7 +69,7 @@ describe("admin delegation of instance model slots", () => {
     await agent().patch(general).send({ runSlotsByModel: { gpt: 9 } }).expect(403);
     const logs = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "instance_settings")));
     expect(logs).toEqual(expect.arrayContaining([
-      expect.objectContaining({ actorId: agentId, actorType: "agent", details: expect.objectContaining({ old: { claude: 4, gpt: 2 }, new: { claude: 4, claudeHelpers: 0 } }) }),
+      expect.objectContaining({ actorId: agentId, actorType: "agent", details: expect.objectContaining({ old: initial, new: { claude: 4, claudeHelpers: 0 } }) }),
       expect.objectContaining({ actorId: admin, actorType: "user", details: expect.objectContaining({ old: { claude: 4, claudeHelpers: 0 }, new: { claudeHelpers: 0, gpt: 3 } }) }),
     ]));
   });
@@ -168,13 +169,22 @@ describe("admin delegation of instance model slots", () => {
     await board().patch(permission(agentId)).send(grant).expect(403);
   });
 
+  it.each([{ claude: 0 }, { gpt: 0 }, { claude: 1, claudeHelpers: 0 }])(
+    "rejects the entire agent patch if any limit is zero: %j", async patch => {
+      await delegate();
+      const response = await agent().patch(path).send(patch).expect(400);
+      expect(response.body.error).toBe("Set each limit to 1 or more, or send null to remove it.");
+      await board().get(path).expect(200, {});
+    },
+  );
+
   it("validates only whole numbers and never accepts another General setting", async () => {
     await delegate();
     for (const body of [{ gpt: -1 }, { claude: 1.5 }, { claudeHelpers: "0" }, { executionMode: "any" }]) {
       await agent().patch(path).send(body).expect(400);
     }
-    await agent().patch(path).send({ gpt: 0 }).expect(200, { gpt: 0 });
-    await agent().patch(path).send({}).expect(200, { gpt: 0 });
+    await agent().patch(path).send({ gpt: 1 }).expect(200, { gpt: 1 });
+    await agent().patch(path).send({}).expect(200, { gpt: 1 });
     await agent().patch(path).send({ gpt: null }).expect(200, {});
   });
 
