@@ -11,7 +11,8 @@ const TASK_COUNT = 499;
 const OLDEST = "Aardvark, the oldest task";
 
 async function json(response: APIResponse) {
-  expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
+  // An assertion's title goes into the report, also when it passes, and an answer can hold a key.
+  expect(response.ok(), `HTTP ${response.status()}`).toBe(true);
   return response.json();
 }
 
