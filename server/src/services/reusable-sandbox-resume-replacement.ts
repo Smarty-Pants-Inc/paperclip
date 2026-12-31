@@ -57,6 +57,8 @@ export interface RetrySandboxPolicy {
    * failed before its first turn. The old conversation's backup never refuses it: the backup only decides whether the
    * old sandbox may be destroyed. */
   mayGiveUpConversation: boolean;
+  /** Fork: a person pressed it. The server's own next try of that Retry counts too, and so does a further press that joins it. */
+  fromPerson: boolean;
   /** It is tied to the old conversation. Then it gives it up only when that one is proven to be unusable. */
   tied: boolean;
   /** How often this Retry already waited for the earlier turn in its sandbox (`previous-turn-wait.fork.ts`). */

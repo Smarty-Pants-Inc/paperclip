@@ -24,6 +24,7 @@ import { readTaskRetryIntent } from "../task-retry.js";
 import { executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { PREVIOUS_TURN_WAIT_RETRY_REASON } from "../previous-turn-wait.fork.js";
 import type { RetrySandboxPolicy } from "../reusable-sandbox-resume-replacement.js";
+import { carriesPersonsRetry } from "../saved-conversation-refused.fork.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
 import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
@@ -171,6 +172,7 @@ export async function retrySandboxPolicy(db: Db, run: typeof heartbeatRuns.$infe
   return { sourceRunId: previousRunId, tied,
     previousTurnWaits: executionRetryAttemptCount(run, PREVIOUS_TURN_WAIT_RETRY_REASON), // Fork
     saved: saved?.sessionId && saved.writerRunId ? { sessionId: saved.sessionId, writerRunId: saved.writerRunId } : null,
+    fromPerson: person || issueId !== null && await carriesPersonsRetry(db, { companyId: run.companyId, agentId: run.agentId, issueId, requestId }),
     mayGiveUpConversation: person && (context.forceFreshSession === true || tied) && !run.nativeSessionId };
 }
 

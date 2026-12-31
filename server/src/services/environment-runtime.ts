@@ -56,6 +56,7 @@ import {
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
 import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
+import { serverHoldsUnsavedTurns } from "./last-turn-held-here.fork.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -2787,13 +2788,27 @@ function createSandboxEnvironmentDriver(
           const failure = unreadHere as { error: unknown } | null;
           if (conversation === "unread" && failure) throw failure.error;
         };
+        // Fork: the store lacks the last turn there, but this server holds it, and the sandbox is destroyed (last-turn-held-here.fork.ts). A start
+        // takes that copy only once the old lease has ended. So it ends here, and a person's Retry goes on as any start does after a lost sandbox.
+        // If it can't end, nothing changes.
+        const goesOnFromCopyHere = async () => {
+          if (!input.retry?.fromPerson || input.adapterType !== "paperclip_runner" || !reusableLease || await leavesConversation()
+            || await abandonedWorkspaceFilesHeldOnLease(db, reusableLease)
+            || !await serverHoldsUnsavedTurns(db, { lease: reusableLease, currentRunId: input.heartbeatRunId,
+              warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs, isDestroyed: () => destroyedAtProvider(reusableLease) })) return false;
+          await letHomeLeftOutGo(db, reusableLease);
+          const ended = await destroyReusableSandboxLease({ environment: input.environment, lease: reusableLease, failureReason: "not_found",
+            seenDestroyed: true, unsavedTurnsHeldHere: true });
+          return ended?.status === "expired";
+        };
         let replacementReason:
           | "not_found"
           | "expired"
           | "identity_mismatch"
           | "resume_failed"
           | undefined;
-        if (reusableLease?.providerLeaseId) {
+        if (await goesOnFromCopyHere()) replacementReason = "not_found";
+        else if (reusableLease?.providerLeaseId) {
           // The `supportsReusableLeases` check above reads a snapshot of the
           // worker methods. The runtime then does asynchronous database work
           // (list, fingerprint, obsolete-lease cleanup) before this dispatch. A
@@ -3055,7 +3070,8 @@ function createSandboxEnvironmentDriver(
             replacementReason = "resume_failed";
             replacingUnretiredOwner = !!unretiredOwner;
           }
-          if (!providerLease && replacementReason !== "resume_failed") {
+          // Fork: asked once more, because the sandbox can be gone only since then.
+          if (!providerLease && replacementReason !== "resume_failed" && !await goesOnFromCopyHere()) {
             // Fork: an expired reply is not authority to destroy the only
             // copy of a newer turn, even when an older save verifies.
             // A person's fresh Retry goes on without the old conversation when the files are safe. A provider can say
@@ -4457,6 +4473,8 @@ function createSandboxEnvironmentDriver(
     operatorDiscard?: boolean;
     /** Fork: the provider was asked just now and sees it destroyed. That is its receipt, whatever the destroy below answers. */
     seenDestroyed?: boolean;
+    /** Fork: and this server holds what the store lacks of it. Neither a mark that kept its disk nor a store that gives no answer protects anything any more. */
+    unsavedTurnsHeldHere?: true;
   }): Promise<EnvironmentLease | null> {
     // Fork: outside of the lock below, which every new lease of the sandbox waits for. Null: go on.
     const keptForItsSaves = async (): Promise<{ lease: EnvironmentLease | null } | null> => {
@@ -4472,8 +4490,8 @@ function createSandboxEnvironmentDriver(
     // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
     const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
       .where(and(eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id)));
-    if (stoppedByRetry(input.lease) || (stored && stoppedByRetry(stored))) return null;
-    if (reusableSandboxKeptAfterReplacement(input.lease) || (stored && reusableSandboxKeptAfterReplacement(stored))) {
+    if (!input.unsavedTurnsHeldHere && (stoppedByRetry(input.lease) || (stored && stoppedByRetry(stored)))) return null;
+    if (!input.unsavedTurnsHeldHere && (reusableSandboxKeptAfterReplacement(input.lease) || (stored && reusableSandboxKeptAfterReplacement(stored)))) {
       // Fork: only a retired predecessor's own outstanding cleanup may finish.
       // A kept box, a completed stop or a stale claim never authorizes a destroy.
       const attempt = input.ownedCleanupAttemptId;
@@ -4507,7 +4525,7 @@ function createSandboxEnvironmentDriver(
     if (input.unused && (await unopenedSavesOfSandbox(db, input.lease)).length) return null;
     // Fork: a sandbox that alone has folders of its agent's home is stopped, for a time. A save can leave them out, so this comes after it.
     if (await keepSandboxForHomeLeftOut(db, input.lease, input.ownedCleanupAttemptId)) return null;
-    if (!input.unused) {
+    if (!input.unused && !input.unsavedTurnsHeldHere) {
       const kept = await keptForItsSaves();
       if (kept) return kept.lease;
     }
