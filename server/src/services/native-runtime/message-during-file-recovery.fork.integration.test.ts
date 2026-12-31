@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -166,8 +166,9 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
     expect((await task()).status).toBe("done");
   }, 200_000);
 
+  const slowClose = "reopens and closes the task with the board clock one second behind";
   boxIt.each(([BETWEEN, READING] as const).flatMap(when => (["closes the task during the recovery", "reopens and closes the task after the result",
-    "cancels the task after the result"] as const).map(how => [how, when] as const)))("stays quiet when the person %s: message %s", async (how, when) => {
+    slowClose, "cancels the task after the result"] as const).map(how => [how, when] as const)))("stays quiet when the person %s: message %s", async (how, when) => {
     const set = async (status: string) => { const res = await board().patch(`/api/issues/${t.issueId}`).send({ status }); expect(res.status, JSON.stringify(res.body)).toBe(200); };
     await messageDuringRecovery(when, "this server", how.endsWith("recovery") ? () => set("done") : undefined);
     if (!how.endsWith("recovery")) {
@@ -177,8 +178,18 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
       expect(await parked(), "the message still waits").toHaveLength(1);
       // The run's decision stays the last one that a run made. Written past the route: that starts the agent when it reopens a task.
       await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
-      await set(how.startsWith("cancels") ? "cancelled" : "done");
-      expect((await task()).lastStatusDecisionId).toBe(closed.lastStatusDecisionId);
+      if (how === slowClose) {
+        // Only the board PATCH sees the slow clock. Anchor it to the run's close so load cannot erase the skew.
+        const boardTime = closed.completedAt!.getTime() - 1_000;
+        vi.useFakeTimers({ toFake: ["Date"], now: boardTime });
+        try { await set("done"); } finally { vi.useRealTimers(); }
+        expect((await task()).completedAt?.getTime()).toBe(boardTime);
+      } else {
+        await set(how.startsWith("cancels") ? "cancelled" : "done");
+      }
+      const reclosed = await task();
+      expect(reclosed.lastStatusDecisionId).toBe(closed.lastStatusDecisionId);
+      expect(reclosed.statusVersion).toBeGreaterThan(closed.statusVersion);
     }
     for (let i = 0; i < 3; i++) await pass();
     expect(await t.heard(WORDS)).toBe(0);
