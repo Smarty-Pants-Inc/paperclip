@@ -15,11 +15,11 @@
 //     "lines": [{ "edge": "bottom", "of": [".me", ".composer"], "on": "computer" }] }
 // edge: left, right, top, bottom, middle (the height of its center), center (across), height, width.
 //
-// It fails (exit 1) on: a line that is off by more than 1 px, something cut off at the side, text that a box cuts (a
-// text that its own box shortens, with dots and at least four letters' width left, is fine), an unreadably narrow field,
-// a touch target under 44 px on a phone, more than three blurred surfaces, text with no room, an empty run, an
-// unexpected address, heading or color mode, and an error on the page. It also names near misses: neighbours in a row
-// whose middles differ by 1 to 6 px. Those are for a person to look at.
+// It fails (exit 1) on: a line that is off by more than 1 px, something cut off at the side, text or a button that a box
+// cuts (a text that its own box shortens, with dots and at least four letters' width left, is fine), an unreadably narrow
+// field, a touch target of which a finger reaches less than 44 px on a phone, more than three blurred surfaces, text with
+// no room, an empty run, an unexpected address, heading or color mode, and an error on the page. It also names near
+// misses: neighbours in a row whose middles differ by 1 to 6 px. Those are for a person to look at.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { chromium } from "@playwright/test";
@@ -150,6 +150,31 @@ function measure({ phone, lines, address, mode, heading }) {
   const clips = (overflow) => overflow === "hidden" || overflow === "clip";
   const linesOf = (what) => { range.selectNodeContents(what); return [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0); };
   const middleOf = (r) => (r.top + r.bottom) / 2;
+  // What a box shows of something in it, now or once it is scrolled there.
+  const within = (p, { left, right, top, bottom }) => {
+    const s = getComputedStyle(p);
+    if ((s.overflowX === "visible" && s.overflowY === "visible") || s.display === "inline") return { left, right, top, bottom };
+    const x = box(p).left + p.clientLeft, y = box(p).top + p.clientTop;
+    if (clips(s.overflowX)) [left, right] = [Math.max(left, x), Math.min(right, x + p.clientWidth)];
+    else if (p.scrollWidth > p.clientWidth) [left, right] = reachable(left, right, x, x + p.clientWidth);
+    if (clips(s.overflowY)) [top, bottom] = [Math.max(top, y), Math.min(bottom, y + p.clientHeight)];
+    else if (p.scrollHeight > p.clientHeight) [top, bottom] = reachable(top, bottom, y, y + p.clientHeight);
+    return { left, right, top, bottom };
+  };
+  // What is left of a button after every box around it, and the first box that cuts it. A box that a button is not
+  // placed in, because the button is absolute or fixed, does not cut it.
+  const leftOf = (e) => {
+    let part = box(e), by = null, place = getComputedStyle(e).position;
+    for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      const holds = s.transform !== "none" || (place !== "fixed" && s.position !== "static");
+      if ((place === "absolute" || place === "fixed") && !holds) continue;
+      const next = within(p, part);
+      if (next.right - next.left < part.right - part.left - 1 || next.bottom - next.top < part.bottom - part.top - 1) by ??= p;
+      [part, place] = [next, s.position];
+    }
+    return { width: Math.max(0, part.right - part.left), height: Math.max(0, part.bottom - part.top), by };
+  };
   // Shortened on purpose, with dots: only by the box that lays out the text itself. The browser draws no dots for a
   // block inside such a box, nor in a flex or grid box, so there the text is simply cut.
   const dotted = (e) => {
@@ -191,27 +216,11 @@ function measure({ phone, lines, address, mode, heading }) {
       if (clamp && middleOf(line) > box(clamp).bottom) continue; // left out behind the dots
       for (let p = e; p && p !== document.body; p = p.parentElement) {
         const s = getComputedStyle(p);
-        const clipsX = clips(s.overflowX);
-        const clipsY = clips(s.overflowY);
-        if ((s.overflowX === "visible" && s.overflowY === "visible") || s.display === "inline") continue;
-        const r = box(p);
-        const x = r.left + p.clientLeft, y = r.top + p.clientTop;
         const before = right - left;
-        if (clipsX) {
-          left = Math.max(left, x);
-          right = Math.min(right, x + p.clientWidth);
-        } else if (p.scrollWidth > p.clientWidth) {
-          [left, right] = reachable(left, right, x, x + p.clientWidth);
-        }
-        if (clipsY) {
-          top = Math.max(top, y);
-          bottom = Math.min(bottom, y + p.clientHeight);
-        } else if (p.scrollHeight > p.clientHeight) {
-          [top, bottom] = reachable(top, bottom, y, y + p.clientHeight);
-        }
+        ({ left, right, top, bottom } = within(p, { left, right, top, bottom }));
         // The dots excuse their own box alone, not another one that clips what is left.
-        const lostWidth = clipsX && before - (right - left) > 1.5 && p !== dots;
-        const lostHeight = clipsY && bottom - top < line.height * 0.8;
+        const lostWidth = clips(s.overflowX) && before - (right - left) > 1.5 && p !== dots;
+        const lostHeight = clips(s.overflowY) && bottom - top < line.height * 0.8;
         if (lostWidth || lostHeight) wrong.push(`cut off: text of ${name(e)} by ${name(p)}`);
       }
       if (bottom > top) widest = Math.max(widest, right - left);
@@ -237,12 +246,8 @@ function measure({ phone, lines, address, mode, heading }) {
     if (!rects.length || room < 1 || room < minimum - 1) wrong.push(`text: ${name(e)} has only ${px(room)} px`);
   }
   for (const e of shown.filter((x) => x.matches("button, a[href]") && box(x).bottom > 0 && box(x).top < H)) {
-    const r = box(e);
-    for (let p = e.parentElement; p; p = p.parentElement) {
-      if (getComputedStyle(p).overflowX !== "hidden") continue;
-      const q = box(p);
-      if (q.width > 0 && r.left < q.right && r.right > q.right + 1) { wrong.push(`cut off: ${name(e)} by ${name(p)}`); break; }
-    }
+    const { width, height, by } = leftOf(e);
+    if (by && width > 0 && height > 0) wrong.push(`cut off: ${name(e)} by ${name(by)}`); // one that is wholly out of sight waits there, as in a closed drawer
   }
 
   // 'shown' excludes zero-width boxes. Count those here too: a tall, clickable label is not room to type.
@@ -260,15 +265,16 @@ function measure({ phone, lines, address, mode, heading }) {
   if (phone) {
     for (const e of (over ? [...over.querySelectorAll("*")].filter(seen) : shown).filter((x) => x.matches(pressable) && !x.disabled)) {
       const r = box(e);
-      if ((r.height >= 43.5 && r.width >= 43.5) || r.width < 4 || getComputedStyle(e).pointerEvents === "none") continue;
+      const left = leftOf(e); // a finger reaches only what no box cuts off
+      if ((left.height >= 43.5 && left.width >= 43.5) || r.width < 4 || !left.width || !left.height || getComputedStyle(e).pointerEvents === "none") continue;
       if (e.tagName === "A" && getComputedStyle(e).display === "inline" && e.closest("p, li, td, dd")) continue; // a link inside a sentence
       const label = e.closest("label") ?? (e.id ? document.querySelector(`label[for="${CSS.escape(e.id)}"]`) : null);
-      if (label && box(label).height >= 43.5 && box(label).width >= 43.5) continue;
+      if (label && leftOf(label).height >= 43.5 && leftOf(label).width >= 43.5) continue;
       const x = (r.left + r.right) / 2;
       const y = (r.top + r.bottom) / 2;
       const hits = (dx, dy) => { const t = document.elementFromPoint(x + dx, y + dy); return !!t && (e.contains(t) || !!label?.contains(t)); };
-      if (y > 22 && y < H - 22 && hits(0, 0) && (r.height >= 43.5 || (hits(0, -21) && hits(0, 21))) && (r.width >= 43.5 || (hits(-21, 0) && hits(21, 0)))) continue;
-      wrong.push(`touch: ${name(e)} is ${px(r.width)} x ${px(r.height)}`);
+      if (y > 22 && y < H - 22 && hits(0, 0) && (left.height >= 43.5 || (hits(0, -21) && hits(0, 21))) && (left.width >= 43.5 || (hits(-21, 0) && hits(21, 0)))) continue;
+      wrong.push(`touch: ${name(e)} is ${px(left.width)} x ${px(left.height)}`);
     }
   }
 
