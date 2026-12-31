@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -36,6 +37,7 @@ import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
 import { clearEarlierConversations } from "./native-runtime/earlier-conversation-files.fork.js";
+import { sendRepeatableCommand } from "./repeatable-sandbox-command.fork.js";
 import type {
   Environment,
   EnvironmentLease,
@@ -948,8 +950,11 @@ export function environmentRunOrchestrator(
       assertSandboxLease();
       await input.assertOwned?.();
       const cwd = typeof lease.metadata.remoteCwd === "string" ? lease.metadata.remoteCwd : "";
-      const cleared = await environmentRuntime.execute({ environment, lease, command: "node",
-        args: ["-e", clearEarlierConversations, "--", cwd], cwd: "/", bypassSession: true, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS });
+      // Both sendings name the same new folder: one that comes late leaves it and what lies in it alone.
+      const stage = `stage-${randomUUID()}`;
+      const cleared = await sendRepeatableCommand({ runId: heartbeatRunId, label: "clear-earlier-conversations",
+        repeatAfterMs: CLEAR_CONVERSATIONS_TIMEOUT_MS, timeoutMs: CLEAR_CONVERSATIONS_TIMEOUT_MS }, timeoutMs => environmentRuntime.execute({ environment, lease,
+        command: "node", args: ["-e", clearEarlierConversations, "--", cwd, stage], cwd: "/", bypassSession: true, timeoutMs }));
       if (cleared.timedOut || cleared.exitCode !== 0) {
         throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
       }

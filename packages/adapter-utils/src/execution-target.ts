@@ -1823,6 +1823,7 @@ export async function cleanupGitHubOperationLaunchers(input: GitHubLauncherLocat
 async function githubOperationLauncherBasePath(
   target: AdapterCommandCapableExecutionTarget | null,
   env: Record<string, string>,
+  repeatable: boolean,
 ): Promise<string> {
   if (!target) return env.PATH || process.env.PATH || "/usr/bin:/bin";
   const configuredPath = sanitizeRemoteExecutionEnv(env).PATH;
@@ -1835,7 +1836,7 @@ async function githubOperationLauncherBasePath(
     command: "sh",
     args: ["-c", "printf '\\000%s\\000' \"$PATH\""],
     cwd: target.remoteCwd,
-    timeoutMs: githubPreparationTimeoutMs(target, 15_000),
+    timeoutMs: githubPreparationTimeoutMs(target, 15_000), ...(repeatable ? { repeatAfterMs: 15_000 } : {}),
   });
   // Frame the value so login banners cannot become executable search paths.
   const remotePath = result.stdout.match(/\0([^\0]+)\0/)?.[1];
@@ -1969,7 +1970,8 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
       command: "sh", args: ["-c", probe, "paperclip-git-context", input.hostCredentials ? "host" : "managed"],
       // The caller's cwd belongs to the controller. Copied sandbox/SSH
       // workspaces can live at a different path on the execution target.
-      cwd: remote.remoteCwd, timeoutMs: githubPreparationTimeoutMs(remote, 15_000),
+      // Fork: it only reads. Without an answer it's asked once more.
+      cwd: remote.remoteCwd, timeoutMs: githubPreparationTimeoutMs(remote, 15_000), repeatAfterMs: 15_000,
     });
     if (result.exitCode !== 0) throw gitContextUnavailable(gitContextProbeFailureReason(result));
     const payload = result.stdout.split("\0PAPERCLIP_GIT_CONTEXT_V1\0")[1]?.split("\0PAPERCLIP_GIT_CONTEXT_END\0")[0];
@@ -2327,12 +2329,14 @@ export async function prepareGitHubOperationLaunchers(input: {
   const owner = retainable ? input.warmProcess : undefined;
   const configuredPath = retainable ? sanitizeRemoteExecutionEnv(input.env).PATH : undefined;
   const prior = owner && anonymousLauncherReceipts.get(owner);
+  // Fork: only a start's first writing goes out twice, and only where a later writing holds a late one off. A Stop waits for every other one.
+  const repeatable = remote?.transport === "sandbox" && latestStart !== undefined && input.stop !== undefined;
   if (remote && prior && prior.directory === directory && prior.configuredPath === configuredPath) {
     const hit = await adapterExecutionTargetCommandRunner(remote).execute({ command: "sh", args: ["-c", prior.check],
       cwd: remote.remoteCwd, timeoutMs: 15_000 }).catch(() => null);
     if (hit?.exitCode === 0 && !hit.timedOut && hit.stdout === "verified") return { ...input.env, ...prior.env };
   }
-  const basePath = await githubOperationLauncherBasePath(remote, input.env);
+  const basePath = await githubOperationLauncherBasePath(remote, input.env, repeatable);
   const managedPath = basePath ? `${directory}:${basePath}` : directory;
   // Login shells may reorder PATH through /etc/profile or path_helper. Restore
   // the managed launchers after startup without loading a host user's profile.
@@ -2389,6 +2393,8 @@ export async function prepareGitHubOperationLaunchers(input: {
       // Fork: a sandbox that just woke up can answer after 15 seconds, and a lost
       // staging ends the run. This is the bridge's own limit for one control command.
       timeoutMs: githubPreparationTimeoutMs(remote, 30_000), shellCommand: adapterExecutionTargetShellCommand(remote),
+      // A second writing waits for the first one's locks and finds or leaves the same files.
+      ...(repeatable ? { repeatAfterMs: 30_000 } : {}),
     }), input.stop, GITHUB_LAUNCHER_STEP_LIMIT_AFTER_STOP_MS);
   } else {
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
