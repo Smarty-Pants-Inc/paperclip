@@ -1752,10 +1752,15 @@ async function recordWarmCloseFailure(entry: WarmNativeSession, error: unknown, 
     if (entry.idleCloseFailureEvent !== "written") entry.idleCloseFailureEvent.queued = true;
     return;
   }
+  // A peer cannot see this failed close in memory. Name the idle save only for a refused provider-state download, not a bad journal.
+  const saved = entry.publishedTurn?.kind === "idle" && failureChain(error).some(failure =>
+    isBoatSignedDownloadFailure(providerStateReadTransportFailures.get(failure))) ? warmTurnPublication(entry) : undefined;
   const event = {
     companyId, runId, agentId, eventType: "native.warm_session_close_failed", stream: "system", level: "error",
     message: "The warm session's close failed, so its last turn is not saved yet.",
     payload: { reason, ...warmCloseFailureFields(error), closeAttempt,
+      ...(saved ? { refusedProviderState: { backupId: saved.backupId, controllerBootId: saved.controllerBootId,
+        controllerGeneration: saved.controllerGeneration } } : {}),
       environmentId: entry.environmentId ?? null, providerLeaseId: entry.providerLeaseId ?? null },
   };
   const pending = { queued: false };

@@ -26,6 +26,8 @@ import { keptPredecessorStop } from "../environment-run-orchestrator.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
+import { stopWarmSandboxesPastWindow } from "../warm-sandbox-expiry.js";
+import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -812,6 +814,35 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 120_000);
 
+  boxIt("a peer resumes the saved turn after a refused provider-state download and a confirmed stop", async () => {
+    const peer = await t.otherServer({ sameDisk: true });
+    const first = await firstTurn();
+    const [box] = t.boxes.keys();
+    const source = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.id)))[0]!;
+    const [history] = await t.histories();
+    t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
+    // The first refused close is inside the hold. Only after it expires does the provider stop the box and keep its files.
+    await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 13 * 60_000));
+    expect(t.transfers.some(tr => tr.refused && tr.from.endsWith("/codex-provider-state.json"))).toBe(true);
+    expect((await source()).status).toBe("retained");
+    await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 20 * 60_000));
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(hasConfirmedSandboxStopAndRetain(await source())).toBe(true);
+    await t.db.update(heartbeatRuns).set({ finishedAt: new Date(Date.now() - 20 * 60_000) }).where(eq(heartbeatRuns.id, first.id));
+    await t.say(WORDS, {}, peer.wakeup);
+    const next = (await t.runs()).at(-1)!;
+    expect(next.status, next.error ?? "peer's start").toBe("succeeded");
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(t.boxes.size).toBe(2);
+    expect(t.boxes.get(box!)?.runners()).toBe(0);
+    expect(hasConfirmedSandboxStopAndRetain(await source())).toBe(true);
+    const [kept, resumed] = await t.histories();
+    expect(history).toBeTruthy();
+    expect(kept).toBe(history);
+    expect(resumed?.startsWith(history!)).toBe(true);
+    await expectSameConversation(first);
+  }, 120_000);
+
   boxIt.each([false, true])("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s", async delayed => {
     // The start after it waits for that box's stop, up to seven and a half minutes, and only then asks for another one.
     keptPredecessorStop.waitMs = 5_000;
@@ -825,6 +856,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     for (let i = 0; i < 3; i++) await pass();
     const second = (await t.runs())[1]!;
     expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
+    // Let the idle close observe the stop before the next start. It can no longer force replacement from memory.
+    if (!delayed) await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId,
+      ownerRunId: second.id, reason: "warm native session idle timeout" });
     const extra = "Once more, please.";
     await t.say(extra);
     let last = (await t.drain()).at(-1)!;

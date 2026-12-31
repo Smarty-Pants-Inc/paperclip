@@ -27,6 +27,7 @@ import {
   reusableSandboxLeaseIsIdle,
   reusableSandboxNotKeptAfterReplacementSql,
   reusableSandboxReplacementPlan,
+  stoppedAfterRefusedWarmSave,
   reusableSandboxBackupState,
   warmSaveDeadline,
   type ReusableSandboxReplacementPlan,
@@ -2546,20 +2547,24 @@ function createSandboxEnvironmentDriver(
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
           const unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
-          const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner ? reusableSandboxReplacementPlan({
+          // A peer has no in-memory owner to retire. Require the normal replacement checks and keep the stopped disk even
+          // when the saved turn passes the full check (the plan that would otherwise allow retirement).
+          const refused = !unretiredOwner && input.adapterType === "paperclip_runner"
+            ? await stoppedAfterRefusedWarmSave(db, reusableLease) : null;
+          const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner || refused ? reusableSandboxReplacementPlan({
             providerConfirmedAbsent,
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
             executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
             cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
-            unretiredOwnerRunId: unretiredOwner.predecessorRunId,
+            unretiredOwnerRunId: refused ? reusableLease.heartbeatRunId : unretiredOwner?.predecessorRunId,
           }) : null;
           const unretiredOwnerPlan = await planForOwner();
-          replacingUnretiredOwner = unretiredOwnerPlan !== null;
+          replacingUnretiredOwner = refused === "saved" ? unretiredOwnerPlan === "retire" : unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
           let confirmedAbsent = false;
           if (replacingUnretiredOwner) {
             replacementReason = "resume_failed";
-            replacementPlan = unretiredOwnerPlan;
+            replacementPlan = refused ? "keep" : unretiredOwnerPlan;
           } else try {
             // One run spends a bounded budget resuming, retries included; the
             // provider's own start deadline (five minutes on Daytona) is not it.
