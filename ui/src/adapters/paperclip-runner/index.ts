@@ -6,6 +6,7 @@ import { heldTailMessage, markHeldTail, markTranscriptMessage } from "../transcr
 import { isRunLogOnlyProviderEvent } from "@/components/transcript/run-log-only-events";
 import { createBridgeCallPairing, type BridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
 import { summarizeToolInput, summaryIsArguments, wrappedAppToolName } from "@/components/task-chat/transcript-adapter";
+import { fileCallFacts } from "@/components/task-chat/lookups";
 
 import {
   type JsonRecord,
@@ -63,14 +64,18 @@ function pairedBridgeEntries(event: JsonRecord, item: JsonRecord, phase: "starte
     : state.bridgeCalls.pairedExecution(id);
   if (!executionId) return null;
   const row = state.paperclipExecutions.get(executionId);
+  if (!row) return [];
   // The same summary the settled row shows for these arguments ("u1.txt", a search query).
   const input = item.input ?? item.arguments;
   const subject = phase === "started" ? summarizeToolInput(input) : undefined;
-  if (!row || !subject) return [];
+  // What this side of the call says about a saved answer's file: the provider's own report may not carry it.
+  const fileCall = fileCallFacts({ name: row.payload.name, namespace: row.payload.namespace, input,
+    result: phase === "completed" ? item.result ?? item.contentItems : undefined });
+  if (!subject && !fileCall) return [];
   return [{ kind: "provider_activity", ts: row.ts, family: "tool_execution", eventType: row.eventType, status: "running",
-    title: "Tool execution", summary: row.summary, payload: { ...row.payload, subject,
+    title: "Tool execution", summary: row.summary, payload: { ...row.payload, ...(subject ? { subject,
       ...(summaryIsArguments(input) ? { subjectIsArguments: true } : {}),
-      appToolName: wrappedAppToolName(text(row.payload.name), input) } }];
+      appToolName: wrappedAppToolName(text(row.payload.name), input) } : {}), ...(fileCall ? { fileCall } : {}) } }];
 }
 
 function number(value: unknown): number {
