@@ -85,6 +85,8 @@ export function provedStop(job: Program, lease: StopLease): StopTiming | null {
 // A dead subreaper cannot ever certify the exit of its former children.
 export class OrphanedSandboxProgram extends Error {}
 
+const RESUME_WAIT_MS = 12_000;
+
 // Both provider resume paths pass here after verifying the exact allocation,
 // before handing it to a new user, Runner, or workspace operation. A stopped
 // VM can thaw with its old process tree intact. Never launch or extend here.
@@ -99,10 +101,12 @@ export async function endProgramsAtBoundary(db: Db, lease: StopLease, execute: S
     sql`((${cancelledProgram} and ${programs.checkAt} is not null) or ${resume} and ${programs.outcome} = ${EXIT_UNCONFIRMED})`));
   const answers = await Promise.all(rows.map(async job => {
     if (provedStop(job, lease)) return "ended";
-    let answer = await endProgram(job, execute);
+    // A thawed computer reads its disk cold: without an answer here the next message is refused.
+    const waitMs = resume ? RESUME_WAIT_MS : undefined;
+    let answer = await endProgram(job, execute, waitMs);
     // Only repeat the specific observation that the wrapper died without
     // publishing on this boot. Never infer that from an RPC error or timeout.
-    if (resume && answer === "orphaned") answer = await endProgram(job, execute);
+    if (resume && answer === "orphaned") answer = await endProgram(job, execute, waitMs);
     if (answer === "ended" && job.outcome === EXIT_UNCONFIRMED) {
       await db.update(programs).set({ outcome: "cancelled" }).where(and(allocation, eq(programs.id, job.id), eq(programs.outcome, EXIT_UNCONFIRMED)));
     }

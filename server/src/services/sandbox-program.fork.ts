@@ -219,14 +219,14 @@ export type StopExec = (input: { command: string; args: string[]; cwd: string; b
 
 /** Include target lookup and a hung transport in the bound. A late reply
  * cannot settle the row. No TTL extension or persistent command session. */
-export async function endProgram(job: Pick<Program, "id" | "name" | "deadline">, execute: StopExec): Promise<"ended" | "orphaned" | null> {
+export async function endProgram(job: Pick<Program, "id" | "name" | "deadline">, execute: StopExec, waitMs = 2_200): Promise<"ended" | "orphaned" | null> {
   if (!/^[0-9a-f-]{36}$/.test(job.id)) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
-      execute({ command: "/usr/bin/python3", cwd: "/", bypassSession: true, timeoutMs: 2200,
+      execute({ command: "/usr/bin/python3", cwd: "/", bypassSession: true, timeoutMs: waitMs,
         args: ["-I", "-S", "-c", interrupt, programName(job.name), job.id, String(job.deadline.getTime()), "1"] }),
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 2500); }),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), waitMs + 300); }),
     ]);
     const answer = result?.exitCode === 0 && !result.timedOut ? result.stdout.trim() : null;
     return answer === "ended" || answer === "orphaned" ? answer : null;
