@@ -52,7 +52,7 @@ import { askedByPersonSql, queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
+import { systemWaitSql, assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyDeferredWakesForIssue, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -592,7 +592,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
         sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
         sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
         dependencyResolvedWakePayloadSql,
-        assignmentWakePayloadSql,
+        assignmentWakePayloadSql, systemWaitSql,
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
@@ -3295,7 +3295,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     for (const run of noted) {
       try {
         await releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true, resumeStrandedQueue: true });
-        if (scope.steeredRunId && (await pendingSteeredWakeReleases(db, scope, cutoff)).length) {
+        if ((scope.steeredRunId || scope.requestId) && (await pendingSteeredWakeReleases(db, scope, cutoff)).length) {
           scope.onDeferredDeadline?.(Date.now() + 10_000);
         }
       } catch (err) {
@@ -3628,7 +3628,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
               ), sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
-              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
+              dependencyResolvedWakePayloadSql, assignmentWakePayloadSql, systemWaitSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               noActiveRunOnDeferredTask(scope.companyId),
@@ -3640,7 +3640,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
       // A wake that gave held messages back after their card was cancelled or withdrawn keeps the card's close when the person discards its last
       // message: it owns that close, which is no answer the response reader names.
-      const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
+      const ownerWake = (wake.requestedByActorType === "system" && [CHAT_COMPLETION_WAKE_REASON, "issue_monitor_due"]
+        .includes(String(parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]).wakeReason)))
+        || isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
         || wake.payload?.mutation === "annotation_reaction" || returnedWakeCardClose(wake.payload) !== null;
       if (!ownerWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
           !await readQueuedInteractionResponse(db, wake.companyId, String(wake.payload?.issueId), wake.payload)) continue;
@@ -7705,7 +7707,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A swept execution lock does not settle the last turn's cancelled wakes. Save this
           // request instead of admitting it or recursively resuming the apparent head ahead of them.
           if (isConversation(issue) && await steeredReleaseHoldsChat(tx, issue.companyId, issue.id)) {
-            continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
+            const report = reason === CHAT_COMPLETION_WAKE_REASON && opts.requestedByActorType === "system" && opts.requestedByActorId === "chat_completion_delivery";
+            continuationWait = { reason: report ? "steered_report_wait" : "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
             return deferBlockedExecution(continuationHold());
           }
 

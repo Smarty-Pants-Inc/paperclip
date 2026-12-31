@@ -1,6 +1,7 @@
 import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { notifyWaitingSandboxStop } from "./run-dispatch-notifications.js";
 
 export type DeferredExecutionScope = { companyId: string; requestId?: string; steeredRunId?: string; immediate?: boolean };
@@ -11,6 +12,13 @@ export type DeferredReceiptRecoveryOptions = {
   onError?: (error: unknown) => void;
   onDeferredDeadline?: (at: number) => void;
 };
+
+// The ordinary issue drain also owns these two system receipts with no comment.
+export const systemWaitSql = sql`(${agentWakeupRequests.requestedByActorType} = 'system' and
+  ((${agentWakeupRequests.requestedByActorId} = 'chat_completion_delivery' and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'chat_task_completed')
+   or (${agentWakeupRequests.requestedByActorId} = 'heartbeat_scheduler' and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_monitor_due'))
+  and exists (select 1 from issues c where c.company_id = ${agentWakeupRequests.companyId}
+    and c.conversation_agent_id = ${agentWakeupRequests.agentId} and c.id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}))`;
 
 const ASSIGNMENT_WAKE_REASON = "issue_assigned";
 

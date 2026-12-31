@@ -10,7 +10,7 @@ import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../servic
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "../../../services/native-runtime/native-tool-call-limit.js"; // Fork: see its use.
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
-import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { steeredReleaseHoldsChat } from "../../../services/pending-steered-wake-release.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
@@ -2303,6 +2303,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // Releasing this lock is safe, but no drain may pass the unfinished handback. This pass's own is finished: a note
         // the worker wrote again for this run meanwhile must not stop the only drain that may start what waits.
         if (issueRow?.conversationAgentId && await steeredReleaseHoldsChat(tx, input.companyId, issueRow.id, input.steeredWakesReleased ? run.id : undefined)) {
+          if (!input.resumeStrandedQueue) await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: issueRow.id });
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
