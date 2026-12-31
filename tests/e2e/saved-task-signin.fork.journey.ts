@@ -47,6 +47,14 @@ const composer = (tab: Page) => tab.getByTestId("task-chat-composer-input").last
 test.setTimeout(150_000);
 test.use({ screenshot: "off", video: "off", trace: "off" });
 
+// The task's text is on its own page behind the title card: open it, read it, go back.
+async function expectTaskText(page: Page, terms: { subject: string; description: string }) {
+  await page.getByTestId("issue-detail-header").getByRole("heading", { name: terms.subject, exact: true }).click();
+  await expect(page.getByRole("dialog").getByText(terms.description)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+}
+
 test("saved task stays concealed before its browser session is verified", async ({ browser, page }) => {
   const { origin, config, server, stop } = await authenticatedServer();
   const headers = { Origin: origin };
@@ -84,7 +92,7 @@ test("saved task stays concealed before its browser session is verified", async 
     await post(writer.request, "auth/sign-in/email", { email, password });
     await writer.goto(url);
     await expect(writer.getByTestId("issue-detail-header").getByRole("heading", { name: terms.subject, exact: true })).toBeVisible();
-    await expect(writer.getByText(terms.description).first()).toBeVisible();
+    await expectTaskText(writer, terms);
     await expect(writer.getByText(terms.comment, { exact: true }).first()).toBeVisible();
     await composer(writer).fill(terms.draft);
     await expect.poll(() => writer.evaluate(id => localStorage.getItem(`paperclip:issue-comment-draft:${id}`), issue.id)).toContain(terms.draft);
@@ -107,7 +115,7 @@ test("saved task stays concealed before its browser session is verified", async 
       expect((await confirmed).status()).toBe(200);
       await expect.poll(() => owner.title()).toContain(terms.subject);
       await expect(owner.getByTestId("issue-detail-header").getByRole("heading", { name: terms.subject, exact: true })).toBeVisible();
-      await expect(owner.getByText(terms.description).first()).toBeVisible();
+      await expectTaskText(owner, terms);
       await expect(owner.getByText(terms.comment, { exact: true }).first()).toBeVisible();
       await expect.poll(() => composer(owner).evaluate(el => el instanceof HTMLTextAreaElement ? el.value : el.textContent)).toContain(terms.draft);
       console.log("saved-task", JSON.stringify({ utc: new Date().toISOString(), scenario: "confirmed owner", documentTitle: true, subject: true, description: true, comment: true, draft: true }));

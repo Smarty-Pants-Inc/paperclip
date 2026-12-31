@@ -211,6 +211,8 @@ export type IssueUpdateResponse = Issue & {
   comment?: IssueComment | null;
   changes: IssueChanges;
   blockedByIssueIds?: string[];
+  /** Fork: the save with this id was taken before. Nothing was written now, and this is the task as it stands. */
+  textSaveRepeated?: boolean;
 };
 
 export type ResolveRecoveryActionResponse = {
@@ -478,8 +480,8 @@ export const issuesApi = {
     api.put<{ id: string; title: string; titleNeedsGeneration: boolean; changed: boolean }>(`/issues/${id}/title`, data),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<IssueCreateResponse>(`/companies/${companyId}/issues`, data),
-  update: (id: string, data: Record<string, unknown>) => {
-    const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data);
+  update: (id: string, data: Record<string, unknown>, options?: Pick<RequestInit, "keepalive">) => {
+    const response = api.patch<IssueUpdateResponse>(`/issues/${id}`, data, options);
     return typeof data.comment === "string"
       ? confirmedCommentResponse(response, (value) =>
           hasCommentReceipt(value?.comment),
