@@ -12,15 +12,17 @@ import { issueRoutes } from "../../routes/issues.js";
 import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
-  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { keptPredecessorStop } from "../environment-run-orchestrator.js";
+import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -35,10 +37,10 @@ const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
-  const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
+  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, usualWait = { ...keptPredecessorStop };
   let t: Task;
   // The server runs teardown hooks in order. Close the warm owner while its database is still open.
-  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; await t?.close(); });
+  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; Object.assign(keptPredecessorStop, usualWait); await t?.close(); });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
@@ -72,6 +74,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   /** The server's own periodic work, with every wait it recorded already over. */
   async function pass(due?: Map<string, number>, stopBeforeDelivery = false) {
     const last = (await t.runs()).at(-1)!;
+    // File recovery works in real time and has half an hour. Let it end before the clock moves on, or the task gives it up.
+    await expect.poll(async () => (await t.holds()).filter(h => (h.evidence.systemRecovery as { state?: string } | undefined)?.state === "running").length,
+      { timeout: 30_000 }).toBe(0);
     // A pass can observe a save still running and set the next check relative
     // to its supplied clock. Advance to that deadline, not the previous pass.
     const signIn = last.errorCode === "runner_ingress_startup_failed";
@@ -149,6 +154,23 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(notices.map(row => row.body)).toEqual([expect.stringContaining("saved conversation couldn't be opened")]);
     expect(await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.runId, first.id))).toContainEqual({ status: "current" });
+  }, 180_000);
+
+  boxIt("saves a finished turn that still owes completion evidence when the person writes again at once", async () => {
+    // Only the close can save this conversation. Refreshing tools makes the next start close the warm Runner.
+    vi.stubEnv("PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT", "false");
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    // Keep the actual accepted result and its released owner; model the outstanding task decision.
+    const [prior] = await t.db.update(nativeRunFinalizations).set({ phase: "retryable_failure", failureCode: "completion_evidence_incomplete" })
+      .where(eq(nativeRunFinalizations.runId, first!.id)).returning();
+    expect(prior).toMatchObject({ leaseOwner: null, resultId: expect.any(String), controllerBootId: expect.any(String) });
+    await t.say(WORDS, { refreshTools: true });
+    const runs = await t.drain();
+    expect(runs.map(run => run.status), runs[1]?.error ?? "next start").toEqual(["succeeded", "succeeded"]);
+    expect(await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.runId, first!.id))).toEqual([{ status: "current" }]);
+    await expectSameConversation(first!);
   }, 180_000);
 
   boxIt("keeps the conversation when the download that puts the warm session away is refused, and its next try hangs", async () => {
@@ -747,6 +769,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   }, 120_000);
 
   boxIt.each([false, true])("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s", async delayed => {
+    // The start after it waits for that box's stop, up to seven and a half minutes, and only then asks for another one.
+    keptPredecessorStop.waitMs = 5_000;
     const first = await firstTurn();
     const [box] = t.boxes.keys();
     t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
@@ -762,9 +786,11 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     let last = (await t.drain()).at(-1)!;
     if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
       .where(sql`${environmentLeases.issueId} = ${t.issueId} and ${environmentLeases.providerLeaseId} = ${box}`);
+    // The box is held five minutes for its conversation, which it can't give away either.
+    await expect.poll(() => advanceStoredTime(t.db, WARM_CLOSE_HOLD_MS).then(() => true, () => false), { timeout: 20_000 }).toBe(true);
     for (let i = 0; i < 8 && last.status !== "succeeded"; i++) last = await pass();
     expect(t.boxes.has(box!)).toBe(true);
-    expect(t.boxes.size).toBe(2);
+    expect(t.boxes.size, JSON.stringify([last.status, last.errorCode, last.error])).toBe(2);
     expect(last.status, last.error ?? "replacement").toBe("succeeded");
     expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(await t.heard(WORDS)).toBe(1);
@@ -819,6 +845,17 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const binding = { companyId: t.companyId, issueId: t.issueId, runId: last.id };
     expect(await preTurnFailure(t.db, binding)).toHaveProperty("retiredLeases");
     const workspaceId = (last.runnerProfileJson!.remoteWorkspace as { workspaceId: string }).workspaceId;
+    // A copy that file recovery only read is no change. Its record must say so: one that says nothing counts as a change.
+    for (const [what, metadata, released] of [["read", { applied: false }, true], ["applied", { applied: true }, false],
+      ["silent", {}, false], ["empty", null, false]] as const) {
+      const rollback = new Error(what);
+      await expect(t.db.transaction(async tx => {
+        await tx.insert(workspaceOperations).values({ companyId: t.companyId, issueId: t.issueId, heartbeatRunId: binding.runId,
+          executionWorkspaceId: workspaceId, phase: "workspace_recovery_quarantine", status: "succeeded", finishedAt: new Date(), metadata });
+        expect(await releaseUnchangedRemoteWorkspaceWriterById(tx, { ...binding, workspaceId, retiredAttachmentOnly: true }) !== null, what).toBe(released);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
     for (const changed of ["files", "lease", "stop", "other task"]) {
       const rollback = new Error(changed);
       await expect(t.db.transaction(async tx => {

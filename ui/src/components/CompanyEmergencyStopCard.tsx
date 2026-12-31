@@ -89,6 +89,7 @@ export function CompanyEmergencyStopCard({
   const isStopped = status.emergencyStopped;
   const isOtherNonActive = !status.emergencyStopped && status.admissionBlocked;
   const isVerified = isStopped && status.verifiedStopped;
+  const olderRequests = status.olderPendingCreationCount ?? 0;
   const unconfirmedLeaseCount = status.unconfirmedLeaseCount ?? status.unconfirmedLeases.length;
   const hasUnconfirmedLeases = isStopped && !isVerified && unconfirmedLeaseCount > 0 && status.activeRuns === 0;
   const isDraining = isStopping || (isStopped && !isVerified && !hasUnconfirmedLeases);
@@ -121,11 +122,18 @@ export function CompanyEmergencyStopCard({
             <div>
               <div className="text-sm font-semibold">
                 {isVerified
-                  ? "Company stopped — verified zero active runs, leases, and sandboxes"
+                  ? "Company stopped — no active runs, leases, or sandboxes on record"
                   : isDraining
                     ? "Emergency STOP in progress — cancelling runs and terminating sandboxes..."
                     : `Company stopped — ${unconfirmedLeaseCount} provider sandbox termination ${unconfirmedLeaseCount === 1 ? "receipt" : "receipts"} still unconfirmed`}
               </div>
+              {isVerified && olderRequests > 0 && (
+                <p className="mt-1 text-sm">
+                  {olderRequests === 1
+                    ? "1 older sandbox request went unanswered; check with the provider whether the sandbox is running."
+                    : `${olderRequests} older sandbox requests went unanswered; check with the provider whether any of those sandboxes are running.`}
+                </p>
+              )}
               <div className="mt-0.5 text-xs text-muted-foreground">
                 Persisted across restarts{stoppedAtFormatted ? ` since ${stoppedAtFormatted}` : ""}
                 {status.stopReason ? ` · Reason: ${status.stopReason}` : ""}
