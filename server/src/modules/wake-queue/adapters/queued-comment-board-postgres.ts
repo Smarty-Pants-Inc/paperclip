@@ -383,7 +383,7 @@ function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot
 }
 
 /** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
- * holds nobody up: input kept from a failed start (preDispatchInputOnly), and a message from before the person's /new. */
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, and a finished task's report. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
@@ -399,7 +399,7 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
     sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
-        and (${c.id} is null or ${currentConversationCommentCondition()}) and not exists (select 1 from ${issueAttachments}
+        and not ${w.payload} ? 'chatCompletionDeliveryIds' and (${c.id} is null or ${currentConversationCommentCondition()}) and not exists (select 1 from ${issueAttachments}
         where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})))`)).orderBy(c.createdAt, c.id);
   const [opening] = rows;
   if (rows.some(row => row.changed)) return rows.some(row => row.held) ? Infinity : created;
