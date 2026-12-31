@@ -197,9 +197,12 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
   }, 120_000);
 
   it("starts the agent once with every comment when the pause ends, and only if the task is still its open task", async () => {
-    // One comment.
+    const wakeWithoutNews = (resting: Resting) => leadAgent("POST", `/agents/${resting.agent}/wakeup`, { source: "automation",
+      triggerDetail: "system", reason: "issue_continuation_needed", payload: { issueId: resting.task } });
+    // One comment, and then a wake that brings nothing: it neither starts the agent nor takes the comment along early.
     const one = await restAfterTwoQuietRuns("One");
     const oneComment = await comment(leadAgent, one, "The figures you wait for are in the shared folder.");
+    await wakeWithoutNews(one);
     // Two comments.
     const two = await restAfterTwoQuietRuns("Two");
     const twoComments = [await comment(leadAgent, two, "First: use the new price list."), await comment(leadAgent, two, "Second: send it to me, not to the customer.")];
@@ -216,6 +219,11 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
     // A person writes during the pause, after the agent's comment.
     const asked = await restAfterTwoQuietRuns("Asked");
     const askedComments = [await comment(leadAgent, asked, "The figures are ready."), await comment(person, asked, "Please answer me now.")];
+    // A person starts the agent without a message, after the agent's comment.
+    const pressed = await restAfterTwoQuietRuns("Pressed");
+    const pressedComment = await comment(leadAgent, pressed, "The figures are ready.");
+    await expect.poll(async () => { await person("POST", `/agents/${pressed.agent}/wakeup`, { source: "on_demand", triggerDetail: "manual",
+      payload: { issueId: pressed.task } }); return (await newRuns(pressed)).length; }, { timeout: 30_000, interval: 1_000 }).toBeGreaterThan(0);
     // A person marks a passage in the task's document as a question. That starts a run for the mark alone, which takes no
     // comment along. While it works, the person also writes a comment: it must not join the one that waits for the pause.
     const marked = await restAfterTwoQuietRuns("Marked");
@@ -230,17 +238,22 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
     await person("PUT", `/issues/${marked.task}/documents/plan/annotations/${note.id}/comments/${note.comments[0].id}/reactions/question`);
     await works;
     markedComments.push(await comment(person, marked, "Please answer me now."));
+    // The person still sees their own waiting message, and can change it.
+    const queue = () => person("GET", `/issues/${marked.task}/queued-comments`);
+    const waiting = async () => ((await queue()).entries as { comment: { id: string }; canEdit: boolean }[]).map(entry => [entry.comment.id, entry.canEdit]);
+    await expect.poll(waiting, { timeout: 30_000, interval: 250 }).toEqual([[markedComments[1], true]]);
+    const { queueId, revision } = await queue();
+    await person("PATCH", `/issues/${marked.task}/queued-comments/${markedComments[1]}`, { queueId, revision, body: "Please answer me today." });
     kept.get(`/${marked.agent}`)!.letGo!();
     // A wake that brings nothing new.
     const poked = await restAfterTwoQuietRuns("Poked");
-    await leadAgent("POST", `/agents/${poked.agent}/wakeup`, { source: "automation", triggerDetail: "system",
-      reason: "issue_continuation_needed", payload: { issueId: poked.task } });
+    await wakeWithoutNews(poked);
 
     // The person does not wait for the pause, and their message brings the agent's comment along.
     const carrying = async (resting: Resting) => (await newRuns(resting)).filter(run => run.comments.length > 0);
     await expect.poll(async () => (await carrying(asked)).map(run => run.status), { timeout: 30_000, interval: 500 }).toEqual(["succeeded"]);
 
-    const all = { one, two, moved, closed, asked, marked, poked };
+    const all = { one, two, moved, closed, asked, pressed, marked, poked };
     await until(Math.max(...Object.values(all).map(resting => resting.pauseEnds)) + NOTHING_FOLLOWS_MS); // test-budget:allow-sleep: the pause is the subject, and nothing may follow it twice.
 
     // Only the runs that carry a comment: Paperclip starts more runs of its own once an agent has worked again.
@@ -252,6 +265,9 @@ describe.skipIf(!support.supported)("another agent's comment to an agent that re
       .toEqual([{ status: "succeeded", comments: twoComments, inThePause: false }]);
     expect.soft(await started(asked), "the person's message starts the agent in the pause and brings the agent's comment along, once")
       .toEqual([{ status: "succeeded", comments: askedComments, inThePause: true }]);
+    const first = (await newRuns(pressed))[0]!;
+    expect.soft(Date.parse(first.createdAt), "a person's start does not wait for the pause").toBeLessThan(pressed.pauseEnds);
+    expect.soft((await started(pressed)).map(run => run.comments), "the agent's comment still arrives once").toEqual([[pressedComment]]);
     expect.soft(await started(marked), "the person's message behind a running turn starts the agent in the pause, the agent's when it ends")
       .toEqual([{ status: "succeeded", comments: [markedComments[1]], inThePause: true },
         { status: "succeeded", comments: [markedComments[0]], inThePause: false }]);
