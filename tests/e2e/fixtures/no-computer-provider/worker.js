@@ -13,7 +13,9 @@ const roots = new Map();
 
 async function refuseWhileHeld(holdFile) {
   if (!holdFile || !existsSync(holdFile)) return;
-  const seconds = Number((await readFile(holdFile, "utf8")).trim());
+  const refusal = (await readFile(holdFile, "utf8")).trim();
+  if (refusal === "no machine") throw new Error("No machine of the requested size is available");
+  const seconds = Number(refusal);
   throw Object.assign(new Error("No computer is free"), {
     status: 503,
     ...(seconds > 0 ? { unavailableUntil: new Date(Date.now() + seconds * 1000).toISOString() } : {}),

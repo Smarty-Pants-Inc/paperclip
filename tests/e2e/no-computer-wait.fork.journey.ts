@@ -32,32 +32,48 @@ async function expectCalmWait(page: Page) {
   await expect(page.getByText(SENTENCE)).toBeVisible();
 }
 
+let settings: Record<string, any>;
+test.beforeAll(async ({ request: api }) => {
+  settings = await json(await api.get("/api/instance/settings/experimental"));
+  await json(await api.patch("/api/instance/settings/experimental", {
+    data: { enableAgentChat: true, enableClassicTaskInterface: false, enableEnvironments: true },
+  }));
+  await json(await api.post("/api/plugins/install", {
+    data: { packageName: path.resolve(import.meta.dirname, "fixtures/no-computer-provider"), isLocalPath: true },
+  }));
+});
+
+test.afterAll(async ({ request: api }) => {
+  await expect(await api.patch("/api/instance/settings/experimental", { data: {
+    enableAgentChat: settings.enableAgentChat, enableClassicTaskInterface: settings.enableClassicTaskInterface,
+    enableEnvironments: settings.enableEnvironments,
+  } })).toBeOK();
+});
+
+async function readyAgent(api: Page["request"], holdFile: string) {
+  const company = await json(await api.post("/api/companies", { data: { name: `No computer ${randomUUID()}` } }));
+  const environment = await json(await api.post(`/api/companies/${company.id}/environments`, {
+    data: { name: `No computer ${randomUUID()}`, driver: "sandbox", config: { provider: "no-computer", holdFile } },
+  }));
+  const agent = await json(await api.post(`/api/companies/${company.id}/agents`, { data: {
+    name: "Ada", role: "engineer", adapterType: "codex_local", runner: "legacy", defaultEnvironmentId: environment.id,
+    adapterConfig: { engine: "cli", command: path.resolve(import.meta.dirname, "fixtures/no-computer-bin/codex"),
+      env: { OPENAI_API_KEY: "not-a-real-model-key" } },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+  } }));
+  // Adding the agent checks it on a computer; only then is there none free.
+  await expect.poll(async () => (await json(await api.get(`/api/agents/${agent.id}`))).lifecycleState,
+    { timeout: 90_000 }).toBe("ready");
+  return { company, agent };
+}
+
 test("a chat and a task that wait for a computer say so calmly, and go on by themselves", async ({ page, context }, info) => {
   test.setTimeout(420_000);
   const api = page.request;
   const folder = await mkdtemp(path.join(tmpdir(), "no-computer-"));
   const holdFile = path.join(folder, "hold");
-  const settings = await json(await api.get("/api/instance/settings/experimental"));
   try {
-    await json(await api.patch("/api/instance/settings/experimental", {
-      data: { enableAgentChat: true, enableClassicTaskInterface: false, enableEnvironments: true },
-    }));
-    await json(await api.post("/api/plugins/install", {
-      data: { packageName: path.resolve(import.meta.dirname, "fixtures/no-computer-provider"), isLocalPath: true },
-    }));
-    const company = await json(await api.post("/api/companies", { data: { name: `No computer ${randomUUID()}` } }));
-    const environment = await json(await api.post(`/api/companies/${company.id}/environments`, {
-      data: { name: `No computer ${randomUUID()}`, driver: "sandbox", config: { provider: "no-computer", holdFile } },
-    }));
-    const agent = await json(await api.post(`/api/companies/${company.id}/agents`, { data: {
-      name: "Ada", role: "engineer", adapterType: "codex_local", runner: "legacy", defaultEnvironmentId: environment.id,
-      adapterConfig: { engine: "cli", command: path.resolve(import.meta.dirname, "fixtures/no-computer-bin/codex"),
-        env: { OPENAI_API_KEY: "not-a-real-model-key" } },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
-    } }));
-    // Adding the agent checks it on a computer; only then is there none free.
-    await expect.poll(async () => (await json(await api.get(`/api/agents/${agent.id}`))).lifecycleState,
-      { timeout: 90_000 }).toBe("ready");
+    const { company, agent } = await readyAgent(api, holdFile);
     // The provider names a time 90 seconds ahead before which it starts nothing.
     await writeFile(holdFile, "90");
     await page.route("**/api/announcements/current", route => route.fulfill({ json: null }));
@@ -125,10 +141,64 @@ test("a chat and a task that wait for a computer say so calmly, and go on by the
       expect(answers.map(comment => comment.body)).toEqual([answer]);
     }
   } finally {
-    await api.patch("/api/instance/settings/experimental", { data: {
-      enableAgentChat: settings.enableAgentChat, enableClassicTaskInterface: settings.enableClassicTaskInterface,
-      enableEnvironments: settings.enableEnvironments,
-    } });
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("a held task waits for a computer without an Inbox card, then finishes by itself", async ({ page, context }, info) => {
+  test.setTimeout(480_000);
+  const api = page.request;
+  const folder = await mkdtemp(path.join(tmpdir(), "held-task-"));
+  const holdFile = path.join(folder, "hold");
+  try {
+    const { company, agent } = await readyAgent(api, holdFile);
+    // No HTTP status or retry time: a failed setup, not an environment_provider_wait.
+    await writeFile(holdFile, "no machine");
+    const task = await json(await api.post(`/api/companies/${company.id}/issues`, { data: {
+      title: "Send the launch note", status: "todo", assigneeAgentId: agent.id,
+    } }));
+    const issue = async () => json(await api.get(`/api/issues/${task.id}`));
+    await expect.poll(async () => (await issue()).status, { timeout: 120_000 }).toBe("blocked");
+    const runs = await json<Array<{ errorCode: string }>>(await api.get(`/api/companies/${company.id}/heartbeat-runs`));
+    expect(runs.some(run => run.errorCode === "setup_failed")).toBe(true);
+    await context.route("**/api/announcements/current", route => route.fulfill({ json: null }));
+    await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
+    await expect(page.getByRole("status", { name: "Task status" }).first()).toBeVisible();
+    const inbox = await context.newPage();
+    const attention = `/api/companies/${company.id}/attention`;
+    const loaded = inbox.waitForResponse(response => new URL(response.url()).pathname === attention && response.ok());
+    await inbox.goto(`/${company.issuePrefix}/decisions`);
+    await loaded;
+    const feed = await json(await api.get(attention, { params: { view: "all", all: true } }));
+    const summary = await json(await api.get(`${attention}/summary`));
+    for (const kind of ["recovery_action", "agent_error_alert"]) {
+      expect.soft(feed.items.filter((item: { sourceKind: string }) => item.sourceKind === kind)).toHaveLength(0);
+      expect.soft(summary.countsBySourceKind[kind]).toBe(0);
+    }
+    await expect.soft(inbox.locator("[data-attention-card]").filter({ hasText: task.title })).toHaveCount(0);
+    await info.attach("Inbox during hold", { body: await inbox.screenshot(), contentType: "image/png" });
+
+    const wait = page.getByTestId("task-waiting-for-computer");
+    await page.bringToFront();
+    for (const [size, viewport] of Object.entries(SIZES)) {
+      await page.setViewportSize(viewport);
+      await info.attach(`${size} held task`, { body: await page.screenshot(), contentType: "image/png" });
+      await expect(wait).toBeVisible();
+      await expect(wait).toContainText("Waiting for a computer");
+      await expect(wait.getByRole("button", { name: "Try now" })).toBeVisible();
+      const words = await page.locator("body").innerText();
+      expect(words.match(/Waiting for a computer/g)).toHaveLength(1);
+      expect(words.match(/starts automatically as soon as there is one/g)).toHaveLength(1);
+      expect(words).not.toMatch(/press retry/i);
+    }
+    await rm(holdFile);
+    await expect(page.getByText(TASK_ANSWER).first()).toBeVisible({ timeout: 300_000 });
+    await expect(wait).toHaveCount(0);
+    expect((await issue()).status).toBe("done");
+    const comments = await json<Array<{ authorType: string; body: string }>>(await api.get(`/api/issues/${task.id}/comments`));
+    expect(comments.filter(c => c.authorType === "agent").map(c => c.body)).toEqual([TASK_ANSWER]);
+    await info.attach("Finished without Retry", { body: await page.screenshot(), contentType: "image/png" });
+  } finally {
     await rm(folder, { recursive: true, force: true });
   }
 });
