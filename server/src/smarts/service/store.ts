@@ -78,6 +78,9 @@ type Holds = { sv: Buffer; deletes: Buffer };
 export class SmartStore {
   readonly pool: pg.Pool;
 
+  /** Told of each saved edit. */
+  onSaved: (documentId: string, docId: string) => void = () => undefined;
+
   /** The right to write (write-right.ts). Every save proves it in its own transaction. */
   readonly right: WriteRight;
 
@@ -296,6 +299,7 @@ export class SmartStore {
       asked = true;
       await client.query("commit");
       metrics.recordCommit(batch.length, out.filter((o) => !o.duplicate).length, performance.now() - started);
+      for (const o of out) if (!o.duplicate) this.onSaved(o.documentId, o.docId);
       return out;
     } catch (err) {
       await client.query("rollback").catch(() => undefined);
@@ -434,6 +438,54 @@ export class SmartStore {
     );
     if (res.rowCount === 1) metrics.recordOtherWrite();
     return res.rowCount === 1;
+  }
+
+  // ---- finished versions (finish.ts) ----
+
+  /** Every page with edits that no version was made of yet: when the first of them was saved, and the last. */
+  async unfinished(docId: string): Promise<{ documentId: string; first: number; last: number }[]> {
+    const { rows } = await this.pool.query<{ id: string; first: Date; last: Date }>(
+      `select d.document_id as id, t.first, t.last from smart_documents d
+         join lateral (select min(received_at) as first, max(received_at) as last from smart_updates u where u.document_id = d.document_id and u.part = $1 and u.seq > d.finished_seq) t on t.first is not null`,
+      [docId],
+    );
+    return rows.map((r) => ({ documentId: r.id, first: r.first.getTime(), last: r.last.getTime() }));
+  }
+
+  async hasUnfinished(documentId: string, docId: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query("select 1 from smart_documents d join smart_updates u on u.document_id = d.document_id and u.part = $2 and u.seq > d.finished_seq where d.document_id = $1 limit 1", [documentId, docId]);
+    return Boolean(rowCount);
+  }
+
+  /** The address of each picture that agents can open too: the task's attachment that holds it. */
+  async pictures(documentId: string): Promise<(key: string) => string> {
+    const { rows } = await this.pool.query<{ key: string; id: string }>("select key, attachment_id as id from smart_files where document_id = $1", [documentId]);
+    const attachments = new Map(rows.map((r) => [r.key, `/api/attachments/${r.id}/content`]));
+    return (key) => attachments.get(key) ?? "";
+  }
+
+  /** Keeps a finished version until Paperclip's server has saved its text. False if another one was made of these edits already. */
+  async saveVersion(documentId: string, docId: string, text: { title: string; body: string; state: Uint8Array; seq: string }): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("begin");
+      await this.mayWrite(client, documentId);
+      const made = await client.query(
+        `insert into smart_versions (document_id, upto_seq, title, body, state, by_user_id)
+         select $1, $2, $3, $4, $5, (select actor_user_id from smart_updates where document_id = $1 and part = $6 and seq <= $2 and actor_user_id is not null order by seq desc limit 1)
+         on conflict (document_id, upto_seq) where by_agent_id is null do nothing`,
+        [documentId, text.seq, text.title, text.body, Buffer.from(text.state.buffer, text.state.byteOffset, text.state.byteLength), docId],
+      );
+      await client.query("update smart_documents set finished_seq = greatest(finished_seq, $2) where document_id = $1", [documentId, text.seq]);
+      await client.query("commit");
+      return Boolean(made.rowCount);
+    } catch (err) {
+      await client.query("rollback").catch(() => undefined);
+      if (err instanceof RightLost) this.right.lost(err.message);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   /** The names of people, as Paperclip has them now. */

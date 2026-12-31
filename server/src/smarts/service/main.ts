@@ -21,6 +21,7 @@ import { WebSocketServer } from "ws";
 import { type FromService, SECRET_HEADER, type ToService } from "../messages.ts";
 import { Access } from "./access.ts";
 import { Door, type SignIn } from "./door.ts";
+import { Finisher, type Outcome } from "./finish.ts";
 import { History } from "./history.ts";
 import { kindOf } from "./kind-of.ts";
 import * as memory from "./memory.ts";
@@ -41,6 +42,8 @@ const STOP_MS = 4_500;
 const FAREWELL_MS = 1_500;
 /** Whoever opens a document waits this long for the right to write: longer than it lasts after a crash. */
 const RIGHT_MS = 20_000;
+/** While a document is locked, nothing is saved in it for no longer than this. The server says earlier that it's done. */
+const STILL_MS = 6_000;
 /** With nobody there, the right to write is given back after this. */
 const LINGER_MS = 2_000;
 
@@ -58,16 +61,22 @@ const fail = (why: string, code = 1): never => {
   process.exit(code);
 };
 
+/** How a page says that its person went back or opened something else; a closed tab says 1001. Anything else is a lost connection. */
+const LEFT = (code: number, reason: string) => code === 1000 || code === 1001 || code === 1005 || (code === 4000 && reason === "left") || code === CLOSE.noAccess.code;
 // Without this, Node would print the whole error, with the row or the text it is about.
 process.on("uncaughtException", (err) => fail(`ended by an error: ${kindOf(err)}`));
 
 let stop: ((close: { code: number; say: string }) => Promise<void>) | null = null;
+let finish: ((documentId: string, id: number) => Promise<Outcome>) | null = null;
+let goOn: ((id: number) => void) | null = null;
 process.on("message", (msg: ToService) => {
   if (msg.t === "start") void start(msg).catch((err) => {
     const why = kindOf(err);
     tell({ t: "failed", why });
     fail(`could not start: ${why}`);
   });
+  if (msg.t === "finish") void Promise.resolve(finish?.(msg.documentId, msg.id)).catch(() => undefined).then((outcome) => tell({ t: "finished", id: msg.id, never: outcome === "never" }));
+  if (msg.t === "go-on") goOn?.(msg.id);
   if (msg.t === "stop") void stop?.(CLOSE.restarting);
   if (msg.t === "switched-off") void stop?.(CLOSE.switchedOff);
 });
@@ -121,6 +130,42 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
       rooms.set(documentId, room);
     }
     return room;
+  };
+
+  const finisher = new Finisher({
+    store,
+    page: PAGE,
+    settled: async (documentId) => rooms.get(documentId)?.settled(),
+    withRight: async (work) => {
+      opening += 1;
+      try {
+        await store.right.take();
+        return await work();
+      } finally {
+        opening -= 1;
+        if (rooms.size === 0) letGoOfRight();
+      }
+    },
+    tell: () => tell({ t: "version" }),
+  });
+  store.onSaved = (documentId, docId) => finisher.saved(documentId, docId);
+  /** Documents that are being locked just now: what people type there waits, for STILL_MS at most. */
+  const still = new Map<number, { over: boolean; go: () => void }>();
+  finish = (documentId, id) => {
+    const lock = { over: false, go: () => undefined as void };
+    still.set(id, lock);
+    setTimeout(() => goOn?.(id), STILL_MS).unref();
+    return finisher.finish(documentId, async () => {
+      lock.go = (await rooms.get(documentId)?.standStill()) ?? lock.go;
+      if (lock.over) lock.go(); // it took so long that nobody waits for it any more
+    });
+  };
+  goOn = (id) => {
+    const lock = still.get(id);
+    if (!lock) return;
+    still.delete(id);
+    lock.over = true;
+    lock.go();
   };
 
   const expected = Buffer.from(secret);
@@ -212,7 +257,11 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
         if (!msg || typeof msg !== "object") return conn.send({ t: "error", error: "bad json" });
         room.handle(conn, msg);
       });
-      ws.on("close", () => room.leave(conn));
+      finisher.came(documentId, you.id);
+      ws.on("close", (code, reason) => {
+        room.leave(conn);
+        if (!stopping) void finisher.went(documentId, you.id, { left: LEFT(code, reason.toString()), typed: () => conn.editedAt > 0, empty: () => !rooms.get(documentId)?.conns.size });
+      });
       ws.on("error", () => ws.terminate());
     });
   }
@@ -233,6 +282,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     stopping = true;
     setTimeout(() => fail("stopped before everything was closed; what wasn't confirmed stays in the browser", 0), STOP_MS).unref();
     server.close();
+    for (const id of [...still.keys()]) goOn?.(id);
     // What has arrived is saved and confirmed first. Then everyone is sent away, and may come back to the next one.
     await Promise.all([...rooms.values()].map((r) => r.settled()));
     const gone = Promise.all([...wss.clients].map((c) => new Promise((go) => c.once("close", go))));
@@ -240,6 +290,9 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     // What was on its way comes before their end of the connection. It is saved too, though nobody is left to confirm it to.
     await Promise.race([gone, new Promise((go) => setTimeout(go, FAREWELL_MS))]);
     await Promise.all([...rooms.values()].map((r) => r.settled()));
+    // Switched off, everybody sees the last finished version, so that has to be what is there now. A restart is no reason to finish anything.
+    if (close.code === CLOSE.switchedOff.code) await finisher.all();
+    finisher.end();
     await store.right.end();
     await store.close();
     process.exit(0);
@@ -253,6 +306,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
   const newest = await store.pool.query<{ id: string }>("select document_id as id from smart_updates order by seq desc limit 1");
   if (newest.rows[0]) await store.load(newest.rows[0].id, PAGE);
   opening -= 1;
+  await finisher.catchUp();
   if (rooms.size === 0) letGoOfRight();
   tell({ t: "ready" });
 }
