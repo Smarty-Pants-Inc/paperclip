@@ -35,8 +35,7 @@ export function isAutomaticSteeringWake(reason: unknown, context: Record<string,
     ["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"].includes(String(context.wakeReason ?? reason)));
 }
 
-/** The error a saved wake records when a completed run already received all of its messages. */
-export const QUEUED_MESSAGES_DELIVERED_REASON = "Queued messages were already delivered to a completed run";
+export { QUEUED_MESSAGES_DELIVERED_REASON } from "../../../lib/queued-comment-context.js";
 
 export type WakeAdmissionFacts = {
   /** True when the active execution run's agent and this wake's own agent share an execution-agent-name key. */
