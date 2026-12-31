@@ -2,6 +2,8 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 
 export const LEGACY_WORKSPACE_RECOVERY_KEY = "workspaceRestoreRecovery";
+/** Fork: on a held lease. The task leaves its sandbox, and the hold is not lifted (runner-port-taken.fork.ts). */
+export const LEFT_FOR_TAKEN_PORT_KEY = "leftForTakenPort";
 export const LEGACY_WORKSPACE_RECOVERY_SCHEMA = "paperclip.workspace-restore-recovery.v1";
 /** Lease metadata that replaces the hold marker once recovery saved the files
  * and returned the warm sandbox to reuse. It grants no recovery authority. */
