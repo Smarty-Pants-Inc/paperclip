@@ -51,7 +51,10 @@ export function runEventRowSql(alias: string, columns: RunEventCopyColumn[]) {
 }
 
 /** The file's lines, made from the rows of this snapshot. `content` is complete once the last line was taken. */
-async function* lines(tx: Tx, run: RunEventCopyRun, content: Partial<RunEventCopyContent>, signal: AbortSignal) {
+async function* lines(tx: Tx, run: RunEventCopyRun, content: Partial<RunEventCopyContent>, signal: AbortSignal, beforeSeq?: number) {
+  // A marked prefix can acquire new, higher-numbered receipts. Restore
+  // checks only that prefix; normal copies always sum the entire table.
+  const range = beforeSeq === undefined ? sql.empty() : sql`and seq < ${beforeSeq}::bigint`;
   const columns = await runEventColumns(tx);
   const [found] = await tx.execute<{ next: string; revision: string }>(sql`
     select xmin::text as revision, next_event_seq::text as next from heartbeat_runs where id = ${run.runId}::uuid and company_id = ${run.companyId}::uuid`);
@@ -59,7 +62,7 @@ async function* lines(tx: Tx, run: RunEventCopyRun, content: Partial<RunEventCop
   const [rows] = await tx.execute<{ count: number; first: string | null; last: string | null; own: boolean }>(sql`
     select count(*)::int as count, min(seq)::text as first, max(seq)::text as last,
       coalesce(bool_and(company_id = ${run.companyId}::uuid), true) as own
-    from heartbeat_run_events where run_id = ${run.runId}::uuid`);
+    from heartbeat_run_events where run_id = ${run.runId}::uuid ${range}`);
   if (!rows!.own) throw new RunEventCopyError("rows_of_another_company");
 
   const whole = createHash("sha256");
@@ -85,7 +88,7 @@ async function* lines(tx: Tx, run: RunEventCopyRun, content: Partial<RunEventCop
   // whole batch of lengths turns out to be oversized individual rows.
   await tx.execute(sql`declare event_lengths no scroll cursor for
     select e.seq::text as seq, octet_length(${runEventRowSql("e", columns)}) as size
-    from heartbeat_run_events e where e.run_id=${run.runId}::uuid order by e.seq`);
+    from heartbeat_run_events e where e.run_id=${run.runId}::uuid ${range} order by e.seq`);
   let count = 0;
   while (count < rows!.count) {
     const lengths = await tx.execute<{ seq: string; size: number }>(sql`fetch forward ${sql.raw(String(PAGE_ROWS))} from event_lengths`);
@@ -153,7 +156,7 @@ async function* largeRow(tx: Tx, run: RunEventCopyRun, seq: string, columns: Run
 }
 
 /** From an existing consistent snapshot to any byte sink. No file, store or note required. */
-export async function writeRunEventLines(tx: Tx, run: RunEventCopyRun, sink: Writable, signal: AbortSignal) {
+export async function writeRunEventLines(tx: Tx, run: RunEventCopyRun, sink: Writable, signal: AbortSignal, beforeSeq?: number) {
   const content: Partial<RunEventCopyContent> = {};
   // Explicit write completion, not just a high-water mark: the next
   // iteration can refill the very same slice buffer. Small rows travel
@@ -161,7 +164,7 @@ export async function writeRunEventLines(tx: Tx, run: RunEventCopyRun, sink: Wri
   const done = finished(addAbortSignal(signal, sink), { readable: false, cleanup: true });
   void done.catch(() => {}); // Also observed below if the sink fails while we read SQL.
   try {
-    for await (const chunk of lines(tx, run, content, signal)) {
+    for await (const chunk of lines(tx, run, content, signal, beforeSeq)) {
       signal.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
         sink.write(chunk, error => error ? reject(error) : resolve());

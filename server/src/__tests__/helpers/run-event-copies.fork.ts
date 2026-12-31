@@ -29,9 +29,10 @@ const FOUR_DAYS_MS = 4 * 24 * 60 * 60_000;
 export type EventRow = Omit<typeof heartbeatRunEvents.$inferInsert, "companyId" | "runId" | "agentId">;
 export const reset = sql`update heartbeat_run_event_copies set state='waiting', reason=null where kind='event_copy'`;
 
-export async function startRunEventCopyFixture(versioned = true) {
+export async function startRunEventCopyFixture(versioned = true, borrowedUrl?: string) {
   const objects = await startLoopbackObjectStore("run-event-copies", { versioned });
-  const database = await startEmbeddedPostgresTestDatabase("event-copies-");
+  const database = borrowedUrl ? { connectionString: borrowedUrl, async cleanup() {} }
+    : await startEmbeddedPostgresTestDatabase("event-copies-");
   const db = createDb(database.connectionString);
   const home = await mkdtemp(join(tmpdir(), "event-copy-"));
   const logBase = join(home, "logs");
@@ -162,7 +163,7 @@ export async function startRunEventCopyFixture(versioned = true) {
 
   /** A run that ended four days ago, with these rows. */
   async function finishedRun(owner: { companyId: string; agentId: string }, rows: EventRow[], run: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
-    const runId = randomUUID();
+    const runId = run.id ?? randomUUID();
     const finishedAt = new Date(Date.now() - FOUR_DAYS_MS);
     await db.insert(heartbeatRuns).values({ id: runId, ...owner, status: "succeeded", startedAt: finishedAt, finishedAt, createdAt: finishedAt,
       nextEventSeq: Math.max(0, ...rows.map(({ seq }) => seq)) + 1, ...run });
@@ -209,7 +210,27 @@ export async function startRunEventCopyFixture(versioned = true) {
     });
   }
 
-  return { db, objects, startServer, command, logBase, omitSecond, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
+  async function archiveCheck(companyId: string, ...ids: string[]) {
+    const path = join(home, randomUUID() + ".json");
+    const checks = [];
+    for (const runId of ids) {
+      const { head, rows } = file(runId);
+      const archived = await rowTexts(runId);
+      if (head.companyId !== companyId || JSON.stringify(rows.map(row => row.row)) !== JSON.stringify(archived)) {
+        throw new Error("fixture archive differs");
+      }
+      const sum = createHash("sha256").update(JSON.stringify(head) + "\n");
+      for (const row of archived) {
+        const sha256 = createHash("sha256").update(JSON.stringify(row)).digest("hex");
+        sum.update(JSON.stringify({ sha256, row }) + "\n");
+      }
+      checks.push({ companyId, runId, contentSha256: sum.digest("hex") });
+    }
+    await writeFile(path, JSON.stringify(checks));
+    return path;
+  }
+
+  return { db, objects, startServer, command, logBase, omitSecond, archiveCheck, databaseUrl: database.connectionString, start, copy, age, putBack, company, finishedRun, note, rowTexts, file,
     async close() {
       for (const server of servers) await server.kill();
       for (const dir of homes) await rm(dir, { recursive: true, force: true });
