@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { LegacyUiSetting } from "@/components/LegacyUiSetting";
+import { isFloat } from "@/float/float";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { describeError } from "@/api/errors";
 
@@ -217,7 +218,7 @@ export function InstanceExperimentalSettings() {
 
   const personalSettings = (
     <>
-      <LegacyUiSetting />
+      {!isFloat() && <LegacyUiSetting />}
       <ClassicWorkspaceSetting />
     </>
   );
