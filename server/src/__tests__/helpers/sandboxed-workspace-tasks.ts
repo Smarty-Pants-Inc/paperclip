@@ -1,13 +1,9 @@
-import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { desc, eq, max } from "drizzle-orm";
 import { afterAll, aroundEach, beforeAll, expect, vi } from "vitest";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, executionWorkspaces,
   executionWorkspaceSnapshots as snapshots, heartbeatRuns, issues, startEmbeddedPostgresTestDatabase, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
@@ -24,19 +20,12 @@ import { persistRunReference, remoteWorkspaceRunReference } from "../../services
 import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "../../services/remote-workspaces.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
 import { withMaintenanceProvider } from "./maintenance/server-harness.js";
-
-const exec = promisify(execFile);
-
-type Captured = Awaited<ReturnType<typeof workspaceArchive>>;
-type SaveOptions = {
-  /** The agent is root in its box: what its box hands over instead of the archive that the shipped capture made. */
-  handsOver?: (archivePath: string) => Promise<Captured>;
-};
+import { box, type SaveOptions } from "./workspace-box.js";
 
 /** Where a box keeps the list of its last whole save. The folder's runtime directory is never part of a save. */
 export const baseListPath = (folder: string) => path.join(folder, ".paperclip-runtime", "workspace-save-base", "list.json");
 
-/** Captures a folder as a later build will: without the files that the base has. The list of the base comes from the base itself. */
+/** Captures a folder without the files that the base has, for a case that needs the archive in its hands. The list of the base comes from the base itself. */
 export async function captureAgainstBase(input: { db: Db; storage: StorageService; base: typeof snapshots.$inferSelect; folder: string;
   archivePath: string; snapshotId: string; keptList?: boolean }) {
   const { base, folder } = input, listPath = baseListPath(folder), scratch = await fs.mkdtemp(path.join(os.tmpdir(), "base-list-"));
@@ -50,8 +39,10 @@ export async function captureAgainstBase(input: { db: Db; storage: StorageServic
       await fs.writeFile(listPath, JSON.stringify({ schema: "paperclip.remote-workspace-base-list.v1", snapshotId: base.id, manifestDigest: base.manifestDigest,
         files: entries.filter(entry => entry.type === "file").map(entry => [entry.path, entry.size, entry.sha256]) }));
     }
-    const captured = await workspaceArchive({ kind: "capture", cwd: folder, archivePath: input.archivePath,
-      keepList: { snapshotId: input.snapshotId, listPath }, base: { snapshotId: base.id, manifestDigest: base.manifestDigest!, listPath } });
+    const whole = path.join(scratch, "whole.pcws"), countsPath = path.join(scratch, "git.json");
+    const { manifestDigest } = await workspaceArchive({ kind: "capture", cwd: folder, archivePath: whole, countsPath });
+    const captured = await workspaceArchive({ kind: "rebuild", archivePath: whole, outputPath: input.archivePath, expectedManifestDigest: manifestDigest,
+      delta: { saveId: input.snapshotId, listPath, countsPath, base: { snapshotId: base.id, manifestDigest: base.manifestDigest! }, overBytes: 0, upToBytes: Infinity } });
     if (!captured.schema.endsWith(".v3")) throw new Error("This folder has no list of the base, so the capture is whole");
     return captured;
   } finally { await fs.rm(scratch, { recursive: true, force: true }); }
@@ -72,8 +63,8 @@ async function listBytes(archivePath: string) {
 }
 
 /**
- * Saves a folder as a later build will: without what the workspace's last whole save has. Nothing in the product makes such
- * a save, so this does the later build's part. It reserves the save, names its base, captures the folder against the base,
+ * Saves a folder without what the workspace's last whole save has, whatever the setting is, and can stop at any point or change the
+ * archive on its way, which the product's own save can't. It reserves the save, names its base, captures the folder against the base,
  * and commits the row. The archive's format, the checks of what is received and the upload are the product's own, and the
  * database's rules apply to the row.
  *
@@ -141,7 +132,7 @@ export function sandboxedTasks(prefix: string) {
   let directory: string, endpoint: string;
   let storage: StorageService, s3: ReturnType<typeof createMaintenanceS3Boundary>;
   /** Told of each object just before the store reads it. If it throws, the store answers with an error. */
-  const store: { beforeGet?: (key: string) => Promise<void> } = {};
+  const store: { beforeGet?: (key: string) => Promise<void>; onRequest?: (request: { method: string; key: string; at: "start" | "half" | "stored" }) => Promise<unknown> | void } = {};
   const REFUSED = "refused by the test";
   /** A server's own access to the store. Each one keeps its own checked copies. */
   const server = () => createStorageService(createS3StorageProvider({ bucket: "maintenance-test", region: "us-east-1", endpoint, forcePathStyle: true }));
@@ -164,8 +155,8 @@ export function sandboxedTasks(prefix: string) {
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
   aroundEach(async run => {
-    store.beforeGet = undefined;
-    s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => store.beforeGet?.(key) });
+    store.beforeGet = undefined; store.onRequest = undefined;
+    s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => store.beforeGet?.(key), onRequest: async request => { await store.onRequest?.(request); } });
     await withMaintenanceProvider(s3.server, async origin => {
       endpoint = origin;
       storage = server();
@@ -175,43 +166,6 @@ export function sandboxedTasks(prefix: string) {
   });
 
   const save = async (id: string) => (await db.select().from(snapshots).where(eq(snapshots.id, id)))[0]!;
-
-  /** A box is a private folder. The shipped scripts run in it as real processes, with the real Git. */
-  function box(remoteCwd: string, lease: EnvironmentLease, { handsOver }: SaveOptions = {}): AdapterExecutionTarget {
-    const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({ operations: await Promise.all(
-      operations.map(async ({ operationId, files }) => {
-        let bytesTransferred = 0;
-        for (const file of files) {
-          await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
-          await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
-          if (file.kind === "file") bytesTransferred += (await fs.stat(file.targetPath)).size;
-        }
-        return { operationId, filesTransferred: files.length, bytesTransferred };
-      })) });
-    const runner: CommandManagedRuntimeRunner = { syncIn: transfer, syncOut: transfer, execute: async input => {
-      const args = input.args ?? [];
-      // Many providers send a command as one shell string, and Linux takes no longer one.
-      if (Buffer.byteLength([input.command, ...args].join(" ")) > 131_071) throw new Error("E2BIG");
-      const receipt = { pid: process.pid, startedAt: new Date().toISOString(), signal: null, timedOut: false };
-      try {
-        const { stdout, stderr } = await exec(input.command, args, { cwd: input.cwd ?? remoteCwd,
-          env: { PATH: process.env.PATH, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, timeout: input.timeoutMs });
-        // The receipt names the folder that the archive lies in.
-        const layout = handsOver && /"layout":"(captured(?:-\d+)?)"/.exec(stdout)?.[1];
-        if (!layout) return { ...receipt, stdout, stderr, exitCode: 0 };
-        const published = path.join(args[4]!, layout), archivePath = path.join(published, "workspace.pcws");
-        await fs.rm(archivePath);
-        const captured = await handsOver(archivePath);
-        await fs.writeFile(path.join(published, "receipt.json"), JSON.stringify(captured));
-        return { ...receipt, stdout: JSON.stringify({ ...JSON.parse(stdout), ...captured }), stderr, exitCode: 0 };
-      } catch (error) {
-        const { code, stdout, stderr } = error as { code?: number; stdout?: string; stderr?: string };
-        return { ...receipt, exitCode: typeof code === "number" ? code : 1, stdout: stdout ?? "", stderr: stderr ?? String(error) };
-      }
-    } };
-    return { kind: "remote", transport: "sandbox", remoteCwd, runner, provider: lease.provider, leaseId: lease.id,
-      sandboxId: lease.providerLeaseId!, timeoutMs: 120_000 } as Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
-  }
 
   /** One task whose agent works in its own box, saves, and ends. */
   async function task() {
@@ -223,7 +177,7 @@ export function sandboxedTasks(prefix: string) {
     await db.insert(issues).values({ id: issueId, companyId, title: "Work", status: "in_progress", assigneeAgentId: agentId });
     const folders = new Map<string, string>();
     let workspaceId: string | null = null;
-    const start = async (providerLeaseId = `sandbox://fake/${randomUUID()}`) => {
+    const start = async (providerLeaseId = `sandbox://fake/${randomUUID()}`, source: Parameters<typeof reserveRemoteWorkspace>[0]["source"] = { kind: "empty" }) => {
       const runId = randomUUID();
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
         controllerProcess: currentControllerProcessStamp() });
@@ -237,19 +191,19 @@ export function sandboxedTasks(prefix: string) {
         leasePolicy: "reuse_by_environment", metadata: { driver: "sandbox", ...config, agentId },
         ...(previous ? { replacesReusableLeaseId: previous.id, executionWorkspaceId: previous.executionWorkspaceId } : {}) });
       const workspace = await reserveRemoteWorkspace({ db, storage, companyId, issueId, runId, agentId, environmentId,
-        projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source: { kind: "empty" } });
+        projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source });
       workspaceId = workspace.id;
       const ready = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease: row! as EnvironmentLease,
         target: box(folder, row! as EnvironmentLease) });
       const end = () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-      return { runId, providerLeaseId, root: ready.remoteRoot,
+      return { runId, providerLeaseId, root: ready.remoteRoot, folder, leaseId: ready.lease.id, end,
         save: async (options: SaveOptions = {}) => {
           const saved = await saveRemoteWorkspace({ db, storage, workspace: ready.workspace, runId, lease: ready.lease,
-            target: box(folder, ready.lease, options), assertOwned: async () => undefined });
+            target: box(folder, ready.lease, options), assertOwned: async () => undefined, ...(options.recovers ? { recoveryCapture: true } : { ordinaryRunEnd: true }) });
           await end();
           return saved;
         },
-        /** The later build's save of this run. The run ends with it, unless it is left unfinished. */
+        /** The same by hand, for this run. The run ends with it, unless it is left unfinished. */
         saveAgainstBase: async (options: Pick<Parameters<typeof saveAgainstBase>[0], "change" | "leave"> = {}) => {
           const id = await saveAgainstBase({ db, storage, companyId, workspaceId: workspace.id, folder: ready.remoteRoot, runId, ...options });
           if (!options.leave) await end();
@@ -257,7 +211,7 @@ export function sandboxedTasks(prefix: string) {
         } };
     };
     const runtime = environmentRuntimeService(db);
-    return { companyId, issueId, start, runtime, workspace: async () =>
+    return { companyId, agentId, issueId, start, runtime, workspace: async () =>
       (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId!)))[0]! };
   }
 
