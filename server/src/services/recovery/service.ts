@@ -50,7 +50,8 @@ import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.j
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
 import { listExternalReviewWaits } from "../native-runtime/external-review-wait.js";
-import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
+import { isNativeWorkspaceExportRepairCause, readRunFailureCause } from "@paperclipai/shared";
+import { textAsUuid } from "../../database-id-filter.js";
 import { pendingExternalConversationSettlement, settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
 import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
@@ -140,7 +141,7 @@ import {
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
-import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { canContinueRecoveryRunAutomatically, isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isCompanyEmergencyStop, isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -231,6 +232,7 @@ import {
   buildNoRunningExecutionNoticeSeed,
   NO_RUNNING_EXECUTION_NOTICE_TITLE,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+  type StrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
 import {
@@ -4881,6 +4883,25 @@ export function recoveryService(
     return updated;
   }
 
+  /** Fork: the notice of the run that this run continued, when both could not be set up for the same cause and nobody pressed Retry
+   * between. An earlier failure of another kind keeps its own notice. */
+  async function renewWaitingNotice(tx: DbTransaction, issue: Pick<RecoveryIssue, "id" | "companyId">,
+    run: NonNullable<LatestIssueRun>, notice: StrandedRecoveryEscalationNotice) {
+    const context = parseObject(run.contextSnapshot);
+    const previousRunId = readNonEmptyString(context.previousRunId);
+    if (!previousRunId || context.wakeReason === "task_retry" || context.explicitUserContinuation) return false;
+    const renewed = await tx.update(issueComments).set({ body: notice.body, presentation: notice.presentation,
+      metadata: notice.metadata, updatedAt: new Date() }).where(and(
+      eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id), eq(issueComments.authorType, "system"),
+      isNull(issueComments.deletedAt), sql`${issueComments.metadata}->>'sourceRunId' = ${previousRunId}`,
+      sql`exists (select 1 from ${heartbeatRuns} previous where previous.company_id = ${issue.companyId}
+        and previous.id = ${textAsUuid(sql`${previousRunId}::text`)} and previous.agent_id = ${run.agentId} and previous.status = 'failed'
+        and ${setupFailureBeforeProviderWorkSql("previous")}
+        and previous.result_json->>'failureCause' is not distinct from ${readRunFailureCause(run.resultJson)}::text)`,
+      sql`${issueComments.presentation}->>'title' = ${notice.presentation.title ?? null}`)).returning({ id: issueComments.id });
+    return renewed.length > 0;
+  }
+
   async function applyStrandedAssignedIssueEscalation(
     input: Parameters<typeof escalateStrandedAssignedIssue>[0],
     tx: DbTransaction,
@@ -5009,6 +5030,9 @@ export function recoveryService(
     const failureStage = input.latestRun?.errorCode === "native_session_interrupted"
       ? await readRunFailureStage(tx, input.issue.companyId, input.latestRun.id) : undefined;
     const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
+    const waitsForSetup = recoveryCause === "stranded_assigned_issue" && retryOffered && recoveryAction.ownerType === "board"
+      && input.latestRun?.agentId === input.issue.assigneeAgentId
+      && isSetupFailureBeforeProviderWork({ errorCode: input.latestRun?.errorCode ?? null, resultJson: input.latestRun?.resultJson });
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: refused
         ? { title: "Assignment refused", tone: "danger", body: recoveryAction.nextAction, nextAction: recoveryAction.nextAction }
@@ -5103,8 +5127,10 @@ export function recoveryService(
             },
             tx,
           );
-        } else if (!deliveryOwned || escalationNotice.presentation.title !== NO_RUNNING_EXECUTION_NOTICE_TITLE) {
-          // A committed start contradicts the generic Retry note, not a more specific failure that replaced it.
+        // A committed start contradicts the generic Retry note, not a more specific failure that replaced it.
+        // Fork: the next try of the same wait renews its notice instead of adding one.
+        } else if ((!deliveryOwned || escalationNotice.presentation.title !== NO_RUNNING_EXECUTION_NOTICE_TITLE)
+          && !(waitsForSetup && await renewWaitingNotice(tx, input.issue, input.latestRun!, escalationNotice))) {
           await transactionIssuesSvc.addComment(
             input.issue.id,
             escalationNotice.body,

@@ -8,7 +8,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueRecoveryActions, issues,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -21,6 +21,8 @@ import { nativeStatusReassessmentWork } from "../services/native-runtime/native-
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
+import { recoveryService } from "../services/recovery/service.js";
+import { buildNoRunningExecutionNoticeSeed } from "../services/recovery/stranded-notice.js";
 import { currentAiBlockedTaskRecovery } from "../services/satisfied-connection-intents.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -177,8 +179,8 @@ describe("a task on hold after a failed setup", () => {
       return failed;
     };
     /** One pass of the real sweep for this task, `minutes` from now. */
-    const sweep = async (minutes = 20, pacing = createAutomaticFollowUpPacing()) => {
-      const pass = assignedWorkSweep(db, { enqueueWakeup: heartbeat.wakeup, pacing, now: () => new Date(Date.now() + minutes * 60_000) });
+    const sweep = async (minutes = 20, pacing = createAutomaticFollowUpPacing(), database = db) => {
+      const pass = assignedWorkSweep(database, { enqueueWakeup: heartbeat.wakeup, pacing, now: () => new Date(Date.now() + minutes * 60_000) });
       const check = await pass.checkIssue({ companyId, issueId });
       // A continuation after a failed continuation is recorded first; the server's delivery worker then starts it.
       await deliverReconciledExecutions(db, heartbeat.wakeup);
@@ -194,12 +196,19 @@ describe("a task on hold after a failed setup", () => {
       await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} ${back}`, finishedAt: sql`${heartbeatRuns.finishedAt} ${back}` })
         .where(eq(heartbeatRuns.companyId, companyId));
     };
+    /** The next try is `minutes` away, so the runs so far move back. Without this a day of failed runs would lie in the
+     * same real minutes, and the company-wide brake for runs that fail before they start would pause the sweep. */
+    const later = async (minutes: number) => {
+      const back = sql`- make_interval(mins => ${minutes})`;
+      await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} ${back}`, startedAt: sql`${heartbeatRuns.startedAt} ${back}`,
+        finishedAt: sql`${heartbeatRuns.finishedAt} ${back}` }).where(eq(heartbeatRuns.companyId, companyId));
+    };
     /** Who named Blocked since the hold, in order. */
     const blockedRecords = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.entityId, issueId))).orderBy(asc(activityLog.createdAt)))
       .filter(row => (row.details?.status ?? row.details?.toStatus) === "blocked").map(row => `${row.actorType}:${row.action}`);
     return { companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
-      failSetup, sweep, age, blockedRecords, asAgent, closeHoldAsBlocked, closeHoldAsManager };
+      failSetup, sweep, age, later, blockedRecords, asAgent, closeHoldAsBlocked, closeHoldAsManager };
   }
   const HOLD = "system:issue.updated", REPEAT = "system:issue.status_decision_recorded";
 
@@ -286,6 +295,94 @@ describe("a task on hold after a failed setup", () => {
     f.machines.available = true;
     expect(await f.sweep()).toMatchObject({ outcome: "repaired" });
     expect((await f.continuations()).map(run => run.status)).toEqual(["failed", "succeeded"]);
+  }, 120_000);
+
+  it("outlasts a long shortage of machines", async () => {
+    const f = await heldTask();
+    // Twelve tries over eighteen hours, all without a machine.
+    for (let attempt = 1; attempt <= 12; attempt += 1) {
+      await f.sweep(attempt * 90);
+      await f.reassess();
+      await f.later(90);
+    }
+    expect((await f.continuations()).map(run => run.errorCode)).toEqual(Array(12).fill("setup_failed"));
+    // One notice for the whole wait, and it names the latest try.
+    const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
+    expect(notices.map(notice => [notice.authorType, notice.metadata?.sourceRunId])).toEqual([["system", (await f.runs()).at(-1)!.id]]);
+    f.machines.available = true;
+    expect(await f.sweep(13 * 90)).toMatchObject({ outcome: "repaired" });
+    expect((await f.continuations()).at(-1)).toMatchObject({ status: "succeeded" });
+  }, 180_000);
+
+  it("asks a person once when the setup stays broken for longer than a day", async () => {
+    const f = await heldTask();
+    const activeHolds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.status, "active")));
+    let hours = 0;
+    while ((await activeHolds())[0]?.cause !== "fresh_continuation_limit_reached" && hours < 80) {
+      hours += 4;
+      await f.sweep(hours * 60);
+      await f.later(4 * 60);
+    }
+    expect(hours).toBeGreaterThan(24);
+    expect(await activeHolds()).toMatchObject([{ cause: "fresh_continuation_limit_reached", ownerType: "board" }]);
+    const count = (await f.continuations()).length;
+    f.machines.available = true;
+    expect(await f.sweep((hours + 4) * 60)).toMatchObject({ outcome: "ok", verdict: { reason: "board_confirmation" } });
+    expect(await f.continuations()).toHaveLength(count);
+    expect((await f.task()).status).toBe("blocked");
+  }, 180_000);
+
+  it("leaves a block that a person makes just before the task is handed over", async () => {
+    const f = await heldTask();
+    let atLimit = false, blocked = false;
+    // The sweep gives its place back when it hands a task over. The person's request arrives before its next transaction.
+    const pacing = createAutomaticFollowUpPacing();
+    const watched = { ...pacing, reserve: (at: Date) => {
+      const place = pacing.reserve(at);
+      return place.heldUntil ? place : { ...place, release: () => { atLimit = true; place.release(); } };
+    } };
+    const transaction = db.transaction.bind(db);
+    const raced = new Proxy(db, { get: (target, key, receiver) => key !== "transaction" ? Reflect.get(target, key, receiver)
+      : async (...args: Parameters<typeof transaction>) => {
+        if (atLimit && !blocked && (await f.task()).status !== "blocked") {
+          blocked = true;
+          await f.patch({ status: "blocked", unblockDescriptor: { owner: { userId }, action: "Choose the price list." } });
+        }
+        return transaction(...args);
+      } });
+    let hours = 0;
+    while (!blocked && hours < 80) {
+      hours += 4;
+      await f.sweep(hours * 60, watched, raced);
+      await f.later(4 * 60);
+    }
+    expect(blocked).toBe(true);
+    // The person's own block needs no card that asks a person to look at it.
+    expect(await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.status, "active")))).toEqual([]);
+    const count = (await f.runs()).length;
+    f.machines.available = true;
+    expect(await f.sweep((hours + 4) * 60)).toMatchObject({ outcome: "ok", verdict: { reason: "user_stop" } });
+    expect(await f.runs()).toHaveLength(count);
+  }, 180_000);
+
+  it("keeps the notice of an earlier failure of another kind", async () => {
+    const f = await fixture();
+    // A run whose agent was already at work: the task waits for nothing, so this failure keeps its own notice.
+    const [lost] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status: "failed",
+      errorCode: "process_lost", error: "The agent's process ended", startedAt: new Date(), finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_continuation_needed", retryReason: "issue_continuation_needed" },
+      resultJson: { executionRecovery: { kind: "provider_turn", providerWorkStarted: true } } }).returning();
+    await recoveryService(db, { enqueueWakeup: f.heartbeat.wakeup }).escalateStrandedAssignedIssue({ issue: await f.task(),
+      previousStatus: "in_progress", latestRun: lost!, notice: buildNoRunningExecutionNoticeSeed({ status: "in_progress" }) });
+    const notices = async () => (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))
+      .orderBy(asc(issueComments.createdAt))).map(notice => notice.metadata?.sourceRunId);
+    expect(await notices()).toEqual([lost!.id]);
+    await f.sweep();
+    const next = (await f.runs()).at(-1)!;
+    expect(next).toMatchObject({ errorCode: "setup_failed" });
+    expect(await notices()).toEqual([lost!.id, next.id]);
   }, 120_000);
 
   it("starts no second run beside a queued one", async () => {
