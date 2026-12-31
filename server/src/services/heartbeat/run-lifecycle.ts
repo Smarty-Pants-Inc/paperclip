@@ -1320,6 +1320,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        * (`lockNativeExecutionLeaseForReacquire`), so exactly one side wins.
        */
       onlyWhileNativeLeaseLapsed?: true;
+      /** Fork: asked first, in the transaction of the write and before it locks the run. On false nothing is written. */
+      stillDue?: (tx: Db) => Promise<boolean>;
       rowFenceAttempts?: number;
     },
   ) {
@@ -1414,6 +1416,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
       ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
     const write = () => writeRunStatus(status, previousStatus, async writer => {
+      if (options?.stillDue && !await options.stillDue(writer)) return null;
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),

@@ -1236,8 +1236,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // dispatcher (an overlapping server during a swap) may have started and even
   // finished that run since, so every cancellation it makes is a
   // compare-and-set from "queued": it never overwrites a newer outcome.
-  async function cancelRunIfStillQueued(runId: string, patch: Partial<typeof heartbeatRuns.$inferInsert>) {
-    const write = await setRunStatusFromLive(runId, "cancelled", ["queued"], patch);
+  async function cancelRunIfStillQueued(runId: string, patch: Partial<typeof heartbeatRuns.$inferInsert>, stillDue?: (tx: Db) => Promise<boolean>) {
+    const write = stillDue
+      ? await setRunStatusFromLive(runId, "cancelled", ["queued"], patch, undefined, undefined, { stillDue })
+      : await setRunStatusFromLive(runId, "cancelled", ["queued"], patch);
     return write.updated ? write.run : null;
   }
 
@@ -2256,6 +2258,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           })
         : Promise.resolve(null);
     let batch2Ms: number;
+    let blockersWent = false;
     let stalenessMs: number;
     let stalenessResult: PromiseSettledResult<Awaited<ReturnType<typeof runDispatch.cancelStaleQueuedRun>> | null>;
     let responsibleUserIdResult: PromiseSettledResult<string>;
@@ -2507,16 +2510,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A removal restores a new wait at the locked claim instead of dropping the run.
           !savedDecision(run) && !await removalForRun(db, run)
         ) {
-          await cancelQueuedRunForBlockedDependencies(
+          const cancelled = await cancelQueuedRunForBlockedDependencies(
             run,
             issueId,
             readiness?.unresolvedBlockerIssueIds ?? [],
           );
-          logger.info(
-            { runId: run.id, issueId, unresolvedBlockerCount },
-            "claimQueuedRun: cancelled blocked queued run",
-          );
-          return null;
+          // Fork: the last blocker went while this claim was under way. The run goes on with its own input, and the claim asks
+          // once more when it holds the task, because somebody can put a blocker back until then.
+          if (cancelled === "ready") blockersWent = true;
+          else {
+            logger.info(
+              { runId: run.id, issueId, unresolvedBlockerCount },
+              "claimQueuedRun: cancelled blocked queued run",
+            );
+            return null;
+          }
         }
       }
 
@@ -2569,6 +2577,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const claimedAt = new Date();
     let hadPredecessorExecutionRun = false;
     let savedClaimRefused = false;
+    const blockersBack = { ids: null as string[] | null };
+    /** Fork: asked in the transaction of the claim, which holds the task. Only a run whose blockers have just gone asks. */
+    async function blockedAgain(tx: Db) {
+      if (!blockersWent || !issueId) return false;
+      const readiness = (await issuesSvc.listDependencyReadiness(run.companyId, [issueId], tx)).get(issueId);
+      blockersBack.ids = readiness?.unresolvedBlockerCount ? readiness.unresolvedBlockerIssueIds : null;
+      return blockersBack.ids !== null;
+    }
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(
@@ -2609,6 +2625,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         savedClaimRefused = true;
         return declined("saved_request_changed");
       }
+      if (await blockedAgain(tx)) return declined("issue_dependencies_blocked");
       // An approval can be linked between the staleness gate and this claim.
       if (issueId && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(tx, run.companyId, issueId)) {
         return declined("issue_waiting_for_response");
@@ -3199,6 +3216,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (predecessor.blocked) return null;
               }
               const runReviewClaim = async (reviewTx: Db) => {
+                if (blockersWent && issueId) {
+                  await reviewTx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))).for("update");
+                  if (await blockedAgain(reviewTx)) return null;
+                }
                 const reviewClaim = await claimQueuedNativeReviewRun(reviewTx, {
                   run, claimedAt, claimValues,
                   agentNameKey: normalizeAgentNameKey(agent.name),
@@ -3318,6 +3339,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const result = await runDispatch.cancelStaleQueuedRun({ runId: run.id, companyId: run.companyId, expectedStatus: "queued" });
       if (result.outcome === "cancelled") applyRunDispatchPostCommitEffects(result.postCommitEffects);
     }
+    // Fork: cancelled as if the claim had seen that blocker first. If it has gone again meanwhile, the run stays queued for the next pass.
+    if (!claimed && blockersBack.ids && issueId) await cancelQueuedRunForBlockedDependencies(run, issueId, blockersBack.ids);
     if (!claimed) return null;
     const claimTxMs = Date.now() - claimTxStartMs;
     logger.info(
@@ -3519,6 +3542,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const now = new Date();
     const reason =
       "Cancelled because issue dependencies are still blocked; Paperclip will wake the assignee when blockers resolve";
+    let ready = false;
     const cancelled = await cancelRunIfStillQueued(run.id, {
       finishedAt: now,
       error: reason,
@@ -3531,7 +3555,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         timeoutSource: "dependency_gate",
         timeoutFired: false,
       },
+    }, async tx => {
+      // Fork: the caller read the blockers before it waited for the task. Whoever takes a blocker off holds the task, and the
+      // wake for a finished blocker takes it too, so the answer under this lock holds until the run is cancelled.
+      await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId))).for("no key update");
+      const readiness = (await issuesSvc.listDependencyReadiness(run.companyId, [issueId], tx)).get(issueId);
+      ready = (readiness?.unresolvedBlockerCount ?? 0) === 0;
+      unresolvedBlockerIssueIds = readiness?.unresolvedBlockerIssueIds ?? [];
+      return !ready;
     });
+    if (ready) return "ready" as const;
     if (!cancelled) return null;
 
     await setWakeupStatus(run.wakeupRequestId, "skipped", {
