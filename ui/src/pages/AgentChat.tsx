@@ -5,7 +5,7 @@ import { agentsApi } from "@/api/agents";
 import { accountSessionQueryOptions } from "@/api/companies-query";
 import { classifyError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { DOCUMENT_TITLE_SEPARATOR, useBreadcrumbs, useOptionalBreadcrumbs } from "@/context/BreadcrumbContext";
+import { DOCUMENT_TITLE_SEPARATOR, useOptionalBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useSetNewIssueAssignee } from "@/context/NewIssueAssigneeContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
@@ -38,10 +38,16 @@ function isChatRefusal(state: Pick<QueryState, "status" | "error"> | undefined) 
   return state?.status === "error" && ["auth", "forbidden", "not_found"].includes(classifyError(state.error));
 }
 
-/** A chat page that shows a message instead of a conversation: it names itself, not the page left before it. */
-function ChatMessagePage({ children }: { children: ReactNode }) {
-  const { setBreadcrumbs } = useBreadcrumbs();
-  useEffect(() => { setBreadcrumbs([{ label: "Chat" }]); }, [setBreadcrumbs]);
+// IssueDetail owns the trail once the conversation mounts. Only publish a
+// fallback while showing a message, never from its parent on the same render.
+function ChatMessagePage({ children, loadingAgentName }: { children: ReactNode; loadingAgentName?: string }) {
+  const setBreadcrumbs = useOptionalBreadcrumbs()?.setBreadcrumbs;
+  useEffect(() => {
+    setBreadcrumbs?.([{
+      label: "Chat",
+      documentTitle: loadingAgentName ? `${loadingAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat` : undefined,
+    }]);
+  }, [loadingAgentName, setBreadcrumbs]);
   return <>{children}</>;
 }
 
@@ -132,19 +138,6 @@ export function AgentChat() {
   const effectiveCompanyId = resolvedCompanyId ?? validEarlyPayload?.companyId ?? null;
   const effectiveUserId = session.isFetched ? userId : (validEarlyPayload?.userId ?? userId);
   const effectiveAgent = agent ?? validEarlyPayload?.agent;
-  const breadcrumbs = useOptionalBreadcrumbs();
-  const setBreadcrumbs = breadcrumbs?.setBreadcrumbs;
-  const effectiveAgentName = effectiveAgent?.name?.trim();
-  useEffect(() => {
-    setBreadcrumbs?.([
-      {
-        label: "Chat",
-        documentTitle: effectiveAgentName
-          ? `${effectiveAgentName}${DOCUMENT_TITLE_SEPARATOR}Chat`
-          : undefined,
-      },
-    ]);
-  }, [effectiveAgentName, setBreadcrumbs]);
   // Start resolving the chat by route ref immediately in parallel with the
   // agent roster and session reads so cold opens avoid a serial waterfall.
   // Keep the in-flight response alive if agent + session settle mid-flight so
@@ -457,10 +450,13 @@ export function AgentChat() {
         <p className="text-sm text-muted-foreground">Loading conversation…</p>
       </div>
     );
-  if (!canRenderEarly && (!loaded || agents.isPending || session.isPending || (historyAgent.isFetching && !agent) || reconnecting))
-    return (
+  const loading = (
+    <ChatMessagePage loadingAgentName={enabled ? effectiveAgent?.name?.trim() : undefined}>
       <p className="text-sm text-muted-foreground">Loading conversation…</p>
-    );
+    </ChatMessagePage>
+  );
+  if (!canRenderEarly && (!loaded || agents.isPending || session.isPending || (historyAgent.isFetching && !agent) || reconnecting))
+    return loading;
   if (!enabled && !effectiveChat)
     return (
       <ChatMessagePage><p className="text-sm text-muted-foreground">
@@ -482,10 +478,7 @@ export function AgentChat() {
     );
   if (!effectiveAgent)
     return <ChatMessagePage><p className="text-sm text-destructive">Agent not found.</p></ChatMessagePage>;
-  if (!canRenderEarly && chat.isPending)
-    return (
-      <p className="text-sm text-muted-foreground">Loading conversation…</p>
-    );
+  if (!canRenderEarly && chat.isPending) return loading;
   return (
     <>
       {greetingError && <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
