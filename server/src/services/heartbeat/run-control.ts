@@ -15,6 +15,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import { peerWarmCloseHoldEnds } from "../warm-sandbox-expiry.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
@@ -25,7 +26,7 @@ import { GIT_STATE_RESTORED_KEY } from "../git-state-restore.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
-import { heldReleaseRetry } from "../warm-close-owed.js";
+import { heldReleaseRetry, readWarmCloseOwed } from "../warm-close-owed.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
 import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -1161,7 +1162,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
   async function deferEnvironmentLeaseRelease(input: { runId: string; companyId: string; trigger?: string }, reason: string,
     providerResourceDisposition: ProviderResourceDisposition | undefined) {
-    const leases = await Promise.resolve().then(() => db.select({ id: environmentLeases.id, metadata: environmentLeases.metadata })
+    const leases = await Promise.resolve().then(() => db.select()
       .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
         eq(environmentLeases.heartbeatRunId, input.runId), eq(environmentLeases.status, "active"))))
       .catch(() => {
@@ -1169,6 +1170,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return [];
       });
     for (const lease of leases) {
+      // Fork: waiting for the run's own server is no try: after a few, the next one would come an hour later. The sweep is told.
+      // A wait for another run's session is recorded, within its own limits (heldReleaseRetry): an earlier record can name a later hour.
+      if (!readWarmCloseOwed(lease)?.borrowedCloseBootId && await peerWarmCloseHoldEnds(db, lease).catch(() => null) !== null) {
+        await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.orphanActiveLeases,
+          JSON.stringify({ companyId: input.companyId, runId: input.runId, leaseId: lease.id }))).catch(() => undefined);
+        continue;
+      }
       const previous = readLeaseReleaseDeferral(lease.metadata);
       const { attempts, retryAt } = heldReleaseRetry(lease, previous?.attempts ?? 0, count => nextLeaseReleaseRetryAt(previous, count));
       const deferral: LeaseReleaseDeferral = { reason, attempts, retryAt,
