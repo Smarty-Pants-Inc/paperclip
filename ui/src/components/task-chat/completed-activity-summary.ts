@@ -1,4 +1,4 @@
-import { Brain, CirclePause, Gauge, Layers3 } from "lucide-react";
+import { Brain, CirclePause, Gauge, Layers3, Search } from "lucide-react";
 import type { TaskChatActivityPhaseItem } from "./task-chat-model";
 import {
   toolActivityPresentation,
@@ -36,6 +36,8 @@ export function completedActivitySummary(items: Activity[]) {
     if (!existing || order < existing.order)
       categories.set(label, { label, icon, order });
   };
+  // Ours: how many of the calls below are look-ups (lookups.ts).
+  let lookups = 0;
   const tools: Array<{
     family: ToolFamily;
     icon: ToolIcon;
@@ -50,6 +52,7 @@ export function completedActivitySummary(items: Activity[]) {
     order: number;
   }> = [];
   for (const [order, item] of items.entries()) {
+    if ((item.kind === "tool" || (item.kind === "protocol" && item.surface === "provider_activity")) && item.lookup) lookups += 1;
     if (item.kind === "tool") {
       const p = toolActivityPresentation({
         name: item.rawName ?? item.name,
@@ -173,6 +176,10 @@ export function completedActivitySummary(items: Activity[]) {
     else if (items.some((item) => item.kind === "marker"))
       add("Activity stopped", CirclePause);
     else add("Recorded usage", Gauge);
+  }
+  // Nothing but look-ups: say so, in place of "Used tools".
+  if (lookups && lookups === tools.length && categories.size === 1 && categories.has(labels.other)) {
+    categories.set(labels.other, { label: "Looked things up", icon: Search, order: 0 });
   }
   const values = [...categories.values()].sort((a, b) => a.order - b.order);
   const join = (parts: string[]) =>
