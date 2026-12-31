@@ -68,6 +68,8 @@ export type NativeStatusEffect =
       requestKey?: string;
       prompt: string;
       detailsMarkdown?: string | null;
+      /** The locked card's addressee was changed by Claim or Transfer after binding. */
+      routedByPerson?: true;
       ownerUserId?: string | null;
       ownerAgentId?: string | null;
     }
@@ -306,6 +308,8 @@ export function arbitrateNativeStatus(input: {
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
   providerPolicyRefused?: boolean;
+  /** Fork: the task is already blocked, but no person is named who has to act. */
+  blockNamesNoPerson?: boolean;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
@@ -400,9 +404,10 @@ export function arbitrateNativeStatus(input: {
     effects: [{ kind: "release_checkout" }],
   };
   if (input.providerPolicyRefused && input.terminalState === "failed") {
-    // Never repeat the refused prompt, replace an existing block, or take a task out of review.
-    const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
-    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
+    // Never repeat the refused prompt, replace what a person was already asked to do, or take a task out of review.
+    // A block that asks nobody (it waits for a subtask, say) would leave the person untold: only they can go on now.
+    const action = "The AI provider refused this work. Write on the task what to change, or choose another model and then write. The task goes on from there.";
+    const preserve = (input.priorIssueStatus === "blocked" && !input.blockNamesNoPerson) || input.priorIssueStatus === "backlog"
       || input.priorIssueStatus === "in_review";
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
@@ -660,27 +665,7 @@ export function arbitrateNativeStatus(input: {
     input.hasUnresolvedIssueBlockers === true &&
     (["done", "blocked"].includes(input.assessment.reportedDisposition) || unfinishedResponseWait || (input.assessment.continuation?.kind === "monitor" && !authorizedMonitorWait))
   ) {
-    // Naming a dependency's agent in blocker.owner is descriptive only; the
-    // reporting assignee keeps this task and resumes when the dependency finishes.
-    const owner =
-      input.assessment.blocker?.boardOwned &&
-      input.assessment.blocker.ownerKind !== "agent"
-        ? humanBlockerOwner(input.assessment.blocker)
-        : { agentId: input.agentId };
-    return {
-      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-      statusAction: "blocked",
-      toStatus: "blocked",
-      reasonCode: "durable_dependency_blocker_bound",
-      unblockDescriptor: {
-        owner,
-        action:
-          input.assessment.blocker?.unblockAction ??
-          "Wait for the issue's durable dependency blockers to complete.",
-      },
-      // Dependency completion owns the wake and resumes the current assignee.
-      effects: [],
-    };
+    return nativeDependencyWaitDecision(input.agentId, input.assessment.blocker);
   }
   if (input.requiredQualityReviewSatisfied === false && input.assessment.reportedDisposition === "done") {
     return {
@@ -1087,8 +1072,32 @@ export function arbitrateNativeStatus(input: {
       ],
     };
   }
-  // A current response that admits blocking work must use the server's bounded
-  // repair path, not a passive wait or a model-chosen continuation retry key.
+  return incompleteNativeWorkDecision(input);
+}
+
+// Naming a dependency's agent is descriptive only. Dependency completion owns
+// the wake and resumes the current assignee, including after a dropped review.
+export function nativeDependencyWaitDecision(agentId: string, blocker: NativeEvidenceAssessment["blocker"]): NativeStatusDecision {
+  return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: "blocked",
+    toStatus: "blocked",
+    reasonCode: "durable_dependency_blocker_bound",
+    unblockDescriptor: {
+      owner: blocker?.boardOwned && blocker.ownerKind !== "agent" ? humanBlockerOwner(blocker) : { agentId },
+      action: blocker?.unblockAction ?? "Wait for the issue's durable dependency blockers to complete.",
+    },
+    effects: [],
+  };
+}
+
+// A current response that admits blocking work must use the server's bounded
+// repair path, not a passive wait or a model-chosen continuation retry key.
+export function incompleteNativeWorkDecision(input: {
+  agentId: string;
+  priorIssueStatus: NativeAuthoritativeIssueStatus;
+  allowIncompleteContinuation?: boolean;
+}): NativeStatusDecision {
   if (input.allowIncompleteContinuation === false) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,

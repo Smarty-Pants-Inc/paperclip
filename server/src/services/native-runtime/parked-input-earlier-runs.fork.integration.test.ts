@@ -8,6 +8,7 @@ import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 import { captureTransactionQueries, type CapturedQuery } from "../../__tests__/helpers/query-plan.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { requeueNativePreDispatchInput } from "./native-predispatch-input.js";
+import { claimFirstTurnQueuedInput, firstTurnClaimedCommentIds } from "./first-turn-queued-input.js";
 
 // Fork: a run that failed before its turn leaves its message parked. When a later run ends, the server asks which runs took
 // the message, with the task's row locked. It read the saved context of every run the task ever had. A run that ended before
@@ -54,7 +55,7 @@ describe.skipIf(!support.supported)("settling a parked message on a task with ma
     const parked = await receipt();
     expect(parked).toMatchObject({ status: "deferred_issue_execution", runId: null });
     expect(queuedCommentIdsFromWakePayload(parked.payload).sort()).toEqual([...ids].sort());
-    return { messages, receipt };
+    return { messages, receipt, failed };
   }
 
   type Taken = { messages?: string[]; claimedAt?: number; accepted?: boolean; status?: string; generation?: number };
@@ -198,6 +199,28 @@ describe.skipIf(!support.supported)("settling a parked message on a task with ma
     const runId = await run(task, message!.id);
     await settle(task, runId);
     expect(await receipt()).toMatchObject(settled ? { status: "coalesced", runId } : { status: "deferred_issue_execution", runId: null });
+  });
+
+  it.each([true, false])("a retry seals only parked text present in both openings, without appending it again (accepted: %s)", async accepted => {
+    const task = await seedTask();
+    const { messages, receipt, failed } = await park(task, [at, at + 1, at + 2]);
+    const [whole, clipped, edited] = messages.map(message => message.id) as [string, string, string];
+    const revisions = Object.fromEntries(messages.map(message => [message.id, message.updatedAt.toISOString()]));
+    await db.update(issueComments).set({ body: "Correction", updatedAt: new Date(at + MINUTE) }).where(eq(issueComments.id, edited));
+    const runId = randomUUID(), binding = { companyId: task.companyId, agentId: task.agentId, issueId: task.issueId, runId };
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: task.companyId, agentId: task.agentId, nativeIssueId: task.issueId,
+      status: "running", runtimeMode: "native", responsibleUserId: task.userId, startedAt: new Date(), retryOfRunId: failed,
+      contextSnapshot: { issueId: task.issueId }, runnerProfileJson: { nativeExecutionInput: { binding },
+        nativeDeliveredContinuationMessages: revisions, nativeBootstrapDeliveredContinuationMessages: { [whole]: revisions[whole], [edited]: revisions[edited] } } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, task.issueId));
+    expect(await claimFirstTurnQueuedInput(db, binding)).toBeNull();
+    expect(await claimFirstTurnQueuedInput(db, binding)).toBeNull(); // replay before acceptance
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect.soft([...firstTurnClaimedCommentIds(retry)]).toEqual([whole]);
+    if (accepted) await event(task, runId, 1, "turn.started", {});
+    await db.update(heartbeatRuns).set({ status: accepted ? "succeeded" : "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await settle(task, runId);
+    expect(queuedCommentIdsFromWakePayload((await receipt()).payload)).toEqual(accepted ? [clipped, edited] : [whole, clipped, edited]);
   });
 
   /** The message was sent into a running turn: its receipt holds the send, the run's events what the provider took. */

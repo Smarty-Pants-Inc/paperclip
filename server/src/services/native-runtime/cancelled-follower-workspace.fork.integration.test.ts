@@ -23,6 +23,8 @@ import type { StorageService } from "../../storage/types.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
+import { heartbeatService } from "../heartbeat.js";
+import { prepareSandboxStopAndRetain, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { UNRESTORED_FILES_NEXT_ACTION } from "../legacy-execution-recovery.js";
@@ -212,6 +214,35 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
     const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, ids.issue));
     return { result: after!.resultJson, actions, blocker: await getExecutionBlocker(db, ids.company, ids.issue) };
   };
+
+  it.each(["initial save alone", "launch requested", "unfinished restore", "another save", "provisioned"] as const)(
+    "first start cancelled with an initial save: %s", async evidence => {
+      const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
+        agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
+        source: { kind: "empty" } });
+      await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment",
+        metadata: { driver: "sandbox", sandboxProviderPlugin: true, pluginId: randomUUID() } }).where(eq(environmentLeases.id, ids.lease));
+      const first = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(),
+        target: await target("first"), provisionCommand: evidence === "provisioned" ? "echo ready > prepared.txt" : null });
+      expect(first.reference.snapshotId).toBeTruthy();
+      if (evidence === "launch requested") await appendHeartbeatRunEvent(db, { companyId: ids.company, runId: ids.run,
+        agentId: ids.agent, eventType: "native.process_start_requested", stream: "system" });
+      if (evidence === "unfinished restore" || evidence === "another save") await db.insert(workspaceOperations).values({
+        companyId: ids.company, executionWorkspaceId: reserved.id, heartbeatRunId: ids.run,
+        phase: evidence === "unfinished restore" ? "remote_workspace_restore" : "remote_workspace_snapshot", status: "running" });
+      await db.insert(nativeRunFinalizations).values({ companyId: ids.company, issueId: ids.issue, runId: ids.run, phase: "observed" });
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "company_emergency_stop" })
+        .where(eq(heartbeatRuns.id, ids.run));
+      // The other server has already stopped the sandbox. Exercise the run's own lease release, not just the proof.
+      const stopping = await prepareSandboxStopAndRetain(db, first.lease);
+      expect(await settleStopOnlyCleanup(db, stopping!, { attemptId: String(stopping!.metadata!.pendingCleanupAttemptId),
+        receipt: { providerLeaseId: first.lease.providerLeaseId, state: "stopped" } })).toMatchObject({ status: "released" });
+      await heartbeatService(db).releaseEnvironmentLeasesForRun({ companyId: ids.company, agentId: ids.agent, runId: ids.run, status: "cancelled" });
+      const clean = evidence === "initial save alone";
+      expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)).toMatchObject({
+        dirty: !clean, writerRunId: clean ? null : ids.run, snapshotId: first.reference.snapshotId });
+      expect((await holds(ids.run)).actions).toHaveLength(clean ? 0 : 1);
+    }, 60_000);
 
   it.each(["pause", "person"] as const)("a %s Stop of a warm follow-up before its first turn hands its workspace on: no hold, no banner, nothing blocks", async by => {
     const f = await warmFollowUpStoppedWhileStarting({ by });

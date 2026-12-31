@@ -22,9 +22,12 @@ import { retainedNativeSessionCleanupWork } from "../native-runtime/retained-nat
 import { reconcileRetainedNativeSessionCleanups } from "../native-runtime/retained-native-session-cleanup.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
 import {
+  ENVIRONMENT_CLEANUP_RETRY_MS,
   PENDING_CLEANUP_ATTEMPTS_METADATA_KEY,
   PENDING_CLEANUP_SWEEP_ATTEMPT_CAP,
   pendingCleanupAttemptsSql,
+  pendingCleanupBackoffMsSql,
+  pendingCleanupBackoffUntilSql,
   pendingCleanupDeadlineSql,
   pendingCleanupMetadataObjectSql,
   recoveredCleanupFirstAttemptSql,
@@ -39,7 +42,8 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
-import { stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
+import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
+import { registerEmergencySandboxStops } from "../own-sandbox-stop.fork.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   hasStopOnlyCleanup,
@@ -1811,6 +1815,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
     if (!run || !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === run.status)) return false;
+    // Fork: waits for the run's own server. It is no attempt: after a few, the next one would come an hour later.
+    const peerHoldEnds = await peerWarmCloseHoldEnds(db, lease);
+    if (peerHoldEnds !== null) {
+      onDeferredDeadline?.(Math.min(Date.now() + 30_000, peerHoldEnds));
+      return false;
+    }
     // A cancelled preparation can still be legacy: it never entered native dispatch.
     const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
     if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
@@ -1975,9 +1985,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   // Retry the leases stranded in "pending_cleanup". A failed destroy leaves a
   // lease in that state forever without this sweep. The reaper tick runs the
-  // sweep. The backoff equals the reaper staleness threshold, so a lease waits
-  // for that period between attempts. The sweep reads and writes the attempt
-  // count in the lease metadata. It warns once when a lease reaches the attempt
+  // sweep. Emergency STOP shortens the normal backoff for that company's leases.
+  // The sweep counts attempts in the lease metadata. It warns once at the
   // threshold, then continues with slower retries. Live attempts renew their
   // cleanup claim; after controller loss, exact-resource destruction may repeat.
   async function sweepPendingCleanupLeases(opts?: {
@@ -1997,8 +2006,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     capped: number;
   }> {
     const backoffMs = opts?.backoffMs ?? 0;
-    const now = new Date();
-    const cutoff = new Date(now.getTime() - backoffMs);
+    const now = Date.now();
     const manualRetry = Boolean(opts?.explicitRetry || opts?.environmentRetry);
 
     let deferredFlushFailed = false;
@@ -2055,7 +2063,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           opts?.explicitRetry ? eq(environmentLeases.heartbeatRunId, opts.explicitRetry.runId) : undefined,
           opts?.environmentRetry ? eq(environmentLeases.environmentId, opts.environmentRetry.environmentId) : undefined,
           pendingCleanupRetryDueSql(manualRetry),
-          backoffMs > 0 ? or(lte(environmentLeases.updatedAt, cutoff), recoveredCleanupFirstAttemptSql()) : undefined,
+          backoffMs > 0 ? or(lte(pendingCleanupBackoffUntilSql(backoffMs), now), recoveredCleanupFirstAttemptSql()) : undefined,
         ),
       )
       .orderBy(asc(pendingCleanupAttemptsSql()), asc(environmentLeases.updatedAt))
@@ -2267,12 +2275,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
       // Persist the cooldown independently of process memory. A crash before
       // this write leaves the bounded in-flight lease for a later sweep.
+      const retryMs = escalated ? 30 * 60_000
+        : pendingCleanupBackoffMsSql(Math.min(30 * 60_000, Math.max(30_000, backoffMs)));
       await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
-        metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
-          pendingCleanupInFlight: false,
-          pendingCleanupRetryAfterMs: Date.now() + (escalated
-            ? 30 * 60_000 : Math.min(30 * 60_000, Math.max(30_000, backoffMs))),
-        })}::jsonb`,
+        metadata: sql`${pendingCleanupMetadataObjectSql()} || jsonb_build_object(
+          'pendingCleanupInFlight', false, 'pendingCleanupRetryAfterMs', ${Date.now()}::bigint + ${retryMs})`,
       }).where(and(eq(environmentLeases.id, lease.id),
         sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`)), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
       if (lease.heartbeatRunId) {
@@ -3441,6 +3448,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
   function registerResidualRecoveryWork(coordinator: Parameters<typeof registerLiveRecoveryWork>[1],
     canRun: () => boolean, enabled: () => Promise<boolean>) {
+    registerEmergencySandboxStops(db, coordinator, canRun, () => sweepPendingCleanupLeases({ backoffMs: ENVIRONMENT_CLEANUP_RETRY_MS }),
+      releaseEnvironmentLeasesForRun);
     return registerLiveRecoveryWork(db, coordinator, {
       native: scope => resumeRetryableNativeProcessSessions(scope),
       question: recoverQuestionCancellationRequests,
