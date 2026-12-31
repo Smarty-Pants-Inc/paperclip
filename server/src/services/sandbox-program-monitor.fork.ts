@@ -76,6 +76,30 @@ export async function reserveProgram(tx: Db, binding: ProgramBinding, task: type
   } };
 }
 
+function boundProgramLease() {
+  return and(eq(environmentLeases.companyId, sandboxPrograms.companyId), eq(environmentLeases.issueId, sandboxPrograms.issueId),
+    eq(environmentLeases.executionWorkspaceId, sandboxPrograms.workspaceId), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+    eq(environmentLeases.environmentId, sandboxPrograms.environmentId), eq(environmentLeases.provider, sandboxPrograms.provider),
+    eq(environmentLeases.providerLeaseId, sandboxPrograms.providerLeaseId),
+    sql`${environmentLeases.metadata}->>'pluginId' = ${sandboxPrograms.pluginId} and ${environmentLeases.metadata}->>'agentId' = ${sandboxPrograms.agentId}::text`);
+}
+
+export async function savedProgramBorrow(db: Db, lease: typeof environmentLeases.$inferSelect, crash: string) {
+  if (!lease.heartbeatRunId || lease.metadata?.remoteExecutionTermination || lease.metadata?.pendingCleanupInFlight) return null;
+  const [row] = await db.select({ job: sandboxPrograms, metadata: executionWorkspaces.metadata }).from(sandboxPrograms)
+    .innerJoin(environmentLeases, boundProgramLease())
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, lease.companyId), eq(executionWorkspaces.id, sandboxPrograms.workspaceId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, lease.heartbeatRunId),
+      eq(heartbeatRuns.agentId, sandboxPrograms.agentId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "failed")))
+    .where(and(eq(sandboxPrograms.companyId, lease.companyId), eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active"),
+      eq(environmentLeases.heartbeatRunId, heartbeatRuns.id), isNull(sandboxPrograms.outcome),
+      sql`${sandboxPrograms.deadline} > now() and ${heartbeatRuns.errorCode} is distinct from ${crash}
+        and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop','personStopHeld','pauseStop','treeHoldTurnStop','pauseTurnStop','cancellation','startupCancellation','nativeCancellation'], false)`)).limit(1);
+  const saved = readRemoteWorkspaceAuthority(row?.metadata);
+  return row && saved?.snapshotId && !saved.dirty && !saved.writerRunId && saved.location?.leaseId === lease.id &&
+    saved.location.providerLeaseId === lease.providerLeaseId && await programTask(db, row.job) ? row.job : null;
+}
+
 // A capture refusal names no offending path. Ask all outstanding wrappers
 // on this exact allocation to yield; a finished wrapper keeps its real exit.
 export async function yieldProgramsToWriter(db: Db, input: {
@@ -83,11 +107,7 @@ export async function yieldProgramsToWriter(db: Db, input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">;
 }) {
   const jobs = await db.select({ program: sandboxPrograms }).from(sandboxPrograms)
-    .innerJoin(environmentLeases, and(eq(environmentLeases.companyId, sandboxPrograms.companyId),
-      eq(environmentLeases.issueId, sandboxPrograms.issueId), eq(environmentLeases.executionWorkspaceId, sandboxPrograms.workspaceId),
-      eq(environmentLeases.environmentId, sandboxPrograms.environmentId), eq(environmentLeases.provider, sandboxPrograms.provider),
-      eq(environmentLeases.providerLeaseId, sandboxPrograms.providerLeaseId),
-      sql`${environmentLeases.metadata}->>'pluginId' = ${sandboxPrograms.pluginId} and ${environmentLeases.metadata}->>'agentId' = ${sandboxPrograms.agentId}::text`))
+    .innerJoin(environmentLeases, boundProgramLease())
     .where(and(eq(sandboxPrograms.companyId, input.companyId), eq(sandboxPrograms.workspaceId, input.workspaceId),
       isNull(sandboxPrograms.outcome), eq(environmentLeases.id, input.leaseId), eq(environmentLeases.status, "active"),
       eq(environmentLeases.heartbeatRunId, input.runId)));
