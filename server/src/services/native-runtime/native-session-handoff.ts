@@ -251,7 +251,7 @@ export async function buildNativeSessionHandoff(input: {
   // Fitted after every slot above, into the bytes they leave (renderNativeSessionHandoff).
   const earlier: HandoffEntry[] = [];
   recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message", earlier));
-  const conversation = recipient ? await earlierConversationNotice(db, { ...input, recipient, values: mask.values, after: boundary?.createdAt,
+  const conversation = recipient ? await earlierConversationNotice(db, { ...input, recipient, values: mask.values, after: boundary?.createdAt, boundaryId: issue.boundaryId,
     generation: issue.conversationAgentId ? issue.generation : null }).catch(() => null) : null;
   if (!entries.length && !conversation) return null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);

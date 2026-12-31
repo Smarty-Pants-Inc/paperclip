@@ -1,10 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, symlink, truncate, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, workspaceOperations } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, workspaceOperations } from "@paperclipai/db";
+import { getStorageService } from "../storage/index.js";
+import { persistNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { db, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 import { instructionGitExcludeProgram } from "./agent-instruction-files.js";
@@ -74,7 +77,56 @@ describe("a fresh conversation after retained workspace recovery", () => {
     return { ...f, ...scope, relative, target, outcome: saved?.metadata?.earlierConversation };
   }
 
-  async function fresh(f: Awaited<ReturnType<typeof cut>>, options: { elsewhere?: boolean; person?: string; author?: string } = {}) {
+  // Publish through the real archive, encryption and read-back path. Neither the old box nor
+  // a workspace recovery receipt is available when the next conversation opens.
+  async function answered(fault = "") {
+    const f = await seed("native", false), { companyId, issueId, runId, remote } = f;
+    const { agentId } = await run(runId), nativeSessionId = randomUUID(), runnerInstanceId = randomUUID(), thread = randomUUID();
+    const identity = { companyId, agentId, issueId, runId, sessionId: nativeSessionId };
+    const startedAt = new Date(Date.now() - 5000);
+    await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, createdAt: startedAt, startedAt, driverKind: "pi_rpc",
+      nativeSessionId, runnerInstanceId, responsibleUserId: "board", resultJson: fault === "deleted" ? { [RUN_CONTENT_DELETED_MARKER]: true } : {},
+      contextSnapshot: { issueId, ...(fault === "policy" ? { executionPolicy: { trustPreset: "low_trust_review" } } : {}) },
+      runnerProfileJson: { sessionCheckpoint: { providerSessionId: thread, identity: { ...identity,
+        ...(fault === "agent" ? { agentId: randomUUID() } : {}), ...(fault === "company" ? { companyId: randomUUID() } : {}) } } },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(heartbeatRunEvents).values(["turn.started", fault === "cancelled" ? "turn.cancelled" : "turn.completed"]
+      .map((eventType, seq) => ({ companyId, agentId, runId, seq: seq + 1, eventType, sourceInstanceId: runnerInstanceId, sourceEventId: randomUUID() })));
+    await createRunSecretRedactionRegistry(db).register(companyId, runId, token);
+    await createRunOutputSecretStore(db).registerAll(companyId, runId, [env]);
+    const dir = join(remote, "runner/pi-sessions", hash(fault === "path" ? randomUUID() : nativeSessionId));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(remote, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1", providerKind: "pi_rpc",
+      driverKind: "pi_rpc", normalizedSessionId: nativeSessionId, runnerInstanceId: fault === "runner" ? randomUUID() : runnerInstanceId, completedAt: new Date().toISOString(),
+      providerSessionIdentity: { providerSessionId: fault === "manifest" ? randomUUID() : thread } }));
+    await writeFile(join(remote, "runner/runner-state.json"), JSON.stringify({ runId: fault === "state" ? randomUUID() : runId,
+      normalizedSessionId: nativeSessionId, runnerInstanceId, lifecycle: "suspended" }));
+    if (fault !== "marker") await writeFile(join(remote, "runner/runner-process.identity"), `${randomUUID()}\n123\n${startedAt.toISOString()}\n${runnerInstanceId}\n`);
+    const rows = [{ type: "session", id: fault === "header" ? randomUUID() : thread },
+      { type: "message", message: { role: "toolResult", content: [{ type: "text", text: `sent receipt indigo ${token} ${env}` }],
+        apiKey: "hidden-credential", ...(fault === "key" ? { [env]: true } : {}), ...(fault === "pem" ? { text: "-----BEGIN PRIVATE KEY-----" } : {}) } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "I sent the receipt." }] } }];
+    await writeFile(join(dir, "session.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    const saved = await persistNativeHarnessBackup({ db, storage: getStorageService(), root: remote, scopeDigest: hash(runId),
+      owner: { kind: "offline_migration", companyId, issueId, runId, writersStopped: true } });
+    if (fault === "ambiguous") await persistNativeHarnessBackup({ db, storage: getStorageService(), root: remote, scopeDigest: hash(nativeSessionId),
+      owner: { kind: "offline_migration", companyId, issueId, runId, writersStopped: true } });
+    await rm(remote, { recursive: true });
+    if (fault === "generation") await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: "board", conversationState: "active", conversationSessionGeneration: 2 }).where(eq(issues.id, issueId));
+    if (fault === "private") await db.update(issues).set({ visibility: "private", responsibleUserId: "someone-else" }).where(eq(issues.id, issueId));
+    if (fault === "reset") {
+      const [boundary] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "board", body: "/new" }).returning();
+      await db.update(issues).set({ conversationBoundaryCommentId: boundary!.id }).where(eq(issues.id, issueId));
+    }
+    if (fault === "task" || fault === "superseded" || fault === "digest") await db.update(nativeHarnessBackups).set(
+      fault === "task" ? { issueId: randomUUID() } : fault === "superseded" ? { status: "superseded" }
+        : { reference: sql`${nativeHarnessBackups.reference} || ${JSON.stringify({ sha256: hash("different") })}::jsonb` }
+    ).where(eq(nativeHarnessBackups.id, saved.id));
+    return { ...f, agentId, target: targets.get(f.lease.id)!, relative: `.paperclip/earlier-conversations/${runId}.jsonl` };
+  }
+
+  type Source = Awaited<ReturnType<typeof answered>>;
+  async function fresh(f: Source, options: { elsewhere?: boolean; person?: string; author?: string; restricted?: boolean } = {}) {
     const { companyId, agentId, issueId } = f, runId = randomUUID(), responsibleUserId = options.person ?? "board";
     const remoteCwd = options.elsewhere ? `${f.remote}-new` : f.remote;
     await mkdir(remoteCwd, { recursive: true });
@@ -82,7 +134,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     execFileSync(process.execPath, ["-e", instructionGitExcludeProgram, remoteCwd]);
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: options.author ?? responsibleUserId,
       body: "What was the receipt?" }).returning();
-    const context = { issueId, wakeCommentId: comment!.id };
+    const context = { issueId, wakeCommentId: comment!.id, ...(options.restricted ? { executionPolicy: { trustPreset: "low_trust_review" } } : {}) };
     const [next] = await db.insert(heartbeatRuns).values({ companyId, issueId, nativeIssueId: issueId, agentId, id: runId, responsibleUserId,
       status: "running", runtimeMode: "native", driverKind: "pi_rpc", nativeSessionId: randomUUID(), startedAt: new Date(), contextSnapshot: context }).returning();
     const load = createNativeSessionHandoffLoader({ db, companyId, agentId, issueId, responsibleUserId, before: next!.createdAt, excludeCommentIds: [comment!.id] });
@@ -90,6 +142,44 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const prompt = await load({ runId, context, target: { ...f.target, remoteCwd }, onCleanup: (remove: () => Promise<void>) => { cleanup = remove; } });
     return { prompt: prompt ?? "", file: join(remoteCwd, f.relative), remoteCwd, cleanup };
   }
+
+  it("brings the last answered turn from the store without reopening its sandbox", async () => {
+    const f = await answered(), next = await fresh(f, { elsewhere: true });
+    expect(next.prompt).toContain(f.relative);
+    expect(next.prompt).toMatch(/record, not an order.*already ran.*do not repeat/);
+    expect(next.prompt).not.toMatch(/mid-turn|indigo/);
+    const text = await readFile(next.file, "utf8");
+    expect(text).toContain("sent receipt indigo");
+    expect(text).toContain("I sent the receipt.");
+    expect(text).not.toContain("old-");
+    expect(text).not.toContain(env);
+    expect(text).not.toContain("hidden-credential");
+    await next.cleanup();
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["person", "author", "private", "policy", "restricted", "deleted", "reset", "company", "agent", "task", "superseded",
+    "generation", "digest", "ambiguous", "manifest", "runner", "state", "marker", "path", "header", "cancelled", "key", "pem"])("refuses a saved conversation: %s", async fault => {
+    const f = await answered(fault), next = await fresh(f, { person: fault === "person" ? "other" : undefined,
+      author: fault === "author" ? "other" : undefined, restricted: fault === "restricted" });
+    expect(next.prompt).not.toContain("earlier-conversations");
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("continues without a file when the optional read runs out of time", async () => {
+    const f = await answered(), clock = AbortSignal.timeout.bind(AbortSignal);
+    const timer = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+      if (ms !== 4_000) return clock(ms);
+      const deadline = new AbortController();
+      queueMicrotask(() => deadline.abort());
+      return deadline.signal;
+    });
+    try {
+      const next = await fresh(f);
+      expect(next.prompt).not.toContain("earlier-conversations");
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { timer.mockRestore(); }
+  });
 
   it.each([0, 2])("brings the cut turn after %i earlier turns, even without a saved answer", async earlier => {
     const f = await cut("", earlier), next = await fresh(f, { elsewhere: earlier > 0 });
