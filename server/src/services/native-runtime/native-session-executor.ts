@@ -11303,6 +11303,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
         throw again;
       });
     });
+    // The sandbox answers slowly. Another server may have taken or rejected that turn meanwhile, so ask once more.
+    if (state.lifecycle === "suspended") await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
   // A running warm source keeps the existing live-adoption identity, idle,

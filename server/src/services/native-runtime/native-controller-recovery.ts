@@ -551,7 +551,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   const needsProof = owner.phase !== "committed" && !stoppedWithoutResult;
   const [finished] = needsProof && owner.leaseOwner === null && owner.resultId
     ? await selectFinishedTurnAwaitingEvidence(db, input, owner.resultId) : [];
-  if (owner.leaseOwner || (needsProof && !finished)) {
+  if (owner.leaseOwner || (needsProof && (!finished || finished.recoveryState !== null))) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }

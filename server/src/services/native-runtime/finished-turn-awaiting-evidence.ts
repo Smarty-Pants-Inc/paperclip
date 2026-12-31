@@ -5,7 +5,7 @@ import { heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from
  * The saving transaction locks the run; a server reading the sandbox needs only the proof. */
 export function selectFinishedTurnAwaitingEvidence(db: Pick<Db, "select">,
   binding: { companyId: string; issueId: string; runId: string }, resultId: string) {
-  return db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+  return db.select({ id: heartbeatRuns.id, recoveryState: nativeRunFinalizations.recoveryState }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
     .innerJoin(nativeRunResults, eq(nativeRunResults.id, nativeRunFinalizations.resultId))
     .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
