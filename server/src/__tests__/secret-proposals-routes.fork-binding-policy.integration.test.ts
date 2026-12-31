@@ -581,7 +581,7 @@ describe("agent secret binding policy", () => {
     await db.insert(heartbeatRuns).values({ id: targetRunId, companyId: fixture.companyId, agentId: fixture.reportId, status: "running" });
     const duringRun = await proposeOwn(fixture);
     expect(duringRun.body).toMatchObject({ status: "pending", waitsFor: "target_conversations" });
-    expect(duringRun.body.waitingNote).toContain("Pending until Writer's open conversations and unfinished runs end");
+    expect(duringRun.body.waitingNote).toContain("It is attached by itself once Writer's open conversations and unfinished runs have all ended");
 
     // The run ends with only a stub session on an open task (not saved yet): still held.
     const taskId = randomUUID();
@@ -718,9 +718,10 @@ describe("agent secret binding policy", () => {
 
     expect(response.status).toBe(201);
     expect(response.body).toMatchObject({ status: "pending", resolvedByPolicy: null, waitsFor: "target_conversations" });
-    expect(response.body.waitingNote).toContain("Pending until Writer's open conversations and unfinished runs end");
+    expect(response.body.waitingNote).toContain("It is attached by itself once Writer's open conversations and unfinished runs have all ended");
     expect(response.body.waitingNote).toContain("1Password");
-    expect(response.body.waitingNote).toContain("it expires like any pending request instead of applying");
+    expect(response.body.waitingNote).toContain("It ends without being attached when the task it was asked on is finished or cancelled, also when the asking agent finishes it");
+    expect(response.body.waitingNote).toContain("ask a person to attach it in Writer's settings");
     expect(await cards(fixture)).toEqual([]);
     expect(await agentEnv(fixture.reportId)).toEqual({});
     expect(await actions(fixture)).toContain("secret.proposal.waiting");

@@ -3376,7 +3376,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   // Fork: an agent key may bind into an agent's config only a company secret the calling agent already holds, or one
   // the target already had. Knowing a secret's id (shown in any agent config read) is not access to its value; a new
-  // binding goes through the human-confirmed binding proposal instead.
+  // binding goes through a binding proposal instead, which the company's policy or a person decides.
   async function assertAgentActorHoldsAddedSecretRefs(
     req: Request,
     companyId: string,
@@ -3408,11 +3408,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const refused = [...new Set(added.filter((ref) => !held.has(key(ref.secretId))).map((ref) => ref.configPath))];
     if (refused.length === 0) return;
     throw forbidden(
-      `An agent key can bind only a secret its own agent already holds (${refused.sort().join(", ")}). `
-        + "Inside a heartbeat run, the run's own agent token can ask for the binding with "
+      `An agent can attach only a secret that it already holds itself (${refused.sort().join(", ")}). Nothing was changed. `
+        + "What helps: ask a person to attach it in the agent's settings, or fetch the value where it is kept "
+        + "(for example 1Password), inside the script that uses it. "
+        + "Inside a heartbeat run, the run's own agent token can also ask for it with "
         + "POST /api/agents/me/secret-proposals (kind \"binding\"), for its own agent or one of its reports; "
-        + "a person confirms it. A long-lived agent key cannot make proposals: "
-        + "a board user sets this binding on the agent's configuration.",
+        + "the answer says whether it is attached, waits, or needs a person. A long-lived agent key cannot make proposals.",
     );
   }
 

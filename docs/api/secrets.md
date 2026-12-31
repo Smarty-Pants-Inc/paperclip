@@ -223,7 +223,10 @@ applying would start each of them over, so the binding stays
 `pending` with `waitsFor: "target_conversations"` and no card, and the policy
 applies it by itself once the target has none left: it checks again when a run
 of the target ends, and every ten minutes while it waits. The response's
-`waitingNote` says this in plain words; the target sees the same proposal on its
+`waitingNote` says this in plain words, and what helps meanwhile: a person can
+attach the secret in the agent's settings, or a run can fetch the value where it
+is kept. An agent that asks for itself nearly always waits, since its own run
+and the conversation of its open task count. The target sees the same proposal on its
 own `GET /api/agents/me/secret-proposals`. A session with no task, such as
 a timer session, also counts. If it stays open, the request waits the full
 14 days and expires without applying.
@@ -238,7 +241,8 @@ person loses permission, or the linked item joins the refused list, the server
 rejects the request with a reason. After a wait it checks that task, the task
 the run was started for and that person; another task the run held is checked
 only when it asks. Completing or cancelling that task expires a request that
-waits for its target, and one with a card on the task. Deleting it expires only
+waits for its target, and one with a card on the task, also when the asking
+agent itself completes it. Deleting it expires only
 a request that waits. A pending request with no card on a task, or whose task
 was deleted, can still be decided in the company's settings. If the task the run
 was started for has been deleted, a person decides. If only the policy changes

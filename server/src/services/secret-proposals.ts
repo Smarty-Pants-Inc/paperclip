@@ -1117,7 +1117,7 @@ export function createSecretProposalsService(db: Db) {
       targetAncestorIdsSnapshot: _targetAncestors,
       sourceConfigPath: _sourceConfigPath,
       sourceVersionSelector: _sourceVersionSelector,
-      requestedOnIssueId: _requestedOnIssueId,
+      requestedOnIssueId,
       requestedForUserId: _requestedForUserId,
       ...safe
     } = proposal;
@@ -1131,11 +1131,13 @@ export function createSecretProposalsService(db: Db) {
       originIssue,
       // Plain words for the proposer and the target while the policy holds the binding.
       waitingNote: waiting
-        ? `Pending until ${target?.name ?? "this agent"}'s open conversations and unfinished runs end. It then applies by itself, `
-          + "and no conversation starts over. Until then, a run that needs the value can fetch it at run time "
-          + "from where it is kept (for example 1Password), inside the script that uses it. "
-          + "If they have not ended by expiresAt (14 days after it was raised), it expires like any "
-          + "pending request instead of applying; raise it again then."
+        ? `Pending: the secret is not attached yet. It is attached by itself once ${target?.name ?? "this agent"}'s open conversations and `
+          + "unfinished runs have all ended, so that none starts over. "
+          + (requestedOnIssueId ? "It ends without being attached when the task it was asked on is finished or cancelled, "
+            + "also when the asking agent finishes it, or at expiresAt (14 days after it was raised). "
+            : "If they have not ended by expiresAt (14 days after it was raised), it ends without being attached. ")
+          + `If the value is needed now: ask a person to attach it in ${target?.name ?? "the agent"}'s settings, or fetch it at run time `
+          + "where it is kept (for example 1Password), inside the script that uses it."
         : null,
     };
   }

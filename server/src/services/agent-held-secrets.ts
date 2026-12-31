@@ -58,10 +58,11 @@ export async function assertAgentHoldsAddedEnvSecretRefs(
   });
   if (refused.length === 0) return;
   throw forbidden(
-    `An agent can bind into a ${input.target}'s env only a secret its own agent already holds (${refused.join(", ")}). `
-      + `A board user sets this binding on the ${input.target}. `
-      + "Inside a heartbeat run, the run's own agent token can first ask for the secret on its own agent with "
-      + "POST /api/agents/me/secret-proposals (kind \"binding\"); once a person confirms it, the agent holds it.",
+    `An agent can put into a ${input.target}'s env only a secret that it already holds itself (${refused.join(", ")}). Nothing was changed. `
+      + `What helps: ask a person to set it on the ${input.target}, or fetch the value where it is kept `
+      + "(for example 1Password), inside the script that uses it. "
+      + "Inside a heartbeat run, the run's own agent token can also ask for the secret on its own agent with "
+      + "POST /api/agents/me/secret-proposals (kind \"binding\"); the answer says whether it is attached, waits, or needs a person.",
   );
 }
 
