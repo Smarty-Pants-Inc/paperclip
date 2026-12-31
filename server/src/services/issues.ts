@@ -13914,6 +13914,8 @@ export function issueService(db: Db) {
       if (issueData.status && issueData.status !== "done") {
         patch.completedAt = null;
       }
+      // Saying "done" again does not complete the task again.
+      if (issueData.status === "done" && existing.status === "done" && existing.completedAt) delete patch.completedAt;
       if (issueData.status && issueData.status !== "cancelled") {
         patch.cancelledAt = null;
       }

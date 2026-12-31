@@ -65,7 +65,7 @@ import {
 } from "./recovery/continuation-ledger.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
-  failureOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
+  failureStillOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 import { lockHeldReview, separateReviewComments, withHeldReviewHead, type HeldReviewObservation } from "./held-github-review.js";
 
@@ -161,8 +161,8 @@ export type FreshContinuationResult =
   | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
   | { kind: "already_continued"; recoveryActionId: string }
   | { kind: "successor_exists" }
-  | { kind: "dependency_wait" }
-  | { kind: "person_owned"; reason: string }
+  | { kind: "dependency_wait"; checkedBlockVersion?: number }
+  | { kind: "person_owned"; reason: string; checkedBlockVersion?: number }
   | { kind: "backoff"; retryAt: Date }
   | { kind: "exact_recovery_pending"; reason: string; retryAt: Date; progressAt?: number; savedWorkSignature?: string }
   | { kind: "not_applicable"; reason: string };
@@ -1070,7 +1070,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (refused || supersededReview) {
     if (!holds.length) return { kind: "successor_exists" };
     const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`,
-      sourceRunId: sql`${run.id}`, heldReview: supersededReview });
+      sourceRunId: sql`${run.id}`, heldReview: supersededReview, handoff: true });
     const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
     personAsked = decision?.person === true;
     if (!personAsked && !gitStateRetry && !spentHold && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
@@ -1216,10 +1216,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
-    ownsBlock = failureOwnsBlock(holds, issue, run);
-    if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision" };
-    const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
-    if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+    const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
+    ownsBlock = await failureStillOwnsBlock(tx, holds, issue, run, readiness?.blockerIssueIds ?? []);
+    if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision",
+      checkedBlockVersion: readiness?.blockerIssueIds.length ? issue.statusVersion : undefined };
+    // Once every blocker is done, a remaining file or record wait keeps its normal recheck interval.
+    if (readiness?.isDependencyReady === false) return { kind: "dependency_wait",
+      ...(readiness.unresolvedBlockerIssueIds.length === readiness.pendingFinalizeBlockerIssueIds.length
+        ? { checkedBlockVersion: issue.statusVersion } : {}) };
   }
 
   // Saved user input (a message or a Retry the person pressed) continues the
@@ -1739,6 +1743,7 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const firstPendingAt = result.kind === "exact_recovery_pending"
     ? (same && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
   const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
+    ...("checkedBlockVersion" in result ? { checkedBlockVersion: result.checkedBlockVersion } : {}),
     ...(firstPendingAt !== null ? { firstPendingAt,
       progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
       savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };

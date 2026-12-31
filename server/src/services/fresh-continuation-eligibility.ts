@@ -1,5 +1,5 @@
-import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, approvals, chatActions, chatConversations, chatDeliveries, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
+import { and, eq, gt, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, approvals, chatActions, chatConversations, chatDeliveries, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues,
   type Db } from "@paperclipai/db";
 import { preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
@@ -18,7 +18,8 @@ const object = (value: unknown): Record<string, unknown> =>
  * The backlog pass continues a held record only when it is a recent
  * interruption: its source run ended within BACKLOG_CONTINUATION_MAX_AGE_MS
  * and ended with a restart, deploy, lease, process-loss or recovery-refusal
- * code. A configuration or provider failure, or anything older, stays exactly
+ * code. A dependency finished after a native failure is new work.
+ * A configuration or provider failure, or anything else older, stays exactly
  * as it is for a person's Retry: re-running last week's failures is not
  * "an interruption is invisible". Fresh interruptions reach the fallback
  * through restart recovery and the disposition pass, not through this list.
@@ -37,6 +38,73 @@ export function failureOwnsBlock(holds: BlockFacts["holds"], issue: BlockFacts["
       .some(block => object(block).runId === run.id && object(block).statusVersion === Number(issue.statusVersion)))
     || (!holds.length && issue.lastStatusDecisionId === null && issue.blockedTransitionAt !== null && run.finishedAt !== null
       && issue.blockedTransitionAt.getTime() >= run.finishedAt.getTime() - 1_000);
+}
+
+// A failed run's receipt may have landed on a sibling (even closed) action.
+// Use it only as evidence of the block, never as another action to settle.
+export async function failureStillOwnsBlock(db: Db, holds: BlockFacts["holds"], issue: typeof issues.$inferSelect,
+  run: typeof heartbeatRuns.$inferSelect, blockers: string[]) {
+  const original = failureOwnsBlock(holds, issue, run);
+  if (run.runtimeMode !== "native") return original;
+  // Keep the exact-version checks for the other receipt families unchanged.
+  if (original && holds.some(h => h.evidence.workspaceFinalizationBlock !== undefined ||
+      h.evidence.nativeBootstrapFailureBlock !== undefined || h.evidence.legacyCancellationBlock !== undefined)) return true;
+  if (issue.unblockDescriptor) return false;
+  const receipts = await db.select({ version: sql<unknown>`${issueRecoveryActions.evidence}#>'{nativeFailureBlock,statusVersion}'` })
+    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
+      eq(issueRecoveryActions.sourceIssueId, issue.id), sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}' = ${run.id}`));
+  if (!receipts.length) return original;
+  const versions = new Set(receipts.map(r => r.version).filter(v => typeof v === "number" && Number.isSafeInteger(v) && v >= 0));
+  if (versions.has(issue.statusVersion)) return true;
+  if (!blockers.length || !versions.size || !Number.isSafeInteger(issue.statusVersion) || !run.finishedAt) return false;
+  // An edited list is a hand-off only if it names work that was still open when the run failed.
+  const [handedOff] = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, issue.companyId),
+    inArray(issues.id, blockers), or(ne(issues.status, "done"), gt(issues.completedAt, run.finishedAt)))).limit(1);
+  if (!handedOff) return false;
+
+  // Walk versions, not timestamps: simultaneous edits can share a clock tick.
+  const edits = await db.select({ details: activityLog.details, actor: activityLog.actorType, agent: activityLog.agentId })
+    .from(activityLog).where(and(eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated"),
+      sql`${activityLog.details}#>'{changes,statusVersion}' is not null`));
+  const byVersion = new Map<number, typeof edits[number] | null>();
+  for (const edit of edits) {
+    const { to } = object(object(edit.details?.changes).statusVersion);
+    if (typeof to === "number") byVersion.set(to, byVersion.has(to) ? null : edit);
+  }
+  for (let version = issue.statusVersion; !versions.has(version); version--) {
+    const edit = byVersion.get(version);
+    if (!edit?.details) return false;
+    const { status, blockedByIssueIds: ids, unblockDescriptor } = edit.details;
+    const changes = object(edit.details.changes);
+    if (object(changes.statusVersion).from !== version - 1 || changes.status || changes.assigneeAgentId ||
+        changes.assigneeUserId || changes.unblockDescriptor || unblockDescriptor || (status !== undefined && status !== "blocked"))
+      return false;
+    // A removal can be intermediate. Children and /dependencies can then
+    // change the locked task's links without changing its status version.
+    if (Array.isArray(ids) && (ids.length || status === undefined)) continue;
+    if (ids !== undefined || changes.blockedByIssueIds || status !== "blocked" ||
+        edit.actor !== "agent" || edit.agent !== run.agentId) return false;
+  }
+  return true;
+}
+
+// Only a dependency completed after the failure can refresh an old interruption. The
+// link's own date says nothing: saving the list writes every link anew. This is a
+// candidate filter; the receipt, history and readiness are rechecked under the task lock.
+function completedHandoff(companyId: SQL, issueId: SQL, sourceId: SQL, checkedVersion?: SQL) {
+  return sql`exists (select 1 from ${issues} task
+    join ${heartbeatRuns} failed on failed.company_id = task.company_id and failed.id = ${sourceRunKey(sourceId)}
+    join ${issueRecoveryActions} note on note.company_id = task.company_id and note.source_issue_id = task.id
+    where task.company_id = ${companyId} and task.id = ${issueId} and task.status = 'blocked'
+      ${checkedVersion ? sql`and ${checkedVersion} is distinct from to_jsonb(task.status_version)` : sql``}
+      and task.unblock_descriptor is null and note.evidence#>>'{nativeFailureBlock,runId}' = ${sourceId}::text
+      and jsonb_typeof(note.evidence#>'{nativeFailureBlock,statusVersion}') = 'number'
+      and note.evidence#>'{nativeFailureBlock,statusVersion}' <= to_jsonb(task.status_version)
+      and (select bool_and(blocker.status = 'done') and bool_or(blocker.completed_at > failed.finished_at)
+        from ${issueRelations} edge
+        join ${issues} blocker on blocker.company_id = task.company_id and blocker.id = edge.issue_id
+        where edge.company_id = task.company_id and edge.related_issue_id = task.id and edge.type = 'blocks'))`;
 }
 
 /** Holds the disposition pass (unresolvedExecutionDispositions) handles itself, whatever their age. */
@@ -107,7 +175,7 @@ export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
       then id::text = source.result_json->>'supersedingReviewWakeId' else choices = 1 end`;
 }
 
-export function interruptionEligibility(input: { now: Date; companyId: SQL; issueId: SQL; sourceRunId: SQL; heldReview?: boolean }) {
+export function interruptionEligibility(input: { now: Date; companyId: SQL; issueId: SQL; sourceRunId: SQL; heldReview?: boolean; handoff?: boolean }) {
   const since = sql`${new Date(input.now.getTime() - BACKLOG_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz`;
   const source = (condition: SQL) => sql`exists (select 1 from ${heartbeatRuns} source where source.company_id = ${input.companyId}
     and source.id = ${sourceRunKey(input.sourceRunId)} and ${condition})`;
@@ -148,9 +216,12 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
   // Fork: only the held worker revalidates the superseding receipt under lock.
   const heldReview = input.heldReview
     ? sql`or (source.error_code = 'github_review_superseded' and exists (${supersedingReviewWakeSql(input.issueId)}))` : sql``;
+  const handoff = input.handoff
+    ? sql`or (source.runtime_mode = 'native' and ${completedHandoff(sql`source.company_id`, input.issueId, sql`source.id`)})` : sql``;
   const recent = source(sql`(${continuesAutomaticallySql("source")} or ${systemRetriedSource}
       or (${continuationCauseIsSystemOwnedSql("source")} and (${savedFilesLost} or ${setupFailedAfterWork} ${heldReview})))
-    and greatest(source.finished_at, (select max(held.finished_at) from ${heartbeatRuns} held where ${refusedLater})) > ${since}`);
+    and (greatest(source.finished_at, (select max(held.finished_at) from ${heartbeatRuns} held where ${refusedLater})) > ${since}
+      ${handoff})`);
   return { recent, personAsked };
 }
 
@@ -182,7 +253,7 @@ function spentSaveAwaitedSql() {
 export function recentInterruptionSourceSql(now: Date) {
   const { recent, personAsked } = interruptionEligibility({ now, companyId: sql`${issueRecoveryActions.companyId}`,
     issueId: sql`${issueRecoveryActions.sourceIssueId}`,
-    sourceRunId: heldRunIdSql(), heldReview: true });
+    sourceRunId: heldRunIdSql(), heldReview: true, handoff: true });
   return sql`(${recent} or ${personAsked} or ${spentSaveAwaitedSql()})`;
 }
 
@@ -309,6 +380,10 @@ export async function rearmLimitReachedFreshContinuationChecks(
 /** Not yet checked, or due for another check (including capped holds re-armed by newer human input). */
 export function freshContinuationCheckDue(now: Date) {
   return sql`(${issueRecoveryActions.evidence}->${FRESH_CONTINUATION_CHECK_KEY} is null
+    or ((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'dependency_wait'
+        or ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = 'blocked_by_another_decision')
+      and ${completedHandoff(sql`${issueRecoveryActions.companyId}`, sql`${issueRecoveryActions.sourceIssueId}`, heldRunIdSql(),
+        sql`${issueRecoveryActions.evidence}#>'{freshContinuationCheck,checkedBlockVersion}'`)})
     or coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint, 9223372036854775807) <= ${now.getTime()}
     or (${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON}
       and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is null
