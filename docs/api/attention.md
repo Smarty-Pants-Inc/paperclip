@@ -67,6 +67,12 @@ A card with no owner enters Unassigned. After seven days it moves to Company. A 
 request that waits 30 days escalates to the configured decision owner or Company.
 Task privacy still applies. Escalation keeps the request pending and its gate closed.
 
+An open question stays in a person's view until it is answered, withdrawn, dismissed
+or expired, or until its task closes. A comment does not remove it, whoever writes it
+and whether or not the question names a person, unless the question was asked with
+`supersedeOnUserComment: true`. If company policy narrows who may answer, a dismissal
+alone does not remove the question; it leaves once any person has also commented.
+
 `view=mine` also includes receipts when someone else handles the viewer's request.
 Receipts expire after seven days. They do not count as decisions or in the badge.
 Every approval-linked task must remain readable to return an approval receipt.

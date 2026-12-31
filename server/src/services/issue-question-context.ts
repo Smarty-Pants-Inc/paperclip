@@ -159,6 +159,24 @@ export function activeIssueInteractionCondition(input: {
   )!;
 }
 
+/**
+ * Fork: what stays in a person's own list. A question whose
+ * `supersedeOnUserComment` is false (what the server saves unless the asker says
+ * otherwise) stays open after a comment, so no comment takes it off the list
+ * either. It leaves when it is answered, withdrawn, dismissed or expired, or when
+ * its task closes. Waiting, completion and closing rules keep
+ * `activeIssueInteractionCondition`.
+ */
+export function listedForPersonCondition() {
+  return sql<boolean>`(coalesce(${activeIssueInteractionCondition()}, false) or (
+    ${ordinaryQuestionCondition()}
+    and ${issueThreadInteractions.payload} ->> 'supersedeOnUserComment' = 'false'
+    and ${issueThreadInteractions.dismissedAt} is null
+    and exists (select 1 from issues task where task.id = issue_thread_interactions.issue_id
+      and task.status not in ('done', 'cancelled'))
+  ))`;
+}
+
 export async function readTaskQuestionContext(db: Db, input: {
   companyId: string;
   issueId: string;

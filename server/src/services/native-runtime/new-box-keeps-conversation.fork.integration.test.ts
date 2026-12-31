@@ -2,13 +2,22 @@
 // worker, PostgreSQL, executor and Runner; the other server is a process of its own. Only the provider is a stand-in.
 import { desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, environments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { environmentService } from "../environments.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { retiredSourceAuthorizesNativeBackupRestore } from "./native-retired-backup-source.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 
 const WORDS = "Check April too.";
 
@@ -92,6 +101,99 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect([...t.boxes.values()].reduce((sum, box) => sum + box.runners(), 0), "Runners alive in all").toBe(1);
   }
 
+  boxIt.each(["waits once", "never waits"])("restores from a stopped box awaiting cleanup when the replacement %s", async mode => {
+    const waits = mode === "waits once";
+    const first = await firstTurn(waits ? (await t.otherServer()).wakeup : undefined);
+    const { db, companyId, agentId, environmentId, issueId } = t;
+    const leases = environmentService(db);
+    const leaseFor = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, id)))[0]!;
+    const owner = async (id: string) => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id)))[0]!;
+    await expect.poll(() => leaseFor(first.id), { timeout: 15_000 }).toMatchObject({
+      status: expect.stringMatching(/^(retained|released)$/), metadata: { nativeHarnessBackup: expect.any(Object) } });
+    const original = await leaseFor(first.id);
+    const providerLeaseId = original.providerLeaseId!;
+    // A failed opening inherited the box but did not start a Runner. Its row is the tip, not the keeper's.
+    const [failed] = await db.insert(heartbeatRuns).values({ companyId, agentId, scopeKind: "issue", issueId, status: "running", startedAt: new Date(),
+      runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: first.nativeSessionId }).returning();
+    const source = await leases.acquireLease({ companyId, environmentId, issueId, heartbeatRunId: failed!.id,
+      executionWorkspaceId: original.executionWorkspaceId, leasePolicy: "reuse_by_environment", provider: original.provider,
+      providerLeaseId, replacesReusableLeaseId: original.id, metadata: { ...original.metadata, sandboxLeaseAcquisition: { outcome: "resumed" } } });
+    expect(await preparePredecessorRetirementFallback(db, failed!, new NativePredecessorRetirementUnprovenError(
+      first.id, providerLeaseId, new Error("close deferred")))).toMatchObject({ predecessorRunId: first.id });
+    const [ended] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, failed!.id)).returning();
+    await leases.releaseLease(source.id, "retained", { cleanupStatus: "success" });
+    const stop = async () => {
+      const stopped = await t.pluginWorkerManager.call(String(original.metadata!.pluginId), "environmentStopLease", {
+        driverKey: original.provider!, companyId, environmentId, issueId, config: {}, providerLeaseId, resourceDisposition: "stop_and_retain" });
+      const receipt = remoteTerminationReceipt(source, stopped)!;
+      expect(receipt.state).toBe("stopped");
+      // In the overlap the replacement has already queued destruction. Only its stop is settled.
+      await leases.releaseLease(source.id, waits ? "pending_cleanup" : "released", {
+        cleanupStatus: waits ? "failed" : "success", remoteExecutionTermination: receipt });
+      return receipt;
+    };
+    if (!waits) {
+      await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
+      await stop();
+    }
+    await t.say(WORDS);
+    const [, , next] = await t.drain();
+    const target = await leaseFor(next!.id);
+    expect(target.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "replacement" });
+    expect(target.providerLeaseId).not.toBe(providerLeaseId);
+    expect(await leaseFor(failed!.id)).toMatchObject({ status: "pending_cleanup", failureReason: "resume_failed" });
+    if (waits) {
+      expect(next!.status).toBe("running");
+      expect((await owner(next!.id)).failureDetail).toMatchObject({ waitingForOwner: { runId: first.id } });
+      expect(await t.histories()).toEqual([expect.any(String), null]);
+      expect(await t.heard(WORDS)).toBe(0);
+      await expect.poll(async () => (await owner(first.id)).failureDetail?.warmSessionClosed, { timeout: 30_000 }).toBeTruthy();
+      const receipt = await stop();
+      const tip = await leaseFor(failed!.id);
+      expect(tip.metadata?.sandboxStopAndRetain).toBeUndefined();
+      const stamp = readNativeHarnessBackupStamp(tip.metadata?.nativeHarnessBackup, providerLeaseId)!;
+      expect(stamp.normalizedSessionId).toBe(first.nativeSessionId);
+      // Vary just one fact in the waiting start. Roll back each probe, including any claim it might make.
+      for (const danger of ["no stop", "early stop", "wrong lease", "no marker", "later work", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]) {
+        const undo = new Error(danger);
+        await db.transaction(async tx => {
+          if (danger === "no marker") {
+            await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'replaceBeforeReuse'` })
+              .where(eq(environmentLeases.id, tip.id));
+          } else if (danger.endsWith("stop") || danger === "wrong lease") {
+            const termination = danger === "no stop" ? null : danger === "early stop"
+              ? { ...receipt, confirmedAt: new Date(ended!.finishedAt!.getTime() - 1).toISOString() } : { ...receipt, leaseId: original.id };
+            await tx.update(environmentLeases).set({ metadata: { ...tip.metadata, remoteExecutionTermination: termination } })
+              .where(eq(environmentLeases.id, tip.id));
+          } else {
+            await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId: danger === "later work" ? first.id : next!.id,
+              eventType: danger === "later work" ? "turn.started" : danger, message: danger });
+          }
+          expect(await retiredSourceAuthorizesNativeBackupRestore(tx as unknown as Db, { companyId, currentRunId: next!.id,
+            normalizedSessionId: stamp.normalizedSessionId, manifest: stamp, manifestSha256: stamp.manifestSha256,
+            targetProviderLeaseId: target.providerLeaseId }), danger).toBe(false);
+          throw undo;
+        }).catch(error => { if (error !== undo) throw error; });
+      }
+      // Make only this wait due. Don't advance the cleanup clock or send another wake.
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.runId, next!.id));
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.drainActiveRunExecutions();
+    }
+    const runs = await t.runs();
+    expect(runs.map(run => run.id)).toEqual([first.id, failed!.id, next!.id]);
+    expect(runs[2], runs[2]?.error ?? mode).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await leaseFor(next!.id)).id).toBe(target.id);
+    const opens = await t.opens();
+    expect(opens).toEqual([{ event: "start", thread: expect.any(String) }, { event: "resume", thread: opens[0]!.thread }]);
+    const [before, after] = await t.histories();
+    expect(after?.startsWith(before!)).toBe(true);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+    if (waits) expect((await leaseFor(failed!.id)).metadata?.reusableSandboxLeaseSuperseded).toMatchObject({
+      supersededByRunId: next!.id, supersededByProviderLeaseId: target.providerLeaseId });
+  }, 180_000);
+
   boxIt.each([["is saved", false], ["is saved only by the hand-over", true]])(
     "keeps the conversation another server holds when its box no longer fits and the newest turn %s", async (_how, unsaved) => {
     const other = await t.otherServer(), first = await firstTurn(other.wakeup);
@@ -137,5 +239,68 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect((await t.runs())[1]!.status).toBe("cancelled");
     t.provider.refuse = () => false;
     await expectSameConversation(first);
+  }, 280_000);
+
+  boxIt("keeps the conversation when the provider ended the turn and this server gave the box of the other one up", async () => {
+    t.provider.destroyOnlyStops = true;
+    const other = await t.otherServer();
+    await t.cutNextTurn();
+    const saying = t.say("Check March.", {}, other.wakeup);
+    // The other server stands still between the end of its run and the release of the box, with no transaction open.
+    const inTransaction = async () => (await t.db.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+      where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`)).length > 0;
+    await expect.poll(async () => {
+      if ((await t.runs())[0]?.status !== "cancelled") return false;
+      other.child.kill("SIGSTOP");
+      if (!await inTransaction()) return true;
+      other.child.kill("SIGCONT");
+      return false;
+    }, { timeout: 60_000, interval: 1 }).toBe(true);
+    const [first] = await t.runs();
+    expect(first!.resultJson?.cancellation).toMatchObject({ source: "unknown", expected: false });
+    expect(await saves(), "the ended turn is saved").toEqual([{ runId: first!.id, status: "current" }]);
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+    expect(await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first!.id))).toMatchObject([{
+      status: "expired", failureReason: "paperclip_runner_destroy_after_turn", metadata: { remoteExecutionTermination: { state: "stopped" } } }]);
+    other.child.kill("SIGCONT");
+    await saying;
+    // The next run is the server's own; the person's message comes after it.
+    const [, next] = await t.drain();
+    expect.soft(next, next?.error ?? "the server's own next run").toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+    await expectSameConversation(first!);
+  }, 280_000);
+
+  /** A first turn that the provider ended by itself, and then the release a server's sweep makes for such a run. */
+  async function cutTurnGivenUp() {
+    t.provider.destroyOnlyStops = true;
+    await t.cutNextTurn();
+    await t.say("Check March.");
+    await expect.poll(async () => (await t.runs())[0]?.status, { timeout: 60_000 }).toBe("cancelled");
+    const [first] = await t.runs();
+    await environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager })
+      .releaseRunLeases(first!.id, "expired", () => undefined, "destroy");
+    return first!;
+  }
+
+  boxIt("opens the saved conversation in no other box while the provider cannot confirm the stop", async () => {
+    let refused = 0;
+    t.provider.destroyRefused = () => ++refused > 0;
+    await cutTurnGivenUp();
+    expect(refused, "the provider was asked").toBeGreaterThan(0);
+    await t.say(WORDS);
+    expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "runner_harness_state_mismatch" });
+    expect((await t.opens()).map(open => open.event), "opened in its own box only").toEqual(["start"]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 280_000);
+
+  boxIt("keeps the box of a turn that the provider ended when only that box holds the turn", async () => {
+    let refused = 0;
+    t.provider.refuse = transfer => isSave(transfer) && ++refused > 0;
+    const first = await cutTurnGivenUp();
+    expect(refused, "the save was refused").toBeGreaterThan(0);
+    expect(await saves()).toEqual([]);
+    t.provider.refuse = () => false;
+    await expectSameConversation(first);
+    expect(t.boxes.size, "still the first box").toBe(1);
   }, 280_000);
 });

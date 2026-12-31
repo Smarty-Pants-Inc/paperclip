@@ -23,6 +23,7 @@ import { useSidebar } from "../context/SidebarContext";
 import { useToastActions } from "../context/ToastContext";
 import { agentsApi } from "../api/agents";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { companyPauseControl } from "@/lib/agent-status-presentation";
 import { builtInAgentsApi, type BuiltInAgentStatus } from "../api/builtInAgents";
 import { BuiltInLifecycleChip } from "./BuiltInAgentBadges";
 import { authApi } from "../api/auth";
@@ -143,16 +144,17 @@ function SidebarAgentItem({
   const href = activeTab ? `${agentUrl(agent)}/${activeTab}` : agentUrl(agent);
   const editHref = `${agentUrl(agent)}/configuration`;
   const isActive = activeAgentId === routeRef;
-  const isPaused = agent.status === "paused";
-  const isBudgetPaused = isPaused && agent.pauseReason === "budget";
+  const companyPause = companyPauseControl(agent);
+  const showResume = companyPause ? companyPause.action === "resume" : agent.status === "paused";
+  const isBudgetPaused = agent.status === "paused" && agent.pauseReason === "budget";
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
-  const pauseResumeLabel = isPaused ? "Resume agent" : "Pause agent";
-  const pauseResumeDisabled = disabled || agent.status === "pending_approval" || isBudgetPaused || (isPaused && hasInvalidOrgChain);
+  const pauseResumeLabel = showResume ? "Resume agent" : "Pause agent";
+  const pauseResumeDisabled = disabled || agent.status === "pending_approval" || isBudgetPaused || (showResume && hasInvalidOrgChain);
   const pauseResumeDisabledLabel = disabled
     ? "Updating..."
     : isBudgetPaused
       ? "Budget paused"
-      : isPaused && hasInvalidOrgChain
+      : showResume && hasInvalidOrgChain
         ? "Invalid org chain"
       : pauseResumeLabel;
   const showBuiltInLifecycle = builtInStatus === "needs_setup" || builtInStatus === "pending_approval";
@@ -256,14 +258,15 @@ function SidebarAgentItem({
           <DropdownMenuItem
             onClick={() => {
               if (pauseResumeDisabled) return;
-              onPauseResume(agent, isPaused ? "resume" : "pause");
+              onPauseResume(agent, showResume ? "resume" : "pause");
             }}
             disabled={pauseResumeDisabled}
             title={isBudgetPaused ? "Agent was paused by budget limits" : undefined}
           >
-            {isPaused ? <PlayCircle className="size-4" /> : <PauseCircle className="size-4" />}
+            {showResume ? <PlayCircle className="size-4" /> : <PauseCircle className="size-4" />}
             <span>{pauseResumeDisabledLabel}</span>
           </DropdownMenuItem>
+          {companyPause && <p className="px-2 py-1 text-xs text-muted-foreground">{companyPause.note}</p>}
           <DropdownMenuSeparator />
           <DropdownMenuItem
             onClick={() => {
@@ -510,7 +513,7 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
         return next;
       });
     },
-    onSuccess: async (_agent, { agent, action }) => {
+    onSuccess: async (updated, { agent, action }) => {
       if (selectedCompanyId) {
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(selectedCompanyId) }),
@@ -522,9 +525,10 @@ export function SidebarAgents({ streamlined = false }: { streamlined?: boolean }
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentRouteRef(agent)) }),
       ]);
+      const companyPause = companyPauseControl(updated);
       pushToast({
-        title: action === "pause" ? "Agent paused" : "Agent resumed",
-        body: agent.name,
+        title: companyPause ? agent.name : action === "pause" ? "Agent paused" : "Agent resumed",
+        body: companyPause?.note ?? agent.name,
         tone: "success",
       });
     },

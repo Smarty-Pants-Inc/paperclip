@@ -58,6 +58,14 @@ A `status` change to or from `archived` requires the company `owner` or `admin`
 role, like [Archive Company](#archive-company). The request returns `403` without
 that role. It returns `409` if someone archives the company during the request.
 
+## Model run slots
+
+`GET /api/companies/:companyId/run-slots-by-model` returns only the instance's model limits. `PATCH` accepts and returns that same flat map. For example, `{"claude":4,"claudeHelpers":1,"gpt":null}` limits ordinary Claude turns to four, including at most one turn of an agent with the engineer role, and removes the GPT limit. Agents may set a whole number of 1 or more, or send `null` to remove a limit. Only an instance admin can set `0` to pause ordinary starts. Omitted keys stay unchanged, even in the nested `runSlotsByModel` map at `PATCH /api/instance/settings/general`. Changes are serialized, logged and wake dispatch. See [priority dispatch](../deploy/environment-variables.md).
+
+The company path checks membership and attributes the activity. The numbers affect **all companies**. An instance admin with access to the company can use this endpoint or delegate it to individual standard-trust agents of one company. Each needs a separate explicit grant. No company role, unscoped grant, manager, invitation or import confers that right.
+
+An instance admin with permission to manage the target sends `PATCH /api/agents/:id/permission-grants` with `{"permissionKey":"run_slots:manage","enabled":true,"scope":{"instanceWide":true}}`. To revoke, send `{"permissionKey":"run_slots:manage","enabled":false}` to the same URL. Revocation affects only that agent. A grant in another company returns 409 until the last grant in the current company is revoked. The grant does not give access to General settings.
+
 ## Upload Company Logo
 
 Upload an image for a company icon and store it as that company’s logo.
@@ -150,7 +158,7 @@ POST /api/companies/{companyId}/emergency-stop
 }
 ```
 
-Requires a non-viewer board user with company access (`403` for viewers). For an archived company it requires the `owner` or `admin` role, because the stop changes the status to `paused`. It returns `409` if someone archives the company during the request. Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and initiates termination of active and retained provider environment leases. Returns the live `CompanyStopStatus` payload.
+Requires a non-viewer board user with company access (`403` for viewers). For an archived company it requires the `owner` or `admin` role, because the stop changes the status to `paused`. It returns `409` if someone archives the company during the request. Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and stops the sandboxes. A sandbox that is kept between turns keeps its disk. The server that runs the agent stops it; after 20 seconds, any server's cleanup worker does. Other active and retained provider environment leases are terminated by ordinary cleanup. Returns the live `CompanyStopStatus` payload.
 
 ## Company Emergency Resume
 

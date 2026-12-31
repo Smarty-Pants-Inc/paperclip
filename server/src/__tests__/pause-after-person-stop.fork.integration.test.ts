@@ -348,17 +348,24 @@ describe("a manual Pause during a person's Stop", () => {
     }
   }
 
-  it.each(["cancelled", "done"] as const)("a person's fresh comment still reaches a task already %s", async status => {
+  it.each(["cancelled", "done"] as const)("a fresh comment on a %s task respects cancellation until Resume", async status => {
     const { agentId, companyId, member, runId } = await stopped();
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     const [issue] = await db.insert(issues).values({ companyId, title: "Reopen", status,
       assigneeAgentId: agentId, responsibleUserId: member, [status === "cancelled" ? "cancelledAt" : "completedAt"]: new Date() }).returning();
     const issueId = issue!.id;
     const { id } = await issueService(db).addComment(issueId, "A new question after the task closed.", { userId: member });
-    await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_reopened_via_comment",
+    const wake = () => heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_reopened_via_comment",
       payload: { issueId, commentId: id }, requestedByActorType: "user", requestedByActorId: member,
       contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_reopened_via_comment",
         commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+    await wake();
+    if (status === "cancelled") {
+      expect(await claimWithIdentity(companyId, agentId, issueId)).toEqual([]);
+      // A note alone cannot undo cancellation. An explicit Resume reopens before sending the wake.
+      await db.update(issues).set({ status: "todo", cancelledAt: null }).where(eq(issues.id, issueId));
+      await wake();
+    }
     expect(await claimWithIdentity(companyId, agentId, issueId)).toMatchObject([{ active: member, ids: [id], message: id }]);
   });
 

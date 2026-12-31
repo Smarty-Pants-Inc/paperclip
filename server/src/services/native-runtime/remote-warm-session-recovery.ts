@@ -15,6 +15,7 @@ import {
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { isCurrentWarmTurnBackup } from "./native-harness-backup-storage.js";
 import { logger } from "../../middleware/logger.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
@@ -25,7 +26,8 @@ export async function waitForLiveWarmSessionOwner(input: {
   db: Db;
   execution: NativeExecutionInput;
   priorRunId: string;
-  checkpointedAt: () => Promise<Date | null>;
+  /** Verify against the execution that made the copy, not the next start's workspace and settings. */
+  checkpointedAt: (previous: unknown) => Promise<Date | { completedAt: Date; scopeDigest: string; manifestSha256: string; runnerInstanceId: string } | null>;
   now?: Date;
 }): Promise<void> {
   const { binding } = input.execution;
@@ -44,11 +46,19 @@ export async function waitForLiveWarmSessionOwner(input: {
   if (!priorWarm) return;
   const finishedAt = prior?.finishedAt ?? null;
   const live = await liveWarmConversationOwner(input.db, { owner, finishedAt,
-    idleTimeoutMs: priorWarm.idleTimeoutMs, waitingRunId: binding.runId, now: input.now });
+    idleTimeoutMs: priorWarm.idleTimeoutMs, waitingRunId: binding.runId, now: input.now,
+    hasSavedSuspension: async () => {
+      if (!finishedAt || !owner.controllerBootId || owner.leaseOwner) return false;
+      // A projection can change while it is read. Missing proof leaves the live owner in charge.
+      const saved = await input.checkpointedAt(prior?.runnerProfileJson?.nativeExecutionInput).catch(() => null);
+      const normalizedSessionId = input.execution.session.normalizedSessionId;
+      // A date alone can be the time of a live Runner's idle copy.
+      if (!saved || saved instanceof Date || !normalizedSessionId) return false;
+      return isCurrentWarmTurnBackup(input.db, { ...saved, companyId: binding.companyId, issueId: binding.issueId,
+        agentId: binding.agentId, normalizedSessionId, runId: input.priorRunId, controllerBootId: owner.controllerBootId,
+        controllerGeneration: owner.controllerGeneration }).catch(() => false);
+    } });
   if (!live?.controllerBootId) return;
-  // The save that ends this wait is the named run's own; it says nothing of a later run's session.
-  const checkpointedAt = live.runId === input.priorRunId ? await input.checkpointedAt() : null;
-  if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
   throw new NativeControllerRecoveryWaitingError(live.retryAt, { runId: live.runId, controllerBootId: live.controllerBootId });
 }
 
@@ -156,8 +166,10 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
  * Runner cannot receive them until the sandbox runs again. Only that Runner can act on them, and only
  * under proof: adoption proves the process alive and of the same generation, then withdraws the
  * undelivered suspend before reattaching (withdrawUndeliveredTerminalCommands); a gone Runner is
- * relaunched only after the exited-idle proof, then suspended and saved. Anything else in the
- * journal, or any other shape of these commands, is returned unchanged. */
+ * relaunched only after the exited-idle proof, then suspended and saved. That relaunch, and one that
+ * was cut off before it, each queue a barrier of their own behind what is owed: a runner.drain named
+ * command_resume_probe_. It only reopens the conversation and begins no turn, so it is not a second close.
+ * Anything else in the journal, or any other shape of these commands, is returned unchanged. */
 export function withoutOwedRunnerClose(control: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(control.commands)) return control;
   const commands = control.commands.map(record);
@@ -170,7 +182,7 @@ export function withoutOwedRunnerClose(control: Record<string, unknown>): Record
   }
   const owed = commands.slice(start);
   if (owed.length === 0 || start === 0) return control;
-  if (owed.filter(command => command.type === "runner.drain").length > 1
+  if (owed.filter(command => command.type === "runner.drain" && !String(command.commandId).startsWith("command_resume_probe_")).length > 1
     || owed.filter(command => command.type === "runner.suspend").length > 1) return control;
   const before = Number(commands[start - 1]!.controllerSeq);
   const lastCompletedTurnStart = Math.max(-1, ...commands

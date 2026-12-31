@@ -391,6 +391,12 @@ async function runReleaseDrain(
       continue;
     }
 
+    // Later in the queue may be a person's own message, which goes on.
+    if (await ports.transaction.waitsForPerson?.(workingCandidate)) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
+
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
@@ -462,18 +468,24 @@ async function promoteDeferredWake(
       issueId: currentIssue.id,
       finishingRunId: run.id,
       commentIds: freshDeferredCommentIds,
+      ...(workingCandidate.requestedByActorType === "system" && workingCandidate.deferredContextSeed.resumeIntent === true
+        ? { systemWakeId: workingCandidate.id } : {}),
     });
+    // Keep the system receipt (including its child-completion identity). Only
+    // still-queued comments with their own agent request carry resume intent.
+    const feedbackIds = workingCandidate.requestedByActorType === "agent" ? freshQueuedCommentIds
+      : freshQueuedCommentIds.filter(id => selfAuthorship.agentResumeIds?.includes(id));
+    const superseded = workingCandidate.payload.agentResumeSuperseded === true;
     const agentFeedbackAfterCompletion =
-      currentIssue.status === "done" &&
+      !superseded &&
       workingCandidate.agentId === currentIssue.assigneeAgentId &&
-      workingCandidate.requestedByActorType === "agent" &&
       workingCandidate.deferredContextSeed.resumeIntent === true &&
-      freshQueuedCommentIds.length > 0;
+      feedbackIds.length > 0;
     shouldReopen =
       !selfAuthorship.allSelfAuthored &&
       (workingCandidate.requestedByActorType === "user" ||
         selfAuthorship.includesPersonComment ||
-        workingCandidate.wakeReason === "issue_reopened_via_comment" ||
+        (!superseded && workingCandidate.wakeReason === "issue_reopened_via_comment") ||
         // The agent watching the task posted it while the run that closed the
         // task was active. That agent receives the completed result and can
         // follow up from it; reopening would only repeat finished work. A
@@ -481,7 +493,7 @@ async function promoteDeferredWake(
         (agentFeedbackAfterCompletion && run.agentId === currentIssue.assigneeAgentId &&
           !await ports.transaction.isWatcherCommentDuringFinishingRun({
             companyId: run.companyId, issueId: currentIssue.id, finishingRunId: run.id,
-            commentIds: freshQueuedCommentIds,
+            commentIds: feedbackIds,
           })));
   }
 
@@ -587,7 +599,9 @@ async function promoteDeferredWake(
   }
 
   const { contextSnapshot: promotedContextSnapshot, taskKey: promotedTaskKey } = enrichPromotedWakeContext({
-    contextSnapshot: promotedContextSeed,
+    // The start of an answered confirmation takes its task out of review, as it does when the turn had ended before the answer.
+    contextSnapshot: currentIssue.status === "in_review" && !currentIssue.conversationAgentId && promotedPayload.mutation === "interaction"
+      && promotedContextSeed.interactionKind === "request_confirmation" ? { ...promotedContextSeed, mutation: "interaction" } : promotedContextSeed,
     reason: promotedReason,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
@@ -610,7 +624,9 @@ async function promoteDeferredWake(
     requestedByActorId: workingCandidate.requestedByActorId,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
-    existingRunResponsibleUserId: run.responsibleUserId,
+    // Fork: a hand-over's start works for whoever answers for the task, not for whoever the former holder worked for last.
+    existingRunResponsibleUserId: workingCandidate.agentId !== run.agentId && ["issue_assigned", "issue_handed_off"].includes(String(workingCandidate.wakeReason))
+      ? null : run.responsibleUserId,
   });
   if (!responsibleUserId) {
     throw new WakeQueueApplicationError(
@@ -941,6 +957,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   wakeCommentId: string | null;
   /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
   onePersonAuthorId?: string | null;
+  /** Fork: the active run is a retry that waits to start, and works for somebody else than this message's author. */
+  waitingTryIsForAnotherPerson?: boolean;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1012,14 +1030,15 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       readNonEmptyString(input.contextSnapshot.wakeCommentId) !== null &&
       activeRunContext.source === "issue.comment" &&
       readNonEmptyString(activeRunContext.interruptedRunId) !== null;
-    const sameWakeActor =
+    // Fork: a message that waits for a run of its own is saved like one behind a running run.
+    const sameWakeActor = input.waitingTryIsForAnotherPerson !== true && (
       (!input.durableReceipt && !userCommentBehindInterruptCommentWake) ||
       (await deps.reader.matchesActiveWakeActor({
         companyId: input.companyId,
         wakeupRequestId: availableActiveExecutionRun?.wakeupRequestId ?? null,
         requestedByActorType: input.requestedByActorType,
         requestedByActorId: input.requestedByActorId,
-      }));
+      })));
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
     const decision = decideWakeAdmission({
@@ -1068,6 +1087,8 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    const agentResume = input.requestedByActorType === "agent" && input.contextSnapshot.resumeIntent === true &&
+      Boolean(input.wakeCommentId);
     const existingDeferred =
       (interactionReceipt || input.allowRunCoalescing === false)
         ? null
@@ -1076,6 +1097,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
+            ...(agentResume ? { agentResume } : {}),
             ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
@@ -1111,7 +1133,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         mergedPayload,
         nextCoalescedCount: (existingDeferred.coalescedCount ?? 0) + 1,
         ...(manualUserWakeActorId ? { manualUserWakeActorId } : {}),
-        ...(input.durableReceipt || (input.requestedByActorType === "user" &&
+        ...(input.durableReceipt || agentResume || (input.requestedByActorType === "user" &&
             readNonEmptyString(input.requestedByActorId) && readNonEmptyString(input.wakeCommentId))
           ? {
               coalescedReceipt: {
@@ -1123,6 +1145,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
                 payload: {
                   ...(input.payload ?? {}),
                   issueId: input.issueId,
+                  ...(agentResume ? { commentId: input.wakeCommentId, resumeIntent: true } : {}),
                   coalescedIntoWakeupRequestId: existingDeferred.id,
                 },
                 requestedByActorType: input.requestedByActorType,

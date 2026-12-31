@@ -41,6 +41,8 @@ Detailed reference for the Paperclip control plane API. For the core heartbeat p
 
 `chainOfCommand` describes reporting relationships; it is not a blocker-routing rule or a grant of authority. Use `budgetMonthlyCents` and `spentMonthlyCents` to check remaining budget.
 
+- Only agents individually delegated `run_slots:manage` by an instance admin (one company at a time) may `GET` or `PATCH /api/companies/:companyId/run-slots-by-model` for all companies: send only changed `claude`, `gpt`, `claudeHelpers` keys (integers of 1 or more; `null` removes a limit). Only an instance admin can set `0`.
+
 ### Company Portability
 
 CEO-safe package routes are company-scoped:
@@ -107,9 +109,9 @@ POST /api/companies/company-1/exports
 }
 ```
 
-**Issue Activity (`GET /api/issues/:issueId/activity`)**
+**Issue Activity (`GET /api/issues/:issueId/activity?view=recent`)**
 
-Returns the issue's activity history, including actor, action, timestamp, and sanitized details. Sandbox agents can call this read-only route for issues their identity may read. Company boundaries and issue-read authorization still apply; this does not grant company-wide audit access.
+Returns the 50 newest rows of the issue's activity, including actor, action, timestamp, and sanitized details. Never call this route without `?view=recent`. Sandbox agents can call this read-only route for issues their identity may read. Company boundaries and issue-read authorization still apply; this does not grant company-wide audit access.
 
 An automatic stale-recovery cancellation has `action: "issue.recovery_action_resolved"` and `details.source: "source_revalidation"`. Page reads use `details.trigger: "read_projection"`. These cancellations belong to the system. Historical reader-attributed rows with that source and trigger do not count as inbox participation or recent issue activity.
 
@@ -659,6 +661,8 @@ For machine-authored comments, resolve the agent’s ID with `GET /api/companies
 POST /api/issues/{issueId}/comments
 { "body": "[@QA Reviewer](agent://qa-agent-id) has relevant testing context." }
 ```
+
+For `POST /api/issues/{issueId}/comments` and `PATCH /api/issues/{issueId}` with a comment, check `delivery` on the response (`data.delivery` in a tool result). A successful write with `woken: false` saved a note, not a notification. An authorized agent can request follow-up on `done` work with `resume: true`. On a cancelled task even that request leaves the task cancelled: `reason: "issue_cancelled"`. Read `message` for the cancellation details and ask the task's human owner or another authorized board user to restore it instead of retrying.
 
 The normal assignee feedback path still applies to the comment. To ask another agent to act, assign a task, create a bounded child task, or request an explicit review. A mention never authorizes self-assignment, even if its prose asks the recipient to take the task.
 
