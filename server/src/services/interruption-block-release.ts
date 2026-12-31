@@ -19,13 +19,16 @@ export function blockedStatusDetailsSql(details: SQLWrapper) {
  * Fork: the entries that say who put the task on Blocked, without those that only repeat it. When a hold blocks a
  * task, the server assesses the task's earlier finished runs again and records that the status stays: that entry
  * names Blocked too, but decides nothing. An agent's bare repeat (nothing changed, no comment, no unblock owner, no
- * dependency) decides nothing either. A person's word always counts.
+ * dependency) decides nothing either. A person's word always counts. So does closing the hold as blocked: that entry
+ * names the outcome, not a status.
  */
 export function blockDecisionSql(entry: { action: SQLWrapper; actorType: SQLWrapper; details: SQLWrapper }) {
   return sql`(${blockedStatusDetailsSql(entry.details)} and ${entry.action} <> 'issue.status_decision_recorded'
     and not (${entry.actorType} = 'agent' and ${entry.details} ? 'changes' and not ${entry.details}->'changes' ? 'status'
       and ${entry.details}->>'source' is distinct from 'comment'
-      and not ${entry.details} ?| array['unblockDescriptor', 'blockedByIssueIds']))`;
+      and not ${entry.details} ?| array['unblockDescriptor', 'blockedByIssueIds'])
+    or ${entry.action} = 'issue.recovery_action_resolved' and ${entry.actorType} in ('user', 'agent')
+      and ${entry.details}->>'outcome' = 'blocked')`;
 }
 
 export function attributeBlock(entry: BlockEntry | undefined,
@@ -33,6 +36,8 @@ export function attributeBlock(entry: BlockEntry | undefined,
   if (!entry) return "unknown";
   const details = object(entry.details);
   if (entry.actorType === "user") return "user";
+  // Fork: whoever may close the task's hold as blocked, its agent's lead for example, decides for the agent.
+  if (entry.actorType === "agent" && details.recoveryActionId && details.outcome === "blocked") return "assignee";
   if (entry.actorType === "agent") return entry.agentId && entry.agentId === assigneeAgentId ? "assignee" : "system";
   if (entry.actorId === "native-status-committer" && details.source === "native_status_decision"
     && details.reasonCode !== "durable_dependency_blocker_bound") return "assignee";
