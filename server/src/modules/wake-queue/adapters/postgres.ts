@@ -10,6 +10,7 @@ import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../servic
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { steeredReleaseHoldsChat } from "../../../services/pending-steered-wake-release.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
@@ -2201,6 +2202,12 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 
         const issueRow =
           (contextIssueId ? candidateIssues.find((candidate) => candidate.id === contextIssueId) : candidateIssues[0]) ?? null;
+
+        // A stale-lock sweep or another server may have moved the issue on to a different run.
+        // Releasing this lock is safe, but no drain may pass the unfinished handback.
+        if (issueRow?.conversationAgentId && await steeredReleaseHoldsChat(tx, input.companyId, issueRow.id)) {
+          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        }
 
         // A queue interrupt authorizes only its original pending queue. Replays
         // after dispatch or deleting the final message cannot launch other work.

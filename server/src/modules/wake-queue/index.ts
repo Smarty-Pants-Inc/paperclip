@@ -17,6 +17,8 @@ import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
 import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments, sendWouldSteer } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
 import { answerStillBeingSaved, releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
+import { ensureSteeredWakeRelease } from "../../services/pending-steered-wake-release.js";
+import { postgresErrorCode, retryTransientLockContention } from "../../services/transient-lock-contention.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
 import { createWakeRecoveryAdmission } from "./application/recovery-admission.js";
@@ -118,12 +120,18 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       return outcome;
     },
     releaseIssueExecution: async (input: Parameters<ReturnType<typeof createReleaseIssueExecution>>[0]) => {
-      // The pass for saved messages is not the turn's own end. While that end saves the answer, the chat is left to it: it releases the chat itself,
-      // and the pass asks again as long as a message waits.
+      // Even a pass that has to wait for the writer leaves a durable obligation. This also covers
+      // a turn ended by an older server. Do not put the note in the transaction that might fail.
+      const retryLock = <T>(attempt: () => Promise<T>) => retryTransientLockContention(attempt, 4, {
+        shouldRetry: error => ["40P01", "55P03"].includes(postgresErrorCode(error) ?? ""),
+      });
+      await retryLock(() => ensureSteeredWakeRelease(db, input));
       if (input.resumeStrandedQueue && await answerStillBeingSaved(db, input)) return { outcome: { kind: "released" as const }, postCommitEffects: [] };
-      // A run that ends owes its acknowledged steered messages a reply: any that no reply covers get their cancelled wake back before the drain promotes the next one.
-      try { await releaseUncoveredSteeredWakes(db, { companyId: input.companyId, runId: input.runId, now: input.now }); }
-      catch (error) { logger.warn({ error, runId: input.runId }, "could not release uncovered steered wakes"); }
+      try { await retryLock(() => releaseUncoveredSteeredWakes(db, input)); }
+      catch (err) {
+        // Release the issue lock as usual, but the locked drain will not promote past the note.
+        logger.warn({ err, runId: input.runId }, "could not release uncovered steered wakes");
+      }
       return releaseIssue(input);
     },
     async admitIssueWake(
