@@ -233,6 +233,34 @@ test("a save of the title or text that comes twice is written once", async ({ br
       }
     });
 
+    await test.step("a saved title starts the task that waited for it, once", async () => {
+      const task = await newTask();
+      const agent = await ok(writer, "POST", `companies/${companyId}/agents`, {
+        name: "Waiting", role: "general", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", ""] },
+      });
+      const list = await ok(writer, "POST", `companies/${companyId}/record-databases`, { path: "ops/launch", name: "Launch", columns: [] });
+      const record = await ok(writer, "POST", `companies/${companyId}/record-databases/${list.id}/records`, { title: "Launch" });
+      await ok(writer, "POST", `companies/${companyId}/requirements`, {
+        scope: "record_local", localRecordId: record.id, key: "title_ready", title: "The agenda is ready", kind: "state",
+        predicate: { kind: "task", issueId: task.id, cel: "issue.title == 'Ready'" },
+      });
+      const conditions = async () => (await ok(writer, "GET", `companies/${companyId}/records/${record.id}/requirements`)).requirements;
+      const [condition] = await conditions();
+      expect(condition.outcome).toBe("unmet");
+      const { tasks: [waiting] } = await ok(writer, "POST", `companies/${companyId}/coordination/tasks`, {
+        tasks: [{ title: "Send the invitations", assigneeAgentId: agent.id, blockedByRecordRequirementIds: [condition.id] }],
+      });
+      const runs = async () => (await ok(writer, "GET", `issues/${waiting.issueId}/runs`)).length;
+      expect(await runs()).toBe(0);
+      const save = { textSaveId: randomUUID(), title: "Ready", expectedTitle: task.start };
+      expect(await task.save(writer, save)).toMatchObject(written("Ready"));
+      expect((await conditions())[0].outcome).toBe("met");
+      // Asked at once: a sweep would find the task as well, but only some time later.
+      expect(await runs()).toBe(1);
+      expect(await task.save(writer, save)).toMatchObject(repeat("Ready"));
+      expect(await runs()).toBe(1);
+    });
+
     await test.step("an id goes with title and text only", async () => {
       const task = await newTask();
       for (const data of [{}, { expectedTitle: task.start }, { expectedDescription: "Notes" }]) {
