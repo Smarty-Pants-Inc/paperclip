@@ -1,9 +1,9 @@
-# Merge queue for the fix-line and future-line branches. Its checks are commit statuses posted for each PR head.
+# Merge queue for the fix-line, future-line and channels branches. Its checks are commit statuses posted for each PR head.
 # A PR that meets queue_conditions enters the queue by itself (merge_protections_settings below).
 #
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception, on the full and
-# ordinary fix-line rules and on future-line: a labelled PR may land on the Paperclip Review check while
+# ordinary fix-line rules and on future-line and channels: a labelled PR may land on the Paperclip Review check while
 # `review` has not failed, unless it changes credential, secret or access-boundary code, by path or by a
 # title that names it (those always need `review` to pass first). A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
@@ -213,14 +213,15 @@ queue_rules:
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
     merge_conditions: []
-  # future-line: the boat-image, boat-real-run and size checks are posted only for PRs into fix-line, so this
-  # rule does not require them. One rule serves every PR: review, and Paperclip Review when labelled v2-review.
+  # future-line and channels share the same checks. Neither needs the fix-line-only checks.
   - name: future-line
     batch_size: 1
     checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
-      - base = future-line
+      - or:
+          - base = future-line
+          - base = channels
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
