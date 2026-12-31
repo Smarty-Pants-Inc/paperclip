@@ -25,7 +25,7 @@ describe("an unfinished upload that needs a base", () => {
   beforeAll(() => { ({ db } = boxes); });
 
   type Left = { at: "reserved" | "sent" | "uploaded"; boundary?: string };
-  /** A task with one whole save, and a next run in the same box whose save a later build began and did not finish. */
+  /** A task with one whole save, and a next run in the same box whose save was begun and not finished. */
   async function unfinished(leave: Left = { at: "uploaded" }) {
     const work = await task(), first = await work.start(), large = randomBytes(256 * 1024);
     await fs.writeFile(path.join(first.root, "large.bin"), large);
@@ -40,6 +40,8 @@ describe("an unfinished upload that needs a base", () => {
     return { ...work, base, run, upload, row, large, stored: async () => (await Promise.all(keys.map(key => boxes.storage.headObject(work.companyId, key)))).map(head => head.exists) };
   }
   type Work = Awaited<ReturnType<typeof unfinished>>;
+  /** The run was lost before it could finish that upload, and a recovery saves its folder. That save is always whole, in a row of its own: the folder can be another one by now. */
+  const savedAfterLoss = (work: Work) => work.run.save({ recovers: true });
   /** The run failed and its box is gone. The task goes on from its last published save, as another run in a new box. */
   async function goesOnWithout(work: Work) {
     const endRun = () => db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, work.run.runId));
@@ -78,7 +80,7 @@ describe("an unfinished upload that needs a base", () => {
     const work = await unfinished(leave), file = path.join(work.run.root, "only-here.txt"), away = path.join(boxes.directory, randomUUID());
     // A box that has just been woken can lack a file for a while. The new save has none of it, and it is the current one.
     await fs.writeFile(path.join(work.run.root, "second.txt"), "written after the upload\n"); await fs.rename(file, away);
-    const { snapshotId } = await work.run.save(); await fs.rename(away, file);
+    const { snapshotId } = await savedAfterLoss(work); await fs.rename(away, file);
     await reconcile();
     const baseDue = (await save(work.base)).deleteAfter!, end = after(work.row.createdAt, 90 * DAY);
     for (const at of [after(work.row.deleteAfter, 1), after(baseDue, 1), after(end, -MINUTE)]) await cleanUp(at);
@@ -145,7 +147,7 @@ describe("an unfinished upload that needs a base", () => {
     ["is older", work => db.update(snapshots).set({ generation: work.row.generation + 100 }).where(eq(snapshots.id, work.upload))],
   ])("is not ended early by a whole save of its run that %s", async (_, change, before) => {
     const work = await unfinished(); await before?.(work);
-    const { snapshotId } = await work.run.save();
+    const { snapshotId } = await savedAfterLoss(work);
     await change(work, snapshotId);
     await reconcile(); await cleanUp(after(work.row.createdAt, 60 * DAY));
     expect([(await save(work.upload)).status, await work.stored(), await (await object(work.base)).exists()]).toEqual(["uploaded", [true], true]);
@@ -235,7 +237,7 @@ describe("an unfinished upload that needs a base", () => {
     expect((await save(work.upload)).status).toBe("deleted");
     // The base is still the workspace's own save, so it stays.
     expect([(await save(work.base)).status, await (await object(work.base)).exists()]).toEqual(["committed", true]);
-    expect(await save((await work.run.save()).snapshotId)).toMatchObject({ status: "committed", baseSnapshotId: null, parentSnapshotId: work.base });
+    expect(await save((await savedAfterLoss(work)).snapshotId)).toMatchObject({ status: "committed", baseSnapshotId: null, parentSnapshotId: work.base });
   }, 180_000);
 
   it("is opened by the script only for its own company, whole, and into an empty folder", async () => {

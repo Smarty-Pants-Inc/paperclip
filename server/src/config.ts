@@ -37,8 +37,10 @@ import {
   loadRemoteWorkspaceSnapshotCompression,
   loadRemoteWorkspaceSnapshotRetention,
   loadStorageConfig,
+  loadWorkspaceDeltaSaves,
   type RemoteWorkspaceSnapshotRetentionConfig,
   type StorageConfig,
+  type WorkspaceDeltaSaveConfig,
 } from "./storage/config.js";
 
 if (!isCloudManagedInstance()) {
@@ -110,6 +112,8 @@ export interface Config extends StorageConfig {
   nativeHarnessBackupExpirationDays: number;
   nativeRunnerEvidenceRetentionDays: number;
   remoteWorkspaceSnapshotRetention: RemoteWorkspaceSnapshotRetentionConfig;
+  /** Read here only so that a wrong value stops the start. Each save reads it anew. */
+  remoteWorkspaceDeltaSaves?: WorkspaceDeltaSaveConfig;
   nativeWorkspaceSyncRetentionEnabled: boolean;
   nativeWorkspaceSyncRetentionDryRun: boolean;
   nativeWorkspaceSyncRetentionDays: number;
@@ -448,6 +452,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeHarnessBackupExpirationDays,
     nativeRunnerEvidenceRetentionDays,
     remoteWorkspaceSnapshotRetention: loadRemoteWorkspaceSnapshotRetention(),
+    remoteWorkspaceDeltaSaves: loadWorkspaceDeltaSaves(),
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",
     nativeWorkspaceSyncRetentionDryRun: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DRY_RUN === "true",
     nativeWorkspaceSyncRetentionDays,

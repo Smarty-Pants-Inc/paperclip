@@ -14,8 +14,8 @@ const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", 
 
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 
-/** A row that names a base is a later build's save. This build can't finish it, so an upload of it ends only in the cleanup,
- * which reports it first. */
+/** The upload of an unfinished save that names a base can hold the only copy of a file, also beside a newer whole save, so it ends
+ * only in the cleanup, which reports it first. */
 export function retirableRemoteSnapshotLedgerCondition(): SQL {
   return and(sql`${executionWorkspaceSnapshots.status} = 'pending'`, isNull(executionWorkspaceSnapshots.objectKey),
     not(keptUnfinishedUpload()),
