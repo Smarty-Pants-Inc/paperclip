@@ -987,9 +987,10 @@ export async function captureRemoteWorkspaceArchive(input: {
   /**
    * Have the sandbox make a delta of the archive it has captured, against `base`. The folder is read once for both. The delta
    * is what comes back, and `whole` gets the whole archive if the delta is refused; with `beside` it is the other way round.
-   * When the sandbox makes none, the whole archive comes back alone. Without a base it only keeps the list of this save, `saveId`.
+   * When the sandbox makes none, the whole archive comes back alone, and `noDelta` says why, if it tried. Without a base it only keeps the
+   * list of this save, `saveId`. All of it takes the sandbox `limitMs` at most.
    */
-  delta?: { saveId: string; base: { snapshotId: string; manifestDigest: string } | null; beside: boolean };
+  delta?: { saveId: string; base: { snapshotId: string; manifestDigest: string } | null; beside: boolean; limitMs: number };
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1013,8 +1014,10 @@ export async function captureRemoteWorkspaceArchive(input: {
 }
 
 type SaveCapture = Parameters<typeof captureRemoteWorkspaceArchive>[0];
-/** How long the end of a turn can wait for the sandbox to make a delta. Past it the save is whole. */
-const DELTA_LIMIT_MS = 30_000;
+/** How long the end of a turn can wait for the sandbox to make a delta, the count of Git's objects included. Past it the save is whole. */
+export const DELTA_LIMIT_MS = 30_000;
+/** What the sandbox spent on a delta, in milliseconds, and why there is none if it failed. */
+type DeltaWork = { deltaMs?: number; noDelta?: "too_slow" | "sandbox" };
 /** A smaller folder is saved whole, and so is one that is larger than a server puts together. */
 export const DELTA_OVER_BYTES = 1_000_000;
 
@@ -1162,7 +1165,7 @@ async function captureSandboxWorkspaceArchive(input: SaveCapture) {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(${input.delta ? 6 : 5})],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''${input.delta ? ",PAPERCLIP_WORKSPACE_GIT_COUNTS:path.join(attempt,'git.json')" : ""}}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...process.argv.slice(${input.delta ? 6 : 5})],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''${input.delta ? ",PAPERCLIP_WORKSPACE_GIT_COUNTS:path.join(attempt,'git.json'),PAPERCLIP_WORKSPACE_GIT_COUNTS_MS:String(JSON.parse(delta).limitMs)" : ""}}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1177,10 +1180,13 @@ async function captureSandboxWorkspaceArchive(input: SaveCapture) {
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
 ${!input.delta ? "" : String.raw`   // The whole archive is finished and stays as it is, whatever happens here.
-   try{const name='delta-'+require('node:crypto').randomUUID()+'.pcws',from=result.layout==='captured'?canonical:directory;
+   const {limitMs,...wanted}=JSON.parse(delta),from=result.layout==='captured'?canonical:directory,countsPath=path.join(from,'git.json'),began=Date.now();
+   const counted=await fs.readFile(countsPath,'utf8').then(JSON.parse).catch(()=>null),spent=()=>(counted?.ms??0)+Date.now()-began;
+   try{const name='delta-'+require('node:crypto').randomUUID()+'.pcws',left=limitMs-spent();if(left<=0)throw Object.assign(Error(),{killed:true});
     const {stdout}=await promisify(cp.execFile)(process.execPath,[helper,'delta',path.join(from,'workspace.pcws'),path.join(directory,name),result.manifestDigest,
-     JSON.stringify({...JSON.parse(delta),countsPath:path.join(from,'git.json')})],{maxBuffer:1048576,timeout:${DELTA_LIMIT_MS}});
-    const {sha256,byteSize}=JSON.parse(stdout);if(byteSize)result.delta={name,sha256,byteSize};}catch(e){result.delta={failed:String(e?.stderr??'').trim()||failureDetail(e)||'unknown'};}
+     JSON.stringify({...wanted,countsPath})],{maxBuffer:1048576,timeout:left,killSignal:'SIGKILL'});
+    const {sha256,byteSize}=JSON.parse(stdout);result.delta=byteSize?{name,sha256,byteSize,ms:spent()}:{ms:spent()};
+   }catch(e){result.delta={failed:e?.killed?'too_slow':String(e?.stderr??'').trim()||failureDetail(e)||'unknown',ms:spent()};}
 `}   process.stdout.write(JSON.stringify(Number.isSafeInteger(availableBytes)&&availableBytes>=0?{...result,availableBytes}:result));}finally{if(attempt)await fs.rm(attempt,{recursive:true,force:true});}
   })().catch(error=>{
    const gitOperation='remote_workspace_archive_git_operation_in_progress: finish or abort the Git operation before saving the workspace';
@@ -1200,11 +1206,11 @@ ${!input.delta ? "" : String.raw`   // The whole archive is finished and stays a
   const args = ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)];
   if (input.delta) args.push(JSON.stringify({ saveId: input.delta.saveId, base: input.delta.base,
     listPath: path.posix.join(input.remoteCwd, ".paperclip-runtime", "workspace-save-base", "list.json"),
-    overBytes: DELTA_OVER_BYTES, upToBytes: COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES }));
+    overBytes: DELTA_OVER_BYTES, upToBytes: COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES, limitMs: input.delta.limitMs }));
   if (input.compressFiles) args.push(String(COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES), String(COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES));
   else if (input.checkedGit) args.push("0", "0");
   if (input.checkedGit) args.push(JSON.stringify({ states: input.checkedGit.states, packs: input.checkedGit.packs }));
-  const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs + (input.delta ? DELTA_LIMIT_MS : 0));
+  const runCapture = () => command(input.target, "capture", args, undefined, captureTimeoutMs + (input.delta?.limitMs ?? 0));
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
@@ -1221,7 +1227,7 @@ ${!input.delta ? "" : String.raw`   // The whole archive is finished and stays a
   const { layout, availableBytes, delta, gitCheck: reportedGitCheck, gitCheckRuns: reportedGitCheckRuns, ...receipt } = JSON.parse(output) as {
     manifestDigest: string; sha256: string; byteSize: number; entries: number; layout: "legacy" | "captured"; availableBytes?: number;
     gitCheck?: unknown; gitCheckRuns?: unknown;
-    delta?: { name: string; sha256: string; byteSize: number; failed?: unknown };
+    delta?: { name?: string; sha256?: string; byteSize?: number; failed?: unknown; ms?: number };
   };
   const gitCheck = readWorkspaceGitCheck(reportedGitCheck), gitCheckRuns = readWorkspaceGitCheckRuns(reportedGitCheckRuns);
   const sandboxAvailableBytes = typeof availableBytes === "number" && Number.isSafeInteger(availableBytes) && availableBytes >= 0
@@ -1243,11 +1249,14 @@ ${!input.delta ? "" : String.raw`   // The whole archive is finished and stays a
   const whole = () => fetchCapturedArchive(input, sandboxArchive, receipt, gitCheck, sandboxAvailableBytes);
   if (delta?.failed !== undefined) logger.warn({ operationId: input.operationId, cause: /^[\w= ]{1,300}$/.test(String(delta.failed)) ? delta.failed : "unknown" },
     "The sandbox made no delta of a workspace save, so there is only the whole one");
-  if (!input.delta?.base || !delta || !/^delta-[a-f0-9-]{36}\.pcws$/.test(delta.name) || !/^[a-f0-9]{64}$/.test(delta.sha256)
-    || !Number.isSafeInteger(delta.byteSize) || delta.byteSize <= 0) return whole();
-  const small = () => fetchCapturedArchive({ ...input, timing: input.delta!.beside ? {} : timing }, path.posix.join(staged.directory, delta.name),
-    { ...receipt, sha256: delta.sha256, byteSize: delta.byteSize }, gitCheck, sandboxAvailableBytes);
-  return input.delta.beside ? { ...await whole(), beside: small } : { ...await small(), whole };
+  const work: DeltaWork = { ...(Number.isSafeInteger(delta?.ms) && delta!.ms! >= 0 ? { deltaMs: delta!.ms } : {}),
+    ...(delta?.failed === undefined ? {} : { noDelta: delta.failed === "too_slow" ? "too_slow" : "sandbox" }) };
+  if (!input.delta?.base || !delta?.name || !/^delta-[a-f0-9-]{36}\.pcws$/.test(delta.name) || !delta.sha256 || !/^[a-f0-9]{64}$/.test(delta.sha256)
+    || !Number.isSafeInteger(delta.byteSize) || delta.byteSize! <= 0) return { ...await whole(), ...work };
+  const { name, sha256, byteSize } = delta as { name: string; sha256: string; byteSize: number };
+  const small = () => fetchCapturedArchive({ ...input, timing: input.delta!.beside ? {} : timing }, path.posix.join(staged.directory, name),
+    { ...receipt, sha256, byteSize }, gitCheck, sandboxAvailableBytes);
+  return input.delta.beside ? { ...await whole(), ...work, beside: small } : { ...await small(), ...work, whole };
 }
 
 async function fetchCapturedArchive(input: SaveCapture, sandboxArchive: string, receipt: CapturedWorkspaceReceipt, gitCheck: WorkspaceGitCheck | null,
