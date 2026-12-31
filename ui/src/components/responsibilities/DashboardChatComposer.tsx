@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { X } from "lucide-react";
+import { useCreationUploads } from "@/components/task-chat/useCreationUploads";
+import { agentChatsApi } from "@/api/agentChats";
+import { issuesApi } from "@/api/issues";
 import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
@@ -71,6 +74,13 @@ export function DashboardChatComposer({
   // an uncertain failure is recognised by the server instead of sent twice.
   const request = useRef<{ key: string; id: string } | null>(null);
 
+  const { uploads, receipts } = useCreationUploads(JSON.stringify([companyId, userId, value]), files, async file => {
+    const agentId = agentIdFromChatValue(value);
+    if (!agentId) throw new Error("Choose an agent to talk to.");
+    const chat = await agentChatsApi.ensure(companyId, agentId);
+    return issuesApi.uploadAttachment(companyId, chat.id, file);
+  });
+
   const submit = useCallback(
     async (text: string, _mode: unknown, settings: ComposerRunSettings | null) => {
       const agent = agents.find((candidate) => candidate.id === agentIdFromChatValue(value));
@@ -82,7 +92,7 @@ export function DashboardChatComposer({
       if (request.current?.key !== key) request.current = { key, id: crypto.randomUUID() };
       setError(null);
       try {
-        await startChat({ agent, body: text, files: files.map((staged) => staged.file), runSettings: settings, clientRequestId: request.current.id });
+        await startChat({ agent, body: text, attachments: receipts, runSettings: settings, clientRequestId: request.current.id });
         request.current = null;
         setBody("");
         setFiles([]);
@@ -90,7 +100,7 @@ export function DashboardChatComposer({
         setError(`Couldn’t start the chat with ${agent.name}. ${describeError(failure).body}`);
       }
     },
-    [agents, files, startChat, value],
+    [agents, files, receipts, startChat, value],
   );
 
   if (!loaded) return null;
@@ -137,6 +147,7 @@ export function DashboardChatComposer({
           setError(null);
         }}
         creation={{
+          uploads,
           value: body,
           onChange: (next) => {
             setBody(next);
@@ -145,7 +156,7 @@ export function DashboardChatComposer({
           onSubmit: submit,
           submitLabel: "Send",
           onSelectFiles: (picked) => setFiles((current) => [...current, ...picked.map((file) => ({ id: crypto.randomUUID(), file }))]),
-          images: images.map((staged) => ({ id: staged.id, name: staged.file.name, file: staged.file })),
+          images: images.map((staged) => ({ id: staged.id, name: staged.file.name, file: staged.file, status: uploads.status(staged.id) })),
           onRemoveImage: removeFile,
           runSettings,
           onRunSettingsChange: setRunSettings,

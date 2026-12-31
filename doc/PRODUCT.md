@@ -207,7 +207,12 @@ adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
 restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter
 submits.
 
-New-task submission closes the composer immediately and saves in the background.
+Enter or Send while a picture uploads holds the current draft. The composer
+shows that it will send after the last upload. Editing the draft, changing files
+or models, stopping the reply, or leaving the chat cancels the hold. A failed
+upload keeps the draft for an explicit retry or removal, without sending it.
+
+Once its pictures are ready, new-task submission closes the composer and saves in the background.
 The person can start another task while earlier requests are pending. A failed
 save restores its submitted draft and files. If another draft is open, it stays
 intact and offers a retry for the saved request. Each request retains its own

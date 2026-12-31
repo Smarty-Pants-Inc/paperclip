@@ -173,7 +173,7 @@ test("new-task images survive reload, retain bytes, and clear after creation", a
   await expect(editor).toContainText("Keep the caption and image after reload.");
   await expect(dialog.getByRole("img", { name: "board-fresh.png", exact: true })).toBeVisible();
   const upload = page.waitForResponse((response) => response.request().method() === "POST"
-    && /\/issues\/[^/]+\/attachments$/.test(new URL(response.url()).pathname));
+    && new URL(response.url()).pathname.endsWith("/assets/images"));
   await dialog.getByRole("button", { name: "Create task", exact: true }).click();
   const attachment = await body<Attachment>(await upload);
   const content = await request.get(attachment.contentPath);

@@ -100,6 +100,7 @@ import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeov
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPausedTakeover";
+import type { CreationUploads } from "./useCreationUploads";
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
 import { ComposerRunSettingsPicker } from "./ComposerRunSettingsPicker";
 import { TaskChatComposerBar } from "./TaskChatComposerBar";
@@ -173,6 +174,8 @@ interface TaskChatComposerProps {
     sandbox?: ComposerSandboxSize;
     onSelectFiles: (files: File[]) => void;
     images?: ComposerImageAttachment[];
+    uploads?: CreationUploads;
+    draftContext?: string;
     onRemoveImage?: (id: string) => void;
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
@@ -499,25 +502,35 @@ export function TaskChatComposer({
     draftKey: typeof draftKey;
     owner: string | undefined;
     body: string;
-    attachments: ComposerAttachment[];
+    fileIds: string[];
+    creationKey: string | undefined;
+    context: string | undefined;
+    assignee: string;
+    mode?: ChatSendMode;
+    reopenTask: boolean;
+    failed?: boolean;
     sendingIds: ReadonlySet<string> | null;
     runSettings: ComposerRunSettings | null;
   };
   const heldSendRef = useRef<HeldSend | null>(null);
   const [heldSend, setHeldSend] = useState<HeldSend | null>(null);
+  const cancelHeldSend = useCallback(() => {
+    heldSendRef.current = null;
+    setHeldSend(null);
+  }, []);
   const changeLocalRunSettings = useCallback((next: ComposerRunSettings | null) => {
     const current = localRunSettingsRef.current;
     if (current === next || (current && next && current.model === next.model &&
         current.effort === next.effort && current.fast === next.fast)) return;
-    heldSendRef.current = null;
+    cancelHeldSend();
     localRunSettingsRef.current = next;
     setLocalRunSettings(next);
-  }, []);
+  }, [cancelHeldSend]);
   const setRunSettings = creation ? creation.onRunSettingsChange : changeLocalRunSettings;
   useEffect(() => changeLocalRunSettings(null), [draftKey, currentAssigneeValue, changeLocalRunSettings]);
   function stopResponse() {
     // Stop cancels a pending Enter, not the draft it was meant to send.
-    heldSendRef.current = null;
+    cancelHeldSend();
     return stopControl.stop();
   }
   function setAttachments(
@@ -529,11 +542,11 @@ export function TaskChatComposer({
       typeof update === "function" ? update(attachmentsRef.current) : update;
     const held = heldSendRef.current;
     if (held) {
-      // Completing the previous send only removes its own files. Any change
-      // to the next draft's files, including a new upload, needs another Enter.
+      // Receiving an upload replaces the object but keeps its local id. A
+      // retry, addition or removal changes the selection and needs a new Send.
       const draft = next.filter(item => !held.sendingIds?.has(item.id));
-      if (draft.length !== held.attachments.length || draft.some((item, i) => item !== held.attachments[i])) {
-        heldSendRef.current = null;
+      if (draft.length !== held.fileIds.length || draft.some((item, i) => item.id !== held.fileIds[i])) {
+        cancelHeldSend();
       }
     }
     attachmentsRef.current = next;
@@ -578,15 +591,6 @@ export function TaskChatComposer({
   // setAttachments reads refs only.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   [draftKey]);
-  useEffect(() => {
-    if (!heldSend) return;
-    setHeldSend(null);
-    if (heldSendRef.current !== heldSend) return;
-    heldSendRef.current = null;
-    if (heldSend.draftKey === draftKey && heldSend.owner === draftOwner && !queuedEdit &&
-        !submittingRef.current && bodyRef.current === heldSend.body &&
-        localRunSettingsRef.current === heldSend.runSettings) void submit();
-  }, [heldSend]);
   const pendingDraftRef = useRef<{
     draftKey: string;
     attemptId: string;
@@ -599,7 +603,7 @@ export function TaskChatComposer({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
   function changeBody(value: string) {
-    if (heldSendRef.current && value !== heldSendRef.current.body) heldSendRef.current = null;
+    if (heldSendRef.current && value !== heldSendRef.current.body) cancelHeldSend();
     bodyRef.current = value;
     if (creation) {
       creation.onChange(value);
@@ -908,6 +912,7 @@ export function TaskChatComposer({
   }
 
   function changeMode(mode: IssueWorkMode) {
+    cancelHeldSend();
     modeChoiceGeneration.current += 1;
     setPendingMode(mode);
     if (creation) void onWorkModeChange?.(mode);
@@ -1116,8 +1121,37 @@ export function TaskChatComposer({
   const namespace = typeof agentModel === "string" && agentModel.includes("/") ? agentModel.split("/")[0] : null;
   const selectedModel = retryChoice && namespace && !retryChoice.model.includes("/") ? `${namespace}/${retryChoice.model}` : retryChoice?.model;
   const changedModel = Boolean(selectedModel && selectedModel !== modelRetry?.rejectedModel);
-  const uploadPending = attachments.some((item) => item.status === "uploading");
-  const uploadFailed = attachments.some((item) => item.status === "error");
+  const uploads = creation?.uploads;
+  const uploadPending = uploads?.pending || attachments.some((item) => item.status === "uploading");
+  const uploadFailed = uploads?.failed || attachments.some((item) => item.status === "error");
+
+  // Observe the committed draft, not the render that began the upload. The
+  // previous send and the last upload may finish in either order.
+  useEffect(() => {
+    if (!heldSend || heldSendRef.current !== heldSend) return;
+    if (disabled || pause || queuedEdit || uncertainSubmission || creation?.submitDisabled ||
+        heldSend.draftKey !== draftKey || heldSend.owner !== draftOwner ||
+        heldSend.creationKey !== uploads?.key || heldSend.context !== creation?.draftContext ||
+        heldSend.assignee !== assigneeValue || heldSend.body !== bodyRef.current ||
+        heldSend.runSettings !== runSettings) {
+      cancelHeldSend();
+      return;
+    }
+    if (heldSend.failed) {
+      if (!uploadFailed) cancelHeldSend();
+      return;
+    }
+    if (uploadFailed) {
+      // Retain only the notice, never an instruction to send after Retry.
+      const failed = { ...heldSend, failed: true };
+      heldSendRef.current = failed;
+      setHeldSend(failed);
+      return;
+    }
+    if (submittingRef.current || uploadPending || (uploads && !uploads.ready)) return;
+    cancelHeldSend();
+    void submit(heldSend.mode, heldSend.reopenTask);
+  });
   const takeoverVisible = Boolean(takeover && !pause);
   const { element: takeoverElement, playing: revealChoices } = useVisibleWelcomeEntry<HTMLElement>(
     Boolean(onWelcomeChoicesRevealed), takeoverVisible,
@@ -1198,10 +1232,19 @@ export function TaskChatComposer({
     showSecondaryStop, showStop, splitSend, noteOnly].join("|");
   useLayoutEffect(() => fitPhoneRow(), [fitPhoneRow, phoneControls]);
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
-    uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
+    (uploadFailed && !uploads) || Boolean(creation?.submitDisabled) || (!uploadPending && body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
 
   async function submit(mode?: ChatSendMode, reopenTask = false) {
-    if (disabled || (pause && !canResetPausedConversation)) return;
+    if (disabled || (pause && !canResetPausedConversation) || uncertainSubmission) return;
+    function holdSend() {
+      const held: HeldSend = {
+        draftKey, owner: draftOwner, body: bodyRef.current, runSettings, assignee: assigneeValue,
+        fileIds: draftAttachments.map(item => item.id), sendingIds: sendingAttachmentIds,
+        creationKey: uploads?.key, context: creation?.draftContext, mode, reopenTask,
+      };
+      heldSendRef.current = held;
+      setHeldSend(held);
+    }
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
       if (parseSwarmCommand(bodyRef.current)) {
@@ -1218,7 +1261,17 @@ export function TaskChatComposer({
         editorRef.current?.clear();
         return;
       }
-      if (submittingRef.current || uploadPending || uploadFailed || creation.submitDisabled || (!bodyRef.current.trim() && !creation.canSubmitWithoutBody)) return;
+      if (submittingRef.current || creation.submitDisabled || (!bodyRef.current.trim() && !creation.canSubmitWithoutBody)) return;
+      if (uploads && !uploads.ready) {
+        holdSend();
+        uploads.start();
+        return;
+      }
+      if (uploadFailed) return;
+      if (uploadPending) {
+        holdSend();
+        return;
+      }
       submittingRef.current = true;
       setSubmitting(true);
       setActionError(null);
@@ -1237,6 +1290,11 @@ export function TaskChatComposer({
       draftKey && !queuedEdit ? loadDraftSubmission(draftKey) : null;
     if (retained && !submitting) {
       setUncertainSubmission(retained);
+      return;
+    }
+    if (uploadFailed) return;
+    if (uploadPending) {
+      if (!queuedEdit) holdSend();
       return;
     }
     const submittedBody = bodyRef.current;
@@ -1340,23 +1398,10 @@ export function TaskChatComposer({
       }
       return;
     }
-    if (
-      (!trimmed && attachedRefs.length === 0) ||
-      uploadPending ||
-      uploadFailed ||
-      uncertainSubmission ||
-      disabled
-    )
-      return;
+    if (!trimmed && attachedRefs.length === 0) return;
     if (submittingRef.current) {
-      if (!queuedEdit) {
-        // Only hold what was in the next draft at this Enter, not files still
-        // displayed optimistically on the previous message.
-        const files = submittedAttachments.filter(item => !sendingAttachmentIds?.has(item.id));
-        if (trimmed || files.some(item => item.status === "attached" && item.contentPath && !item.inline)) {
-          heldSendRef.current = { draftKey, owner: draftOwner, body: submittedBody, attachments: files, sendingIds: sendingAttachmentIds, runSettings: submittedRunSettings };
-        }
-      }
+      if (!queuedEdit && (trimmed || draftAttachments.some(item =>
+        item.status === "attached" && item.contentPath && !item.inline))) holdSend();
       return;
     }
 
@@ -1561,9 +1606,7 @@ export function TaskChatComposer({
       setSendingAttachmentIds(null);
       submittingRef.current = false;
       setSubmitting(false);
-      const held = heldSendRef.current;
-      if (held && saved && held.draftKey === draftKey && mountedTaskKey.current === draftKey) setHeldSend(held);
-      else heldSendRef.current = null;
+      if (!saved && heldSendRef.current?.draftKey === draftKey) cancelHeldSend();
     }
   }
 
@@ -1999,6 +2042,15 @@ export function TaskChatComposer({
               <p className="text-xs text-muted-foreground">Send /new to start a fresh session and resume this conversation.</p>
             </div>
           ) : null}
+          {heldSend?.failed && uploadFailed ? (
+            <p role="alert" className="mb-1 text-sm text-destructive">
+              The upload failed, so this message wasn't sent. Try the upload again, or remove the file.
+            </p>
+          ) : heldSend && uploadPending ? (
+            <p role="status" className="mb-1 text-sm text-muted-foreground">
+              This message goes out as soon as the upload is finished.
+            </p>
+          ) : null}
           <ComposerImageAttachments
             images={creation?.images ?? imageAttachments}
             disabled={disabled || !!uncertainSubmission || submitting || creation?.readOnly}
@@ -2006,7 +2058,7 @@ export function TaskChatComposer({
               if (creation) creation.onRemoveImage?.(id);
               else removeUpload(id);
             }}
-            onRetry={creation ? undefined : (id) => {
+            onRetry={creation ? uploads?.start : (id) => {
               const image = attachments.find(item => item.id === id);
               if (image) retryUpload(image);
             }}
@@ -2285,9 +2337,9 @@ export function TaskChatComposer({
                       ? "Queue as new message"
                       : "Save queued message"
                     : uploadPending
-                      ? "Waiting for upload to finish"
+                      ? "Send when the upload finishes"
                       : uploadFailed
-                        ? "Remove the failed attachment to send"
+                        ? uploads ? "Retry the upload and send" : "Retry or remove the failed attachment to send"
                         : `${creation?.submitLabel ?? defaultSendLabel} (${defaultKey})`
               }
               aria-label={

@@ -58,6 +58,8 @@ import { InlineEntitySelector, type InlineEntityOption } from "./InlineEntitySel
 import { getTrustPreset } from "../lib/trust-policy-ui";
 import { useStagedIssueFiles } from "../hooks/useStagedIssueFiles";
 import { readStagedIssueFiles, writeStagedIssueFiles, type StagedIssueFile } from "../lib/staged-issue-files";
+import { assetsApi } from "@/api/assets";
+import { useCreationUploads } from "./task-chat/useCreationUploads";
 import { isImageAttachment } from "./task-chat/task-chat-attachments";
 import { hasActiveCloudTrialAgents, requestCloudTrialConnectModal, type CloudTrialInferenceStatusCompat } from "@/lib/cloud-trial-gate";
 
@@ -69,7 +71,7 @@ const PENDING_CREATE_KEY = "paperclip:issue-draft:pending-create";
  * The create request keeps file names for reconciliation. File bytes are stored
  * separately in the account- and company-scoped browser draft.
  */
-type PendingCreate = { fingerprint: string; data: Record<string, unknown>; stagedFileNames?: string[]; draft?: IssueDraft; requiresOriginalFiles?: boolean };
+type PendingCreate = { fingerprint: string; data: Record<string, unknown>; stagedFileNames?: string[]; imageReferences?: string; draft?: IssueDraft; requiresOriginalFiles?: boolean };
 
 function isPendingCreate(value: unknown): value is PendingCreate {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -78,6 +80,7 @@ function isPendingCreate(value: unknown): value is PendingCreate {
     typeof row.fingerprint === "string" &&
     !!row.data && typeof row.data === "object" && !Array.isArray(row.data) &&
     typeof (row.data as Record<string, unknown>).companyId === "string" &&
+    (row.imageReferences === undefined || typeof row.imageReferences === "string") &&
     (row.requiresOriginalFiles === undefined || typeof row.requiresOriginalFiles === "boolean") &&
     (row.draft === undefined || (isRecord(row.draft) && typeof row.draft.title === "string" && typeof row.draft.description === "string")) &&
     (row.stagedFileNames === undefined ||
@@ -814,7 +817,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       }
       const result = await createIssue.mutateAsync({
         ...(payload.data as { companyId: string }),
-        stagedFiles: stagedFiles ?? [],
+        // Draft assets referenced in the description are bound by the server
+        // in the create transaction. Never upload those bytes a second time.
+        ...(payload.imageReferences ? {
+          description: [payload.data.description, payload.imageReferences].filter(Boolean).join("\n\n"),
+        } : {}),
+        stagedFiles: payload.imageReferences ? stagedFiles!.filter(item => !isStagedImage(item)) : stagedFiles ?? [],
         idempotencyKey,
       });
       if (payload.draft && stagedFiles?.length) {
@@ -1316,6 +1324,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       createRequestRef.current = request;
     }
     let createPayload: PendingCreate = {
+      ...(imageReceipts.length ? {
+        imageReferences: imageReceipts.map((receipt, i) => {
+          const name = stagedImages[i]!.file.name.replace(/[\\[\]]/g, "\\$&").replace(/[\r\n]/g, " ");
+          return `![${name}](${receipt.contentPath})`;
+        }).join("\n"),
+      } : {}),
       fingerprint, data: { ...createData, allowDuplicate: true, navigateOnCreate: newIssueDefaults.navigateOnCreate === true },
       draft: { title: currentTitle, description: currentDescription, status, priority, assigneeValue,
         reviewerValue, approverValue, watchdogAgentId, watchdogInstructions, projectId, projectWorkspaceId,
@@ -1462,6 +1476,11 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   );
   const stagedDocuments = stagedFiles.filter((file) => file.kind === "document");
   const isStagedImage = (item: StagedIssueFile) => isImageAttachment({ name: item.file.name, url: "", contentType: item.file.type });
+  const stagedImages = stagedFiles.filter(isStagedImage);
+  const { uploads, receipts: imageReceipts } = useCreationUploads(
+    JSON.stringify([effectiveCompanyId, draftOwner]), stagedImages,
+    file => assetsApi.uploadImage(effectiveCompanyId!, file, "issues/drafts"),
+  );
   const stagedAttachments = stagedFiles.filter((file) => file.kind === "attachment" && !isStagedImage(file));
 
   const handleProjectChange = useCallback(
@@ -1654,7 +1673,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 submitLabel: isSubIssueMode ? "Create sub-task" : "Create task",
                 canSubmitWithoutBody: Boolean(title.trim()),
                 onSelectFiles: stageFiles,
-                images: stagedFiles.filter(isStagedImage).map(item => ({ id: item.id, name: item.file.name, file: item.file })),
+                uploads,
+                draftContext: JSON.stringify([title, ...stagedFiles.map(item => item.id)]),
+                images: stagedImages.map(item => ({ id: item.id, name: item.file.name, file: item.file, status: uploads.status(item.id) })),
                 onRemoveImage: removeStagedFile,
                 runSettings: composerSettings,
                 onRunSettingsChange: setComposerSettings,
