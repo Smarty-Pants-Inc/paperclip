@@ -251,7 +251,7 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     ]);
   };
 
-  it.each([true, false].flatMap(streamlined => ["done", "cancelled"].map(issueStatus => ({ streamlined, issueStatus }))))("removes failures, stops, waits and stored notices on $issueStatus tasks (streamlined=$streamlined)", ({ streamlined, issueStatus }) => {
+  it.each([true, false].flatMap(streamlined => ["done", "cancelled"].map(issueStatus => ({ streamlined, issueStatus }))))("keeps answer endings without active recovery notices on $issueStatus tasks (streamlined=$streamlined)", ({ streamlined, issueStatus }) => {
     streamlinedState.enabled = streamlined;
     setTranscript("failed");
     const pausedAgent = { id: "agent", name: "Assistant", status: "paused", pauseReason: "manual" } as Agent;
@@ -279,8 +279,17 @@ describe.each(["legacy", "native"] as const)("historical %s system status", (run
     expect(container.textContent).toContain("Saved the useful response.");
     expect(container.textContent).toContain("Please keep this message.");
     expect(container.textContent).toContain("New session");
-    for (const status of ["Run failed", "Stopped", "Worked", "Run cancelled", "Waiting to resume", "Recovery pending", "Run completed", "previous execution needs"]) {
+    for (const status of ["Run failed", "Stopped", "Worked", "Waiting to resume", "Recovery pending", "Run completed", "previous execution needs"]) {
       expect(container.textContent).not.toContain(status);
+    }
+    if (runtimeMode === "native") {
+      // Keep the recorded outcome of each turn, not a new error or retry action.
+      const endings = [...container.querySelectorAll('[data-testid="task-chat-answer-end-state"]')];
+      expect(endings.map(node => node.textContent)).toEqual(["Couldn't finish after 29s", "Run cancelled after 29s"]);
+      expect(container.textContent?.match(/Run cancelled/g)).toHaveLength(1);
+      expect(container.querySelector('[data-testid="task-chat-run-failed-try-again"]')).toBeNull();
+    } else {
+      expect(container.textContent).not.toContain("Run cancelled");
     }
     if (runtimeMode === "legacy") {
       const activity = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.startsWith("Activity"));
