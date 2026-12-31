@@ -103,6 +103,12 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     && (!cursor || kind >= cursor.sourceKind));
   if (!selected.length) return null;
   if (sourceId !== undefined && !CANONICAL_UUID.test(sourceId)) return null;
+  // Fork: a page of earlier kinds can crowd out every failed run. When no task filter needs
+  // the binding, unpack it only for runs that survive the final sort and limit.
+  const deferRunBinding = !issueIds.length && selected.length > 1 && selected.includes("failed_run");
+  const issueId = deferRunBinding ? sql`case when s.source_kind = 'failed_run' then (
+    select ${sources.failed_run.issueId} from heartbeat_runs r where r.company_id = s.company_id and r.id = s.source_id::uuid
+  ) else s.issue_id end` : sql`s.issue_id`;
   const branches = selected.map(kind => {
     const source = sources[kind];
     const conditions: SQL[] = [source.where, sql`company.status = 'active'`];
@@ -124,14 +130,14 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     const retention = kind === "blocker_attention" ? sql`` : sql`left join decision_retention retention on retention.company_id = ${source.companyId}
       and retention.source_kind = ${kind} and retention.source_id = ${source.id}::text`;
     return sql`(select ${kind}::text as source_kind, ${source.id}::text as source_id, ${source.companyId} as company_id,
-        ${source.activityAt} as activity_at, ${source.issueId} as issue_id
+        ${source.activityAt} as activity_at, ${deferRunBinding && kind === "failed_run" ? sql`null::text` : source.issueId} as issue_id
       from ${from} inner join companies company on company.id = ${source.companyId} ${retention}
       where ${sql.join(conditions, sql` and `)}
       order by ${source.id}::text limit ${CANDIDATE_PAGE_SIZE})`;
   });
   return sql`with source_candidates(source_kind, source_id, company_id, activity_at, issue_id) as (${sql.join(branches, sql` union all `)})
     select s.source_kind as "sourceKind", s.source_id as "sourceId", s.company_id as "companyId",
-      s.issue_id as "issueId", s.activity_at::text as "activityAt", ceil(extract(epoch from s.activity_at) * 1000 + ${archiveDelay}) as "deadlineAt"
+      ${issueId} as "issueId", s.activity_at::text as "activityAt", ceil(extract(epoch from s.activity_at) * 1000 + ${archiveDelay}) as "deadlineAt"
     from source_candidates s order by s.source_kind, s.source_id limit ${CANDIDATE_PAGE_SIZE}`;
 }
 
