@@ -357,6 +357,47 @@ it("an edit of the pool at the moment when a task begins to wait is not missed",
   expect(t.turns()).toBe(1);
 }, 60_000);
 
+it("a due turn follows its new account even if the old one is removed before dispatch", async () => {
+  const f = await connection("DUE"), next = await f.account("Second");
+  await f.settings({ onHold: true }).expect(200);
+  await f.settings({ onHold: true }, next.connectionId).expect(200);
+  const [task, chat] = await waiting(f, ["board", "chat"]);
+  await f.settings({ onHold: false }).expect(200);
+  for (const t of [task!, chat!]) {
+    expect((await t.settled()).scheduledRetryAt).not.toBeNull();
+    await t.move(next);
+  }
+  await request(f.app).delete(`/api/tool-connections/${f.connectionId}`).expect(200);
+  await f.work(later());
+  expect([task!.turns(), chat!.turns()]).toEqual([0, 0]);
+  await f.settings({ onHold: false }, next.connectionId).expect(200);
+  await f.work(later());
+  expect([task!.turns(), chat!.turns()]).toEqual([1, 1]);
+}, 90_000);
+
+it("a pinned reply survives a revoke and lift, then resumes only on its own account", async () => {
+  const f = await connection("PIN"), otherAccount = await f.account("Second");
+  const poolId = await (await poolPlugin(f)).save([f, otherAccount]);
+  const task = await f.task("board", undefined, { mode: "router", connectionId: poolId });
+  await task.dispatch();
+  await f.work();
+  const grants = async () => (await task.runs()).filter(r => r.status === "succeeded")
+    .map(r => (r.contextSnapshot?.aiConnection as { grantId: string }).grantId);
+  expect(await grants()).toEqual([f.grantId]);
+  await f.settings({ onHold: true }).expect(200);
+  await task.reply("Another question");
+  await f.work();
+  expect((await task.shown()).canRetry).toBe(false);
+  await request(f.app).delete(`/api/tool-connections/${f.connectionId}/grants/${f.grantId}`).expect(200);
+  await f.settings({ onHold: false }).expect(200);
+  await f.work(later());
+  expect(task.turns()).toBe(1);
+  await f.account("Plan", null, f.connectionId);
+  await f.work(later());
+  expect(await grants()).toEqual([f.grantId, f.grantId]);
+  expect(task.turns()).toBe(2);
+}, 90_000);
+
 it("a pool passes over an account on hold, and a task that is tied to it waits", async () => {
   const f = await connection("POL");
   const second = await f.account("Second"), pool = { id: await (await poolPlugin(f)).save([f, second]) };

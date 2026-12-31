@@ -14,7 +14,7 @@ import { notifyIssueAttentionRetentionWork } from "../retention-work-notificatio
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { answerCustody } from "../question-response-delivery.js";
-import { connectionWaitOver, currentHold, holdMessage, lockConnections, poolChanged, settleConnectionWork, workWaits, type ConnectionWait } from "./connection-wait.js";
+import { detachConnectionWait, keepConnectionWait, lockConnections, poolChanged, settleConnectionWork, workWaits, type ConnectionWait } from "./connection-wait.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
@@ -122,7 +122,6 @@ import {
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
-import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -2134,12 +2133,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    if (scheduled.run.errorCode === "connection_on_hold") {
-      const hold = await currentHold(db, issue.companyId, scheduled.run.agentId, scheduled.run.responsibleUserId);
-      if (hold) return { outcome: "waiting" as const, message: holdMessage(hold), scheduledRetry: summarizeIssueScheduledRetryRun(scheduled) };
-    }
-    const contextSnapshot = {
-      ...parseObject(scheduled.run.contextSnapshot),
+    const retryRequest = {
       scheduledRetryAt: now.toISOString(),
       retryNowRequestedAt: now.toISOString(),
       retryNowRequestedByActorType: input.actor?.actorType ?? null,
@@ -2152,14 +2146,19 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
-          ...(scheduled.run.resultJson?.connectionWait ? connectionWaitOver : {}),
+          // Merge only the request. A reply may have joined the same retry
+          // since we read it; keep that input and its redaction history.
+          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(retryRequest)}::jsonb`,
+          // Keep the receipt through promotion: a revoke can race this press.
+          ...(scheduled.run.resultJson?.connectionWait ? { error: null, errorCode: null, resultJson: detachConnectionWait } : {}),
           updatedAt: now,
         })
         .where(
           and(
+            eq(heartbeatRuns.companyId, issue.companyId),
             eq(heartbeatRuns.id, scheduled.run.id),
             eq(heartbeatRuns.status, "scheduled_retry"),
+            sql`not (${keepConnectionWait()})`,
           ),
         )
         .returning()
@@ -2167,30 +2166,25 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       if (!row) return null;
 
       if (row.wakeupRequestId) {
-        const wakeupPayload = {
-          ...parseObject(
-            await tx
-              .select({ payload: agentWakeupRequests.payload })
-              .from(agentWakeupRequests)
-              .where(eq(agentWakeupRequests.id, row.wakeupRequestId))
-              .then((rows) => rows[0]?.payload ?? null),
-          ),
-          scheduledRetryAt: now.toISOString(),
-          retryNowRequestedAt: now.toISOString(),
-        };
+        const wakeupPayload = { scheduledRetryAt: now.toISOString(), retryNowRequestedAt: now.toISOString() };
         await tx
           .update(agentWakeupRequests)
           .set({
-            payload: wakeupPayload,
+            payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify(wakeupPayload)}::jsonb`,
             updatedAt: now,
           })
-          .where(eq(agentWakeupRequests.id, row.wakeupRequestId));
+          .where(and(eq(agentWakeupRequests.companyId, row.companyId), eq(agentWakeupRequests.id, row.wakeupRequestId)));
       }
 
       return row;
     });
 
     if (!updated) {
+      if (scheduled.run.resultJson?.connectionWait) {
+        const current = await getIssueRetryRun(issue.companyId, issue.id, ["scheduled_retry"]);
+        if (current) return { outcome: "waiting" as const, message: current.run.error ?? "The retry remains scheduled.",
+          scheduledRetry: summarizeIssueScheduledRetryRun(current) };
+      }
       const alreadyPromoted = await getIssueRetryRun(
         issue.companyId,
         issue.id,

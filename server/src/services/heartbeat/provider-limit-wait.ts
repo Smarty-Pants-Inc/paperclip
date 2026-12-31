@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, not, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
@@ -8,7 +8,8 @@ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON 
 import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, isAntigravityAgent, readProviderFailure,
   supportsAiConnectionUsage, type AiConnectionBinding, type AiConnectionUsage } from "@paperclipai/shared";
 import { mustWaitForAccount } from "./account-refusal.js";
-import { ACCOUNT_GONE_MESSAGE, ACCOUNT_WAIT_MESSAGE, accountActive, boundAccount, connectionWaitOver, currentAccount, holdMessage, readConnections, workHold, type ConnectionWait } from "./connection-wait.js";
+import { ACCOUNT_GONE_MESSAGE, ACCOUNT_WAIT_MESSAGE, accountActive, boundAccount, detachConnectionWait,
+  holdMessage, keepConnectionWait, readConnections, sameConnectionWait, workHold, type ConnectionWait } from "./connection-wait.js";
 import { taskProviderReset } from "./provider-reset.js";
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
@@ -311,12 +312,22 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     // A pool chooses its account later, and passes over one that is on hold. An agent that has left its pool is on its own account,
     // whatever its run still carries. Only a run that is taken up again with its saved input keeps the pool's choice.
     const poolsChoice = run.contextSnapshot?.aiRouterSelection && Object.keys(parseObject(run.runnerProfileJson?.nativeExecutionInput)).length > 0;
-    if (!binding || binding.mode === "router" || poolsChoice) return null;
+    if (!binding || poolsChoice) return null;
+    const previous = run.resultJson?.connectionWait as ConnectionWait | undefined;
+    if (binding.mode === "router") {
+      // A pinned reply has no other candidate. If the grant went away after
+      // promotion, don't let router validation turn it into a setup failure.
+      if (previous?.pin?.poolId === binding.connectionId &&
+        !await accountActive(db, run.companyId, previous.pin.grantId)) {
+        return { wait: previous, message: ACCOUNT_GONE_MESSAGE };
+      }
+      return null;
+    }
     const account = await boundAccount(db, run.companyId, run.responsibleUserId, binding);
     const config = account && (await readConnections(db, run.companyId, [account.connectionId])).get(account.connectionId);
     const hold = config && workHold(config);
     // What has waited for an account that is gone by now goes on waiting, because starting it would only fail.
-    const gone = !hold && account !== null && Boolean(run.resultJson?.connectionWait) && !await accountActive(db, run.companyId, account.grantId);
+    const gone = !hold && account !== null && Boolean(previous) && !await accountActive(db, run.companyId, account.grantId);
     // Codex and Antigravity have their own ways to deal with a refusal.
     const refusals = !hold && !gone && !isAntigravityAgent(agent) && agent.adapterType !== "codex_local" && agent.adapterConfig?.provider !== "codex"
       && account && (config?.aiRefusals as Record<string, unknown> | undefined)?.[account.grantId];
@@ -348,8 +359,10 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry", maxAttempts: 1, delayMs: 1000,
       });
       scheduled = retry.outcome === "parked" || retry.outcome === "scheduled";
-      // The agent can have moved to another account just before its wait was saved.
-      if (agentsOwn && retry.run && (await currentAccount(db, run.companyId, agent.id, run.responsibleUserId))?.grantId !== wait.grantId) {
+      // A change may have committed just before the receipt. Apply the same
+      // ownership check as the change itself. A server-selected override is
+      // deliberately different from the agent's binding, not a stale receipt.
+      if (retry.run && (agentsOwn || wait.pin || wait.pool)) {
         await releaseProviderLimitWaits(db, { companyId: run.companyId, runId: retry.run.id, reason: "ai_connection_changed" });
       }
       await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: message });
@@ -428,8 +441,14 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   if (input.grantIds && input.grantIds.length === 0) return [];
   const now = input.now ?? new Date();
   const waitRun = alias(heartbeatRuns, "provider_limit_wait_run");
-  const waiting = or(gt(heartbeatRuns.scheduledRetryAt, now), and(isNull(heartbeatRuns.scheduledRetryAt),
+  // A due connection retry is still owned until it is promoted. A move
+  // must detach that receipt too; quota retries keep their original deadlines.
+  const quotaWaiting = or(gt(heartbeatRuns.scheduledRetryAt, now), and(isNull(heartbeatRuns.scheduledRetryAt),
     eq(heartbeatRuns.scheduledRetryReason, PROVIDER_LIMIT_WAIT_RETRY_REASON)));
+  const waiting = sql`case when ${heartbeatRuns.resultJson} ? 'connectionWait' then ${input.reason === "ai_connection_changed"
+    ? not(sameConnectionWait())
+    : input.reason === "user_reply" ? not(keepConnectionWait()) : sql`false`}
+    else ${quotaWaiting} end`;
   const candidates = await db
     .select({
       id: heartbeatRuns.id,
@@ -437,8 +456,6 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       issueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
       limitGrantId: sql<string | null>`${waitRun.resultJson} #>> '{providerLimitWait,grantId}'`,
       sourceRunId: sql<string | null>`${waitRun.resultJson} #>> '{providerLimitWait,sourceRunId}'`,
-      responsibleUserId: heartbeatRuns.responsibleUserId,
-      connectionWait: sql<ConnectionWait | null>`${heartbeatRuns.resultJson} -> 'connectionWait'`,
     })
     .from(heartbeatRuns)
     .innerJoin(waitRun, and(eq(waitRun.id, heartbeatRuns.retryOfRunId), eq(waitRun.companyId, heartbeatRuns.companyId)))
@@ -470,23 +487,6 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       return Boolean(grantId && input.grantIds!.includes(grantId));
     });
   }
-  // The account that each agent uses today, when that one is on hold.
-  const held = new Map<string, Awaited<ReturnType<typeof currentAccount>>>();
-  for (const { agentId, responsibleUserId } of released.filter(row => row.connectionWait)) {
-    const key = `${agentId}:${responsibleUserId}`;
-    if (held.has(key)) continue;
-    const account = await currentAccount(db, input.companyId, agentId, responsibleUserId);
-    const config = account && (await readConnections(db, input.companyId, [account.connectionId])).get(account.connectionId);
-    held.set(key, config && workHold(config) ? account : null);
-  }
-  released = released.filter(({ connectionWait: wait, agentId, responsibleUserId }) => {
-    if (!wait) return true;
-    // A revoked account gives its agents nothing else to run on, so their work waits until they have another one.
-    if (input.reason === "ai_connection_revoked") return false;
-    // Work that waits for another account than today's checks again, and then waits for the one whose lift frees it.
-    const account = held.get(`${agentId}:${responsibleUserId}`);
-    return !account || !wait.connectionIds.includes(account.connectionId) || (wait.grantId ?? account.grantId) !== account.grantId;
-  });
   if (released.length === 0) return [];
   const recheck = { reason: input.reason, requestedAt: now.toISOString() };
   // Inside a caller's transaction its publications commit with it; otherwise
@@ -500,7 +500,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       .set({
         scheduledRetryAt: now,
         contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ scheduledRetryAt: now.toISOString(), providerLimitRecheck: recheck })}::jsonb`,
-        ...connectionWaitOver,
+        error: null, errorCode: null,
+        resultJson: detachConnectionWait,
         updatedAt: now,
       })
       .where(and(

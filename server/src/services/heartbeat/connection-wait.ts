@@ -1,6 +1,6 @@
 import { and, asc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { agents, aiConnectionPools, aiProviderDefaults, authUsers, connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
-import { aiRuntimeConnectionBindingSchema, type AiConnectionBinding } from "@paperclipai/shared";
+import type { AiConnectionBinding } from "@paperclipai/shared";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 
@@ -11,11 +11,40 @@ export type WorkHold = { since: string; by: string };
  * last one. After a hold by hand only an answer later than `lifted` ends the wait. `blocked` is there when tasks that were blocked
  * even earlier belong to it, too. */
 export type AccountWait = { open: true; id: string; since: number; next: number; probe?: string; lifted?: number; blocked?: number };
-/** What a waiting run waits for: its agent's account, or for a task of a pool the first of several connections. `pool` is there
- * when the task isn't tied to one of them: an edit of the pool can give it another account. */
-export type ConnectionWait = { connectionIds: string[]; grantId?: string; pool?: { id: string; revision: number } };
-/** A waiting run that somebody or a change of account made due: from here on no lift or hold moves it. */
-export const connectionWaitOver = { error: null, errorCode: null, resultJson: sql`${heartbeatRuns.resultJson} - 'connectionWait'` };
+/** A fixed account, a choice among pool members, or one pinned member. A pin is not a
+ * candidate for failover or automatic refusal probes, but it needs a live grant too. */
+export type ConnectionWait = {
+  connectionIds: string[];
+  grantId?: string;
+  pool?: { id: string; revision: number };
+  pin?: { poolId: string; grantId: string };
+};
+
+/** An account change detaches the old owner, not the fact that this is waiting work.
+ * Even if the next account disconnects before dispatch, this isn't a fresh start. */
+export const detachConnectionWait = sql`case when ${heartbeatRuns.resultJson} ? 'connectionWait'
+  and not ${sameConnectionWait()}
+  then jsonb_set(${heartbeatRuns.resultJson}, '{connectionWait}', '{"connectionIds":[]}'::jsonb)
+  else ${heartbeatRuns.resultJson} end`;
+
+/** Does the saved wait still belong to this agent's current binding? Use the same
+ * predicate on selection and update, including on a stale Retry, so a concurrent
+ * lift, revoke or move can never turn an undated hold into an unconditional start.
+ * Dispatch checks the actual account again, including server-chosen overrides. */
+export function sameConnectionWait() {
+  const wait = sql`${heartbeatRuns.resultJson}->'connectionWait'`;
+  const binding = sql`a.runtime_config->'aiConnection'`;
+  return sql`exists (select 1 from agents a
+    where a.company_id = ${heartbeatRuns.companyId} and a.id = ${heartbeatRuns.agentId}
+      and case ${binding}->>'mode'
+        when 'router' then ${binding}->>'connectionId' = coalesce(${wait}#>>'{pin,poolId}', ${wait}#>>'{pool,id}')
+        when 'responsible_user' then exists (select 1 from ai_provider_defaults d
+          where d.company_id = a.company_id and d.user_id = ${heartbeatRuns.responsibleUserId}
+            and d.provider = ${binding}->>'provider' and d.grant_id = (${wait}->>'grantId')::uuid)
+        else ${binding}->>'grantId' = ${wait}->>'grantId'
+          and (${wait}->'connectionIds') ? (${binding}->>'connectionId')
+      end)`;
+}
 
 export function workHold(config: Record<string, unknown>): WorkHold | null {
   const hold = config.aiWorkHold as Partial<WorkHold> | undefined;
@@ -64,19 +93,10 @@ export async function boundAccount(db: Db, companyId: string, userId: string | n
   return own ?? null;
 }
 
-/** The account that this agent's next run would use now. Null for a pool, which decides when the run starts. */
-export async function currentAccount(db: Db, companyId: string, agentId: string, userId: string | null) {
-  const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
-  const binding = aiRuntimeConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data;
-  return binding && binding.mode !== "router" ? boundAccount(db, companyId, userId, binding) : null;
-}
-
-export async function currentHold(db: Db, companyId: string, agentId: string, userId: string | null) {
-  const account = await currentAccount(db, companyId, agentId, userId);
-  const config = account && (await readConnections(db, companyId, [account.connectionId])).get(account.connectionId);
-  return config ? workHold(config) : null;
-}
+/** Replies and Retry can try a live refused account, never an unchanged
+ * manual hold or disconnected grant. A changed binding must be rechecked. */
+export const keepConnectionWait = () => sql`(${heartbeatRuns.errorCode} is not distinct from 'connection_on_hold'
+  and ${sameConnectionWait()})`;
 
 /** Orders a hold or a lift against the runs that begin to wait: whoever comes second sees what the first one wrote. */
 export async function lockConnections(tx: Db, companyId: string, connectionIds: string[]) {
@@ -91,9 +111,10 @@ const waitsFor = (companyId: string, connectionId: string) => sql`r.company_id =
 export const ACCOUNT_GONE_MESSAGE = "The AI connection was removed or disconnected. This work continues when its agent uses another one.";
 const activeAccount = (companyId: SQL, grantId: SQL) => sql`exists (select 1 from connection_grants g
   join tool_connections c on c.company_id = g.company_id and c.id = g.connection_id
-  where g.company_id = ${companyId} and g.id::text = ${grantId} and g.status = 'active' and c.status = 'active' and c.enabled)`;
-/** Whether the account that a run waits for is still there. A pool has several and chooses when the run starts. */
-const accountThere = sql`(r.result_json #>> '{connectionWait,grantId}' is null or ${activeAccount(sql`r.company_id`, sql`r.result_json #>> '{connectionWait,grantId}'`)})`;
+  where g.company_id = ${companyId} and g.id = (${grantId})::uuid and g.status = 'active' and c.status = 'active' and c.enabled)`;
+/** Only an unpinned pool may choose an alternative when the run starts. */
+const waitedGrant = sql`coalesce(r.result_json #>> '{connectionWait,grantId}', r.result_json #>> '{connectionWait,pin,grantId}')`;
+const accountThere = sql`(${waitedGrant} is null or ${activeAccount(sql`r.company_id`, waitedGrant)})`;
 
 /** Whether runs can use this account: it wasn't removed, disconnected or switched off. */
 export async function accountActive(db: Db, companyId: string, grantId: string) {

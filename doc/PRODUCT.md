@@ -602,11 +602,14 @@ without interrupting runs at work. The settings show who set it and how many run
 active, to people who can change the connection. A waiting task or chat says what it
 waits for. Its work starts without a lift when its agent, or the person's default, moves
 to an account that isn't on hold. If that account is on hold too, the work waits for the
-new account and no longer for the old one. When an account is removed, disconnected or
-switched off, its waiting work keeps waiting, also after a lift, until the agent has
-another account or this one is connected again. A connection pool passes over an account
-on hold; a task that is tied to it waits. Other tasks of a pool look at its accounts again
-when somebody edits it.
+new account and no longer for the old one. This also applies to work already due but
+not yet started: removing the old account cannot put that work back on hold.
+When an account is removed, disconnected or switched off, its waiting work, including
+replies and retries, keeps waiting until the agent has another account or this one
+is connected again. A connection pool passes over an account on hold. A task pinned
+to that account keeps its place through a disconnection and resumes on the same
+account after reconnection and lift. Other tasks of a pool look at its accounts
+again when somebody edits it.
 **Lift hold** needs no running agent; it schedules waiting chats first, then tasks, in
 groups of ten per minute.
 
@@ -614,8 +617,8 @@ New work also waits when a driver reports that the account refuses every request
 takes refusals of three tasks over 15 minutes, on a model that answered on this account
 before, and no answer on the account since the first of them. Other failures, outages and
 connection pools don't start it. One task at a time tests the account, at most every 15
-minutes, and at once after somebody has signed in again; a person's message or Retry
-starts its task at once. An answer lets the waiting work go in the same groups. While that
+minutes, and at once after somebody has signed in again. On an active account without
+a manual hold, a person's message or Retry starts its task at once. An answer lets the waiting work go in the same groups. While that
 answer is the only one, a single further refusal brings the wait back, for new work too.
 Once anything on the account has answered again, the ordinary rule counts. A lift of a hold
 by hand never makes one refusal enough on an account that wasn't refused before the hold.

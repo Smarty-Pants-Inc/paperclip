@@ -29,7 +29,9 @@ type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
 /** `beforeFirstRun` is what the server of the test does at its start. */
-export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (db: ReturnType<typeof createDb>, databaseUrl: string) => Promise<void>) {
+export function piConversationFixture(externalRunner?: ExternalRunner, beforeFirstRun?: (
+    db: ReturnType<typeof createDb>, databaseUrl: string, task: { companyId: string; agentId: string; owner: string },
+  ) => Promise<void>, turnPrefix = "provider-turn-") {
   const fixture = nativeRestartFixture();
   // With PAPERCLIP_CROSS_PROCESS_WORK=true only a server that has joined the others may start runs.
   let leave: (() => Promise<void>) | null = null;
@@ -57,7 +59,8 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JS
 const requests = new Map();
 let threadId;
 createInterface({input:child.stdout}).on('line', line => {
-  const frame = JSON.parse(line);
+  // A connected provider may have a registered value in the default fixture ID. Use a distinct ID on the wire.
+  const frame = JSON.parse(line.replaceAll('provider-turn-', ${JSON.stringify(turnPrefix)}));
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -119,7 +122,7 @@ createInterface({input:process.stdin}).on('line', line => {
       }
     }
   }
-  child.stdin.write(line+'\\n');
+  child.stdin.write(line.replaceAll(${JSON.stringify(turnPrefix)}, 'provider-turn-')+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
 child.on('exit', code => process.exit(code ?? 0));
@@ -292,7 +295,7 @@ child.on('exit', code => process.exit(code ?? 0));
       return drain();
     }
     const closed: string[] = [];
-    await beforeFirstRun?.(db, temporary.connectionString);
+    await beforeFirstRun?.(db, temporary.connectionString, { companyId, agentId, owner });
     const [first] = await wake();
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,

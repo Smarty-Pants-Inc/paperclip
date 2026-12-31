@@ -281,7 +281,9 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       const holdOn = ({ member }: (typeof candidates)[number]) => workHold(connections.get(member.binding.connectionId) ?? {});
       const free = candidates.filter(candidate => !holdOn(candidate));
       if (candidates.length > 0 && free.length === 0) throw new AiConnectionPoolOnHold({ connectionIds: [...connections.keys()],
-        ...(pin || input.requireExisting ? {} : { pool: { id: row.id, revision: row.revision } }) }, holdMessage(holdOn(candidates[0]!)!));
+        ...(pin || input.requireExisting
+          ? { pin: { poolId: row.id, grantId: candidates[0]!.member.binding.grantId } }
+          : { pool: { id: row.id, revision: row.revision } }) }, holdMessage(holdOn(candidates[0]!)!));
       candidates.splice(0, candidates.length, ...free);
       if (pool.mode === "usage_aware" && input.userId) {
         // At most four provider calls at once; the shared deadline bounds the whole pool.

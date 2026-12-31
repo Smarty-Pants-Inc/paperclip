@@ -596,6 +596,43 @@ it.each(["disconnected", "switched off", "removed"])("tests nothing on an accoun
   expect(work.map(t => t.turns())).toEqual([1, 1, 1]);
 }, 90_000);
 
+it("an automatic release follows the new account before either server promotes the due turn", async () => {
+  const f = await connection("NEWB"), next = await f.account("Second");
+  await refusedAccount(f);
+  const [task] = await wait(f, 1);
+  await answeredOnce(f);
+  expect((await task!.settled()).scheduledRetryAt).not.toBeNull();
+  await task!.move(next);
+  await request(f.app).patch(`/api/tool-connections/${f.connectionId}`).send({ enabled: false }).expect(200);
+  const second = heartbeatService(f.db);
+  const later = new Date(Date.now() + minute);
+  await Promise.all([second.promoteDueScheduledRetries(later), f.heartbeat.promoteDueScheduledRetries(later)]);
+  await f.work(later);
+  await second.drainActiveRunExecutions();
+  expect(task!.turns()).toBe(1);
+  expect(await task!.settled()).toMatchObject({ status: "succeeded", contextSnapshot: { aiConnection: { grantId: next.grantId } } });
+}, 60_000);
+
+it("a reply and a stale Retry during disconnection keep waiting until sign-in", async () => {
+  const f = await connection("DISC");
+  await refusedAccount(f);
+  const tasks = await wait(f, 3);
+  await request(f.app).delete(`/api/tool-connections/${f.connectionId}/grants/${f.grantId}`).expect(200);
+  await tasks[0]!.reply("Please go on");
+  await tasks[1]!.retry();
+  await f.work(new Date(Date.now() + minute));
+  for (const task of tasks) {
+    expect(task.turns()).toBe(0);
+    expect(await task.settled()).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: null });
+    expect(await task.shown()).toMatchObject({ canRetry: false });
+  }
+  await f.account("Plan", null, f.connectionId);
+  await worker(f);
+  await f.work(new Date(Date.now() + minute));
+  await f.work(new Date(Date.now() + 2 * minute));
+  expect(tasks.map(t => t.turns())).toEqual([1, 1, 1]);
+}, 90_000);
+
 it("work that an answer has let go waits on when the account is disconnected before it starts", async () => {
   const f = await connection("GRP");
   await refusedAccount(f);
