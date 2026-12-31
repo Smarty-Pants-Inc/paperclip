@@ -9,7 +9,8 @@ import { Readable, Transform } from "node:stream";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import type { StorageService } from "../../storage/types.js";
 import { lockNativeRunnerCheckpointOwner, validateNativeRunnerCheckpointOwner, type NativeRunnerCheckpointFenceOwner } from "./native-runner-checkpoint.js";
@@ -153,15 +154,8 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
   if (task.executionRunId && task.executionRunId !== authorityRunId && !committed) {
     // The task still needs evidence, but the turn finished. Let its captured owner finish saving
     // under the same successor and publication fences as a committed turn, never acquire a new owner.
-    const [finished] = owned.phase === "retryable_failure" && owned.resultId && owned.leaseOwner === null
-      && owned.leaseExpiresAt === null && owner.runId === authorityRunId
-      ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-        .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
-        .innerJoin(nativeRunResults, eq(nativeRunResults.id, nativeRunFinalizations.resultId))
-        .where(and(eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.nativeIssueId, owner.issueId),
-          eq(heartbeatRuns.id, authorityRunId), eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.finishedAt),
-          eq(nativeRunFinalizations.failureCode, "completion_evidence_incomplete"), eq(nativeRunResults.schemaStatus, "accepted")))
-        .for("share", { of: heartbeatRuns }) : [];
+    const [finished] = owner.runId === authorityRunId && owned.resultId
+      ? await selectFinishedTurnAwaitingEvidence(tx, owner, owned.resultId).for("share", { of: heartbeatRuns }) : [];
     if (!finished) fail("owner_superseded");
   }
   await validateNativeRunnerCheckpointOwner(tx, owner, owned, false);

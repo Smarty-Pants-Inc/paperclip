@@ -15,6 +15,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
+import { enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -170,6 +171,49 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(runs.map(run => run.status), runs[1]?.error ?? "next start").toEqual(["succeeded", "succeeded"]);
     expect(await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.runId, first!.id))).toEqual([{ status: "current" }]);
+    await expectSameConversation(first!);
+  }, 180_000);
+
+  boxIt.each(["completion_evidence_incomplete", "prior_status_preserved_no_live_path"])(
+    "a person writes again on another server after a finished turn with %s", async failureCode => {
+    // The other process holds the only warm copy. Let it hear this server's hand-over request.
+    vi.stubEnv("PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT", "false");
+    enableDatabaseWorkNotifications(t.db);
+    t.provider.reopenRecordedFolder = true;
+    const other = await t.otherServer();
+    await t.say("Check March.", {}, other.wakeup);
+    const [first] = await t.runs();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    // Keep the accepted result. The task's next decision isn't due during the owner's hand-over.
+    const [prior] = await t.db.update(nativeRunFinalizations).set({ phase: "retryable_failure", failureCode,
+      nextAttemptAt: new Date(Date.now() + 600_000) }).where(eq(nativeRunFinalizations.runId, first!.id)).returning();
+    expect(prior).toMatchObject({ controllerPid: other.child.pid, resultId: expect.any(String),
+      leaseOwner: null, leaseExpiresAt: null, recoveryState: null });
+    const [box] = t.boxes.keys();
+    await t.say(WORDS, { refreshTools: true });
+    const [, next] = await t.drain();
+    if (failureCode !== "completion_evidence_incomplete") {
+      expect(next!.status).toBe("failed");
+      expect(next!.error).toContain("native_controller_recovery_missing_evidence:retained_sandbox_binding");
+      expect(await t.turns()).toHaveLength(1);
+      return;
+    }
+    // Recheck only the waiting start, never send the person's message again.
+    await expect.poll(async () => {
+      if ((await t.runs())[1]!.status === "running") {
+        await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+          .where(sql`${nativeRunFinalizations.runId} = ${next!.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+        await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+        await t.heartbeat.drainActiveRunExecutions();
+      }
+      return (await t.runs())[1]!.status;
+    }, { timeout: 60_000, interval: 500 }).not.toBe("running");
+    const runs = await t.runs();
+    expect(runs.map(run => run.status), runs[1]?.error ?? "next start").toEqual(["succeeded", "succeeded"]);
+    const owners = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.issueId, t.issueId));
+    expect(owners.find(row => row.runId === first!.id)).toMatchObject({ phase: "retryable_failure", failureCode });
+    expect(owners.find(row => row.runId === next!.id)).toMatchObject({ controllerPid: process.pid });
+    expect([...t.boxes.keys()]).toEqual([box]);
     await expectSameConversation(first!);
   }, 180_000);
 

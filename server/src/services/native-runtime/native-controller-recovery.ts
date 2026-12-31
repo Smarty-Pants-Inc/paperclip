@@ -16,6 +16,7 @@ import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js
 import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, findNativeSessionRunBefore, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
@@ -545,7 +546,12 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   if (owner.leaseOwner && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
-  if (owner.leaseOwner || (owner.phase !== "committed" && !stoppedWithoutResult)) {
+  // A finished turn can bind this read while its task still needs evidence. The Runner must
+  // still prove suspension for this run; this does not authorize adoption of a live Runner.
+  const needsProof = owner.phase !== "committed" && !stoppedWithoutResult;
+  const [finished] = needsProof && owner.leaseOwner === null && owner.resultId
+    ? await selectFinishedTurnAwaitingEvidence(db, input, owner.resultId) : [];
+  if (owner.leaseOwner || (needsProof && !finished)) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
