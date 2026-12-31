@@ -501,6 +501,8 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
 }
 
 export async function refusingSandboxTask(fixture: ReturnType<typeof nativeRestartFixture>, options: { agentFiles?: boolean; codex?: boolean; awaitReview?: boolean;
+  /** Called when this server has prepared a start and is about to choose its runtime. */
+  beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
   /** A box sees only its own processes, as a provider's boxes do. Without it, it sees the host's. */
   ownProcesses?: boolean;
   /** Such a box is a whole system: two services that belong to nobody's Runner are children of its first process. */
@@ -831,7 +833,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
     assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
   registerAssignedMcpGateway(db, createToolGatewayService(db));
-  const heartbeat = heartbeatService(db, { pluginWorkerManager });
+  const heartbeat = heartbeatService(db, { pluginWorkerManager, beforeNativeRuntimeSelection: options.beforeNativeRuntimeSelection });
   const endServer = await crossProcessServer(db, temporary.connectionString, heartbeat);
 
   const others: ChildProcess[] = [];
