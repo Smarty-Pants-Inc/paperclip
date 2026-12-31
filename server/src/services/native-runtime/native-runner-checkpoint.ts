@@ -353,7 +353,7 @@ export async function validateNativeRunnerCheckpointOwner(
       && task?.executionRunId && task.executionRunId !== owner.runId
       ? await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, task.executionRunId), eq(heartbeatRuns.companyId, owner.companyId),
-          or(eq(heartbeatRuns.issueId, owner.issueId), eq(heartbeatRuns.nativeIssueId, owner.issueId), task.checkoutRunId !== task.executionRunId ? sql`false`
+          or(eq(heartbeatRuns.nativeIssueId, owner.issueId), task.checkoutRunId !== task.executionRunId ? sql`false`
             : sql`${heartbeatRuns.agentId} = (select source.agent_id from heartbeat_runs source where source.id = ${owner.runId} and source.company_id = ${owner.companyId})`),
           or(isNotNull(heartbeatRuns.finishedAt), exists(tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
             eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, owner.companyId),

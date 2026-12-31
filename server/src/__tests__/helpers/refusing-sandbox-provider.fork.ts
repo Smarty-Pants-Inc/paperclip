@@ -535,6 +535,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
+    /** After a transfer into the box that the provider will call done. */
+    uploaded?: (transfer: Omit<Transfer, "at" | "refused">) => Promise<void>;
     /** While true the provider answers no call and no box can be reached. */
     outage?: boolean;
     /** Whether a Runner in a box answers a new connection. A number: the provider's edge refuses it with that HTTP status. */
@@ -622,6 +624,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
           filter: path => !(file.exclude ?? []).some(name => path === join(source, name)) });
         if (file.mode) await chmod(target, file.mode);
         if (file.kind === "file") bytesTransferred += (await stat(target)).size;
+        if (direction === "in") await provider.uploaded?.(transfer);
       }
       for (const { command, cwd, timeoutMs } of postUploadCommands ?? []) {
         const { exitCode, stderr } = await execute(box, { command: "sh", args: ["-c", command], cwd, timeoutMs });

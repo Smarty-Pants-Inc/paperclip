@@ -59,7 +59,7 @@ import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
-import { clearSaveUploads, noteSaveUpload, nothingLeftInSandbox, personStoppedRun, removeSaveUploads, SAVE_INTO_PLACE, SAVE_UPLOAD_TRIES, saveUploadsThatFell, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
+import { clearSaveUploads, noteSaveUpload, nothingLeftInSandbox, personStoppedRun, COPY_SUM, whileRunIsOwn, removeSaveUploads, SAVE_INTO_PLACE, SAVE_UPLOAD_TRIES, saveUploadsThatFell, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { startsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
@@ -17084,7 +17084,7 @@ async function executePaperclipNativeSessionAttempt(
       // A conversation that is new since then clears it as well.
       if (restartedTarget?.kind === "remote" && restartedTarget.transport === "sandbox" && restartedTarget.runner
         && input.execution.provider.kind === "pi_rpc" && !warmNativeSessions.has(restartedOwnerScope)) {
-        await clearSaveUploads(input.db, input.execution.binding, { sandbox: sandboxProviderLeaseId(restartedTarget),
+        await clearSaveUploads(input.db, { ...input.execution.binding, leaseOwner: input.leaseOwner ?? input.restartRecovery?.leaseOwner ?? null }, { sandbox: sandboxProviderLeaseId(restartedTarget),
           session: nativeSessionKey(input.execution), runner: restartedTarget.runner });
       }
       await timeController("warm_restore", () => lookingForRunnerState({ db: input.db, run: input.execution.binding,
@@ -19731,8 +19731,7 @@ async function executePaperclipNativeSessionAttempt(
         });
       } catch (error) {
         const recovery = remoteWarmRecovery;
-        goesOnFromSave = error instanceof RemoteWarmRunnerGoneButSavedError && recovery ? { ...error.left, revalidate: () => recovery.revalidate(leaseOwner),
-          owner: { bootId: controller.bootId, leaseOwner, generation: controllerGeneration } } : undefined;
+        goesOnFromSave = error instanceof RemoteWarmRunnerGoneButSavedError && recovery ? { ...error.left, revalidate: () => recovery.revalidate(leaseOwner), leaseOwner } : undefined;
         if (!(error instanceof RemoteWarmRunnerSuspendedError || goesOnFromSave) || !remoteWarmRecovery || remoteWarmRecovery.portableSourceTaskId) throw error;
         if (goesOnFromSave) await input.onLog?.("stdout", `[paperclip-runner] This conversation's Runner is gone and left its files unsettled, but nothing of a turn is in them, and its last turn is saved. Never delivered: ${goesOnFromSave.unheard}. Going on from that save.\n`);
         // The box, not the older server checkpoint, owns its lifecycle. It is
@@ -25945,7 +25944,7 @@ export async function createRunnerdBackend(input: {
   durableEnvironmentLeaseId?: string;
   /** Fork: this start found the conversation's Runner gone and its last turn saved (RemoteWarmRunnerGoneButSavedError). `revalidate` throws when the
    * start has lost its run or its sandbox since, or a person has stopped it. */
-  goesOnFromSave?: LeftByGoneRunner & { revalidate: () => Promise<void>; owner: { leaseOwner: string; bootId: string; generation: number } };
+  goesOnFromSave?: LeftByGoneRunner & { revalidate: () => Promise<void>; leaseOwner: string };
   onSaveGivenUp?: () => void;
   remoteWarmRecovery?: Omit<RemoteWarmSessionRecovery, "revalidate"> & { revalidate: () => Promise<void>;
     launchOwner?: { leaseOwner: string; bootId: string; generation: number };
@@ -28438,13 +28437,23 @@ async function createRunnerdBackendWithinSessionClaim(
   /**
    * Fork: the last step of a start that goes on from the save (goneButSaved). The save lies whole beside the session's folder. Only now that
    * folder is set aside, as it is, and the save takes its place. Until then nothing in the sandbox has changed, so a start that ends earlier
-   * leaves the next one what it found itself. The upload can have taken minutes. So all that spoke for the save is asked once more here, and the
+   * leaves the next one what it found itself. The copy must be the whole save, by one sum over all of it (COPY_SUM). The upload can have taken minutes. So all that spoke for the save is asked once more here, and the
    * moving command itself compares the files with what the start had found. While it runs, no other server can take this run over: the row that names
    * its owner is locked. A provider can run a command twice: the second time finds it done. One that was cut between its two moves is undone by the
    * next start, also by one of another server, before that reads anything (clearSaveUploads).
    */
   const putSaveInPlace = async (beside: string, backup: VerifiedHarnessBackup): Promise<void> => {
-    const { unheard, print, revalidate, owner } = input.goesOnFromSave!;
+    const { unheard, print, revalidate, leaseOwner } = input.goesOnFromSave!;
+    const folders = persistenceProfile.directories.map(directory => directory.name), stateFolder = posix.basename(remoteStateDirectory!);
+    const [saved, copied] = await Promise.all([
+      execFileBuffered(process.execPath, ["-e", COPY_SUM, backup.root, ...folders], { maxBuffer: 1024 }).then(out => out.toString().trim()),
+      remoteCommandRunner!.execute({ command: "sh", args: ["-c", `exec node -e '${COPY_SUM}' "$@"`, "paperclip-runner-copy-of-save", beside, ...folders], bypassSession: true, timeoutMs: 60_000 }),
+    ]);
+    if (copied.exitCode !== 0 || copied.timedOut || !/^[0-9a-f]{64}$/.test(saved) || copied.stdout.trim() !== saved) throw new Error("runner_harness_state_mismatch: restored_copy_differs_from_the_save");
+    // What the moving command asks once more of the copy: its Runner's file, its provider's file and its conversations.
+    const provider = runnerProviderStateFilename(input.execution), sum = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+    const talks = (await savedConversationFiles(backup.root, nativeSessionKey(input.execution))).map(({ path }) => path).sort();
+    const copyPrint = sum((await Promise.all(["runner-state.json", provider, ...talks].map(async file => `${sum(await readFile(join(backup.root, stateFolder, file)))}  ${file}\n`))).join(""));
     if (await hasWorkSinceIdleSave(input.db, input.execution.binding.companyId, backup.manifest as unknown as Parameters<typeof hasWorkSinceIdleSave>[2])
       || !await nothingLeftInSandbox(remoteTarget, nativeSessionKey(input.execution))) throw new Error("runner_harness_state_mismatch: restore_target_changed");
     const aside = `${remoteSessionRoot}.crashed-before-${input.execution.binding.runId}`;
@@ -28452,16 +28461,12 @@ async function createRunnerdBackendWithinSessionClaim(
     await holdSandboxForHome(input.db, { id: remoteTarget!.leaseId!, companyId: input.execution.binding.companyId }, posix.basename(aside));
     // After all that takes time.
     await revalidate();
-    const moved = await input.db.transaction(async tx => {
-      const row = await lockNativeRunnerCheckpointOwner(tx, { ...input.execution.binding, authorityRunId: input.execution.binding.runId, ...owner });
-      if (row.leaseOwner !== owner.leaseOwner || row.resultId || !row.leaseExpiresAt || row.leaseExpiresAt <= new Date(row.now)) throw new Error("native_runner_checkpoint_owner_lost");
-      return remoteCommandRunner!.execute({ command: "sh", args: ["-c",
+    const moved = await whileRunIsOwn(input.db, input.execution.binding, leaseOwner, () => remoteCommandRunner!.execute({ command: "sh", args: ["-c",
         'if test -d "$1" && test -d "$3" && test ! -e "$2"; then exit 0; fi; for folder in "$1" "$2"; do test -d "$folder" && test ! -L "$folder" || exit 1; done; '
-        + `test ! -e "$3" && test ! -L "$3" || exit 1; dir=$4 provider=$5; test "$(${LEFT_FILES_PRINT})" = "$6" || exit 3; exec node -e '${SAVE_INTO_PLACE}' "$1" "$2" "$3"`,
-        "paperclip-runner-save-in-place", remoteSessionRoot!, beside, aside, remoteStateDirectory!, runnerProviderStateFilename(input.execution), print],
-        bypassSession: true, timeoutMs: 20_000 });
-    });
-    if (moved.exitCode !== 0 || moved.timedOut) throw new Error(`runner_harness_state_mismatch: restore_target_${moved.exitCode === 3 ? "changed" : "unavailable"}`);
+        + `test ! -e "$3" && test ! -L "$3" || exit 1; dir=$4 provider=$5; test "$(${LEFT_FILES_PRINT})" = "$6" || exit 3; dir=$2/$7; test "$(${LEFT_FILES_PRINT})" = "$8" || exit 4; exec node -e '${SAVE_INTO_PLACE}' "$1" "$2" "$3"`,
+        "paperclip-runner-save-in-place", remoteSessionRoot!, beside, aside, remoteStateDirectory!, provider, print, stateFolder, copyPrint],
+        bypassSession: true, timeoutMs: 20_000 }));
+    if (moved.exitCode !== 0 || moved.timedOut) throw new Error(`runner_harness_state_mismatch: ${moved.exitCode === 4 ? "restored_copy_differs_from_the_save" : moved.exitCode === 3 ? "restore_target_changed" : "restore_target_unavailable"}`);
     await input.onLog?.("stdout", `[paperclip-runner] The saved turn is in place. What the Runner had left was set aside in ${aside} (never delivered: ${unheard}).\n`);
   };
 

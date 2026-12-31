@@ -184,6 +184,34 @@ export async function saveUploadsThatFell(db: Pick<Db, "select">, start: Start, 
 export const SAVE_INTO_PLACE = 'const fs=require("node:fs"),[live,save,aside]=process.argv.slice(1);fs.renameSync(live,aside);try{fs.renameSync(save,live)}catch(error){fs.renameSync(aside,live);throw error}';
 
 /**
+ * Fork: one sum over everything in these folders: the name and the size of each file, the target of each link, and the content of each file outside
+ * the home. The very same program reads the save on this server and its copy in the sandbox, so equal sums say that the copy is whole.
+ */
+export const COPY_SUM = 'const fs=require("node:fs"),path=require("node:path"),{createHash}=require("node:crypto"),[root,...folders]=process.argv.slice(1),lines=[];'
+  + 'const read=file=>{const sum=createHash("sha256"),from=fs.openSync(file,"r"),part=Buffer.alloc(1<<20);try{for(let n;(n=fs.readSync(from,part))>0;)sum.update(part.subarray(0,n))}finally{fs.closeSync(from)}return sum.digest("hex")};'
+  + 'const walk=(at,name,home)=>{for(const entry of fs.readdirSync(at)){const file=path.join(at,entry),as=name+"/"+entry,seen=fs.lstatSync(file);'
+  + 'if(seen.isDirectory())walk(file,as,home||entry==="pi-home");else if(seen.isSymbolicLink())lines.push("l "+as+" "+fs.readlinkSync(file));'
+  + 'else if(seen.isFile())lines.push("f "+as+" "+seen.size+(home?"":" "+read(file)));else throw Error("odd entry")}};'
+  + 'for(const folder of folders){if(!fs.lstatSync(path.join(root,folder)).isDirectory())throw Error("no folder");walk(path.join(root,folder),folder,false)}'
+  + 'const sum=createHash("sha256");for(const line of lines.sort())sum.update(JSON.stringify(line)+"\\n");process.stdout.write(sum.digest("hex"))';
+
+/**
+ * Fork: does something while this run is this server's, and nobody can take it over meanwhile: the row that names its owner is locked. A start that hasn't
+ * claimed its run yet has no name there, and nobody else may have one either. Throws when the run is another server's, or over.
+ */
+export async function whileRunIsOwn<T>(db: Db, { companyId, runId }: Pick<Start, "companyId" | "runId">, leaseOwner: string | null, work: () => Promise<T>): Promise<T> {
+  return db.transaction(async tx => {
+    const [row] = await tx.select({ owner: nativeRunFinalizations.leaseOwner, until: nativeRunFinalizations.leaseExpiresAt, resultId: nativeRunFinalizations.resultId, phase: nativeRunFinalizations.phase })
+      .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId))).for("update");
+    // Asked after the lock was given.
+    const [run] = await tx.select({ status: heartbeatRuns.status, now: sql<string>`clock_timestamp()::text` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    if (!row || run?.status !== "running" || row.owner !== leaseOwner || row.resultId || ["committed", "terminal_failure"].includes(row.phase)
+      || (leaseOwner !== null && (!row.until || row.until <= new Date(run.now)))) throw new Error("native_runner_checkpoint_owner_lost");
+    return work();
+  });
+}
+
+/**
  * That step can have been cut between its two renames: what the Runner had left is aside, in `<session>.crashed-before-<run>`, and nothing is in its place.
  * The cut command can still go on. So the upload, `<session>.save-for-<run>-<try>`, gets another name first: either the second rename was quicker, and the
  * save is in its place, or it finds nothing from now on. Only then does the folder go back, and this start finds what the cut one had found.
@@ -209,12 +237,13 @@ async function noteNothingTakenOver(db: Pick<Db, "update">, { companyId, runId }
 }
 
 /** Undoes what was cut of these uploads, and clears them away. False when the sandbox didn't answer: then nobody knows whether their session's folder is in its place. */
-async function settleSaveUploads(db: Pick<Db, "update">, start: Start, runner: CommandManagedRuntimeRunner, uploads: Awaited<ReturnType<typeof saveUploads>>, mostTries: number): Promise<boolean> {
+async function settleSaveUploads(db: Db, start: Start & { leaseOwner: string | null }, runner: CommandManagedRuntimeRunner, uploads: Awaited<ReturnType<typeof saveUploads>>, mostTries: number): Promise<boolean> {
   if (!uploads.length) return true;
   const folders = uploads.map(({ folder }) => folder);
   for (let tries = 1; ; tries += 1) {
-    const undone = await runner.execute({ command: "sh", args: ["-c", `exec node -e '${UNDO_CUT_SAVE}' "$@"`, "paperclip-runner-undo-cut-save", ...folders],
-      bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+    // Another server that has taken this run over uploads into folders of the same run.
+    const undone = await whileRunIsOwn(db, start, start.leaseOwner, () => runner.execute({ command: "sh", args: ["-c", `exec node -e '${UNDO_CUT_SAVE}' "$@"`,
+      "paperclip-runner-undo-cut-save", ...folders], bypassSession: true, timeoutMs: 10_000 }).catch(() => null));
     if (undone?.exitCode === 0 && !undone.timedOut) break;
     if (tries === mostTries) return false;
     await delay(tries * 1_000);
@@ -227,7 +256,7 @@ async function settleSaveUploads(db: Pick<Db, "update">, start: Start, runner: C
 
 /** What earlier starts uploaded into this sandbox and left there. One that can still be at work keeps its own. Throws while nobody knows whether the folder of
  * this start's own session is in its place: a start that went on would take the Runner's files for lost. An older conversation's holds nobody up. */
-export async function clearSaveUploads(db: Pick<Db, "select" | "update">, start: Start,
+export async function clearSaveUploads(db: Db, start: Start & { leaseOwner: string | null },
   { sandbox, session, runner }: { sandbox: string | null; session: string; runner: CommandManagedRuntimeRunner }): Promise<void> {
   const left = (await saveUploads(db, start)).filter(upload => upload.lies && upload.sandbox === sandbox && (upload.runId === start.runId || !["queued", "running"].includes(upload.status)));
   const folder = `/${createHash("sha256").update(session).digest("hex")}.save-for-`, own = left.filter(upload => upload.folder.includes(folder));

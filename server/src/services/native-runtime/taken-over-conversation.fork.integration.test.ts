@@ -8,7 +8,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -165,12 +165,13 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     let launch: Order | undefined;
     t.provider.beforeOrder = async order => {
       if (order.args?.[2] === "paperclip-runner-launch") launch ??= structuredClone(order);
-      // The home is measured just before it is saved. The file takes no room on the disk.
-      if (order.args?.[2] === "paperclip-home-limit" && homeTooLarge) {
-        const file = join(dirname((await inSandbox("/session.jsonl"))[0]!), "../..", order.args[1]!.match(/pi-sessions\/[0-9a-f]{64}\/pi-home/)![0], "big/only.txt");
-        await mkdir(dirname(file), { recursive: true });
-        await writeFile(file, "");
-        await truncate(file, MAX_NATIVE_HARNESS_BYTES);
+      // The home is measured just before it is saved. The large file takes no room on the disk.
+      if (order.args?.[2] === "paperclip-home-limit") {
+        const home = join(dirname((await inSandbox("/session.jsonl"))[0]!), "../..", order.args[1]!.match(/pi-sessions\/[0-9a-f]{64}\/pi-home/)![0]);
+        await mkdir(join(home, "big"), { recursive: true });
+        await writeFile(join(home, "notes.txt"), "March");
+        await writeFile(join(home, "big/only.txt"), "");
+        if (homeTooLarge) await truncate(join(home, "big/only.txt"), MAX_NATIVE_HARNESS_BYTES);
       }
     };
     const server = await t.otherServer();
@@ -192,9 +193,9 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
   }
 
   /** This server does its own work until the words were heard. The waits that it writes down are over. */
-  async function untilHeard(words = WORDS) {
+  async function untilHeard(words = WORDS, enough = async () => false) {
     await t.drain();
-    for (const until = Date.now() + 90_000; await t.heard(words) === 0 && Date.now() < until; await new Promise(done => setTimeout(done, 200))) {
+    for (const until = Date.now() + 90_000; !await enough() && await t.heard(words) === 0 && Date.now() < until; await new Promise(done => setTimeout(done, 200))) {
       const soon = new Date(Date.now() + 300_000);
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -423,6 +424,58 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
       expect((await lying()).filter(path => path.includes("crashed-before"))).toEqual([]);
     }
     expect(await t.heard(WORDS), "the start that lost its run sends nothing").toBe(0);
+  }, 300_000);
+
+  // The transfer said that all went well, and the copy isn't the save.
+  const INCOMPLETE: Record<string, (copy: string) => Promise<unknown>> = {
+    "lacks its conversation": async copy => { for (const file of (await readdir(copy, { recursive: true })).filter(path => path.endsWith("/session.jsonl"))) await rm(join(copy, file)); },
+    "has only the beginning of its conversation": async copy => { for (const file of (await readdir(copy, { recursive: true })).filter(path => path.endsWith("/session.jsonl"))) await truncate(join(copy, file), 40); },
+    "lacks a file of the home": async copy => { const files = (await readdir(copy, { recursive: true })).filter(path => path.endsWith("/pi-home/notes.txt")); expect(files).toHaveLength(1); await rm(join(copy, files[0]!)); },
+    "lost its conversation after it was looked at": async () => undefined,
+  };
+  boxIt.each(Object.keys(INCOMPLETE))("an uploaded copy that %s never takes the place of the files, and the next start goes on in the conversation", async what => {
+    const first = await leftBehind(), [file] = await inSandbox("/runner/runner-state.json"), before = await readFile(file!, "utf8");
+    let broken = 0;
+    const spoil = async () => { broken++; const copy = join(disk(), (await lying()).find(path => path.includes(".save-for-"))!); await (what.includes("after") ? INCOMPLETE["lacks its conversation"]! : INCOMPLETE[what]!)(copy); };
+    t.provider.around = async (args, run) => {
+      // The last look into the sandbox comes right after the copy was looked at as a whole.
+      if (!broken && (await lying()).some(path => path.includes(".save-for-")) && args[2] === "paperclip-runner-left-in-sandbox") {
+        if (what.includes("after")) await spoil();
+      }
+      return run();
+    };
+    t.provider.uploaded = async ({ to }) => { if (!broken && !what.includes("after") && to.includes(".save-for-") && to.endsWith("runner")) await spoil(); };
+    await t.say(WORDS);
+    await t.drain();
+    expect(broken, "the copy was spoiled").toBe(1);
+    expect(await readFile(file!, "utf8").catch(() => "gone"), "what the Runner had left").toBe(before);
+    const later = await untilHeard();
+    expect(later.map(run => [run.status, run.nativeSessionId]), story(later)).toEqual([["failed", first.nativeSessionId], ["succeeded", first.nativeSessionId]]);
+    expect((await t.turns()).map(turn => turn.before), story(later)).toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 300_000);
+
+  // Between the record of a start and its first command another server can have taken it over. No command lies in between, so the database does it here.
+  boxIt("a server that has lost the run undoes nothing in the sandbox", async () => {
+    await leftBehind();
+    let taken = false, undone = 0;
+    t.provider.around = async (args, run) => {
+      if (args[2] === "paperclip-runner-undo-cut-save") undone++;
+      if (args[2] !== "paperclip-runner-save-in-place") return run();
+      await t.db.execute(sql`create table if not exists test_taken (run_id uuid)`);
+      await t.db.execute(sql`create or replace function test_taken_over() returns trigger language plpgsql as $$ begin
+        insert into test_taken values (new.run_id); new.lease_owner := 'another-server'; new.lease_expires_at := now() + interval '15 minutes'; return new; end $$`);
+      await t.db.execute(sql`create or replace trigger test_taken_over before insert on native_run_finalizations for each row execute function test_taken_over()`);
+      return { exitCode: null, signal: "SIGKILL", stdout: "", stderr: "", timedOut: true };
+    };
+    try {
+      await t.say(WORDS);
+      await untilHeard(WORDS, async () => taken = (await t.db.execute<{ there: boolean }>(sql`select to_regclass('test_taken') is not null as there`))[0]!.there
+        && (await t.db.execute(sql`select 1 from test_taken`)).length > 0);
+    } finally { await t.db.execute(sql`drop function if exists test_taken_over cascade`); await t.db.execute(sql`drop table if exists test_taken`); }
+    expect(taken, "another server has the next start").toBe(true);
+    expect(undone, "commands of the server that lost it").toBe(0);
+    expect(await t.heard(WORDS)).toBe(0);
   }, 300_000);
 
   // The order seen in use has two conversations: the second start's one has answered since, and the task still names the first. That answer was over
