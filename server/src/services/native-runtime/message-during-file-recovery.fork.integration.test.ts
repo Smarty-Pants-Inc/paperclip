@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agents, agentWakeupRequests, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -15,12 +15,12 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
 
 const WORDS = "Check April too.";
 const BETWEEN = "between two tries", READING = "while the files are read";
-type Call = (plugin: string, method: string, ...args: unknown[]) => Promise<unknown>;
 
 describeEmbeddedPostgres("a person's message while the files of an ended run are recovered", () => {
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
@@ -90,13 +90,20 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     const [box] = t.boxes.keys();
     t.provider.reopenRecordedFolder = true;
-    t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
+    await t.writeMonthOnNextTurn();
+    t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out" && tr.to.endsWith("/workspace.pcws");
     await t.say("The second turn, not saved.");
     const second = (await t.drain()).at(-1)!;
     const row = async () => (await t.runs()).find(run => run.id === second.id)!;
     for (let i = 0; i < 5 && (await row()).status === "running"; i++) await finishRun();
     expect(await row()).toMatchObject({ status: "failed", errorCode: "native_workspace_sync_out_retry_exhausted" });
     await expect.poll(recovery, { timeout: 30_000 }).toContain("scheduled");
+    // The recovery clock alone doesn't end the warm backup wait. Before a close
+    // is marked it runs from run end; after that it runs from the mark.
+    const past = new Date(Date.now() - WARM_CLOSE_HOLD_MS - 1_000);
+    await t.db.update(heartbeatRuns).set({ finishedAt: past }).where(eq(heartbeatRuns.id, second.id));
+    await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+      '{warmCloseOwed,since}', to_jsonb(${past.toISOString()}::text))` }).where(eq(environmentLeases.heartbeatRunId, second.id));
     const other = where === "another server" ? await t.otherServer() : null;
 
     const send = async () => {
@@ -108,13 +115,15 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
     if (when === BETWEEN) {
       await send();
     }
-    t.provider.refuse = () => false;
-    const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
     let go = () => {}, reading = false;
     const gate = new Promise<void>(resolve => { go = resolve; });
-    manager.call = async (plugin, method, ...args) => {
-      if (when === READING && method === "environmentSyncOut" && !reading) { reading = true; await gate; }
-      return call.call(manager, plugin, method, ...args);
+    // A conversation backup also calls environmentSyncOut. Only pause the workspace read.
+    t.provider.refuse = async tr => {
+      if (when === READING && !reading && tr.providerLeaseId === box && tr.direction === "out" && tr.to.endsWith("/workspace.pcws")) {
+        reading = true;
+        await gate;
+      }
+      return false;
     };
     try {
       let recovering = recoverFiles(), over = false;
@@ -129,11 +138,12 @@ describeEmbeddedPostgres("a person's message while the files of an ended run are
       }
       go();
       await recovering;
-    } finally { go(); manager.call = call; }
+    } finally { go(); t.provider.refuse = () => false; }
     // Whoever closes the task ends its recovery too. Otherwise a try that found the sandbox busy is made again.
     if (!then) await expect.poll(async () => {
       await recoverFiles();
-      return (await recovery()).filter(state => state !== undefined).every(state => state === "complete");
+      const states = (await recovery()).filter(state => state !== undefined);
+      return states.length > 0 && states.every(state => state === "complete");
     }, { timeout: 60_000, interval: 500 }).toBe(true);
     expect(await t.heard(WORDS)).toBe(0);
     return second;
