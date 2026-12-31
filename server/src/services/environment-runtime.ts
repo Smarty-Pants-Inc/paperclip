@@ -4931,7 +4931,7 @@ function createPluginEnvironmentDriver(
               pluginId: plugin.id,
               driverKey: parsed.config.driverKey,
               driverConfig: parsed.config.driverConfig,
-              runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+              runnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs ?? parsed.config.runnerIdleTimeoutMs,
               lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
               workerProcessToken: workerManager.getWorker(plugin.id)?.processToken ?? null,
             }),
