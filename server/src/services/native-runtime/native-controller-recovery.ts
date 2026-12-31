@@ -565,6 +565,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
  * reads evidence; it grants neither command nor acknowledgement authority. */
 export async function resolveNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string;
+  /** Fork: the run whose files this server holds for the session, if it asks for a start of its own folder. */
+  folderRunId?: string;
 }): Promise<NativeControllerRecoveryOutcome> {
   if (!isNativeSessionId(input.normalizedSessionId)) return { kind: "missing_evidence", reason: "session_binding" };
   const [current] = await db.select({ createdAt: heartbeatRuns.createdAt, processPid: heartbeatRuns.processPid,
@@ -577,7 +579,8 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   const selection = { ...input, beforeCreatedAt: current.createdAt, includeProgressBarrier: true };
   let source = await findNativeSessionResumeRun(db, selection);
   // Fork: a start that crashed while it opened the conversation has no record of its own. The run before it saved the conversation.
-  if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.runnerProfileJson.nativeControllerRecovery == null)
+  // Only for a server without that start's files: one that has them goes on from them, in the sandbox where its Runner's state is.
+  if (source?.errorCode === NATIVE_PROVIDER_PROCESS_CRASHED && source.runnerProfileJson.nativeControllerRecovery == null && source.id !== input.folderRunId)
     source = await writerBeforeFallenOpening(db, input, source, skipped => findNativeSessionRunBefore(db, selection, skipped)) ?? source;
   if (!source) {
     // An exhausted candidate window is unknown history, not fresh-bootstrap
