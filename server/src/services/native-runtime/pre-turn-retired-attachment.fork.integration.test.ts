@@ -473,8 +473,8 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       expect(continued?.status).toBe("succeeded");
       expect(continued?.nativeSessionId).not.toBe(task.first.nativeSessionId);
       expect(await task.opens()).toEqual(["thread/start:-", "thread/start:-"]);
-      // The fresh opening includes task history. Count turns that carried the note.
-      expect((await readFile(join(task.root, "edited"), "utf8")).trim().split("\n").map(n => Number(n) > 0)).toEqual([false, true]);
+      // Somebody else wrote the note, so it waits for a turn on its author's own access and this start opens without it.
+      expect((await readFile(join(task.root, "edited"), "utf8")).trim().split("\n").map(n => Number(n) > 0)).toEqual([false, false]);
     } else {
       expect(continued).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
       expect(await task.opens()).toEqual(["thread/start:-"]);
