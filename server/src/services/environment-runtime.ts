@@ -332,6 +332,7 @@ import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-trai
 import { peerWarmCloseHoldEnds, WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEmergencyStop, StartRefusedByEmergencyStop,
   stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
+import { conversationsGoBack } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
@@ -1387,11 +1388,15 @@ async function settleWait(db: Db, input: {
   }
 }
 
-async function resumeLeaseLastRun(db: Db, lease: Pick<EnvironmentLease, "companyId" | "heartbeatRunId">) {
+async function resumeLeaseLastRun(db: Db, lease: Pick<EnvironmentLease, "companyId" | "heartbeatRunId" | "providerLeaseId">) {
   if (!lease.heartbeatRunId) return null;
   const [run] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId))).limit(1);
-  return run ? { id: run.id, status: run.status, finishedAt: run.finishedAt?.toISOString() ?? null } : null;
+  if (!run) return null;
+  // Fork: only while conversations go back to their last saved turn. A failed look tells the provider nothing, as before.
+  const turnNeverEnded = conversationsGoBack() && run.finishedAt !== null && await import("./native-runtime/turn-never-ended.fork.js").then(({ newestTurnNeverEnded }) => newestTurnNeverEnded(db, lease))
+    .catch(err => { logger.warn({ err, runId: run.id }, "could not tell whether the last turn in a sandbox ever ended"); return false; });
+  return { id: run.id, status: run.status, finishedAt: run.finishedAt?.toISOString() ?? null, ...(turnNeverEnded ? { turnNeverEnded: true as const } : {}) };
 }
 
 export async function listReusableSandboxLeaseCandidates(db: Db, input: {
