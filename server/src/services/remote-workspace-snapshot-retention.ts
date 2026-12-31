@@ -86,7 +86,7 @@ const pinSource = alias(executionWorkspaceSnapshots, "retention_pin_source");
 const snapshot = executionWorkspaceSnapshots;
 
 /**
- * An unfinished save that names a base is a later build's. This build can't finish it, and its upload can hold the only copy
+ * An unfinished save that names a base is finished by its own run, if that comes back. Until then its upload can hold the only copy
  * of a file: a newer save of the same run may have been made while its sandbox lacked that file, or be lost itself. So only
  * the operator's report lets it go. Without an upload there is nothing to keep once the run has ended. An upload is on record
  * before its first byte is sent.
@@ -386,7 +386,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   const { mode = "off", excludedCompanyIds = [] } = options;
   const included = excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined;
   // The operator has to be told before an unfinished upload that needs a base goes for its age.
-  const allowed = and(included, not(unreportedUpload));
+  const allowed = and(included, not(unreportedUpload), sql`not coalesce(${snapshot.metadata} ? 'keptBeforeShrink', false)`);
   // The database counts microseconds and the worker's clock milliseconds.
   const begunAt = sql`date_trunc('milliseconds', ${snapshot.createdAt})`;
   const unreportedSince = (at: Date) => and(included, unreportedUpload,
