@@ -505,6 +505,145 @@ require("node:module").syncBuiltinESMExports();
     await exec(process.execPath, [helper, "capture", restored, `${archive}.again`]);
   }, 120_000);
 
+  /** A clone that was fetched only in part, with a sparse index, a commit of its own and a file outside the chosen folders. */
+  async function sparseClone(root: string, ...how: string[]) {
+    const source = path.join(directory, randomUUID());
+    await fs.mkdir(source); await repository(source);
+    for (const file of ["kept/a", "left/b", "left/deep/c"]) { await fs.mkdir(path.dirname(path.join(source, file)), { recursive: true }); await fs.writeFile(path.join(source, file), file); }
+    await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", "Folders"); await git(source, "config", "uploadpack.allowFilter", "true");
+    await git(directory, "clone", "--quiet", "--sparse", ...how, `file://${source}`, root);
+    await git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+    await fs.writeFile(path.join(root, "kept/own"), "own work"); await git(root, "add", "kept/own"); await git(root, "commit", "--quiet", "-m", "Own work");
+    // A filtered clone fetches the old content of this file before the source is out of reach. No `git status` runs here that
+    // could write the index: one that lists the file costs Git no folder list any more.
+    await git(root, "show", "HEAD:left/b"); await fs.mkdir(path.join(root, "left")); await fs.writeFile(path.join(root, "left/b"), "left/b");
+    await git(root, "remote", "set-url", "origin", "https://github.com/example/example.git");
+  }
+
+  it("save a clone that was fetched only in part, although Git gives its packs a new time at every look", async () => {
+    const first = await nextRun(), ways = { shallow: "--depth=1", filtered: "--filter=blob:none" };
+    const answers = async (root: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage"], ["ls-files", "--stage", "--sparse"],
+      ["show-ref", "--dereference"], ["log", "--format=%H"]].map(command => git(root, "--no-optional-locks", ...command)));
+    const before: Record<string, string[]> = {};
+    for (const [name, how] of Object.entries(ways)) {
+      const root = path.join(first.root, name);
+      await sparseClone(root, how);
+      const folder = path.join(root, ".git/objects/pack"), packs = (await fs.readdir(folder)).filter(file => file.endsWith(".pack")).map(file => path.join(folder, file));
+      for (const pack of packs) await fs.utimes(pack, 1_000_000_000, 1_000_000_000);
+      before[name] = await answers(root);
+      expect(Math.max(...await Promise.all(packs.map(async pack => (await fs.stat(pack)).mtimeMs))), name).toBeGreaterThan(1_000_000_000_000);
+    }
+    await first.save();
+    const second = await nextRun(first.workspaceId);
+    for (const name of Object.keys(ways)) expect(await answers(path.join(second.root, name)), name).toEqual(before[name]);
+    await fs.writeFile(path.join(second.root, "notes.txt"), "more\n");
+    await second.save({ boundary: "again" });
+  }, 120_000);
+
+  it("don't hide a change that somebody makes to the objects of such a clone during the save", async () => {
+    const root = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`), realGit = (await exec("which", ["git"])).stdout.trim();
+    await sparseClone(root, "--depth=1");
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    // The capture asks for the status three times: before the copy, after it, and once the archive is written.
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case "$*" in *"-C $ROOT status "*) echo asked >> "$STATE/asked"; [ "$(wc -l < "$STATE/asked")" != "$AT" ] || sh -c "$CHANGE" >/dev/null || exit 99 ;; esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    const object = loosePath(root, await git(root, "rev-parse", "HEAD:kept/own")), good = await fs.readFile(object);
+    const capture = async (at: number, change: string) => {
+      const state = await fs.mkdtemp(path.join(directory, "state-")), archive = path.join(state, "archive.pcws");
+      return exec(process.execPath, [helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: state,
+        ROOT: root, STATE: state, AT: String(at), CHANGE: change, OBJECT: object } }).then(() => "saved", (error: { stderr: string }) => error.stderr);
+    };
+    const touched = "touch -d 2001-01-01 \"$OBJECT\"", moved = "cp -p \"$OBJECT\" \"$STATE/same\" && mv -f \"$STATE/same\" \"$OBJECT\"", added = `echo $AT | "${realGit}" -C "$ROOT" hash-object -w --stdin`;
+    // Other bytes in the same file, with the same size and the old time.
+    const overwritten = `cp -p "$OBJECT" "$STATE/old"; chmod u+w "$OBJECT"; printf '\\377' | dd of="$OBJECT" bs=1 seek=${good.length - 1} conv=notrunc 2>/dev/null; chmod u-w "$OBJECT"; touch -r "$STATE/old" "$OBJECT"`;
+    for (const [at, check] of [[2, "git_copy"], [3, "git_recheck"]] as const) {
+      const refused = `remote_workspace_archive_changed: check=${check} key=signature`;
+      expect(await capture(at, touched), check).toBe("saved");
+      // The same bytes in another file, as after a restored sandbox got its real disk.
+      const number = (await fs.stat(object)).ino;
+      expect(await capture(at, moved), check).toBe("saved");
+      expect((await fs.stat(object)).ino).not.toBe(number);
+      expect(await capture(at, added), check).toBe(refused);
+      expect(await capture(at, overwritten), check).toBe(refused);
+      expect((await fs.readFile(object)).equals(good)).toBe(false);
+      await fs.chmod(object, 0o600); await fs.writeFile(object, good); await fs.chmod(object, 0o444);
+    }
+  }, 120_000);
+
+  it("save a repository although another program writes its index anew during the save, but not if somebody stages a file", async () => {
+    const source = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`), realGit = (await exec("which", ["git"])).stdout.trim();
+    await fs.mkdir(source); await repository(source); await git(source, "config", "uploadpack.allowFilter", "true");
+    await fs.writeFile(path.join(source, "looked-at"), "the same"); await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", "One more");
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    // As above: the second status comes after the copy, the third once the archive is written.
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case "$*" in *"-C $ROOT status "*) echo asked >> "$STATE/asked"; [ "$(wc -l < "$STATE/asked")" != "$AT" ] || sh -c "$CHANGE" >/dev/null || exit 99 ;; esac
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    for (const how of ["--no-tags", "--filter=blob:none"]) {
+      const root = path.join(directory, randomUUID()), index = path.join(root, ".git/index");
+      await git(directory, "clone", "--quiet", how, `file://${source}`, root); await git(root, "remote", "set-url", "origin", "https://github.com/example/example.git");
+      const capture = async (at: number, change: string) => {
+        const state = await fs.mkdtemp(path.join(directory, "state-"));
+        // The index doesn't know this time yet. Whoever asks for the status without giving up the lock writes it down.
+        await fs.utimes(path.join(root, "looked-at"), 1_000_000_000 + at, 1_000_000_000 + at);
+        const before = await fs.readFile(index);
+        const outcome = await exec(process.execPath, [helper, "capture", root, path.join(state, "archive.pcws")], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: state,
+          ROOT: root, STATE: state, AT: String(at), CHANGE: change } }).then(() => "saved", (error: { stderr: string }) => error.stderr);
+        return { outcome, written: !(await fs.readFile(index)).equals(before) };
+      };
+      for (const [at, check] of [[2, "git_copy"], [3, "git_recheck"]] as const) {
+        expect(await capture(at, `GIT_OPTIONAL_LOCKS=1 "${realGit}" -C "$ROOT" status`), `${how} ${check}`).toEqual({ outcome: "saved", written: true });
+        expect(await capture(at, `echo $AT | "${realGit}" -C "$ROOT" update-index --add --cacheinfo "100644,$("${realGit}" -C "$ROOT" hash-object -w --stdin),staged-$AT"`), `${how} ${check}`)
+          .toEqual({ outcome: `remote_workspace_archive_changed: check=${check} key=signature`, written: true });
+        expect(await capture(at, `"${realGit}" -C "$ROOT" update-index --assume-unchanged looked-at`), `${how} ${check}`)
+          .toEqual({ outcome: `remote_workspace_archive_changed: check=${check} key=signature`, written: true });
+        await git(root, "update-index", "--no-assume-unchanged", "looked-at"); await git(root, "reset", "--quiet");
+      }
+    }
+  }, 120_000);
+
+  it("save a repository that borrows objects with what only its index names, after Git has packed it", async () => {
+    const first = await nextRun(), source = path.join(directory, randomUUID()), forms = ["a staged file", "a folder's staged removal", "a split index"];
+    await fs.mkdir(source); await repository(source);
+    for (const file of ["kept/a", "left/b", "left/deep/c"]) { await fs.mkdir(path.dirname(path.join(source, file)), { recursive: true }); await fs.writeFile(path.join(source, file), file); }
+    await git(source, "add", "."); await git(source, "commit", "--quiet", "-m", "Folders");
+    const answers = async (root: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage"], ["ls-files", "--stage", "--sparse"],
+      ["diff", "--cached"], ["write-tree"], ["log", "--format=%H"]].map(command => git(root, ...command)));
+    const before: Record<string, string[]> = {};
+    for (const form of forms) {
+      const root = path.join(first.root, form);
+      await git(directory, "clone", "--quiet", "--shared", source, root);
+      if (form === "a folder's staged removal") {
+        // The index names the new list of `left`, which only Git's own store in this clone has.
+        await git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+        await git(root, "rm", "--quiet", "-r", "--cached", "--sparse", "left/deep"); await git(root, "sparse-checkout", "reapply");
+      } else { await fs.writeFile(path.join(root, "kept/new"), "staged"); await git(root, "add", "kept/new"); }
+      if (form === "a split index") await git(root, "update-index", "--split-index");
+      await git(root, "gc", "--quiet");
+      before[form] = await answers(root);
+    }
+    await first.save();
+    await fs.rm(source, { recursive: true });
+    const second = await nextRun(first.workspaceId);
+    for (const form of forms) {
+      const root = path.join(second.root, form);
+      expect(await answers(root), form).toEqual(before[form]);
+      await git(root, "commit", "--quiet", "-m", "Next"); await git(root, "fsck", "--full");
+    }
+    await second.save();
+
+    // A staged file that got lost still refuses a save by its own name. The import of a local folder checks nothing and takes it.
+    const lost = path.join(directory, randomUUID()), other = path.join(directory, randomUUID());
+    await fs.mkdir(other); await repository(other); await git(directory, "clone", "--quiet", "--shared", other, lost);
+    await fs.writeFile(path.join(lost, "new"), "staged"); await git(lost, "add", "new"); await fs.rm(loosePath(lost, await git(lost, "rev-parse", ":new")));
+    const capture = (options: object) => workspaceArchive({ kind: "capture", cwd: lost, archivePath: path.join(directory, `${randomUUID()}.pcws`), ...options });
+    await expect(capture({})).rejects.toThrow(/^remote_workspace_archive_git_object_missing: repo=\.$/u);
+    expect(await capture({ singlePass: true })).toMatchObject({ entries: expect.any(Number) });
+  }, 120_000);
+
   it("name the damaged repository, although the capture was reading another one when they failed", async () => {
     const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
     const first = path.join(root, "first"), second = path.join(root, "second"), failed = path.join(directory, randomUUID());
