@@ -4,7 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { authoredReportReplySql } from "./queued-comment-delivery.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
-import { isFileNoteSql, isWorkspaceReadyNoteSql, steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { fileTurnCompletedSql, isFileNoteSql, isWorkspaceReadyNoteSql, steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -138,15 +138,13 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               or answer_run.context_snapshot->>'conversationSessionGeneration' = issues.conversation_session_generation::text)
             and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId',
               answer_run.context_snapshot->>'taskId') = reply.issue_id::text
-            -- The run's own note is no reply once a message has joined: a file only when that message joined the run's first turn,
-            -- or the turn had ended with the file as its answer.
+            -- The run's own note is no reply once a message has joined, unless the turn that prepared the file had completed before that.
             and not ((${isWorkspaceReadyNoteSql(sql`reply.presentation`)} or ${isFileNoteSql(sql`reply.metadata`)})
               and exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                   then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) joined
-                where joined.value->>'status' = 'acknowledged' and (not ${isFileNoteSql(sql`reply.metadata`)}
-                  or joined.value->>'turnId' = (select first_turn.payload#>>'{prpEvent,turnId}' from heartbeat_run_events first_turn
-                    where first_turn.company_id = answer_run.company_id and first_turn.run_id = answer_run.id and first_turn.event_type = 'turn.started'
-                    order by first_turn.seq limit 1))))
+                where joined.value->>'status' = 'acknowledged' and not (${isFileNoteSql(sql`reply.metadata`)}
+                  and ${fileTurnCompletedSql({ companyId: sql`answer_run.company_id`, runId: sql`answer_run.id`, preparedAt: sql`reply.created_at`,
+                    before: sql`(joined.value->>'acknowledgedAt')::timestamptz` })})))
             and (case
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.

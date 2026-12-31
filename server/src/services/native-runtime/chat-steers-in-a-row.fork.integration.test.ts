@@ -128,6 +128,21 @@ describeEmbeddedPostgres("chat messages sent in a row during one live reply", ()
     } finally { await f.finish(); }
   }, 120_000);
 
+  it.each([["after another turn had completed still leaves the opening open", false], ["whose own turn has completed is the opening's answer", true]] as const)(
+    "a prepared file %s when the next message joins", async (_what, ownTurnCompleted) => {
+    const f = await startLiveTurn(ownTurnCompleted ? "file-turn-completed" : "file-after-completed-turn");
+    try {
+      const nextTurn = async () => { for (const [seq, eventType, turnId] of [[1_001, "turn.completed", "earlier-turn"], [1_002, "turn.started", "turn-1"]] as const)
+        await f.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: piAgentId, seq, eventType, payload: { prpEvent: { turnId } } }); };
+      if (!ownTurnCompleted) await nextTurn();
+      await issueService(f.db).addComment(f.issueId, "Prepared Spring.csv for this response.", { agentId: piAgentId, runId: f.runId },
+        { authorizationReason: "paperclip_runner_protocol", metadata: { version: 1, sections: [], attachmentPreparation: { attachmentId: randomUUID() } } });
+      if (ownTurnCompleted) await nextTurn();
+      await f.send("reply with KIWI", 2_000);
+      expect({ kiwi: await f.steerNow(), openingNamed: f.steered.map(text => text.includes("[Paperclip note")) }).toEqual({ kiwi: "sent", openingNamed: [!ownTurnCompleted] });
+    } finally { await f.finish(); }
+  }, 120_000);
+
   it("steers both messages into the reply, and one reply that names both leaves nothing owed or released", async () => {
     const f = await startLiveTurn("two-in-a-row");
     try {

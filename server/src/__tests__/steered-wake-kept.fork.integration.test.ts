@@ -53,7 +53,7 @@ const support = await getEmbeddedPostgresTestSupport();
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
   async function ended(input: { status: "succeeded" | "failed" | "cancelled" | "running"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean;
-    revisedBeforeStart?: boolean; duringTool?: boolean; secondFinal?: boolean; receipt?: boolean; batch?: boolean; noNote?: boolean; laterTurn?: boolean;
+    revisedBeforeStart?: boolean; duringTool?: boolean; secondFinal?: boolean; receipt?: boolean; batch?: boolean; noNote?: boolean; laterTurn?: boolean; priorTurn?: "completed" | "failed";
     attribution?: "omitted" | "empty" | "malformed" | "opening" | "progress" | "other_turn" | "early_final" | "wrong_source" | "no_entry" | "steer_only" }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
@@ -77,8 +77,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: input.status === "running" ? "executing" : "committed" });
     if (input.duringTool) {
       const event = { companyId, runId, agentId };
-      if (input.laterTurn) await db.insert(heartbeatRunEvents).values({ ...event, seq: 0, eventType: "turn.started",
+      if (input.laterTurn) await db.insert(heartbeatRunEvents).values({ ...event, seq: input.priorTurn ? -1 : 0, eventType: "turn.started",
         createdAt: t0, payload: { prpEvent: { turnId: "prior-turn" } } });
+      if (input.priorTurn) await db.insert(heartbeatRunEvents).values({ ...event, seq: 0, eventType: `turn.${input.priorTurn}`,
+        createdAt: at(0.6), payload: { prpEvent: { turnId: "prior-turn" } } });
       const tool = { turnId: "turn-1", itemId: "call-1", payload: { kind: "builtinToolCall" } };
       await db.insert(heartbeatRunEvents).values([
         { ...event, seq: 1, eventType: "turn.started", createdAt: at(1), payload: { prpEvent: { turnId: "turn-1" } } },
@@ -416,15 +418,22 @@ const support = await getEmbeddedPostgresTestSupport();
     expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([owed.length, 0]);
   }, 60_000);
 
-  it("a file prepared in a first turn that ended answers the opening: a later turn's reply to KIWI doesn't ask for the file again", async () => {
-    const f = await ended({ status: "succeeded", reply: "after_ack", attribution: "steer_only", duringTool: true, laterTurn: true });
+  // The run's first turn ends, and KIWI joins its second one. `fileAt`: 0.3 s is in the first turn, 10 s in the second.
+  it.each([["a completed turn's own file is the answer, and nobody asks for it again", "completed", 0.3, "steer_only", []],
+    ["a turn that broke off after its file left the opening open", "failed", 0.3, "steer_only", ["ALPHA"]],
+    ["a file of the resumed turn, and a final that names only KIWI", "failed", 10, "steer_only", ["ALPHA"]],
+    ["a file of the resumed turn, and a final that names nobody", "failed", 10, "empty", ["ALPHA", "KIWI"]],
+    ["a file of the resumed turn, and no final", "failed", 10, "none", ["ALPHA", "KIWI"]],
+    ["a file made after another turn had completed", "completed", 10, "steer_only", ["ALPHA"]]] as const)(
+    "a prepared file and a run of two turns: %s", async (_what, priorTurn, fileAt, final, open) => {
+    const f = await ended({ status: final === "none" ? "failed" : "succeeded", reply: final === "none" ? "none" : "after_ack",
+      attribution: final === "none" ? undefined : final, duringTool: true, laterTurn: true, priorTurn });
     const [opening] = await db.select().from(issueComments).where(eq(issueComments.id, f.alphaId));
     await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.runId,
-      body: "Prepared Spring.csv for this response.", createdAt: new Date(opening!.createdAt.getTime() + 1),
+      body: "Prepared Spring.csv for this response.", createdAt: new Date(opening!.createdAt.getTime() + (30 + fileAt) * 1000),
       metadata: { version: 1, sections: [], attachmentPreparation: { attachmentId: randomUUID() } } });
-    expect(await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId])).toEqual([]);
-    await f.end();
-    expect([owners(await f.deliveries(f.alphaId)), owners(await f.deliveries())]).toEqual([0, 0]);
+    const owed = await unansweredHandedInputs(db, f.companyId, f.issueId, [f.alphaId, f.kiwiId]);
+    expect(owed.map(id => id === f.alphaId ? "ALPHA" : "KIWI")).toEqual(open);
   }, 60_000);
 
   it("a final naming only KIWI without an opening entry leaves the opening ALPHA actionable and does not redeliver KIWI", async () => {
