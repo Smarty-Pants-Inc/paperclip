@@ -22,6 +22,7 @@ import type {
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
+import { detailsWithoutTaskList } from "../services/activity-issue-queries.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { assertCompanyAccess } from "./authz.js";
 import { actsForThePerson, dashboardActivityCondition, dashboardAuditConversationCondition, dashboardConversationCondition } from "../services/responsibility-privacy.js";
@@ -341,6 +342,33 @@ export function userProfileRoutes(db: Db) {
     const canonicalSlug = userSlugCandidates(row)[0] ?? row.principalId;
     const userId = row.userId ?? row.principalId;
 
+    const newestActivity = db
+      .select({
+        id: activityLog.id,
+        action: activityLog.action,
+        entityType: activityLog.entityType,
+        entityId: activityLog.entityId,
+        details: activityLog.details,
+        actorType: activityLog.actorType,
+        runId: activityLog.runId,
+        createdAt: activityLog.createdAt,
+      })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          sql`(${activityLog.entityType} <> 'issue' or exists (select 1 from ${issues} where ${issues.id} = ${textAsUuid(activityLog.entityId)} and ${readable}))`,
+          eq(activityLog.actorType, "user"),
+          eq(activityLog.actorId, userId),
+          // As the company feed: a person's own private entries (their links, say) show to them only.
+          dashboardActivityCondition(req.actor.type === "board" ? req.actor.userId : null),
+          // Fork: nor do the entries of a link thread.
+          dashboardAuditConversationCondition(req.actor.type === "board" ? req.actor.userId : null, { actsForPerson: actsForThePerson(req.actor) }),
+        ),
+      )
+      .orderBy(desc(activityLog.createdAt))
+      .limit(12)
+      .as("newest_activity");
     const [stats, daily, recentIssues, recentActivity, topAgents, topProviders] = await Promise.all([
       Promise.all(
         PROFILE_WINDOWS.map((entry) =>
@@ -374,31 +402,9 @@ export function userProfileRoutes(db: Db) {
         .orderBy(desc(issues.updatedAt))
         .limit(8),
       db
-        .select({
-          id: activityLog.id,
-          action: activityLog.action,
-          entityType: activityLog.entityType,
-          entityId: activityLog.entityId,
-          details: activityLog.details,
-          actorType: activityLog.actorType,
-          runId: activityLog.runId,
-          createdAt: activityLog.createdAt,
-        })
-        .from(activityLog)
-        .where(
-          and(
-            eq(activityLog.companyId, companyId),
-            sql`(${activityLog.entityType} <> 'issue' or exists (select 1 from ${issues} where ${issues.id} = ${textAsUuid(activityLog.entityId)} and ${readable}))`,
-            eq(activityLog.actorType, "user"),
-            eq(activityLog.actorId, userId),
-            // As the company feed: a person's own private entries (their links, say) show to them only.
-            dashboardActivityCondition(req.actor.type === "board" ? req.actor.userId : null),
-            // Fork: nor do the entries of a link thread.
-            dashboardAuditConversationCondition(req.actor.type === "board" ? req.actor.userId : null, { actsForPerson: actsForThePerson(req.actor) }),
-          ),
-        )
-        .orderBy(desc(activityLog.createdAt))
-        .limit(12),
+        .select({ ...newestActivity._.selectedFields, details: detailsWithoutTaskList(newestActivity.details) })
+        .from(newestActivity)
+        .orderBy(desc(newestActivity.createdAt)),
       db
         .select({
           agentId: costEvents.agentId,
