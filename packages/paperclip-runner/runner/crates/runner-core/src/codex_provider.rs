@@ -144,8 +144,10 @@ pub const CODEX_APP_SERVER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const QUALIFIED_OPENCODE_VERSION: &str = "1.18.34";
 const CURSOR_CLOUD_PROXY_VERSION: &str = "cursor-cloud-v1";
 const DEFAULT_PROVIDER_TRACE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const MAX_BUFFERED_MESSAGES: usize = 1_024;
 const MAX_BUFFERED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+// Fork: 1,024 upstream. While the controller takes no events a provider goes on writing until its own bound is reached, and the answer to a
+// person's Stop or message lies behind all of it. The Pi proxy's bound is 3 MiB: fewer than 21,000 lines, for none is under 150 bytes.
+const MAX_BUFFERED_MESSAGES: usize = 32 * 1024;
 const WARM_ATTACHMENT_TAIL_DRAIN_LIMIT: usize = 256;
 const WARM_ATTACHMENT_QUIET_WINDOW: Duration = Duration::from_millis(10);
 const WARM_ATTACHMENT_DRAIN_DEADLINE: Duration = Duration::from_millis(100);
@@ -199,6 +201,22 @@ const PI_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_NORMALIZED_SESSION_ID",
     "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
 ];
+/// Fork: how long Pi's own driver may take for this one start, in whole milliseconds. The Runner sets it itself from the
+/// controller's wait. It is not in the list above on purpose: a value in the Runner's own environment must not reach Pi.
+const PI_START_LIMIT_ENVIRONMENT: &str = "PAPERCLIP_PI_START_LIMIT_MS";
+/// Fork: the driver ends first, so that its own report of a silent Pi still reaches the Runner inside the Runner's limit.
+const PI_START_LIMIT_MARGIN: Duration = Duration::from_secs(2);
+
+/// Fork: how often a waiting start looks for a stop, and how long an answer on its way still has once there is one.
+const START_STOP_GRACE: Duration = Duration::from_millis(50);
+
+fn pi_start_limit_ms(deadline: std::time::Instant) -> String {
+    let left = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .saturating_sub(PI_START_LIMIT_MARGIN);
+    left.as_millis().max(1).to_string()
+}
+
 const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "CURSOR_API_KEY",
     "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
@@ -954,6 +972,15 @@ enum AmbiguousTurnMessage {
     ReconciledNeedsStart { provider_turn_id: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBootstrapTiming {
+    pub spawn_ms: u64,
+    pub initialize_ms: u64,
+    pub thread_open_ms: u64,
+    pub thread_read_ms: u64,
+    pub total_ms: u64,
+}
+
 pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
@@ -1016,6 +1043,13 @@ pub struct CodexProvider {
     last_receive_timed_out: bool,
     /// Diagnostic only: when the provider last wrote a stdout line.
     last_stdout_at: Option<std::time::Instant>,
+    bootstrap_timing: Option<CodexBootstrapTiming>,
+    /// Fork: the last read of a completed turn's late reports ended because they kept coming, not because one was unsafe.
+    completed_tail_not_quiet: bool,
+    /// Fork: bounds every request of the command that started this provider; cleared when that command ends.
+    start_deadline: Option<std::time::Instant>,
+    /// Fork: raised when the controller asks for a stop during that command; cleared with it.
+    start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -1231,6 +1265,35 @@ impl CodexProvider {
         completion_contract: Option<(&str, &[String])>,
         observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
     ) -> Result<Self, LocalRunnerError> {
+        Self::start_with_tools_until(
+            config,
+            authorized_tools,
+            resume_thread_id,
+            process_generation,
+            opencode_launch_profile,
+            cursor_cloud_launch_profile,
+            completion_contract,
+            None,
+            None,
+            observe,
+        )
+    }
+
+    /// Fork: with `start_deadline` the whole start (initialize, opening the thread and reading it) ends by then.
+    /// Without it each provider keeps its own limits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_tools_until(
+        config: &CodexProviderConfig,
+        authorized_tools: impl IntoIterator<Item = AuthorizedTool>,
+        resume_thread_id: Option<&str>,
+        process_generation: u64,
+        opencode_launch_profile: Option<&OpenCodeLaunchProfile>,
+        cursor_cloud_launch_profile: Option<&CursorCloudLaunchProfile>,
+        completion_contract: Option<(&str, &[String])>,
+        start_deadline: Option<std::time::Instant>,
+        start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
+    ) -> Result<Self, LocalRunnerError> {
         config.validate()?;
         if config.provider == "codex"
             && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() != Ok("preconfigured")
@@ -1323,11 +1386,15 @@ impl CodexProvider {
         }
         // Pi's checked startup (including thinking policy) gets 25s, below
         // the outer 30s request bound, not OpenCode's 10s health deadline.
-        let startup_deadline = (config.provider == "pi_rpc")
-            .then(|| std::time::Instant::now() + Duration::from_secs(25));
+        // Fork: the controller's own wait, when it said one, replaces that limit.
+        let startup_deadline = start_deadline.or_else(|| {
+            (config.provider == "pi_rpc")
+                .then(|| std::time::Instant::now() + Duration::from_secs(25))
+        });
         if config.provider == "codex" {
             validate_codex_launch_arg_bytes(&launch_args)?;
         }
+        let bootstrap_started_at = std::time::Instant::now();
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
                 let profile = cursor_cloud_launch_profile.ok_or_else(|| {
@@ -1375,12 +1442,17 @@ impl CodexProvider {
                 )
             } else {
                 observe(ProviderStartupObservation::SpawnStarting)?;
-                SupervisedProcess::spawn_in_directory_with_environment_keys(
+                // Fork: with the controller's wait known, Pi's own driver learns how long this start may take.
+                let start_limit = start_deadline
+                    .filter(|_| config.provider == "pi_rpc")
+                    .map(|deadline| (PI_START_LIMIT_ENVIRONMENT, pi_start_limit_ms(deadline)));
+                SupervisedProcess::spawn_in_directory_with_environment_values(
                     &config.command,
                     &launch_args,
                     Duration::from_secs(2),
                     CODEX_APP_SERVER_MAX_FRAME_BYTES,
                     &environment_keys,
+                    start_limit.as_slice(),
                     Path::new(&config.cwd),
                 )
             }
@@ -1406,6 +1478,7 @@ impl CodexProvider {
                 return Err(error);
             }
         };
+        let spawn_ms = bootstrap_started_at.elapsed().as_millis() as u64;
         if let Err(error) = observe(ProviderStartupObservation::Spawned {
             process_id: process.id(),
             process_group_id: process.process_group_id(),
@@ -1483,9 +1556,14 @@ impl CodexProvider {
             last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
+            bootstrap_timing: None,
+            completed_tail_not_quiet: false,
+            start_deadline,
+            start_stop,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
+            let initialize_started_at = std::time::Instant::now();
             let initialized = provider
                 .request_classified_until(
                     "initialize",
@@ -1504,6 +1582,7 @@ impl CodexProvider {
                 )
                 .map_err(ProviderRequestError::into_inner)?;
             provider.send_frame(&json!({"method": "initialized"}))?;
+            let initialize_ms = initialize_started_at.elapsed().as_millis() as u64;
 
             let mut params = json!({
                 "cwd": config.cwd,
@@ -1568,9 +1647,11 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
+            let thread_open_started_at = std::time::Instant::now();
             let opened = provider
                 .request_classified_until(method, params, startup_deadline)
                 .map_err(ProviderRequestError::into_inner)?;
+            let thread_open_ms = thread_open_started_at.elapsed().as_millis() as u64;
             provider.thread_id = opened
                 .pointer("/thread/id")
                 .or_else(|| opened.get("threadId"))
@@ -1598,9 +1679,12 @@ impl CodexProvider {
                 .filter(|value| !value.is_empty() && value.len() <= 240)
                 .map(str::to_owned);
 
+            let mut thread_read_ms = 0u64;
             if resume_thread_id.is_some() {
                 stage = ProviderStartupStage::ThreadRead;
+                let thread_read_started_at = std::time::Instant::now();
                 let snapshot = provider.read_thread()?;
+                thread_read_ms = thread_read_started_at.elapsed().as_millis() as u64;
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
@@ -1610,6 +1694,13 @@ impl CodexProvider {
                     None
                 };
             }
+            provider.bootstrap_timing = Some(CodexBootstrapTiming {
+                spawn_ms,
+                initialize_ms,
+                thread_open_ms,
+                thread_read_ms,
+                total_ms: bootstrap_started_at.elapsed().as_millis() as u64,
+            });
             Ok(())
         })();
         if let Err(error) = initialized_result {
@@ -1623,6 +1714,19 @@ impl CodexProvider {
             return Err(error);
         }
         Ok(provider)
+    }
+
+    /// Fork: the command that started this provider has ended.
+    pub(crate) fn end_start(&mut self) {
+        self.start_deadline = None;
+        self.start_stop = None;
+    }
+
+    /// Fork: the controller asked for a stop while this provider starts.
+    fn start_stopped(&self) -> bool {
+        self.start_stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn retire_failed_startup(&mut self) -> Option<ProcessExitFact> {
@@ -1651,6 +1755,10 @@ impl CodexProvider {
 
     pub fn observed_model(&self) -> Option<&str> {
         self.observed_model.as_deref()
+    }
+
+    pub(crate) fn take_bootstrap_timing(&mut self) -> Option<CodexBootstrapTiming> {
+        self.bootstrap_timing.take()
     }
 
     pub(crate) fn take_provider_trace_frame_id(&mut self) -> Option<u64> {
@@ -1756,10 +1864,16 @@ impl CodexProvider {
         Ok(true)
     }
 
+    /// Fork: late reports of the completed turn kept coming during the last drain; nothing unsafe was among those read.
+    pub(crate) fn completed_tail_not_quiet(&self) -> bool {
+        self.completed_tail_not_quiet
+    }
+
     pub(crate) fn drain_completed_turn_tail_for_warm_attachment(
         &mut self,
     ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
         let mut accounting = Vec::new();
+        self.completed_tail_not_quiet = false; // Fork: set where the read ends only because reports kept coming.
         let result = (|| {
             let Some(completed_turn_id) = self
                 .completed_turn_authority
@@ -1785,21 +1899,30 @@ impl CodexProvider {
             let mut drained = 0usize;
             loop {
                 if std::time::Instant::now() >= deadline {
+                    self.completed_tail_not_quiet = true; // Fork: every frame read so far was history.
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
+                    ));
+                }
+                // Fork: checked before the next read, not after it: the caller may go on, so no frame may be read and dropped.
+                if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
+                    self.completed_tail_not_quiet = true;
+                    return Err(LocalRunnerError::invalid(
+                        "Codex warm run attachment tail exceeded its bounded frame limit",
                     ));
                 }
                 match self.poll()? {
                     Some(CodexProviderEvent::Notification { method, params }) => {
                         quiet_since = None;
                         drained = drained.saturating_add(1);
-                        if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
-                            return Err(LocalRunnerError::invalid(
-                                "Codex warm run attachment tail exceeded its bounded frame limit",
-                            ));
-                        }
-                        let names_other_turn = notification_turn_id(&params)
-                            .is_some_and(|turn_id| turn_id != completed_turn_id);
+                        // Fork: usage of an older turn this Runner has settled itself is history too: it can still be on its
+                        // way when the next turn ends.
+                        let names_other_turn =
+                            notification_turn_id(&params).is_some_and(|turn_id| {
+                                turn_id != completed_turn_id
+                                    && !(method == "paperclip/resumeUsageSnapshot"
+                                        && self.settled_provider_turn_ids.contains(turn_id))
+                            });
                         // A notification about the settled turn is history. Only
                         // a new turn means something is live; a provider request
                         // or process exit has its own fail-closed arm below.
@@ -4312,7 +4435,8 @@ impl CodexProvider {
         method: &str,
         params: Value,
     ) -> Result<Value, ProviderRequestError> {
-        self.request_classified_until(method, params, None)
+        // Fork: during a start with the controller's wait, that wait bounds this request too.
+        self.request_classified_until(method, params, self.start_deadline)
     }
 
     fn request_classified_until(
@@ -4328,19 +4452,46 @@ impl CodexProvider {
         self.last_request_got_no_reply = false;
         self.send_frame(&json!({"id": request_id, "method": method, "params": params}))
             .map_err(ProviderRequestError::Ambiguous)?;
+        let mut waiting_since = std::time::Instant::now();
+        let mut stop_until = None;
         loop {
-            let remaining = deadline.map_or(Duration::from_secs(30), |deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now())
-            });
+            // Fork: while a start watches for a stop, the wait below runs in short parts, so its length counts from the last line.
+            let remaining = deadline.map_or(
+                Duration::from_secs(30)
+                    .saturating_sub(waiting_since.elapsed())
+                    .max(Duration::from_millis(1)),
+                |deadline| deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            // Fork: the controller asked for a stop. An answer that is already on its way is still read; then the start ends.
+            if self.start_stopped()
+                && *stop_until.get_or_insert_with(|| std::time::Instant::now() + START_STOP_GRACE)
+                    <= std::time::Instant::now()
+            {
+                self.last_request_got_no_reply = true;
+                return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
+                    format!(
+                        "Provider {method} was given up because the controller asked for a stop"
+                    ),
+                )));
+            }
             if remaining.is_zero() {
                 self.last_request_got_no_reply = true;
                 return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
                     format!("Provider {method} exceeded its bounded response deadline"),
                 )));
             }
+            let part = if self.start_stop.is_some() {
+                remaining.min(START_STOP_GRACE)
+            } else {
+                remaining
+            };
             let line = self
-                .receive_provider_stdout_line(remaining)
+                .receive_provider_stdout_line(part)
                 .map_err(ProviderRequestError::Ambiguous)?;
+            if line.is_none() && self.last_receive_timed_out && part < remaining {
+                continue; // Fork: only this part of the wait is over.
+            }
+            waiting_since = std::time::Instant::now();
             let Some(line) = line else {
                 let exit = self
                     .process

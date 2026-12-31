@@ -36,6 +36,7 @@ const PROCESS_OUTPUT_QUEUE_CAPACITY: usize = 256;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const LINEAGE_KILL_PROOF_WINDOW: Duration = Duration::from_secs(5);
 const VERIFIED_RUNTIME_EXECUTABLE_ENV: &str = "PAPERCLIP_VERIFIED_RUNTIME_EXECUTABLE";
+const TRUSTED_LAUNCH_ROOT_ENV: &str = "PAPERCLIP_TRUSTED_LAUNCH_ROOT";
 const VERIFIED_COMMONJS_ARTIFACT_LOADER: &str = r#"const fs=require("node:fs");const Module=require("node:module");const filename=process.argv[1];const source=fs.readFileSync(filename,"utf8").replace(/^#![^\r\n]*(?:\r?\n|$)/,"");const artifact=new Module(filename);artifact.filename=filename;artifact.paths=[];artifact._compile(source,filename);"#;
 
 pub(crate) fn is_node_interpreter(path: &Path) -> bool {
@@ -1054,6 +1055,7 @@ impl SupervisedProcess {
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            &[], // Fork: no values of its own.
             None,
             None,
         )
@@ -1073,6 +1075,29 @@ impl SupervisedProcess {
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            &[], // Fork: no values of its own.
+            None,
+            Some(cwd),
+        )
+    }
+
+    /// Fork: like `spawn_in_directory_with_environment_keys`, with values of the Runner's own that are in no environment.
+    pub(crate) fn spawn_in_directory_with_environment_values(
+        program: &Path,
+        args: &[String],
+        shutdown_grace: Duration,
+        max_line_bytes: usize,
+        additional_environment_keys: &[&str],
+        environment_values: &[(&str, String)],
+        cwd: &Path,
+    ) -> Result<Self, LocalRunnerError> {
+        Self::spawn_command(
+            program,
+            args,
+            shutdown_grace,
+            max_line_bytes,
+            additional_environment_keys,
+            environment_values,
             None,
             Some(cwd),
         )
@@ -1093,6 +1118,7 @@ impl SupervisedProcess {
                 shutdown_grace,
                 max_line_bytes,
                 additional_environment_keys,
+                &[], // Fork: no values of its own.
                 launch
                     .inherit_runtime_executable
                     .then_some(inherited.program.as_path()),
@@ -1121,12 +1147,14 @@ impl SupervisedProcess {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_command(
         program: &Path,
         args: &[String],
         shutdown_grace: Duration,
         max_line_bytes: usize,
         additional_environment_keys: &[&str],
+        environment_values: &[(&str, String)], // Fork: the Runner's own values, see above.
         verified_runtime_executable: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Result<Self, LocalRunnerError> {
@@ -1175,12 +1203,18 @@ impl SupervisedProcess {
         crate::configured_environment::apply_configured_environment(&mut command, |key| {
             std::env::var(key).ok()
         })?;
+        command.env_remove(TRUSTED_LAUNCH_ROOT_ENV);
+        // Fork: last, so that no configured value stands in for the Runner's own.
+        command.envs(environment_values.iter().map(|(key, value)| (key, value)));
         if let Some(executable) = verified_runtime_executable {
             // Node reports a sealed memfd launch as `/memfd:... (deleted)` via
             // process.execPath. Give descriptor-loaded runtimes the inherited,
             // authenticated executable path so their governed child launches
             // can reopen the same immutable image instead of that dead alias.
             command.env(VERIFIED_RUNTIME_EXECUTABLE_ENV, executable);
+            if let Some(trusted_root) = crate::qualified_launch::trusted_launch_root_path() {
+                command.env(TRUSTED_LAUNCH_ROOT_ENV, trusted_root);
+            }
         }
         #[cfg(unix)]
         command.process_group(0);

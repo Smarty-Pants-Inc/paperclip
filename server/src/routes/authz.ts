@@ -215,6 +215,24 @@ export function assertInstanceAdmin(req: Request) {
   throw forbidden("Instance admin access required");
 }
 
+/** Fork: whether this caller may give an agent reserved places: an admin of the whole server, as in assertInstanceAdmin. */
+export function maySetReservedRuns(req: Request) {
+  return req.actor.type === "board" && (req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin));
+}
+
+/**
+ * Fork: reserved places (`runtimeConfig.heartbeat.reservedRuns`, "Guaranteed runs" on the page) pass the run limit that all
+ * companies on the server share, so a right to configure the agent is not enough to set them. A request goes through when
+ * it leaves the number as it is; a save replaces the whole runtimeConfig, so one that leaves the number out would remove it.
+ */
+export function assertMaySetReservedRuns(req: Request, next: unknown, saved?: unknown) {
+  const read = (config: unknown) =>
+    (config as { heartbeat?: { reservedRuns?: unknown } | null } | null | undefined)?.heartbeat?.reservedRuns ?? 0;
+  if (read(next) === read(saved) || maySetReservedRuns(req)) return;
+  throw forbidden("Only an admin of this server can change Guaranteed runs (runtimeConfig.heartbeat.reservedRuns). "
+    + `Send it as it is saved (${Number(read(saved)) || 0}) to change other settings.`);
+}
+
 export function assertCompanyAccess(req: Request, companyId: string) {
   assertAuthenticated(req);
   if (req.actor.type === "agent" && req.actor.companyId !== companyId) {
@@ -361,6 +379,21 @@ export function personalCompanyReadScope(req: Request): readonly string[] | "loc
 /** Fork: the answer that follows holds a person's private link thread. An agent's client reads the mark and keeps no file of it. */
 export function markPrivateThreadAnswer(req: Request, res: Response, task: { originKind?: string | null } | null | undefined) {
   if (req.actor.type === "agent" && !ownerRuleCoversTask(task) && !res.headersSent) res.setHeader(PRIVATE_THREAD_RESPONSE_HEADER, "true");
+}
+
+export function resolveBoardFormalApprovalAuthority(
+  req: Request,
+  companyId: string,
+): boolean | undefined {
+  if (req.actor.type !== "board") return false;
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+  if (!(req.actor.companyIds ?? []).includes(companyId)) return false;
+  if (Array.isArray(req.actor.memberships)) {
+    const membership = req.actor.memberships.find((item) => item.companyId === companyId);
+    if (!membership || membership.status !== "active") return false;
+    return Boolean(membership.membershipRole && membership.membershipRole !== "viewer");
+  }
+  return undefined;
 }
 
 /**

@@ -10,6 +10,7 @@ import {
 import { RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import type { ExecutionProjectionRunInput } from "./execution-projection.js";
+import { automaticSuccessorRunId } from "./live-run-projection-columns.js";
 import { runNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
 import { firstTurnJoinAnsweredSql } from "./queued-comment-delivery.js";
 
@@ -141,6 +142,21 @@ function summarizedResultBundle(viewerUserId: string | null) {
                 and r."presentationDecision"->>'sourceEventId' ~ '[^[:space:]]'
               then jsonb_build_object('commentId', r."presentationDecision"->'commentId',
                 'sourceEventId', r."presentationDecision"->'sourceEventId') end,
+            -- The saved reply and the final event it came from (ids only). It stays after the comment is
+            -- deleted, so the thread still knows which final that comment carried.
+            'presentationSource', case
+              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+                and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
+                and jsonb_typeof(r."presentationDecision"->'sourceEventId') = 'string'
+              then jsonb_build_object('commentId', r."presentationDecision"->'commentId',
+                'sourceEventId', r."presentationDecision"->'sourceEventId')
+              -- A reused reply has no source event of its own; the resolver recorded the final it holds.
+              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1","commentAction":"reuse"}'::jsonb
+                and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
+                and r."presentationHeldFinal"->'commentId' = r."presentationDecision"->'commentId'
+                and jsonb_typeof(r."presentationHeldFinal"->'sourceEventId') = 'string'
+              then jsonb_build_object('commentId', r."presentationDecision"->'commentId',
+                'sourceEventId', r."presentationHeldFinal"->'sourceEventId') end,
             'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
               and r.cancellation->>'source' = 'operator' and r.cancellation#>>'{initiator,type}' = 'user'
               then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,
@@ -189,6 +205,7 @@ function summarizedResultBundle(viewerUserId: string | null) {
           "stopReason" jsonb,
           "personStop" jsonb,
           "presentationDecision" jsonb,
+          "presentationHeldFinal" jsonb,
           "continuousReplies" jsonb,
           "effectiveTimeoutSec" jsonb,
           "effectiveTimeoutMs" jsonb,
@@ -300,6 +317,7 @@ export function activityRunProjectionRestColumns(viewerUserId: string | null) {
     lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
     nextAction: heartbeatRuns.nextAction,
     // Extra scalar columns required by `executionProjectionsForRuns`, stripped in `formatRun`.
+    _automaticSuccessorRunId: automaticSuccessorRunId.as("_automaticSuccessorRunId"),
     _driverKind: heartbeatRuns.driverKind,
     _executionControlDeadlineAt: heartbeatRuns.executionControlDeadlineAt,
     _lastOutputAt: heartbeatRuns.lastOutputAt,
@@ -334,6 +352,7 @@ export function buildPreloadedExecutionRunFromProjected(
     runtimeMode: run.runtimeMode,
     startedAt: run.startedAt,
     status: run.status,
+    automaticSuccessorRunId: run._automaticSuccessorRunId,
     driverKind: run._driverKind,
     errorCode: run.errorCode,
     executionControlDeadlineAt: run._executionControlDeadlineAt,

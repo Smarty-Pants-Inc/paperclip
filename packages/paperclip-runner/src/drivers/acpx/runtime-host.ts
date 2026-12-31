@@ -15,7 +15,7 @@ import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { mkdir } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
@@ -26,7 +26,7 @@ import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.
 import { stageManagedAntigravityCredential } from "./antigravity-credentials.js";
 import { verifyAntigravityInstallation } from "./antigravity-installation.js";
 import { claudeNativeSkillPrompt } from "./native-skill-prompt.js";
-import { prepareStdioMcpBindings } from "../stdio-mcp.js";
+import { prepareStdioMcpBindings, stdioMcpLaunchBindings } from "../stdio-mcp.js";
 import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
@@ -216,6 +216,57 @@ export interface AcpxBootstrapTiming {
   spans: readonly AcpxBootstrapSpan[];
 }
 
+export interface AcpxAgyLaunchRecord {
+  /** The fixed label `agy` followed by the sealed agy arguments, with account-home paths reduced to their basenames. */
+  argv: readonly string[];
+  /** The single update switch that prevents the operator-owned CLI from self-updating during the launch. */
+  updateSwitch: Readonly<{ AGY_CLI_DISABLE_AUTO_UPDATE: string | null }>;
+  /** SHA-256 of the operator-owned agy binary admitted for this launch. */
+  binarySha256: string;
+}
+
+/** Remove any path beneath the account home from launch arguments, keeping only basenames. */
+function redactAgyLaunchArgument(argument: string, home: string): string {
+  const prefix = `${home}/`;
+  if (argument === home) return basename(home);
+  if (argument.startsWith(prefix)) return basename(argument);
+  const at = argument.indexOf(prefix);
+  if (at >= 0) {
+    const before = argument.slice(0, at);
+    const pathStart = at;
+    const boundary = argument.slice(pathStart).search(/\s/);
+    const path = boundary < 0 ? argument.slice(pathStart) : argument.slice(pathStart, pathStart + boundary);
+    const after = boundary < 0 ? "" : argument.slice(pathStart + boundary);
+    return `${before}${basename(path)}${after}`;
+  }
+  if (argument.includes(home)) return argument.split(home).join("").replace(/^\/+/, "");
+  return argument;
+}
+
+function createAcpxAgyLaunchRecord(
+  agy: InstalledAgy,
+  command: VerifiedAcpxCommandLease,
+  launchEnvironment: Readonly<NodeJS.ProcessEnv>,
+): AcpxAgyLaunchRecord {
+  const fixedArguments = command.fixedArguments;
+  if (!fixedArguments) {
+    throw new Error("The operator-owned agy launch omitted its sealed arguments");
+  }
+  const value = launchEnvironment.AGY_CLI_DISABLE_AUTO_UPDATE;
+  return Object.freeze({
+    argv: Object.freeze([
+      // The operator names the executable file, and a name can hold anything, a credential included. The record
+      // names it by a fixed label; binarySha256 identifies the binary.
+      "agy",
+      ...fixedArguments.map(argument => redactAgyLaunchArgument(argument, agy.home)),
+    ]),
+    updateSwitch: Object.freeze({
+      AGY_CLI_DISABLE_AUTO_UPDATE: typeof value === "string" ? value : null,
+    }),
+    binarySha256: agy.sha256,
+  });
+}
+
 export interface AcpxRuntimePortOpenOptions {
   /** A durable identity was admitted; restored native mode must already match. */
   resumeIdentity?: AcpxRuntimePortIdentity;
@@ -258,6 +309,11 @@ export interface AcpxRuntimePortOpenOptions {
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
   /** Record numeric bootstrap sub-spans (e.g. acpx.spawn, acpx.initialize, acpx.session_open). */
   onBootstrapSpan?: (span: AcpxBootstrapSpan) => void;
+  /**
+   * Called once, when the provider process answers its first protocol request (so it has started) and before its
+   * session is created. A process the launcher refused never calls it.
+   */
+  onProviderStarted?: () => void;
   /**
    * Transfer the provider cleanup proof before a failed open settles. The host
    * keeps credentials fenced until this exact cleanup succeeds.
@@ -337,6 +393,8 @@ export interface OpenAcpxRuntimeHostOptions {
   semanticTools?: AcpxSemanticToolSession;
   assignedMcpTransport?: "prp";
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
+  /** Receives the launch facts of an operator-owned agy once, when its process has started, even if the open then fails. */
+  onAgyLaunch?: (record: AcpxAgyLaunchRecord) => void;
 }
 
 const RETAINED_CLEANUP_RETRY_INITIAL_DELAY_MS = 10;
@@ -679,10 +737,19 @@ export class AcpxRuntimeHost {
       if (options.agent === "antigravity") {
         assertAcpxProfileEnvironment(options.agent, options.environment ?? {});
         antigravityStateDirectory = antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        // Antigravity's environment is already validated and its lazy command args
-        // only read the state-directory path; start opening the verified command
-        // closure in parallel with credential staging, configuration, and mkdir.
+        // Antigravity's environment is already validated, its lazy command args
+        // only read the state-directory path, and its stdio MCP count can be
+        // read without mutating shared sandbox files; start opening the verified
+        // command closure and loopback tool bridge in parallel with credential
+        // staging, configuration, and mkdir.
+        const antigravityStdioMcpCount = options.providerPolicy?.readOnly
+          ? 0
+          : stdioMcpLaunchBindings(options.environment ?? {}).length;
         prefetchedCommand = startPrefetchedCommand();
+        if (options.semanticTools) {
+          prefetchedBridge = startBridge(antigravityStdioMcpCount);
+          void prefetchedBridge.catch(() => undefined);
+        }
       } else if (options.agent === "grok" || options.agent === "claude") {
         // Grok and Claude's verified command closures and loopback tool bridge do
         // not depend on staged credentials/lifetime leases, owned configuration,
@@ -693,65 +760,82 @@ export class AcpxRuntimeHost {
           void prefetchedBridge.catch(() => undefined);
         }
       }
-      if (options.agent === "codex" && !preconfigured) {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: async () => {
-            const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
-              agentHomeDirectory: sandbox.agentHomeDirectory,
-              environment: options.environment,
-              ...(options.managedCredentialSourcePath === undefined ? {} : {
-                sourcePath: options.managedCredentialSourcePath,
-                validateDocument: validateCodexAuthDocument,
+      credential = await measureBootstrapPhase("acpx.credential", async () => {
+        if (options.agent === "codex" && !preconfigured) {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: async () => {
+              const lease = await (dependencies.stageCredential ?? stageManagedCodexCredential)({
+                agentHomeDirectory: sandbox.agentHomeDirectory,
+                environment: options.environment,
+                ...(options.managedCredentialSourcePath === undefined ? {} : {
+                  sourcePath: options.managedCredentialSourcePath,
+                  validateDocument: validateCodexAuthDocument,
+                }),
+              });
+              return retainAcpxCredentialRefresh({
+                lease, agentHomeDirectory: sandbox.agentHomeDirectory,
+                retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
+                keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
+              });
+            },
+            resource: "credential",
+            releaseLate: (lateCredential) => lateCredential.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "antigravity" && !agyOsUser) {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
+              environment: options.environment, retainRefresh: () => admissionSucceeded }),
+            resource: "credential", releaseLate: late => late.close(),
+            reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else if (options.agent === "grok") {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
+              sourcePath: options.managedCredentialSourcePath,
+              retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
+            resource: "credential", releaseLate: (lease) => lease.close(),
+            reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
+          });
+        } else {
+          return await acquireAbortableAdmissionResource({
+            signal: options.signal,
+            acquire: () =>
+              acquireAcpxProviderLifetimeLease({
+                agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
               }),
-            });
-            return retainAcpxCredentialRefresh({
-              lease, agentHomeDirectory: sandbox.agentHomeDirectory,
-              retainRefresh: () => (admissionSucceeded || options.managedCredentialSourcePath !== undefined) && lease.mode !== "api_key",
-              keepPreviousRefresh: options.managedCredentialSourcePath !== undefined,
-            });
-          },
-          resource: "credential",
-          releaseLate: (lateCredential) => lateCredential.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "antigravity" && !agyOsUser) {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedAntigravityCredential({ agentHomeDirectory: sandbox.agentHomeDirectory,
-            environment: options.environment, retainRefresh: () => admissionSucceeded }),
-          resource: "credential", releaseLate: late => late.close(),
-          reportFailure: failure => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else if (options.agent === "grok") {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () => stageManagedGrokCredential({ agentHomeDirectory: sandbox.agentHomeDirectory, environment: options.environment,
-            sourcePath: options.managedCredentialSourcePath,
-            retainRefresh: () => admissionSucceeded || options.managedCredentialSourcePath !== undefined }),
-          resource: "credential", releaseLate: (lease) => lease.close(),
-          reportFailure: (failure) => dependencies.reportRetainedCleanupFailure(failure),
-        });
-      } else {
-        credential = await acquireAbortableAdmissionResource({
-          signal: options.signal,
-          acquire: () =>
-            acquireAcpxProviderLifetimeLease({
-              agentHomeDirectory: preconfigured ? sandbox.root : sandbox.agentHomeDirectory,
-            }),
-          resource: "provider_lifetime",
-          releaseLate: (lateLifetime) => lateLifetime.close(),
-          reportFailure: (failure) =>
-            dependencies.reportRetainedCleanupFailure(failure),
-        });
-      }
+            resource: "provider_lifetime",
+            releaseLate: (lateLifetime) => lateLifetime.close(),
+            reportFailure: (failure) =>
+              dependencies.reportRetainedCleanupFailure(failure),
+          });
+        }
+      });
       options.signal?.throwIfAborted();
       admissionStage = "configuration";
       const configurationLifetime = credential;
-      await runAbortableAdmissionStage(
+      let antigravityStateDirectoryPrepared = false;
+      await measureBootstrapPhase("acpx.configuration", () => runAbortableAdmissionStage(
         options.signal,
-        async () => { await sandbox.initializeOwnedConfiguration?.(); },
+        async () => {
+          if (options.agent === "antigravity" && !agy) {
+            antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
+            const targetStateDir = antigravityStateDirectory;
+            const results = await Promise.allSettled([
+              sandbox.initializeOwnedConfiguration ? sandbox.initializeOwnedConfiguration() : Promise.resolve(),
+              mkdir(targetStateDir, { recursive: true, mode: 0o700 }),
+            ]);
+            const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+            if (failed !== undefined) throw failed.reason;
+            antigravityStateDirectoryPrepared = true;
+            return;
+          }
+          await sandbox.initializeOwnedConfiguration?.();
+        },
         cleanup => {
           pendingRuntimeOwnsCredential = true;
           const retained = cleanup.then(() => cleanupAbortedRuntimeAdmission(
@@ -760,7 +844,7 @@ export class AcpxRuntimeHost {
           retainRuntimeHostCleanup(retained);
           dependencies.retainAdmissionCleanup?.(retained);
         },
-      );
+      ));
       options.signal?.throwIfAborted();
       admissionStage = "credential";
       // Antigravity's selected OAuth document has already been validated and
@@ -772,7 +856,9 @@ export class AcpxRuntimeHost {
         antigravityStateDirectory = join(agy.home, ".gemini");
       } else if (options.agent === "antigravity") {
         antigravityStateDirectory ??= antigravitySwarmStateDirectory(sandbox.agentHomeDirectory);
-        await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        if (!antigravityStateDirectoryPrepared) {
+          await mkdir(antigravityStateDirectory, { recursive: true, mode: 0o700 });
+        }
         if (swarmRoute) {
           launchEnvironment = Object.freeze(antigravitySwarmLaunchEnvironment(launchEnvironment, { agentHomeDirectory: sandbox.agentHomeDirectory }));
         }
@@ -886,6 +972,18 @@ export class AcpxRuntimeHost {
         signal => installation.openCommand({ signal }),
       );
       command = commandOwner.command;
+      const agyLaunchRecord = agy
+        ? createAcpxAgyLaunchRecord(agy, command, launchEnvironment)
+        : null;
+      // One record per launch, once agy answers and before its session is created.
+      let agyLaunchRecorded = false;
+      const recordAgyLaunch = agyLaunchRecord && options.onAgyLaunch
+        ? () => {
+          if (agyLaunchRecorded) return;
+          agyLaunchRecorded = true;
+          options.onAgyLaunch?.(structuredClone(agyLaunchRecord));
+        }
+        : undefined;
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
@@ -951,6 +1049,7 @@ export class AcpxRuntimeHost {
               startOffsetMs: (runtimeOpenStartedAtMs - bootstrapStartedAtMs) + span.startOffsetMs,
               durationMs: span.durationMs,
             }),
+            ...(recordAgyLaunch ? { onProviderStarted: recordAgyLaunch } : {}),
             retainFailedAdmissionCleanup,
           });
         },

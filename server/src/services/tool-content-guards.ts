@@ -1,3 +1,4 @@
+import { maskPatchAnswer } from "./masked-patches.fork.js";
 import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
 import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata, ToolRedactedValueSummary } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
@@ -482,6 +483,15 @@ function withholdShapeDigest<T extends { sha256: string; sizeBytes: number; reda
     redactedFields: [...new Set([...summary.redactedFields, WITHHELD_SHAPE_DIGEST])] };
 }
 
+// A clipped JSON summary cannot be parsed for a long approval card. Keep the
+// complete masked text only for the lifetime of the original in-memory summary.
+// It must not become a field in the stored invocation, events or audit records.
+const fullPreviewText = new WeakMap<{ summary: string }, string>();
+
+export function redactedToolPreviewText(summary: { summary: string }): string {
+  return fullPreviewText.get(summary) ?? summary.summary;
+}
+
 /** `display` masks more in the stored text, before it is cut (a run's registered values); hashes and sizes keep the value's, except
  * for a withheld 1Password item, whose hash and size describe its withheld shape. */
 export function summarizeToolValue(value: unknown, display?: (text: string) => string) {
@@ -493,7 +503,7 @@ export function summarizeToolValue(value: unknown, display?: (text: string) => s
   // A withheld 1Password item's hash and size describe its withheld shape: a hash or length of its content would let a
   // reader test guesses of a short note offline.
   const described = containsWithheldProviderItem(redacted) ? stableSerialize(masked) : serialized;
-  return {
+  const result = {
     summary: redactedText.length > 4000 ? `${cutWholeCharacters(redactedText, 3997)}...` : redactedText,
     sizeBytes: Buffer.byteLength(described, "utf8"),
     sha256: createHash("sha256").update(described).digest("hex"),
@@ -502,6 +512,8 @@ export function summarizeToolValue(value: unknown, display?: (text: string) => s
       ...(described === serialized ? [] : [WITHHELD_SHAPE_DIGEST]),
     ],
   };
+  if (redactedText.length > 4000 && isPlainObject(value)) fullPreviewText.set(result, redactedText);
+  return result;
 }
 
 /** A whole value that an invocation's arguments summary masks. The call's events write REDACTED_EVENT_VALUE in its place. */
@@ -609,16 +621,20 @@ export async function validateToolContent(input: {
   withholdShapeDigest?: boolean;
   /** The connection holds another party's data: the returned summary keeps no text, only the hash, the size and the notes. */
   keepNoText?: boolean;
+  /** Fork: a pull request's files. In a patch only keys and the values of `maskSummary` are masked (maskPatchAnswer). */
+  patches?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
   const preserveLiveCapabilities = input.direction === "result" && sensitiveMode === "redact";
   const preserveNotionUploadGrant =
     preserveLiveCapabilities && input.preserveNotionUploadGrant === true;
-  const auditValue = isPlainObject(input.value) ? redactEventPayload(input.value) : input.value;
+  const redact = (value: Record<string, unknown>, options?: Parameters<typeof redactEventPayload>[1]) => input.patches
+    ? maskPatchAnswer(value, (part) => redactEventPayload(part, options), input.maskSummary) : redactEventPayload(value, options);
+  const auditValue = isPlainObject(input.value) ? redact(input.value) : input.value;
   const liveValue =
     preserveLiveCapabilities && isPlainObject(input.value)
-      ? redactEventPayload(input.value, {
+      ? redact(input.value, {
           preserveTransferCapabilities: true,
           preserveNotionUploadGrant,
         })
@@ -651,7 +667,9 @@ export async function validateToolContent(input: {
   if (promptInjectionMode !== "ignore") {
     // Wrapping allows the existing recursive redactor to handle root arrays and
     // strings, without changing the tool return value or its historical hash.
-    const outbound = redactSensitiveText(stableSerialize(redactEventPayload({ value: input.value })?.value));
+    // Fork: for patches the model checks exactly the text that the agent gets.
+    const outbound = input.patches ? stableSerialize(auditValue)
+      : redactSensitiveText(stableSerialize(redactEventPayload({ value: input.value })?.value));
     // A verdict cannot cover text hidden from the model but still delivered to
     // the caller by the legacy return contract. Compare against the fail-closed
     // audit copy so validated short-lived transfer tokens are never sent to the

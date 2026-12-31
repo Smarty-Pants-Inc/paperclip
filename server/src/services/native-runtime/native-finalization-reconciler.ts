@@ -48,7 +48,13 @@ import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { QUEUED_RUN_NOT_DISPATCHED } from "../queued-run-dispatch-liveness.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, not, notInArray, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../../database-id-filter.js";
+import {
+  listUnscopedNativeFinalizationCandidateRunIds,
+  NATIVE_SETTLED_COMMITTED_GRACE_MS,
+  settledCommittedFinalization,
+} from "./native-finalization-candidates.js";
 import type { Db } from "@paperclipai/db";
 import {
   heartbeatRunEvents,
@@ -95,7 +101,7 @@ import {
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
-import { answersCommentOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
+import { answersPersonOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -134,11 +140,13 @@ function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordi
 }
 
 /** A refused waiter the claim could otherwise take (no live lease, no process, no result, due): past the bound of the
- * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed. */
+ * wait it names, it ends there (endRefusedOwnerWaitAtBound) instead of being re-armed.
+ * Fork: so does a person's run on a blocked task that carries its wait through a failed preparation. */
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
-    && coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT
+    && coordinator.phase === "retryable_failure"
+    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)))
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -241,7 +249,7 @@ export async function claimNativeSessionResumptions(input: {
       // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
       const endRefusedWaiterAtBound = async () => {
         if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
-        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
+        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now, carriedWait: carriedOwnerWait(coordinator) });
         if (!ended) return false;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
         await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });
@@ -256,9 +264,9 @@ export async function claimNativeSessionResumptions(input: {
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
         return true;
       };
-      // A blocked task's stall notification, and a comment on one, need the original admission check again.
+      // A blocked task's stall notification, and a comment or an answered card on one, need the original admission check again.
       const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator)
-        || (answersCommentOnBlockedTask(run) && carriedOwnerWait(coordinator)));
+        || (answersPersonOnBlockedTask(run) && carriedOwnerWait(coordinator)));
       if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
@@ -305,8 +313,8 @@ export async function claimNativeSessionResumptions(input: {
         // A recorded Stop settles the run its own way. A blocked task's waiter re-checked as a stall notification is
         // refused for its task status only when it is not one (readStallWaiter found none); a real stall notification
         // keeps its own revalidation and its own end when obsolete.
-        // Fork: a comment's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
-        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersCommentOnBlockedTask(run))
+        // Fork: such a person's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
+        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersPersonOnBlockedTask(run))
           && await endRefusedWaiterAtBound()) return false;
         waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
@@ -647,29 +655,12 @@ type NativeReconciliationOptions = {
 
 type NativeReconciliationPassTiming = ReturnType<typeof createNativeReconciliationPassTiming>;
 
-export const NATIVE_SETTLED_COMMITTED_GRACE_MS = 60 * 60 * 1000;
+export { NATIVE_SETTLED_COMMITTED_GRACE_MS };
 export const NATIVE_SETTLED_COMMITTED_UPKEEP_PER_PASS = 10;
-const NATIVE_SETTLED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out"];
 let settledCommittedUpkeepCursor: string | null = null;
 
 export function resetSettledCommittedUpkeepForTests() {
   settledCommittedUpkeepCursor = null;
-}
-
-function settledCommittedFinalization(now: Date): SQL {
-  return and(
-    eq(nativeRunFinalizations.phase, "committed"),
-    inArray(heartbeatRuns.status, NATIVE_SETTLED_RUN_STATUSES),
-    isNotNull(heartbeatRuns.finishedAt),
-    lt(heartbeatRuns.finishedAt, new Date(now.getTime() - NATIVE_SETTLED_COMMITTED_GRACE_MS)),
-    sql<boolean>`not exists (
-      select 1 from ${statusDecisionEffects} effect
-      where effect.company_id = ${nativeRunFinalizations.companyId}
-        and effect.issue_id = ${nativeRunFinalizations.issueId}
-        and effect.decision_id = ${nativeRunFinalizations.decisionId}
-        and effect.delivery_state in ('pending', 'failed')
-    )`,
-  )!;
 }
 
 async function nextSettledCommittedUpkeep(db: Db, now: Date): Promise<string[]> {
@@ -743,6 +734,14 @@ async function reconcileNativeFinalizationsPass(
   const now = new Date();
   const unscoped = !(runIds && runIds.length > 0);
   const upkeepRunIds = unscoped ? await nextSettledCommittedUpkeep(db, now) : [];
+  let scopedRunIds = runIds;
+  if (unscoped) {
+    scopedRunIds = await listUnscopedNativeFinalizationCandidateRunIds(db, now, upkeepRunIds);
+    if (scopedRunIds.length === 0) {
+      timing.candidates(0);
+      return [];
+    }
+  }
   const rows = await db
     .select({
       runId: heartbeatRuns.id,
@@ -783,7 +782,7 @@ async function reconcileNativeFinalizationsPass(
         isNull(nativeRunFinalizations.leaseExpiresAt),
         lte(nativeRunFinalizations.leaseExpiresAt, new Date()),
       ),
-      ...(runIds && runIds.length > 0 ? [inArray(heartbeatRuns.id, runIds)] : []),
+      ...(scopedRunIds && scopedRunIds.length > 0 ? [inUuidArray(heartbeatRuns.id, scopedRunIds)] : []),
       ...(unscoped
         ? [upkeepRunIds.length > 0
           ? or(not(settledCommittedFinalization(now)), inArray(heartbeatRuns.id, upkeepRunIds))!

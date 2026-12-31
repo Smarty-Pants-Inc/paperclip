@@ -14,6 +14,7 @@ import { queuedInteractionId } from "../../../services/queued-interaction-respon
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
 import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, findAutomaticSteeringHead, queueHoldSpent, readBoardQueuedComments, resumePendingManualSteer } from "./queued-comment-board-postgres.js";
+import { settleLateSteers } from "./late-steering-receipt.fork.js";
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
@@ -62,7 +63,7 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
   const state: SteeringDrain = { requested: true, promise: Promise.resolve() };
   drains.set(key, state);
   state.promise = (async () => {
-    do {
+    try { do {
       state.requested = false;
       // The messages this pass found the live turn cannot take: each stays queued for its own turn, and the pass goes on to the next one instead of stopping at it.
       const refused = new Set<string>();
@@ -70,7 +71,10 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
         const accepted = await steerCommittedQueuedComment(db, { ...scope, refused });
         if (!accepted) break;
       }
-    } while (state.requested);
+    } while (state.requested); } finally {
+      // Fork: what the drain does not send now can have been sent before, by a press that gave up waiting.
+      await settleLateSteers(db, scope);
+    }
   })().catch(error => {
     // Drizzle exceptions can contain private input in SQL parameters or in the driver cause.
     logger.warn({ issueId: scope.issueId, sqlState: steeringSqlState(error), ...steeringErrorFields(error) }, "automatic queued-comment steering left input pending");
@@ -84,7 +88,7 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
 }
 
 /** The steering request this worker sends: an automatic one, so every locked recheck applies the automatic
- * delivery rules (a message saved before the run was created, a multi-input opening), never a person's Steer rules. */
+ * delivery rules (a message saved before the run was created, a report run), never a person's Steer rules. */
 export function automaticSteeringInput<Input extends Omit<SteerQueuedCommentInput, "automatic">>(input: Input) {
   return { ...input, automatic: true as const };
 }
@@ -119,11 +123,15 @@ export async function steerCommittedQueuedComment(
   if (split) for (const send of automaticSteeringSends(row.run.resultJson)) {
     if (send.state !== "pending" || scope.refused?.has(send.commentId)) continue;
     if (await storedSteeringAcknowledgement(db, { companyId: scope.companyId, runId: row.run.id, messageId: send.commentId }, send.turnId)) {
+      // A card's answer settles through the queue head below, which names its answering person.
+      const [queued] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.id, send.queueId), eq(agentWakeupRequests.companyId, scope.companyId)));
+      if (queuedInteractionId(queued?.payload) === send.commentId) continue;
       late = send;
       break;
     }
   }
-  const head = late ?? await findAutomaticSteeringHead(db, row.issue, row.run, !split, "automatic", scope.refused);
+  const head = late ?? await findAutomaticSteeringHead(db, row.issue, row.run, true, "automatic", scope.refused);
   if (!head) return;
   if (split && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
     await notifyNativeSteeringOwner(db, row.run.id);
@@ -150,7 +158,7 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
   ));
   if (!wake || wake.payload?.issueId !== scope.issueId ||
       !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
-  if (isAnswer && (!answeredByUserId || split || queuedInteractionId(wake.payload) !== head.commentId ||
+  if (isAnswer && (!answeredByUserId || queuedInteractionId(wake.payload) !== head.commentId ||
       wake.payload?.interactionStatus !== "answered")) return;
   if (!isAnswer && wake.payload?.mutation === "interaction") return;
   const comment = isAnswer ? undefined : (await db.select().from(issueComments).where(and(
@@ -174,7 +182,7 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
   };
   if (settleAttemptId) {
     // The locked attempt, not a new board revision, identifies the delivery being acknowledged.
-    const accepted = await createAutomaticQueuedCommentSteering(db, settleAttemptId)(automaticSteeringInput({ ...target, revision: "" }));
+    const accepted = await createAutomaticQueuedCommentSteering(db, { settleAttemptId })(automaticSteeringInput({ ...target, revision: "" }));
     await record(accepted);
     return accepted;
   }
@@ -211,7 +219,7 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
     .then(() => true, () => false)) return;
   const input = automaticSteeringInput({ ...target, revision: board.revision, ...(scope.refused ? { skipCommentIds: scope.refused } : {}) });
   const accepted = split
-    ? await createAutomaticQueuedCommentSteering(db)(input)
+    ? await createAutomaticQueuedCommentSteering(db, isAnswer ? { automaticAnswer: true } : {})(input)
     : await createBoardQueuedCommentSteering(db, {
       requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
       ...(isAnswer ? { automaticAnswer: true as const } : {}),

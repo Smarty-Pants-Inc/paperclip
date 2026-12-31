@@ -39,9 +39,11 @@ All company, run, work-mode, credential, and route authorization checks below st
 Search is deterministic lexical ranking over OpenAPI paths, summaries and the
 old skill reference. It supports task/issue and other terminology, exact
 `METHOD /api/path/{parameter}` lookup, and opaque query/catalog-bound pagination.
-Results include resolved request schemas, response descriptions, authorization
-metadata, work modes, examples where available, and relevant dedicated tools
-with their supported parameters. `limit` defaults to five and is capped at ten.
+Plain searches return short hits with authorization, work modes, field names
+and relevant dedicated tools. Page guidance states the default runner restrictions
+once. Other restrictions stay on their hit. Search an exact `operationId` for
+the full operation, including schemas and examples where available.
+`limit` defaults to five and is capped at ten.
 
 ```json
 {"operationId":"PATCH /api/projects/{id}","pathParams":{"id":"PROJECT_UUID"},"body":{"description":"Updated project description"}}
@@ -114,7 +116,12 @@ Successful REST reads can wait up to two seconds for a slot, with at most two
 waiting reads per company and eight per server process. A release lets an eligible
 read finish its existing response. If the queue is full or the wait expires, the
 read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
-responses still fail immediately at slot contention. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
+responses still fail immediately at slot contention. The large result of an
+assigned app tool waits up to 30 seconds, because the tool has already run; these
+waiting results do not count against the bounds for reads, and a stop of the run
+ends the wait. If the result still cannot be saved, the call is answered with
+`responseCaptureError`, `resultBytes`, `maxResultBytes` and guidance, and the
+tool is not run again. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
 unattached reservations. Admission uses a company database lock, so runs and
 server processes share the same quota. Existing snapshots from before this
 change count too. Attaching an asset converts its reservation to actual stored

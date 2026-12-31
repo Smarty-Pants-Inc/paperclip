@@ -6,6 +6,7 @@ import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { savedFilesMissingText, WITHOUT_SAVED_FILES, type savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
 import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
 import {
   workspaceProviderFailureMessage,
@@ -51,7 +52,8 @@ export type StrandedRecoveryNoticeSeed = {
 export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until its saved work is settled.";
 
 export function withoutRetryInstruction(text: string): string {
-  const kept = text.split(/(?<=[.!?])\s+/).filter(sentence => !/\bretry\b/i.test(sentence));
+  // Fork: nor is the other way offered, which ends its text.
+  const kept = text.split(WITHOUT_SAVED_FILES, 1)[0]!.trim().split(/(?<=[.!?])\s+/).filter(sentence => !/\bretry\b/i.test(sentence));
   return [...kept, SAVED_WORK_HELD_SENTENCE].join(" ");
 }
 
@@ -201,6 +203,16 @@ export function buildNoRunningExecutionNoticeSeed(input: {
         + "Press Retry to start it again from the saved work.",
     title: NO_RUNNING_EXECUTION_NOTICE_TITLE,
     tone: "danger",
+  };
+}
+
+/** Fork: the run could not be set up, and the assigned-work sweep tries the task again without a person. */
+export function buildWaitingForSetupNoticeSeed(card: { title: string; message: string }): StrandedRecoveryNoticeSeed {
+  return {
+    body: card.message,
+    title: card.title,
+    tone: "warning",
+    nextAction: "Paperclip tries again by itself.",
   };
 }
 
@@ -613,12 +625,16 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     errorSummary?: string | null;
     failedStage?: string | null;
     previousSessionUnconfirmed?: boolean;
+    /** Fork: the store didn't have the run's saved folder, and a person decides. */
+    savedFilesMissing?: ReturnType<typeof savedFilesMissing>;
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
   // Fork: words of its own are always about a saved workspace that could not be put back, whatever ended the last start.
   const knownNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""] ?? (input.nextAction ? WORKSPACE_SCAN_NOTICES.remote_workspace_restore_failed : undefined);
-  const scanNotice = knownNotice && input.nextAction ? { ...knownNotice, nextAction: input.nextAction } : knownNotice;
+  const scanNotice = input.sourceRun?.savedFilesMissing
+    ? { title: input.sourceRun.savedFilesMissing.title, nextAction: savedFilesMissingText(input.sourceRun.savedFilesMissing) }
+    : knownNotice && input.nextAction ? { ...knownNotice, nextAction: input.nextAction } : knownNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
@@ -687,7 +703,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
-        input.recoveryCause === "configuration_incomplete" ||
+        input.recoveryCause === "configuration_incomplete" || Boolean(input.sourceRun?.savedFilesMissing) ||
         ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,

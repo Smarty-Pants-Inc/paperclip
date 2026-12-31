@@ -7,6 +7,10 @@ export function nativeFreshSessionMarker(runId: string, context: Record<string, 
   if (context.unsavedOwnerHandoffRunId === runId) {
     return "New session · Your last turn couldn't be saved, so this goes on in a new conversation. Earlier messages are still available.";
   }
+  if (context.savedConversationLostRunId === runId || context.forceFreshSession === true && typeof context.refusedBackupSourceRunId === "string" &&
+      context.refusedBackupSourceRunId === context.previousRunId) {
+    return "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
+  }
   return context.forceFreshSession === true && typeof context.refusedBackupSourceRunId === "string" &&
       context.refusedBackupSourceRunId === context.previousRunId
     ? "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available."

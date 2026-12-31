@@ -1,32 +1,39 @@
-// Fork: a finished turn is saved, its sandbox does not wake, and nothing opens the saved conversation any more. A message and a first
-// Retry try it again and end before they have a sandbox. The next Retry has to answer at the latest: in a new conversation, in the
-// task's own folder with its saved files. Real queue, worker, HTTP route, PostgreSQL, object store, executor and Runner; only the provider (at its
-// plug-in's RPC edge) and the model are stand-ins.
-import { randomUUID } from "node:crypto";
+// Fork: a finished turn is saved, its sandbox does not wake, and nothing opens the saved conversation any more. Another conversation's save
+// opens, so the storage is sound: after a second look, a minute later, the task goes on by itself in a new conversation, and says so
+// (unread-saved-conversation.fork.ts). It goes on in the task's own folder with its saved files, whether the person writes or presses Retry.
+// Opens the save again before that second look, the old conversation goes on. Real queue, worker, HTTP route, PostgreSQL, object store,
+// executor and Runner; only the provider (at its plug-in's RPC edge) and the model are stand-ins.
+import { randomBytes, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, ne } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, expect } from "vitest";
-import { issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
+import { agents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { shareWork } from "../../__tests__/helpers/shared-work.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
-import * as replacement from "../reusable-sandbox-resume-replacement.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
+import { getStorageService } from "../../storage/index.js";
+import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
+import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
+import { SAVED_CONVERSATION_LOST_REASON } from "./unread-saved-conversation.fork.js";
 
 const WORDS = "Check April too.", MORE = "And May, please.";
-const NEW = "New session · Your saved conversation couldn't be opened, so this answer comes in a new conversation. Earlier messages are still available.";
-/** Where a start waits for such a sandbox and then gives it up by itself, it answers by itself, and says why it is a new conversation. Nowhere
- * else is there an answer before the person presses Retry. A message never gives the conversation up. */
-const { onlyCopyWait } = replacement as { onlyCopyWait?: { ms: number; everyMs: number } };
+/** What the person is told, and the reason that the page shows beside it. */
+const NEW = { body: "New session · Earlier messages are still available.", reason: SAVED_CONVERSATION_LOST_REASON };
+/** The same after Retry on the page of a failed run. */
+const NEW_AFTER_RUN_RETRY = { ...NEW, reason: "the saved conversation could not be continued" };
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 type Run = Awaited<ReturnType<Task["runs"]>>[number];
 
@@ -34,14 +41,43 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let t: Task;
-  beforeEach(async () => { if (!boxSupported) return; t = await refusingSandboxTask(fixture); t.provider.reopenRecordedFolder = true; await t.worksInFolder(); });
-  afterEach(async () => { await t?.close(); });
+  let t: Task, alone: undefined | (() => Promise<void>);
+  // Another conversation of the company, whose save opens. Without one nobody can tell a lost save from a fault of the whole store,
+  // and then every start waits for the store (unread-saved-conversation.fork.ts).
+  beforeAll(async () => {
+    const { companyId, successor, runtimeRoot } = fixture.current, { db, issueId, runId } = await fixture.seedRun(randomUUID());
+    await db.update(nativeRunFinalizations).set({ controllerBootId: successor.bootId, controllerGeneration: 1, leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 120_000) }).where(eq(nativeRunFinalizations.runId, runId));
+    const owner = await nativeHarnessBackupOwner(db, { companyId, issueId, runId, bootId: successor.bootId }), root = await mkdtemp(join(runtimeRoot, "control-"));
+    try {
+      await mkdir(join(root, "sessions")); await writeFile(join(root, "sessions", "history.json"), "[]");
+      await writeFile(join(root, "manifest.json"), JSON.stringify({ directories: ["sessions"] }));
+      await persistNativeHarnessBackup({ db, storage: getStorageService(), owner, root, scopeDigest: randomBytes(32).toString("hex") });
+    } finally { await removeNativeHarnessBackup(root); }
+    // That turn is over. A run that still stands as running would hold the test's clock.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+  });
+  beforeEach(async () => {
+    if (!boxSupported) return;
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false"); // Only shareWork, below, makes this process such a server.
+    t = await refusingSandboxTask(fixture);
+    // The cases share a company. Work that an earlier one left waiting must not start in this one.
+    await t.db.update(agents).set({ status: "paused" }).where(ne(agents.id, t.agentId));
+    t.provider.reopenRecordedFolder = true;
+    await t.worksInFolder();
+    // This server shares its work with others, as in production.
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    alone = await shareWork(t.db, fixture.current.temporary.connectionString, t.heartbeat);
+  });
+  afterEach(async () => { await alone?.(); alone = undefined; await t?.close(); });
+  /** No run is left to do. Servers that share their work start one a moment after it was asked for. */
+  const ended = () => expect.poll(async () => (await t.drain()).filter(run => ["queued", "running"].includes(run.status)).length, { timeout: 120_000 }).toBe(0);
 
   const folder = (run: Run) => remoteWorkspaceRunReferenceSchema.parse(run.runnerProfileJson?.remoteWorkspace).workspaceId;
   const seen = async () => (await t.runs()).map(run => `${run.status} ${run.errorCode ?? "-"} fresh=${run.contextSnapshot?.forceFreshSession} ${run.error ?? ""}`).join("\n");
   const notices = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)).orderBy(asc(issueComments.createdAt)))
-    .map(comment => comment.body).filter(body => body.startsWith("New session"));
+    .filter(comment => comment.body.startsWith("New session")).map(comment => ({ body: comment.body,
+      reason: (comment.metadata?.sections ?? []).flatMap(section => section.rows).flatMap(row => row.type === "key_value" && row.label === "Reason" ? [row.value] : [])[0] }));
 
   /** One finished turn, its files and its conversation saved and its sandbox asleep. From now on that does not wake, and no copy of the
    * conversation opens, in the store or on this server. The returned function puts the copies back. */
@@ -66,7 +102,7 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
     }
     t.provider.resume = () => wakes;
     // Not for minutes here.
-    if (onlyCopyWait) Object.assign(onlyCopyWait, { ms: 10_000, everyMs: 5_000 });
+    Object.assign(onlyCopyWait, { ms: 10_000, everyMs: 5_000 });
     return { first: first!, putBack: async () => { for (const one of back) await one(); } };
   }
 
@@ -82,14 +118,14 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
   }
   /** Retry on the page of the failed run. */
   const pressOnRun = async () => {
-    const failed = (await t.runs()).at(-1)!;
+    const failed = (await t.runs()).findLast(run => run.status === "failed")!; // The next start is planned already.
     await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: failed.id,
       requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, triggeredBy: "board", actorId: t.owner } } as never);
   };
 
-  /** The server's own work for a while. It must not answer by itself, and nobody presses. */
+  /** The server's own work for a while. Nobody presses. */
   async function meanwhile(words = WORDS) {
-    await t.drain();
+    await ended();
     for (let n = 0; n < 4 && !await t.heard(words); n++) {
       await advanceStoredTime(t.db, 5 * 60_000, { betweenStarts: true });
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -98,74 +134,74 @@ describeEmbeddedPostgres("Retry when nothing opens the saved conversation", () =
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
       await t.heartbeat.promoteDueScheduledRetries(new Date());
       await t.heartbeat.reconcileStrandedAssignedIssues();
-      await t.drain();
+      await ended();
     }
   }
-  const answeredByItself = async () => onlyCopyWait !== undefined && await t.heard(WORDS) > 0;
-  /** The words are not answered, the last start failed, and nobody is told of a new conversation. */
-  async function expectNoAnswer(why: string) {
-    const runs = await seen();
-    expect(await t.heard(WORDS), `${why}\n${runs}`).toBe(0);
-    expect((await t.runs()).at(-1)!.status, runs).toBe("failed");
-    expect((await t.runs()).some(run => run.contextSnapshot?.refusedBackupSourceRunId), `${why}\n${runs}`).toBe(false);
+  /** The first look: the start has failed, nothing is answered, and nobody is told of a new conversation. */
+  async function expectFirstLookOnly() {
+    await expect.poll(async () => { await t.drain(); return (await t.runs()).map(run => run.errorCode).filter(Boolean); }, { timeout: 60_000 }).toEqual(["storage_unavailable"]);
+    expect(await t.heard(WORDS), await seen()).toBe(0);
     expect(await notices(), "nobody is told of a new conversation before it begins").toEqual([]);
   }
   const ledger = () => [...t.boxes.values()].flatMap(box => readdirSync(box.outside("/box"), { recursive: true }).map(String)
     .filter(name => name.endsWith("ledger.txt")).map(name => readFileSync(join(box.outside("/box"), name), "utf8")));
 
-  boxIt.each([
-    ["damaged", "expired", "the task"], ["gone", "expired", "the task"], ["damaged", "refused", "the task"], ["damaged", "expired", "the failed run"],
-  ] as const)("answers in a new conversation with the saved files at the first Retry, not at the message (the save is %s, the sandbox answers its wake with %s, Retry on %s)", async (how, wakes, where) => {
-    const { first } = await unopened(how, wakes), retry = where === "the task" ? press : pressOnRun, [box] = [...t.boxes.keys()];
-    await t.say(WORDS);
-    await meanwhile();
-    if (!await answeredByItself()) {
-      await expectNoAnswer("the message tries the saved conversation");
-      // The save is proven unusable, so one press is enough: another refusal would be the same again.
-      await retry();
-      await meanwhile();
-    }
+  /** Answered once, in a new conversation, in the task's own folder with its saved file, and the person is told. Then that one goes on. */
+  async function expectNewConversation(first: Run, oldBox: string, told = NEW) {
     const last = (await t.runs()).at(-1)!;
     expect(await t.heard(WORDS), await seen()).toBe(1);
     expect(last.status, await seen()).toBe("succeeded");
     expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
     expect(folder(last), "the task's own folder").toBe(folder(first));
-    expect(ledger(), "the old sandbox is kept, and the new one has the saved file").toEqual(["turn 1\n", "turn 1\nturn 1\n"]);
-    expect(t.boxes.has(box!)).toBe(true);
-    expect(await notices()).toEqual([NEW]);
-    // The new conversation goes on.
+    // Each start that only looked had a sandbox of its own, with the saved file and nothing more in it.
+    const files = ledger();
+    expect(files.at(-1), "the saved file is there, and this turn wrote on").toBe("turn 1\nturn 1\n");
+    expect(new Set(files.slice(0, -1)), "no other start did any work").toEqual(new Set(["turn 1\n"]));
+    expect(t.boxes.has(oldBox), "the old sandbox is kept").toBe(true);
+    expect(await notices(), "the person is told that a new conversation began, and why").toEqual([told]);
     await t.say(MORE);
     await meanwhile(MORE);
     expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "succeeded", nativeSessionId: last.nativeSessionId });
-    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0, 1]);
-    expect(await notices()).toEqual([NEW]);
+    expect((await t.turns()).map(turn => turn.before), "the new conversation knows its own turn").toEqual([0, 0, 1]);
+    expect(await notices()).toEqual([told]);
+  }
+
+  boxIt.each([["damaged", "expired"], ["gone", "expired"], ["damaged", "refused"]] as const)("goes on by itself in a new conversation with the saved files (the save is %s, the sandbox answers its wake with %s)", async (how, wakes) => {
+    const { first } = await unopened(how, wakes), [box] = [...t.boxes.keys()];
+    await t.say(WORDS);
+    await expectFirstLookOnly();
+    await meanwhile();
+    await expectNewConversation(first, box!);
   }, 300_000);
 
-  // Only a person's Retry gives the conversation up. When its save opens again before that, it goes on. After that the new one goes on.
-  boxIt.each([["goes on in the saved conversation with the first Retry", false], ["stays in the new conversation with a message after the first Retry", true]] as const)("%s once its save opens again", async (_what, retried) => {
+  // A person who doesn't wait for the second look presses Retry. That is no second answer and no second notice.
+  boxIt.each([["the task", press, NEW], ["the failed run", pressOnRun, NEW_AFTER_RUN_RETRY]] as const)("answers once when Retry is pressed before the second look, on %s", async (_where, retry, told) => {
+    const { first } = await unopened("damaged", "expired"), [box] = [...t.boxes.keys()];
+    await t.say(WORDS);
+    await expectFirstLookOnly();
+    await retry();
+    await meanwhile();
+    await expectNewConversation(first, box!, told);
+  }, 300_000);
+
+  boxIt("goes on in the saved conversation when its save opens again before the second look", async () => {
     const { first, putBack } = await unopened("damaged", "expired");
     await t.say(WORDS);
-    await meanwhile();
-    if (!await answeredByItself()) {
-      await expectNoAnswer("the message tries the saved conversation");
-      if (retried) { await press(); await meanwhile(); }
-    }
-    if (await answeredByItself()) return expect(await notices()).toEqual([NEW]);
+    await expectFirstLookOnly();
     await putBack();
-    if (retried) {
-      const answered = (await t.runs()).at(-1)!;
-      expect(answered, await seen()).toMatchObject({ status: "succeeded" });
-      expect(answered.nativeSessionId).not.toBe(first.nativeSessionId);
-      await t.say(MORE);
-      await meanwhile(MORE);
-      expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "succeeded", nativeSessionId: answered.nativeSessionId });
-      expect((await t.turns()).map(turn => turn.before), "the new conversation knows its own turn").toEqual([0, 0, 1]);
-      return expect(await notices()).toEqual([NEW]);
-    }
-    await press();
     await meanwhile();
+    expect(await t.heard(WORDS), await seen()).toBe(1);
     expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
     expect((await t.turns()).map(turn => turn.before), "it knows the turn before").toEqual([0, 1]);
     expect(await notices()).toEqual([]);
+  }, 300_000);
+
+  boxIt("stays in the new conversation when the old save opens again later", async () => {
+    const { first, putBack } = await unopened("damaged", "expired"), [box] = [...t.boxes.keys()];
+    await t.say(WORDS);
+    await expectFirstLookOnly();
+    await meanwhile();
+    await putBack();
+    await expectNewConversation(first, box!);
   }, 300_000);
 });

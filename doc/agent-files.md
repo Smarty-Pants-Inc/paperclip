@@ -3,8 +3,9 @@
 Each managed agent has one current directory, scoped by company and agent. The
 Instructions Editor reads and writes this directory. `AGENTS.md` (or the
 configured entry) is one file in it. Agents may create ordinary files and nested
-folders for notes, memory, and other personal working material. Files in the
-task working directory remain task files.
+folders for personal working material. An agent with a memory connection keeps
+its notes there, not in these files. Files in the task working directory remain
+task files.
 
 Agents can edit their own managed files under the responsible user’s current
 target permissions. Access to another agent’s files additionally requires the
@@ -72,7 +73,7 @@ stage changed-file payloads under `AGENT_HOME/.paperclip-runtime/checkpoint-*`;
 these are checkpoint scratch, not managed personal files. Cleanup removes
 only the original materialization's agent directory and transfer scratch
 through its owned lease. A later warm turn keeps that original materialization
-identity; it does not grant collection or cleanup of another run's files.
+identity; it does not grant collection of another run's files.
 
 Claude CLI runs keep the working-copy location in each run's prompt, separate
 from the cached system instructions. A new copy path alone does not reset the
@@ -289,6 +290,19 @@ unavailable local copy can still contain uncollected edits; this cleanup path
 preserves those bytes even if local stop proof arrives later.
 Deferred cleanup retries after a
 delay so one blocked copy does not prevent other copies from being cleaned.
+
+A warm session usually retires after its run's lease was retained or handed to
+the next run. That retirement still removes the sandbox copy, because it has just
+read it, as long as a lease of the company holds that sandbox. Once the lease has
+ended otherwise, cleanup removes the host projection and closes with
+`sandboxCopyLeft: true`: nothing waits for a sleeping sandbox, retries, or wakes
+it. When a later session of the same agent closes in the same sandbox and removes
+its own copy, the same command removes up to 100 copies marked this way whose
+recorded lease was of that sandbox. A cleanup retry after a server restart removes
+only its own copy. Destroying the sandbox removes the copies with it. The mark is
+a record, not an obligation. A failed save or a failed collection never gets it,
+because its sandbox copy can hold the only copy of the changes.
+
 If releasing a run's instruction copy fails, the run records a cleanup warning
 and leaves the durable copy for the recovery sweep. Cleanup does not replace the
 provider's result, discard usage accounting, or prevent environment lease release.

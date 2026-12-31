@@ -18,6 +18,7 @@ import { WorkspaceBusyDeferral } from "./retries.js";
 import { remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import { currentMissingSave, tellMissingSave } from "../remote-workspace-missing-save.fork.js";
 import { readFreshWorkspaceReadiness, recordVerifiedRetryWorkspace, type ContinuationReadiness } from "../fresh-workspace-continuation.js";
 import { readTaskRetryIntent } from "../task-retry.js";
 import type { RetrySandboxPolicy } from "../reusable-sandbox-resume-replacement.js";
@@ -927,7 +928,7 @@ async function prepareHeartbeatWorkspaceLocked(
     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,
-    runnerTaskProjectIds: [...new Set([projectId, ...resolvedWorkspace.runnerTaskProjectIds ?? [],
+    runnerTaskProjectIds: controllerOnly ? [] : [...new Set([projectId, ...resolvedWorkspace.runnerTaskProjectIds ?? [],
       ...(additionalWorkspaces ?? []).map(workspace => workspace.projectId)]
       .filter((id): id is string => Boolean(id)))],
     recoverPluginTask: !priorVerificationLease && !portablePreparationLeaseId &&
@@ -937,6 +938,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId: issueId ?? null,
     heartbeatRunId: run.id,
     agentId: agent.id,
+    actingUserId: responsibleUserId ?? null,
     persistedExecutionWorkspace,
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),
@@ -2309,6 +2311,11 @@ async function prepareHeartbeatWorkspaceLocked(
           assertOwned: assertRemotePreparationOwned }));
       projectRepositoryPaths.push(...repositories.map(repository => repository.relativePath));
       persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, persistedExecutionWorkspace.id);
+    }
+    // Fork: the task's saved files were missing in the store. The person reads it in the task, the agent in its next turn.
+    if (remoteAuthority && issueId && currentMissingSave(persistedExecutionWorkspace?.metadata)) {
+      const savedFolderNotice = await tellMissingSave(db, { companyId: agent.companyId, workspaceId: persistedExecutionWorkspace!.id, issueId, runId: run.id });
+      if (savedFolderNotice) context.paperclipWake = { ...parseObject(context.paperclipWake), savedFolderNotice };
     }
     if (remoteAuthority && persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles) {
       const recorded = persistedExecutionWorkspace?.metadata?.remoteWorkspaceRecoveredFiles;

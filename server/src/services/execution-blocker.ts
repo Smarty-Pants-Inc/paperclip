@@ -114,7 +114,7 @@ export async function nativeTurnState(db: Db, companyId: string, runId: string):
  */
 export async function pendingRunCleanupRunIds(
   db: Db, companyId: string, runIds: readonly string[],
-  options?: { ignoreHeldReusableLease?: boolean },
+  options?: { ignoreHeldReusableLease?: boolean; ignoreUnconfirmedStop?: boolean },
 ): Promise<Set<string>> {
   const uniqueIds = [...new Set(runIds)], pending = new Set<string>();
   if (uniqueIds.length === 0) return pending;
@@ -133,6 +133,8 @@ export async function pendingRunCleanupRunIds(
       AND ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
       AND COALESCE(${environmentLeases.cleanupStatus}, 'success') = 'success'
       AND COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'false'))`
+    : options?.ignoreUnconfirmedStop
+      ? sql`(${uncleanedEnvironmentLeaseCondition()} AND NOT (${environmentLeases.status} = 'pending_cleanup' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'))`
     : uncleanedEnvironmentLeaseCondition();
   const directPendingSql = nativeTurnPendingSql(companyId,
     options?.ignoreHeldReusableLease ? sql`AND NOT ${recordedFinalizationErrorOnlyCondition()}` : sql``);
@@ -226,9 +228,10 @@ function recordedFinalizationErrorOnlyCondition(): SQL {
  * row (except one that only records a finalization error and waits for this
  * continuation, see recordedFinalizationErrorOnlyCondition), and any lease in
  * `pending_cleanup`, with a pending or failed cleanup, or with a cleanup in flight.
+ * Fork: `ignoreUnconfirmedStop` leaves out a reusable sandbox whose stop was ordered and isn't confirmed: nobody gets it until it is.
  */
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string, options?: {
-  ignoreHeldReusableLease?: boolean;
+  ignoreHeldReusableLease?: boolean; ignoreUnconfirmedStop?: boolean;
 }): Promise<boolean> {
   return (await pendingRunCleanupRunIds(db, companyId, [runId], options)).has(runId);
 }
@@ -316,6 +319,16 @@ function manualPauseBeforeRunnerCondition() {
     and ${stoppedRunLeasesSettledCondition()})`;
 }
 
+// Fork: the same conservative check applies to a completed failure hold.
+// A result or provider event can survive even when turn.accepted did not.
+export function noProviderTurnWork(companyId: SQL, runId: SQL) {
+  return sql`(not exists (select 1 from ${heartbeatRunEvents} work
+      where work.company_id = ${companyId} and work.run_id = ${runId}
+        and ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)})
+    and not exists (select 1 from ${nativeRunResults} result
+      where result.company_id = ${companyId} and result.run_id = ${runId}))`;
+}
+
 /**
  * A Stop that the native startup owner fenced before it published a provider
  * handle proves that no provider turn ran, and so does a manual Pause that
@@ -330,11 +343,7 @@ export function stoppedBeforeProviderTurnCondition() {
     and stopped.result_json->'nativeCancellation'->>'scope' = 'run'
     and stopped.result_json->'nativeCancellation'->>'dispatchState' = 'acknowledged'
     and (stopped.result_json->'nativeCancellation'->'beforeProviderTurn' = 'true'::jsonb or ${manualPauseBeforeRunnerCondition()})
-    and not exists (select 1 from ${heartbeatRunEvents} work
-      where work.company_id = stopped.company_id and work.run_id = stopped.id
-        and ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)})
-    and not exists (select 1 from ${nativeRunResults} result
-      where result.company_id = stopped.company_id and result.run_id = stopped.id))`;
+    and ${noProviderTurnWork(sql`stopped.company_id`, sql`stopped.id`)})`;
 }
 
 export function interruptedPreparationBeforeProviderWorkCondition() {
