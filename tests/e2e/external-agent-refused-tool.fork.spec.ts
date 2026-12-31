@@ -292,7 +292,10 @@ test("Dot with an app gets approval instructions and policy denials without disp
   const shop = await openShop();
   const sql = connect(instance.home);
   try {
-    const { submit, receipt, name, setAccess, issue, finish } = await shopAssignment(instance.home, shop);
+    const { tool, submit, receipt, name, setAccess, issue, finish } = await shopAssignment(instance.home, shop);
+    const search = await tool("paperclip_search_assigned_tools", { query: "", schemaOffset: 1 });
+    expect(search).toMatchObject({ status: "completed", isError: true });
+    expect(search.result.error).toContain("schemaOffset requires schemaTool");
     const askId = await submit(name("ask_first"), { item: "flour" });
     await expect.poll(async () => (await sql`select 1 from issue_thread_interactions where issue_id=${issue.id}
       and kind='request_confirmation' and status='pending'`).length, { timeout: 60_000 }).toBe(1);
@@ -303,8 +306,8 @@ test("Dot with an app gets approval instructions and policy denials without disp
     const approval = await receipt(askId);
     expect(approval.isError).toBe(true);
     expect(approval.result.error).toContain("Tool action requires approval");
-    expect(approval.result.error).toContain("Do not retry this call now");
-    expect(approval.result.error).toContain("the action runs automatically");
+    expect(approval.result.error.split("Do not retry this call now")).toHaveLength(2);
+    expect(approval.result.error).toContain("approved actions run automatically");
     expect(approval.result.error).toContain(issue.identifier);
     const denied = await receipt(deniedId);
     expect(denied.isError).toBe(true);

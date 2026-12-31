@@ -1345,9 +1345,8 @@ export class PaperclipRunnerToolAuthority {
         }
         const formatted = formatAssignedToolGatewayError(error);
         if (error instanceof ToolGatewayPreDispatchRefusal && formatted instanceof Error) {
-          const instructions = error.reasonCode === "approval_required" && typeof error.details.instructions === "string"
-            ? ` ${error.details.instructions}` : "";
-          throw refused(call.tool, formatted, formatted.message + instructions);
+          // For an approval, the formatted message carries the gateway's instructions.
+          throw refused(call.tool, formatted);
         }
         // Only the gateway's own reference check (before tool resolution),
         // never an app's rejection, a remote error or a failed capture.
@@ -1356,7 +1355,7 @@ export class PaperclipRunnerToolAuthority {
           throw refused(call.tool, formatted, "run_tool_reference_invalid: Search again for this action");
         }
         if (call.tool === "paperclip_search_assigned_tools" && error instanceof Error
-          && error.message === "assigned_mcp_tool_invalid_arguments") throw refused(call.tool, error);
+          && error.message.split(":")[0] === "assigned_mcp_tool_invalid_arguments") throw refused(call.tool, error);
         throw formatted;
       }
       const presentation = this.binding.assignedToolResultPresentation;
@@ -4832,6 +4831,13 @@ export class PaperclipRunnerToolAuthority {
           contextSnapshot: current.run.contextSnapshot,
           sourceCommentId,
           attachmentId,
+        }).catch((error: unknown) => {
+          // No receipt of this run has this key or this file, and nothing is
+          // uploaded yet. A replay authorizes in the transaction, unmarked.
+          if (error instanceof Error && error.message === "paperclip_runner_chat_attachment_binding_denied") {
+            throw refused(REUSE_CHAT_ATTACHMENT_TOOL_NAME, error);
+          }
+          throw error;
         });
         stagedUpload = await stageReusedChatAttachment({
           binding: this.binding,
@@ -6015,6 +6021,8 @@ export class PaperclipRunnerToolAuthority {
     return envelope;
   }
 }
+
+const CANONICAL_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 // These inputs go directly to UUID columns. Refuse a display name or
 // task number here, not by interpreting a PostgreSQL diagnostic later.
