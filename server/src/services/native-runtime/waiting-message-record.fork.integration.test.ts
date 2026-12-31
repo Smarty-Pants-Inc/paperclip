@@ -267,9 +267,11 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
   boxIt.each([
     ["an own secret", "replaced", "before the release"],
     ["a rule that applies since", "replaced", "before the release"],
-    ["an own secret", "reset", "while the start opens"],
+    ["an own secret", "replaced", "while the start opens"],
     ["a rule that applies since", "written by another run", "while the start opens"],
-  ] as const)("with %s the start is refused over a record that was %s %s", async (settings, change, when) => {
+    // Nothing came in its place, so no other conversation is lost.
+    ["an own secret", "reset", "while the start opens"],
+  ] as const)("with %s the start answers only over a record that nothing took the place of: %s %s", async (settings, change, when) => {
     const w = await waiting(settings), number = w.turns + 2;
     let left: Awaited<ReturnType<Waiting["saved"]>>;
     if (when === "before the release") {
@@ -283,7 +285,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     }
     await w.workerReleases();
     await t.drain();
-    await expectOutcome(w, number, false, left);
+    await expectOutcome(w, number, change === "reset", left);
   }, 180_000);
 
   boxIt.each(["unchanged", "reset", "replaced", "written by another run"] as const)(
@@ -305,8 +307,8 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     let left: typeof before;
     try { left = await w.change(change); } finally { await opening.letGo(); }
     await t.drain();
-    await expectOutcome(w, 5, change === "unchanged", left);
-    if (change !== "reset") return;
+    await expectOutcome(w, 5, change === "unchanged" || change === "reset", left);
+    if (change !== "replaced") return;
     // What is written now is judged afresh.
     await w.post(w.writer, "comments", { body: "Check May instead." });
     const next = await w.until(6);
@@ -501,7 +503,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     await t.db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, run.id));
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.drain();
-    if (!goesOn) return void await expectOutcome(w, 3, change === "unchanged", left);
+    if (!goesOn) return void await expectOutcome(w, 3, true, left);
     const last = (await t.runs()).at(-1)!;
     expect(last.status, last.error ?? "after the takeover").toBe("succeeded");
     expect(last.nativeSessionId).toBe(w.first.nativeSessionId);
