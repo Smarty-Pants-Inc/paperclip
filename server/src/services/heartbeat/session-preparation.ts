@@ -163,6 +163,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: the person check wins over any Retry comparison. Only the
   // verified receipt may disregard its own default, never a person reset.
   let resetContext = context;
+  const pinnedBinding = issueRef && agent.adapterType === "paperclip_runner"
+    ? { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id } : null;
+  const undecidedRecord = pinnedBinding ? await (await import("../native-runtime/pre-turn-session.js"))
+    .carryReplacedSession(db, pinnedBinding, run.retryOfRunId ?? null, context) : null;
   const preTurn = parseObjectValue(context.preTurnRetrySession);
   if (issueRef && preTurn.failedStartId && preTurn.receivingRunId === run.id) {
     const { checkPreTurnOpening } = await import("../native-runtime/pre-turn-session.js");
@@ -533,6 +537,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
     modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null),
   }) : null;
+  // Fork: a waiting message can be bound to the saved conversation. Whether this run goes on in that one is known only now.
+  if (pinnedBinding && (undecidedRecord || context.preTurnRetrySession != null)) {
+    const { replacePinnedSession } = await import("../native-runtime/pre-turn-session.js");
+    await replacePinnedSession(db, pinnedBinding, input.config.responsibleUserId ?? null, context,
+      taskSession != null && !resetTaskSession && taskSessionCredentialCompatible, undecidedRecord);
+  }
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   // Only a candidate here: runtime selection records it once the native checkpoint
   // proves the saved session itself resumed, so a new thread is never reported as kept.
