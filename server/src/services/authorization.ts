@@ -1338,6 +1338,20 @@ export function memberIssueReadSqlCondition(userId: SQL): SQL<boolean> {
   return sql<boolean>`(${personal} and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userId })})`;
 }
 
+/** Recheck the booking principals against the closing issue, including grants
+ * revoked since the booking. The outer query binds both issues and agents. */
+export function monitorRecipientCanRead(userIds: SQL): SQL<boolean> {
+  const own = issuePrivacyPrincipalConditionForPrincipal({ type: "agent", id: sql`agents.id` });
+  const person = issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: sql`reader.id` });
+  return sql<boolean>`( (${ownerPrimary} and ${ownerRuleCoversTaskCondition}) or (
+    ${dashboardConversationCondition({ type: "agent", agentId: sql`agents.id` })} and ${own}
+    and not exists (select 1 from jsonb_array_elements_text(${userIds}) reader(id)
+      where not (${person} and ${dashboardConversationCondition({ type: "board", userId: sql`reader.id` })}
+        and exists (select 1 from company_memberships m where m.company_id = issues.company_id
+          and m.principal_type = 'user' and m.principal_id = reader.id and m.status = 'active')))
+  ))`;
+}
+
 /** The predicate and the key used to share its results must come from the same read. */
 export async function issueListReadAccess(db: AuthorizationDb, reader: AuthorizationActor) {
   const actor = await withRunLinkThread(db, reader);

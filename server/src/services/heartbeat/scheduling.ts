@@ -716,6 +716,9 @@ export function createHeartbeatScheduling(
     });
     const recoveryPolicy = monitorRecoveryPolicy(monitor);
     const monitorMetadata = {
+      ...(monitor?.wakeBooking?.event ? {
+        monitorEvent: monitor.wakeBooking.event, monitorBookedFor: monitor.wakeBooking.bookedFor,
+      } : {}),
       serviceName: monitor?.serviceName ?? null,
       timeoutAt: monitor?.timeoutAt ?? null,
       maxAttempts: monitor?.maxAttempts ?? null,
@@ -1013,7 +1016,10 @@ export function createHeartbeatScheduling(
   }
 
   function noActiveNativeMonitorRun() {
-    return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
+    // A reassignment after an event must not forward that booking to the new owner.
+    return sql`(${issues.executionPolicy} #>> '{monitor,wakeBooking,agentId}' is null
+      or ${issues.executionPolicy} #>> '{monitor,wakeBooking,agentId}' = ${issues.assigneeAgentId}::text)
+      and not exists (select 1 from ${heartbeatRuns} monitor_run
       where monitor_run.company_id = ${issues.companyId}
         and monitor_run.native_issue_id = ${issues.id}
         and monitor_run.runtime_mode = 'native'

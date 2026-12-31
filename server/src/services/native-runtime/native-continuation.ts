@@ -105,6 +105,7 @@ export function buildNativeContinuationPrompt(input: {
   const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+    ...(wake.monitorEvent ? { monitorEvent: wake.monitorEvent } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),

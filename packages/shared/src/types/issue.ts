@@ -781,6 +781,9 @@ export interface IssueExecutionStage {
 
 export interface IssueExecutionMonitorPolicy {
   nextCheckAt: string;
+  wakeWhen?: string[];
+  /** Bound by the monitor tool, never accepted as caller input. */
+  wakeBooking?: { agentId: string; userIds: string[]; event?: string; bookedFor?: string };
   notes: string | null;
   scheduledBy: IssueMonitorScheduledBy;
   kind?: IssueExecutionMonitorKind | null;

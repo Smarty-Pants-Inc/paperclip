@@ -20,6 +20,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { advanceTaskMonitors } from "./issue-monitor-wake-when.fork.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { reviewPatchOnReopen } from "./issue-execution-policy.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
@@ -766,6 +767,7 @@ export async function cancelTask(
       .where(eq(issues.id, issue.id))
       .returning();
 
+    await advanceTaskMonitors(tx, updated!);
     if (input.reason?.trim()) {
       await tx.insert(issueComments).values({
         companyId: issue.companyId,
