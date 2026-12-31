@@ -83,6 +83,21 @@ describeEmbeddedPostgres("a person's answer to a card on a task whose provider e
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
   }, 180_000);
 
+  // The system's hold names the block that the answer lifted. While it stays open, the person is asked for something they have done,
+  // and what the system starts next on the task is turned away.
+  realProcessIt("lets the system's own next start through once the answer has lifted the block", async () => {
+    const t = await waitingTask(true);
+    await t.answer();
+    for (let n = 0; n < 2; n++) await t.pass();
+    expect((await t.holds()).filter(hold => hold.status === "active")).toEqual([]);
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_children_completed", requestedByActorType: "system",
+      requestedByActorId: "issue_dependencies", payload: { issueId: t.issueId },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_children_completed", source: "issue.children_completed" } });
+    expect((await t.drain()).slice(3).map(run => run.status)).toEqual(["succeeded"]);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume, t.resume]);
+  }, 180_000);
+
   realProcessIt("begins a new conversation when another person answers", async () => {
     const t = await waitingTask(false), another = randomUUID();
     await t.db.insert(authUsers).values({ id: another, name: "Colleague", email: `${another}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });

@@ -2,6 +2,7 @@ import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { ordinaryQuestionCondition } from "./issue-question-context.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-runtime/native-environment-blocker.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
@@ -96,6 +97,19 @@ async function crashHandoffBlocks(db: Pick<Db, "select">, task: Pick<typeof issu
         and blocker.status not in ('done', 'cancelled'))`,
   )).limit(1);
   return Boolean(hold);
+}
+
+/** Fork: the answer's start has taken the task out of that block, so the hold has nothing left to ask a person. As after a
+ * message: an active one would stay on their list, and nothing the system starts on this task would come through. */
+export async function endAnsweredCrashHandoff(db: Db, input: { companyId: string; issueId: string; statusVersion: number }): Promise<void> {
+  const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+    eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.ownerType, "board"),
+    sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,statusVersion}' = ${String(input.statusVersion)}`,
+  )).limit(1);
+  if (hold) await issueRecoveryActionService(db).resolveActiveForIssue({ companyId: input.companyId, sourceIssueId: input.issueId, actionId: hold.id,
+    status: "cancelled", outcome: "cancelled", resolutionNote: "A person's answer continued the task." });
 }
 
 /** Fork: any answer from a person continues a task the provider refused, or one the system blocked after its provider had

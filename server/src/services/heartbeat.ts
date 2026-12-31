@@ -21,7 +21,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
-import { agentBlockingQuestionState } from "./blocked-question-answer.js";
+import { agentBlockingQuestionState, endAnsweredCrashHandoff } from "./blocked-question-answer.js";
 import { savedDecision } from "./saved-receipt-authority.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
@@ -2845,6 +2845,7 @@ export function heartbeatService(
         (savedCheckout || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
+        let answeredBlock = null as number | null; // Fork: the version of the block that a person's answer lifts
         try {
           // Claim the issue under the same active-status predicate used by the
           // queued-run staleness gate. This is the final atomic guard before
@@ -2853,8 +2854,11 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            if (saved && savedCheckout) return issuesSvc.checkout(issueId, agent.id, [saved.status], run.id,
-              { companyId: agent.companyId, continuationState: saved, savedRun: run });
+            if (saved && savedCheckout) {
+              if (saved.kind === "answer" && saved.status === "blocked") answeredBlock = saved.statusVersion;
+              return issuesSvc.checkout(issueId, agent.id, [saved.status], run.id,
+                { companyId: agent.companyId, continuationState: saved, savedRun: run });
+            }
             if (automaticCrash) {
               if (removal || typeof context.crashStatusVersion !== "number" ||
                   !(context.crashStatusDecisionId === null || typeof context.crashStatusDecisionId === "string"))
@@ -2871,6 +2875,7 @@ export function heartbeatService(
             const blockedState = issueStatus === "blocked"
               ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
               : null;
+            answeredBlock = blockedState?.statusVersion ?? null;
             return issuesSvc.checkout(
               issueId,
               agent.id,
@@ -2881,6 +2886,7 @@ export function heartbeatService(
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          if (answeredBlock !== null) await endAnsweredCrashHandoff(db, { companyId: agent.companyId, issueId, statusVersion: answeredBlock });
         } catch (error) {
           if (!isCheckoutConflictError(error)) throw error;
           const staleness = await runDispatch.cancelStaleQueuedRun({
