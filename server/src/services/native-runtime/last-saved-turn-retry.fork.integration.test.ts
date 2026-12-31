@@ -207,7 +207,7 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(await t.turns()).toHaveLength(3);
   }, 360_000);
 
-  boxIt("a start lost after turn.started is itself the newest turn", async () => {
+  async function rebootDuringOpening() {
     const t = await cutTurn();
     await t.endlessTurns(true);
     await t.start();
@@ -222,12 +222,43 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
       await t.endlessTurns(false);
       t.box.halt();
     }
+    return { t, opening };
+  }
+
+  boxIt("a start lost after turn.started is itself the newest turn", async () => {
+    const { t, opening } = await rebootDuringOpening();
     const runs = await t.drain();
     expect(runs[3]).toMatchObject({ id: opening.id, runnerProfileJson: { lastSavedTurn: { lostRunId: t.cut } },
       resultJson: { firstTurnDispatchCommitted: true } });
     const runId = runs[4]?.id ?? randomUUID();
     expect(await newestRealTurn(t.db, { ...t.session, runId })).toMatchObject({ id: opening.id });
     expect(await lastSavedTurn(t.db, { ...t.session, currentRunId: runId, newestRunId: t.cut, cut: true })).toBeNull();
+  }, 300_000);
+
+  boxIt("the opening continues once in the same run and finishes within two minutes of reboot", async () => {
+    const { t, opening } = await rebootDuringOpening();
+    // Bound the wait from the halt, not from setup, and don't wait on an endless drain to check it.
+    try {
+      await expect.poll(async () => (await t.runs()).find(run => run.id === opening.id)?.finishedAt,
+        { timeout: 120_000, interval: 250 }).toBeTruthy();
+    } catch (error) {
+      await t.heartbeat.cancelRun(opening.id); // Let fixture cleanup drain the stuck run on failure.
+      throw error;
+    }
+    const runs = await t.drain();
+    expect(runs).toHaveLength(4);
+    expect(runs[3]).toMatchObject({ id: opening.id, status: "succeeded", nativeSessionId: t.saved.nativeSessionId });
+    const failures = await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, opening.id),
+      eq(heartbeatRunEvents.eventType, "turn.failed"), isNotNull(heartbeatRunEvents.sourceEventId)));
+    expect(failures.map(event => event.payload?.prpEvent)).toMatchObject([
+      { payload: { error: { code: "provider_turn_lost_on_restore", recoverable: true } } },
+    ]);
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.before)).toEqual([0, 1, 2, 3]);
+    expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
+    expect(told(turns[2]!.text, CUT)).toBe(1);
+    expect(told(turns[3]!.text, CUT)).toBe(0);
+    expect(await t.answerCount()).toBe(3); // Two saved answers and one after the reboot.
   }, 300_000);
 
   boxIt("after two failed openings the next message gets a fresh handoff", async () => {
