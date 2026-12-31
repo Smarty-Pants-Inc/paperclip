@@ -34,14 +34,15 @@ describeEmbeddedPostgres("a sandbox that answers late before a turn", () => {
     await t.db.insert(toolConnectionInstalls).values({ companyId: t.companyId, connectionId: connection!.id, targetType: "company", targetId: t.companyId });
   }
 
-  /** That step is carried out, but its answer comes late: by so many milliseconds, or after the server's limit, whatever the limit is. */
+  /** That step is carried out, but its answer comes late: by so many milliseconds, or only when the server has given up
+   * on the step, which it may send twice. */
   function answerLate(t: Task, times: number, after?: number) {
     const call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager), late = { steps: 0, over: Promise.resolve() as Promise<unknown> };
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, any>, ...rest: never[]) => {
       const isStep = method === "environmentExecute" && params.command === "sh" && params.args?.[1] === "exec sh -s" && String(params.stdin ?? "").includes("github");
       if (isStep && late.steps < times) {
         late.steps++;
-        late.over = new Promise(resolve => setTimeout(resolve, after ?? params.timeoutMs + 5_000))
+        late.over = new Promise(resolve => setTimeout(resolve, after ?? 2 * params.timeoutMs + 20_000))
           .then(() => (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest));
         return await late.over;
       }
