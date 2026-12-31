@@ -4402,6 +4402,7 @@ export class PaperclipRunnerToolAuthority {
       const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
       attachGitHubWatches(target, patch, booking.github ?? null);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+      if (booking.github) await notifyDeliveryWork(tx, DELIVERY_QUEUES.githubMonitors);
       await notifyStatusCardIssueChange(tx, this.binding.companyId);
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() })
         .where(and(eq(issues.id, target.id), eq(issues.companyId, this.binding.companyId))).returning();

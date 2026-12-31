@@ -12,6 +12,8 @@ import { secretService } from "../secrets.js";
 import { heartbeatService } from "../heartbeat.js";
 import { issueService } from "../issues.js";
 import { startMonitorWorker } from "../../__tests__/helpers/monitor-process.fork.js";
+import { registerGitHubWatches } from "../github-wake.fork.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 const sha = "1a2b3c4" + "0".repeat(33);
@@ -669,6 +671,48 @@ describe("GitHub events on native one-shot monitors", () => {
       processWorker.close();
     }
   }, 30_000);
+
+  it("rests without a booked watch; a booking sets its clock on every server and it looks at the next slot", async () => {
+    type Work = { run: (signal: AbortSignal) => Promise<unknown>; nextRunAt: () => number | null };
+    const server = (own: typeof db) => {
+      let work!: Work;
+      registerGitHubWatches(own, { register: (_queue: string, task: Work) => {
+        work = task;
+        return { wake() {}, ready: Promise.resolve() };
+      } } as never, () => true);
+      return { get at() { return work.nextRunAt(); }, run: () => work.run(new AbortController().signal) };
+    };
+    const first = server(db), second = server(peer);
+    // An active turn, a stopped task and a past date need no look; only a booked watch does.
+    await db.update(issues).set({ monitorNextCheckAt: null });
+    await first.run(); await second.run();
+    expect([first.at, second.at]).toEqual([null, null]);
+
+    let wakes = 0;
+    const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.githubMonitors, () => { wakes++; });
+    const task = await waiter();
+    try {
+      await task.authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
+        idempotencyKey: randomUUID(), monitor: { nextCheckAt: task.date.toISOString(), notes: "Only a date." } } });
+      expect(wakes).toBe(0);
+      await task.book(["acme/widget#7"]);
+      expect(wakes).toBe(1);
+    } finally { stop(); }
+
+    // The turn still runs: nothing is due, but the clock is set for when it ends.
+    const slot = Math.floor(now / (2 * minute)) * 2 * minute + 2 * minute, before = calls;
+    await first.run(); await second.run();
+    expect([first.at, second.at]).toEqual([slot, slot]);
+    expect(calls).toBe(before);
+
+    await task.release();
+    pulls.set(7, "MERGED");
+    vi.setSystemTime(slot);
+    await first.run();
+    expect((await task.read()).monitorNextCheckAt!.getTime()).toBeLessThanOrEqual(slot);
+    await second.run();
+    expect([first.at, second.at]).toEqual([null, null]);
+  });
 
   it("separates installations and does not guess an ambiguous owner", async () => {
     await install("second");
