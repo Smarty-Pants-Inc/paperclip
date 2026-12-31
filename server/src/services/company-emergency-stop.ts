@@ -243,16 +243,16 @@ async function lateStarts(db: Db, companyId: string, stoppedAt: Date, known: Rea
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.status, "active")));
     return { runs: runs.filter(({ id }) => !known.has(id)), leases: leases.filter(({ id }) => !known.has(id)) };
   };
-  // If somebody has resumed already, what runs now is meant to.
-  const look = async (tx: Pick<Db, "select">, waitForWriters: boolean) =>
-    await stopStands(tx, companyId, stoppedAt, waitForWriters) ? read(tx) : null;
   return db.transaction(async (tx) => {
     // Not lock_timeout: that begins anew with each writer it waits for, and writers without a gap between them never let it end.
     await tx.execute(sql`set local statement_timeout = '5s'`);
-    return look(tx, true);
-  }).catch((err: unknown) => {
+    // If somebody has resumed already, what runs now is meant to.
+    return await stopStands(tx, companyId, stoppedAt, true) ? read(tx) : null;
+  }).catch(async (err: unknown) => {
     logger.warn({ err, companyId }, "Emergency STOP could not wait for every write; it looks at what is written");
-    return look(db, false);
+    // Nothing holds the company here. Whoever resumes after the first question may have started something new, so whether the STOP still stands is asked last.
+    const late = await read(db);
+    return await stopStands(db, companyId, stoppedAt) ? late : null;
   });
 }
 
