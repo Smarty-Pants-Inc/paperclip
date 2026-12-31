@@ -1544,6 +1544,7 @@ type IssueDetailChatTabProps = {
   composerPause?: TaskComposerPause | null;
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
+  composerAvailabilityPending?: boolean;
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1562,7 +1563,7 @@ type IssueDetailChatTabProps = {
   onDeleteComment?: (commentId: string) => Promise<void> | void;
   onPauseWorkRun?: (runId: string, feedback?: "composer", options?: { confirmScope?: boolean }) => Promise<void>;
   onStopResponse?: (runId: string) => Promise<void>;
-  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], availableComments?: readonly IssueDetailComment[]) => Promise<boolean>;
+  onRestoreStoppedMessages?: (commentIds: readonly string[], orderedIds: readonly string[], availableComments?: readonly IssueDetailComment[], joinTyped?: boolean) => Promise<boolean>;
   restoredStoppedCommentIds: ReadonlySet<string>;
   onRestoreReady?: () => void;
   onStopStartingResponse?: () => Promise<void>;
@@ -1710,6 +1711,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerPause,
   composerPausePending = false,
   composerAvailability,
+  composerAvailabilityPending = false,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -2097,6 +2099,28 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return discarded;
   }, [localDiscards, resolvedActivity, companyId, issueId]);
   const resolvedLinkedRuns = linkedRuns ?? [];
+  // A visible reply need not wait for request-comment metadata, even if its
+  // run is still live. An unanswered message needs that read for its status row.
+  const newestRequestCommentHasVisibleReply = useMemo(() => {
+    if (!conversationMode || historyExpanded || requestCommentIds.length === 0) return false;
+    const newestPersonComment = comments.reduce<IssueDetailComment | null>((latest, comment) => {
+      if (comment.authorType !== "user" || comment.deletedAt || !isUuidLike(comment.id)) return latest;
+      const at = new Date(comment.createdAt).getTime();
+      const latestAt = latest ? new Date(latest.createdAt).getTime() : Number.NaN;
+      return !latest || at > latestAt || (at === latestAt && comment.id > latest.id) ? comment : latest;
+    }, null);
+    if (!newestPersonComment) return false;
+    // Only a run that this message started answers it. A late answer of the previous turn is newer than a
+    // message that still waits its turn; there, as for a run not read yet, the runs read decides.
+    const answeringRuns = new Map(resolvedLinkedRuns.filter(run => [
+      ...(run.wakeCommentIds ?? []), run.wakeCommentId, run.contextCommentId, ...(run.firstTurnCommentIds ?? []),
+    ].includes(newestPersonComment.id)).map(run => [run.runId, run]));
+    return comments.some(comment => {
+      if (comment.authorType !== "agent" || comment.deletedAt || comment.presentation?.kind === "system_notice") return false;
+      const runId = comment.runId ?? comment.createdByRunId ?? comment.derivedCreatedByRunId;
+      return !!runId && answeringRuns.has(runId) && hasVisibleRunAnswer([comment], runId, answeringRuns.get(runId)?.resultJson);
+    });
+  }, [comments, conversationMode, historyExpanded, requestCommentIds.length, resolvedLinkedRuns]);
   useEffect(() => {
     recordIssueDetailReadiness({ activity: !activityPending, "linked-runs": !linkedRunsPending, runtime: runtimeSelectionKnown });
   }, [issueId, issueQueryRef, activityPending, linkedRunsPending, runtimeSelectionKnown]);
@@ -2904,8 +2928,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
   }, [commentsForThread, hiddenThreadCommentIds]);
-  const restoreVisibleStoppedMessages = useCallback((ids: readonly string[], orderedIds: readonly string[]) =>
-    onRestoreStoppedMessages?.(ids, orderedIds, commentsForThread) ?? Promise.resolve(false),
+  const restoreVisibleStoppedMessages = useCallback((ids: readonly string[], orderedIds: readonly string[], joinTyped?: boolean) =>
+    onRestoreStoppedMessages?.(ids, orderedIds, commentsForThread, joinTyped) ?? Promise.resolve(false),
   [onRestoreStoppedMessages, commentsForThread]);
 
   const storeQueuedCommentQueue = useCallback(
@@ -3366,7 +3390,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (includeCommentRuns && !conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
-              (conversationMode && requestCommentIds.length > 0 && requestRuns.isPending) ||
+              // An answered turn can skip the runs read, but its dock still needs
+              // the initial send-permission result or it moves the reply after paint.
+              (conversationMode && requestCommentIds.length > 0 && (newestRequestCommentHasVisibleReply
+                ? canReadConversationDetails && composerAvailabilityPending
+                : requestRuns.isPending)) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
@@ -7138,7 +7166,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // Transfer the whole batch before deleting anything. Only the composer's
   // durable per-comment receipts authorize deletion; text equality and an old
   // in-memory acknowledgment are not custody of this message.
-  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], orderedIds: readonly string[], availableComments: readonly IssueDetailComment[] = []) => {
+  const restoreStoppedMessages = useCallback(async (commentIds: readonly string[], orderedIds: readonly string[], availableComments: readonly IssueDetailComment[] = [], joinTyped = true) => {
     const byId = new Map([...availableComments, ...threadComments].map(comment => [comment.id, comment]));
     const ids = [...new Set(commentIds)];
     const comments = ids.flatMap(id => {
@@ -7147,7 +7175,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     });
     // Missing text cannot complete a return. The caller retries individual IDs.
     if (comments.length !== ids.length || !comments.length) return false;
-    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds) ?? []);
+    const restoredIds = new Set(commentComposerRef.current?.restoreStoppedMessages?.(comments, orderedIds, joinTyped) ?? []);
     acknowledgeRestoredComments(comments.filter(comment => restoredIds.has(comment.id)));
     // Hide accepted IDs in the same paint as the box. Re-read custody on each
     // deletion attempt: the UI fence alone is never a durable receipt.
@@ -10579,6 +10607,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
+                  composerAvailabilityPending={availability.isLoading && !availability.failureCount && !availability.errorUpdateCount}
                   composerAvailability={!issue.conversationAgentId ? undefined : (availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount)) ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
