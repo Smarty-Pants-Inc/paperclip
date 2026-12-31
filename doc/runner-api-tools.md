@@ -109,15 +109,27 @@ failed/interrupted captures retain the full reservation to bound retry loops.
 A process restart does not reset that budget. Small inline responses without explicit export and reads
 of existing assets need no reservation. Concurrent large captures are limited
 to **three per company and six per server process**, including the storage upload
-and temporary-file cleanup. Budget exhaustion returns `api_response_capture_limit`.
-Successful REST reads can wait up to 30 seconds for a slot. Up to 16 reads
-(24 MiB) per company and 32 reads (48 MiB) per server process can wait.
-Each read counts at least the stated length, even when compressed, or the bytes
-already buffered, whichever is larger. If the decoded size is unknown, the
-minimum charge is 1.5 MiB. These limits do not apply to a free slot.
+and temporary-file cleanup. If open saves of the same run on this server can
+free enough budget, successful REST reads and completed tool results wait
+within their original 30 seconds; otherwise exhaustion returns `api_response_capture_limit`.
+A free slot needs no queue space. Reads and completed results have separate
+queues, each limited to 24 waits (24 MiB) per company and 48 (48 MiB) per
+server process. One run can use up to 16 places in each queue. Completed
+results count their JSON bytes. Reads count at least the stated length, even
+when compressed, or the bytes already buffered, whichever is larger. An
+unknown decoded size costs at least 1 MiB (one of 24 equal shares), so 16
+such reads at the minimum leave room for eight more.
+
+A queued call keeps its place through the locked budget check. If a call
+started in a free slot but must wait for its run's budget, it can return
+without using queue space: up to three such returns per company and six per
+process across both queues, each up to 1 GiB. If those places are taken,
+it uses ordinary queue space if available. Otherwise it keeps its active
+slot until the budget changes or the wait ends.
 When a slot opens, eligible completed tool results go first. A waiting read
-continues its existing response. If the queue is full or the wait expires, the
-read returns `api_response_capture_busy` with `retryAfter` in seconds. Mutation
+continues its existing response. A read returns `api_response_capture_busy`
+with `retryAfter` in seconds if it needs to join a full queue without a slot
+or an existing admission, or if its 30-second wait expires. Mutation
 responses still fail immediately at slot contention. A **20 GiB company-wide quota** counts all stored `runner-api` snapshots plus
 unattached reservations. Admission uses a company database lock, so runs and
 server processes share the same quota. Existing snapshots from before this
