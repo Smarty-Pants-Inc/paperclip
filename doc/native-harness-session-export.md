@@ -24,16 +24,17 @@ the previous conversation for the calling agent on this task, within the
 current conversation generation. Before it says that there is one, the handoff
 checks every run of that conversation, and the calling run as well:
 
-- **The same person alone.** Another person takes part in a run through a
-  message that started it or was sent into it, and through an answer to a card
-  that started it, came with its first input or reached it while it was at
-  work. A message that was sent into a turn counts whatever became of it. So
-  does whoever asked for the turn in another way: by deciding an approval or a
-  decision that stands alone, by a question mark on a remark in a document, or
-  with a button. If the server starts a turn again by itself, whoever asked for
-  the first try counts. **Two requests can be lost** when they go into a turn
-  that somebody else had asked for already: a press of a button without a word,
-  and the first of two decisions that stand alone. Nothing on the run names them.
+- **Nobody else in the run.** If the server finds another user among these
+  people, there is no session to offer: the user who wrote a message that
+  started the run or was sent into it, whatever became of that message; who
+  answered a card that started the run, came with its first input or reached it
+  while it was at work; and who asked for the turn in another way: by deciding
+  an approval or a decision that stands alone, by a question mark on a remark
+  in a document, or with a button. If the server starts a turn again by itself,
+  the requests that it recorded with the earlier tries count too. **Some
+  requests can be lost** when several wait for the same turn: a press of a
+  button without a word, an approval that another approval follows, and the
+  first of two decisions that stand alone. Nothing on the run names them.
 - **The same AI account.** Each run's record has to name the same login. A run
   without an AI connection names none, so its agent is told of no session.
 - **The same provider,** by the name of the model that was asked for. For a
@@ -51,6 +52,16 @@ to this run, and it offers no reader. The reason for a new conversation is
 given only when the agent may be told of the earlier session. The handoff names
 no run in any case. Access is checked again on every read, before and after the
 text is put together. No argument selects a run, agent, company or task.
+
+If the task's history cannot be read when a conversation opens, the server tries
+again for about five seconds. Then the start goes on without the history and
+without that check: the reader is offered in the same words to everybody, and
+they do not say whether there is an earlier session. In a chat that was started
+over they also name the comment after which its history begins, because
+`get_task_history` still returns older messages. Each read is checked as always.
+`scripts/pi-resume-fewer-tools-live.mjs` in
+`packages/paperclip-runner` shows with a real model that Pi goes on in a saved
+conversation when the reader is no longer on its list.
 
 The tool checks the same encrypted object, manifest and Pi member as export.
 It verifies the ciphertext again block by block on a second read instead of
