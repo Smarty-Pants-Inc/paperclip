@@ -94,6 +94,7 @@ export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
     + "If unsure, first run `return paperclip.tools()` to check current names and read-only flags. Use `await paperclip.<toolName>(input)` / `await paperclip.call(toolName, input)` to invoke them. "
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
     + "Approval-gated (`ask_first`) inner tools post a human approval card and reject with `approval_required`; use `Promise.allSettled(...)` when queuing multiple independent approval-gated calls in one script so every card is posted. "
+    + "A large read inside a script can wait up to 30 seconds, and that wait counts toward the script's own time limit. "
     + "Return a compact JSON-serializable summary.",
   inputSchema: {
     type: "object",

@@ -44,8 +44,7 @@ export const RUNNER_COMPLETED_RESULT_UPLOAD_MS = 60_000;
 export const RUNNER_READ_CAPTURE_LIMITS = {
   ...RUNNER_COMPLETED_RESULT_LIMITS, waitMs: RUNNER_API_CAPTURE_WAIT_MS, companyResults: RUNNER_API_COMPANY_CAPTURE_WAITERS,
 };
-// One company never takes all of them: three are left for the others. Each active capture reserves 1 GiB of its run's
-// 4 GiB. With four at once, a run that has saved anything before would have its fourth read refused for good.
+// One company never takes all of them: three are left for the others.
 const PROCESS_CAPTURE_SLOTS = 6;
 export const RUNNER_API_COMPANY_CAPTURE_SLOTS = 3;
 const PROCESS_CAPTURE_WAITERS = 2 * RUNNER_API_COMPANY_CAPTURE_WAITERS;
@@ -57,7 +56,7 @@ function captureBusy() {
 // Hold a slot until the temporary file is removed, including storage upload.
 // These limits are per server process; the run byte budget is database-backed.
 const activeByCompany = new Map<string, number>();
-type CaptureWaiter = { companyId: string; bytes: number; admit: () => boolean };
+type CaptureWaiter = { companyId: string; bytes: number; startedAt: number; admit: () => boolean };
 const completedWaiters = new Set<CaptureWaiter>();
 const readWaiters = new Set<CaptureWaiter>();
 let active = 0;
@@ -74,9 +73,9 @@ function tryAcquireSlot(companyId: string): (() => void) | undefined {
     const remaining = activeByCompany.get(companyId)! - 1;
     if (remaining) activeByCompany.set(companyId, remaining);
     else activeByCompany.delete(companyId);
-    // FIFO within each class. Skip a company already using all its slots.
+    // A call that rejoined after the locked budget check keeps its original place.
     for (const queue of [completedWaiters, readWaiters]) {
-      for (const waiter of queue) if (waiter.admit()) return;
+      for (const waiter of [...queue].sort((a, b) => a.startedAt - b.startedAt)) if (waiter.admit()) return;
     }
   };
 }
@@ -92,12 +91,17 @@ export function acquireRunnerApiResponseSlot(companyId: string): () => void {
 export async function waitForRunnerApiResponseSlot(
   companyId: string, signal: AbortSignal, onWait?: () => void, completedBytes?: number,
   read?: { limits: typeof RUNNER_READ_CAPTURE_LIMITS; bytes?: number; minimumBytes?: number },
+  run?: { ready: () => boolean; startedAt: number },
 ): Promise<() => void> {
   signal.throwIfAborted();
-  const release = tryAcquireSlot(companyId);
+  const limits = completedBytes === undefined ? read?.limits : RUNNER_COMPLETED_RESULT_LIMITS;
+  const startedAt = run?.startedAt ?? performance.now();
+  const expiresAt = startedAt + (limits?.waitMs ?? RUNNER_API_CAPTURE_WAIT_MS);
+  if (performance.now() >= expiresAt) throw captureBusy();
+  const trySlot = () => run && !run.ready() ? undefined : tryAcquireSlot(companyId);
+  const release = trySlot();
   if (release) return release;
   const waiters = completedBytes === undefined ? readWaiters : completedWaiters;
-  const limits = completedBytes === undefined ? read?.limits : RUNNER_COMPLETED_RESULT_LIMITS;
   const alike = [...waiters];
   const ofCompany = alike.filter(waiter => waiter.companyId === companyId);
   // A stream without a decoded length gets one equal share, never less than the wire length or bytes already held.
@@ -110,8 +114,8 @@ export async function waitForRunnerApiResponseSlot(
   onWait?.();
   signal.throwIfAborted();
 
-  const waitMs = limits?.waitMs ?? RUNNER_API_CAPTURE_WAIT_MS;
-  const expiresAt = performance.now() + waitMs;
+  // Rejoining does not restart the clock.
+  const waitMs = expiresAt - performance.now();
   return new Promise((resolve, reject) => {
     const finish = () => {
       waiters.delete(waiter);
@@ -122,10 +126,11 @@ export async function waitForRunnerApiResponseSlot(
     const expire = () => { finish(); reject(captureBusy()); };
     const waiter = {
       companyId,
+      startedAt,
       bytes,
       admit: () => {
         if (performance.now() >= expiresAt) { expire(); return false; }
-        const release = tryAcquireSlot(companyId);
+        const release = trySlot();
         if (!release) return false;
         finish();
         resolve(release);
