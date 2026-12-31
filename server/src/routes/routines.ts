@@ -142,7 +142,7 @@ export function routineRoutes(
     if (req.actor.type === "board") return;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
     if (assigneeAgentId !== req.actor.agentId) {
-      throw forbidden("Agents can only manage routines assigned to themselves");
+      throw forbidden("Agents can only create routines assigned to themselves. To set one up for another agent, create it with yourself as the agent, then hand it over with PATCH /api/routines/{id} (assigneeAgentId); that is allowed when the person who directed your run may assign work");
     }
   }
 
