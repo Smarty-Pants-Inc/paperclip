@@ -3,7 +3,7 @@ import { nobodyAsksForNew } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db,
@@ -1762,11 +1762,14 @@ export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit
   const savedWorkState = sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}'`;
   const sourceFinishedAt = sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
       and source.id = ${sourceRunKey(heldRunIdSql())})`;
-  return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
-    runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
+  // Check the task and its latest run before looking for later retries and person input.
+  // OFFSET 0 keeps those probes outside the join, without cutting off any candidates.
+  const held = db.select(getTableColumns(issueRecoveryActions))
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
+    .where(sql`${and(heldExecutionWhere(), freshContinuationCheckDue(now))} offset 0`).as("issue_recovery_actions");
+  return db.select({ id: held.id, companyId: held.companyId, runId: sql<string>`${heldRunIdSql()}` })
+    .from(held).where(recentInterruptionSourceSql(now))
     // Fork: finished saves first, the longest wait first, so that a burst cannot pass a task that is ready to go on.
     // Saves still under way come last: their check starts nothing.
     // Otherwise newest interruption first: the most recent work is the work someone is waiting for.
