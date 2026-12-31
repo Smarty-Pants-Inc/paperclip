@@ -55,6 +55,7 @@ import { createGitHubWebhookAuthentication, retryableGitHubWebhookResponse } fro
 import { createSlackWebhookCallbacks } from "./chat-channels/slack/webhook-callbacks.js";
 import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events.js";
 import { githubReviewSweep } from "./chat-channels/github/review-sweep.js";
+import { githubReviewPause } from "./chat-channels/github/review-pause.js";
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
@@ -173,7 +174,7 @@ import { canPublishIssueToChatAudience } from "./authorization.js";
 import { buildChatCommunicationGuidance } from "./chat-communication-guidance.js";
 import { assertChatTaskCreationAccess, resolveChatExecutionDefaults } from "./chat-execution-defaults.js";
 
-import { githubAutomaticAdmission } from "./chat-github-events.js";
+import { githubAutomaticStartAdmission } from "./chat-github-events.js";
 import type { GitHubReviewEventContext, GitHubIssueEventContext, GitHubReviewPolicy } from "@paperclipai/shared";
 
 import { resumeExternalConversation } from "./slack-conversation-state.js";
@@ -1009,8 +1010,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { lockTelegramCallbackNoticeAuthority } = createTelegramCallbackNoticeAuthority({ nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization });
   const { stageProviderEffect, processProviderEffect, processPendingProviderEffects } = createProviderEffects(db, { endpointRecord, runtimeCallbackEndpoint, withCredentialMutationLease, runtimeFor, invalidateRuntime, lockCurrentPrincipalAuthorization, redactError, MAX_ERROR_TEXT, nonDirectDestinationAllowed, lockTelegramCallbackNoticeAuthority });
   const { publicationFiles } = createOutboundAttachments(db, { get storage() { return options.storage; } });
-  const { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, inboundSenderMayStart, authorizeFastResponse } = createInboundWakeAuthority(db, { runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization });
-  const unregisterInboundSenderAuthority = registerInboundChatSenderAuthority(db, inboundSenderMayStart);
+  const { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, inboundStartRefusal, authorizeFastResponse } = createInboundWakeAuthority(db, { runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization });
+  const unregisterInboundSenderAuthority = registerInboundChatSenderAuthority(db, inboundStartRefusal);
   const { ingestAttachments, attachmentOmissionDetail } = createInboundAttachments(db, { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError, resolveCredentials, fetchImpl, get storage() { return options.storage; } });
   const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; }, assertGitHubPullHead: options.githubPullHeadCheck ? (context) => assertGitHubWakePullHead(db, fetchImpl, context) : undefined });
   const { settleTelegramAttachmentOnlyFailure } = createTelegramAttachmentFailure(db, {
@@ -2789,7 +2790,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             principalResolution.principal.id,
           );
         const automaticContext = githubAutomatic?.context ?? githubIssue?.context;
-        const automaticAdmission = automaticContext ? await githubAutomaticAdmission(tx, currentEndpoint, automaticContext) : null;
+        const automaticAdmission = automaticContext ? await githubAutomaticStartAdmission(tx, currentEndpoint, automaticContext) : null;
         if (automaticContext && !automaticAdmission?.allowed) currentPrincipalAuthorization.allowed = false;
         if (automaticAdmission?.allowed) currentPrincipalAuthorization.userId = automaticAdmission.responsibleUserId ?? null;
         const endpointStillAllowed =
@@ -4011,6 +4012,7 @@ return {
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
     registerGitHubReviewSweepWork: githubReviewSweeper.register,
     processGitHubReviewSweep: (now?: number) => githubReviewSweeper.tick(now),
+    githubReviewPause: githubReviewPause(db, { startsAfterPause: githubReviewSweeper.startsAfterPause }),
     registerGitHubTerminalResponseWork: githubResponseCommentService(db, fetchImpl).registerTerminalResponseWork,
     registerGitHubAcknowledgementWork: githubResponseCommentService(db, fetchImpl).registerAcknowledgementWork,
     registerTerminalConfirmationWork,

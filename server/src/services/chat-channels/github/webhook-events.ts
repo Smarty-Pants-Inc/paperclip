@@ -6,13 +6,13 @@ import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
 import { claimGitHubReviewRequest, githubReviewSweepDelivery } from "./review-sweep.js";
-import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
+import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticStartAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
 
 import type { Db } from "@paperclipai/db";
 import { chatDeliveries } from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import { GITHUB_REVIEW_CATCH_UP_HOURS, type GitHubReviewEventContext } from "@paperclipai/shared";
 import type { EndpointRow, RuntimeContext, InboundRuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import type { Thread, Message } from "chat";
@@ -41,6 +41,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
       fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
       head_already_assessed: "This commit already has an assessment, so marking the pull request ready starts no second review. Mention the bot to request a new one.",
+      reviews_paused: `Automatic reviews are paused for this connection. After the pause, Paperclip starts this one by itself if its commit was pushed in the last ${GITHUB_REVIEW_CATCH_UP_HOURS} hours. Mention the bot to request it now.`,
       review_in_progress: "A review of this commit, started again by the review sweep, is already queued or running, so this event starts no second one.",
     };
     await db.transaction(async (tx) => {
@@ -98,7 +99,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     if (request.headers.get("x-github-event") === "issues") {
       const event = githubAutomaticIssueEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
       if (!event) return new Response("ignored", { status: 200 });
-      const admission = await githubAutomaticAdmission(db, endpoint, event);
+      const admission = await githubAutomaticStartAdmission(db, endpoint, event);
       if (!admission?.allowed) {
         await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "issue opened", admission?.reason, runtimeContext);
         return new Response("ignored", { status: 200 });
@@ -147,7 +148,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
       return false;
     }
-    const admission = await githubAutomaticAdmission(db, endpoint, event);
+    const admission = await githubAutomaticStartAdmission(db, endpoint, event);
     // One review request per head across deliveries and the review sweep: while
     // the other path's request for this head is live, its review and check stand.
     if (admission?.allowed && !await claimGitHubReviewRequest(db, endpoint, event)) {

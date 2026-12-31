@@ -293,14 +293,15 @@ export async function queuedCommentInteractionDenial(db: Executor, input: {
 
 export async function filterQueuedInteractionComments(db: Executor, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[];
-  wake?: Wake | null; lock?: boolean; refusedSenders?: ReadonlySet<string>;
+  wake?: Wake | null; lock?: boolean; refusedSenders?: ReadonlyMap<string, string>;
 }): Promise<{ allowedIds: string[]; denials: Record<string, unknown> }> {
   const previous = record(record(input.wake?.payload)[DENIALS_KEY]);
   const denials = { ...previous };
   const allowedIds: string[] = [];
   for (const commentId of input.commentIds) {
-    const denial = previous[commentId] ?? (input.refusedSenders?.has(commentId)
-      ? { code: "chat_sender_access_ended", operation: "comment", targetAgentId: input.agentId, issueId: input.issueId }
+    const refusal = input.refusedSenders?.get(commentId);
+    const denial = previous[commentId] ?? (refusal
+      ? { code: refusal, operation: "comment", targetAgentId: input.agentId, issueId: input.issueId }
       : await queuedCommentInteractionDenial(db, { ...input, commentId }));
     if (denial) denials[commentId] = denial;
     else allowedIds.push(commentId);
@@ -457,7 +458,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
   // Asked before the task is locked. A message that joins the run after this has just passed the chat's own admission.
   const refused = issueId && !run.startedAt ? await refusedInboundChatMessages(db, {
     companyId: run.companyId, issueId, commentIds: queuedRunCommentIds(run, await queuedRunWakes(db, run)),
-  }) : new Set<string>();
+  }) : new Map<string, string>();
   const askedAt = performance.now();
   let latest = run;
   const checked = await db.transaction(async tx => {

@@ -7,9 +7,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, companies, companyMemberships,
+import { agents, agentWakeupRequests, authUsers, chatActions, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, companies, companyMemberships,
   heartbeatRuns, issues } from "@paperclipai/db";
 import { accessService } from "../../services/access.js";
+import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { extractWakeCommentIds, heartbeatService } from "../../services/heartbeat.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -332,29 +333,65 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     expect(later.flatMap(run => extractWakeCommentIds(run.contextSnapshot))).toEqual([kept.id]);
   }, 240_000);
 
-  it.each([
-    ["access kept", "todo"], ["saved labels no longer enough", "todo"], ["link removed", "todo"], ["person no longer selected", "todo"],
-    ["access kept", "in review"], ["person no longer selected", "in review"],
-  ])("a GitHub review request waiting for a server slot: %s, task %s", async (change, task) => {
+  /** A review bot whose turns are real child processes, and its one open pull request on GitHub. */
+  async function reviewBot() {
     const f = await reviews.reviewBotFixture(), turn = turns();
     vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
     const heartbeat = await company(f, turn.adapter);
     f.wakeup.mockImplementation(heartbeat.wakeup);
     const pull = { number: 418, title: "Review", body: "", state: "open", draft: false, base: { sha: "a".repeat(40), ref: "master" },
-      head: { sha: "e".repeat(40) }, user: { id: 42, login: "octocat", type: "User" }, labels: [] };
-    f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418") ? Response.json(pull) : undefined);
+      head: { sha: "e".repeat(40), ref: "change", repo: { full_name: "paperclipai/paperclip" } }, user: { id: 42, login: "octocat", type: "User" },
+      labels: [], updated_at: new Date().toISOString() };
+    const checkTitles: string[] = [];
+    f.setSupplementalProviderFetch(async (input, init) => {
+      const { pathname } = new URL(String(input));
+      if (pathname.endsWith("/check-runs")) {
+        if (init?.method !== "POST") return Response.json({ check_runs: [] });
+        checkTitles.push(JSON.parse(String(init.body)).output.title);
+        return Response.json({ id: checkTitles.length, html_url: "https://github.com/checks/1" });
+      }
+      if (pathname.endsWith("/pulls/418")) return Response.json(pull);
+      if (pathname.endsWith("/paperclip/pulls")) return Response.json([pull]);
+      if (pathname.endsWith("/paperclip/activity")) return Response.json([{ after: pull.head.sha, timestamp: pull.updated_at }]);
+      return undefined;
+    });
+    const deliver = async (action: "reopened" | "synchronize") => {
+      pull.updated_at = new Date().toISOString();
+      const response = await f.service.handleWebhook(f.endpoint.publicId, "github", github.signedGitHubWebhookRequest({ event: "pull_request",
+        delivery: randomUUID(), webhookSecret: f.webhookSecret, payload: { action, installation: { id: 2468 },
+          sender: { id: 42, login: "octocat" }, pull_request: pull,
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
+      expect(response.status).toBeLessThan(300);
+    };
+    const wakes = () => h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.assignedAgentId))
+      .orderBy(asc(agentWakeupRequests.requestedAt));
+    /** The bot's latest review request once the heartbeat has taken it: with a run, or waiting behind the task's running turn. */
+    const accepted = async (count: number) => {
+      await vi.waitFor(async () => {
+        const all = await wakes();
+        expect(all).toHaveLength(count);
+        expect((await h.readChatActionsById(all.at(-1)!.id))[0]!.status).toBe("processed");
+      }, wait);
+      return (await wakes()).at(-1)!;
+    };
+    /** The title of the pull request's check once its worker has run on the present state. */
+    const checkTitle = async () => {
+      await h.db.update(chatActions).set({ result: sql`${chatActions.result} - 'retryAt'` }).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"), eq(chatActions.status, "received")));
+      await githubReviewCheckService(h.db, f.providerFetch).processPending();
+      return checkTitles.at(-1);
+    };
+    return { f, turn, heartbeat, pull, deliver, wakes, accepted, checkTitle };
+  }
+
+  it.each([
+    ["access kept", "todo"], ["saved labels no longer enough", "todo"], ["link removed", "todo"], ["person no longer selected", "todo"],
+    ["access kept", "in review"], ["person no longer selected", "in review"],
+  ])("a GitHub review request waiting for a server slot: %s, task %s", async (change, task) => {
+    const { f, turn, heartbeat, deliver, accepted } = await reviewBot();
     const freeSlot = await fullServer(f.companyId, f.replacementAgentId, heartbeat, turn);
-    const response = await f.service.handleWebhook(f.endpoint.publicId, "github", github.signedGitHubWebhookRequest({ event: "pull_request",
-      delivery: randomUUID(), webhookSecret: f.webhookSecret, payload: { action: "reopened", installation: { id: 2468 },
-        sender: { id: 42, login: "octocat" }, pull_request: pull,
-        repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } }));
-    expect(response.status).toBe(202);
-    const wakes = () => h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.assignedAgentId));
-    await vi.waitFor(async () => {
-      const [wake] = await wakes();
-      expect((await h.readChatActionsById(wake!.id))[0]!.status).toBe("processed");
-    }, wait);
-    const [queued] = await h.readHeartbeatRunsById((await wakes())[0]!.runId!);
+    await deliver("reopened");
+    const [queued] = await h.readHeartbeatRunsById((await accepted(1)).runId!);
     expect(queued).toMatchObject({ status: "queued", startedAt: null });
 
     if (task === "in review") await toReview((queued!.contextSnapshot as { issueId: string }).issueId);
@@ -371,5 +408,85 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     if (change === "access kept" || change === "saved labels no longer enough") expect(turn.executed()).toContain(queued!.id);
     else if (task === "in review") await expectRefusedBySetup(queued!.id, turn);
     else expect(run).toMatchObject({ status: "cancelled", startedAt: null, errorCode: DENIED });
+  }, 240_000);
+
+  /** Ends the pause and lets the review sweep and the scheduler work until nothing waits. Returns the task's new runs. */
+  async function resumeReviews({ f, heartbeat, wakes }: Awaited<ReturnType<typeof reviewBot>>, issueId: string) {
+    const before = new Set((await runsOf(issueId)).map(run => run.id)), requests = (await wakes()).length;
+    await f.service.githubReviewPause.set(f.endpoint.id, false, "owner-user");
+    expect(await f.service.processGitHubReviewSweep(Date.now() + 15 * 60_000)).toEqual({ started: 1 });
+    await vi.waitFor(async () => expect((await wakes()).slice(requests).map(wake => Boolean(wake.runId))).toEqual([true]), wait);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    // The next visits find the review started and ask for no second one.
+    expect(await f.service.processGitHubReviewSweep(Date.now() + 16 * 60_000)).toEqual({ started: 0 });
+    return (await runsOf(issueId)).filter(run => !before.has(run.id));
+  }
+
+  it.each(["todo", "in review"])("a GitHub review waiting for a server slot when its connection's reviews are paused, task %s: it runs after the pause, once", async task => {
+    const bot = await reviewBot(), { f, turn, heartbeat, deliver, accepted } = bot;
+    expect(await f.service.processGitHubReviewSweep()).toEqual({ started: 0 });
+    const freeSlot = await fullServer(f.companyId, f.replacementAgentId, heartbeat, turn);
+    await deliver("reopened");
+    const [queued] = await h.readHeartbeatRunsById((await accepted(1)).runId!);
+    expect(queued).toMatchObject({ status: "queued", startedAt: null });
+    const { issueId } = queued!.contextSnapshot as { issueId: string };
+    if (task === "in review") await toReview(issueId);
+
+    await f.service.githubReviewPause.set(f.endpoint.id, true, "owner-user");
+    await freeSlot();
+    if (task === "in review") await expectRefusedBySetup(queued!.id, turn);
+    else {
+      const runs = await runsOf(issueId);
+      expect(runs.map(run => [run.id, run.status, run.startedAt, run.errorCode])).toEqual([[queued!.id, "cancelled", null, DENIED]]);
+      // The run's own record names the pause, not the sender.
+      expect(JSON.stringify(runs[0]!.resultJson)).toContain('"code":"github_reviews_paused"');
+    }
+    expect(await f.service.processGitHubReviewSweep(Date.now() + 15 * 60_000)).toEqual({ started: 0 });
+    expect(turn.executed()).not.toContain(queued!.id);
+    expect(await f.service.githubReviewPause.read(f.endpoint.id)).toMatchObject({ paused: true, startAfterPause: 1 });
+
+    const [again, ...more] = await resumeReviews(bot, issueId);
+    expect(again).toMatchObject({ status: "succeeded" });
+    expect(turn.executed()).toContain(again!.id);
+    expect(more).toHaveLength(0);
+  }, 240_000);
+
+  it.each(["ends", "is lost with its server"])("a push that waits behind the pull request's running review when the reviews are paused, and that one %s: the push is reviewed after the pause", async ending => {
+    const bot = await reviewBot(), { f, turn, heartbeat, pull, deliver, accepted, checkTitle } = bot;
+    expect(await f.service.processGitHubReviewSweep()).toEqual({ started: 0 });
+    await deliver("reopened");
+    await turn.holding();
+    const [running] = await h.readHeartbeatRunsById((await accepted(1)).runId!);
+    const { issueId } = running!.contextSnapshot as { issueId: string };
+    pull.head.sha = "f".repeat(40);
+    await deliver("synchronize");
+    const waiting = await accepted(2);
+    expect(waiting).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await vi.waitFor(async () => expect(await checkTitle()).toBe("Queued for agent"), wait);
+
+    await f.service.githubReviewPause.set(f.endpoint.id, true, "owner-user");
+    if (ending === "ends") {
+      await turn.release();
+      await vi.waitFor(async () => expect((await runsOf(issueId))[0]!.status).toBe("succeeded"), wait);
+      await heartbeat.drainActiveRunExecutions();
+      await heartbeat.resumeQueuedRuns();
+      expect((await h.readAgentWakeupRequestsById(waiting.id))[0]).toMatchObject({ status: "skipped", error: DENIED });
+    } else {
+      await h.db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", finishedAt: new Date() }).where(eq(heartbeatRuns.id, running!.id));
+      await h.db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, running!.wakeupRequestId!));
+      await h.db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: waiting.id });
+      // Ended, not put off: its next try could come a day after the pause.
+      expect((await h.readAgentWakeupRequestsById(waiting.id))[0]).toMatchObject({ status: "skipped", runId: null, error: "authority_reviews_paused" });
+      await turn.release();
+    }
+    await heartbeat.drainActiveRunExecutions();
+    expect(turn.executed()).toEqual([running!.id]);
+    await vi.waitFor(async () => expect(await checkTitle()).toBe("Not reviewed: reviews were paused"), wait);
+
+    const [again, ...more] = await resumeReviews(bot, issueId);
+    expect(again).toMatchObject({ status: "succeeded" });
+    expect(more).toHaveLength(0);
   }, 240_000);
 });

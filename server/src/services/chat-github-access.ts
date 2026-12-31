@@ -8,7 +8,30 @@ import {
   type Db,
 } from "@paperclipai/db";
 
+import { forbidden } from "../errors.js";
+
 type Database = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/** The person behind a change to a GitHub connection's review configuration or its pause. */
+export async function assertGitHubConfigurationMember(db: Database, companyId: string, userId: string) {
+  const [row] = await db
+    .select()
+    .from(companyMemberships)
+    .where(
+      and(
+        eq(companyMemberships.companyId, companyId),
+        eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, userId),
+        eq(companyMemberships.status, "active"),
+      ),
+    )
+    .for("share");
+  if (!row || row.membershipRole === "viewer")
+    throw forbidden(
+      "An active company member with permission to start work is required",
+    );
+  return row;
+}
 
 /** Current authority shared by task admission and every later publication. */
 export async function githubChatPrincipalAccess(

@@ -3,7 +3,7 @@ import { forbidden, HttpError } from "../../../errors.js";
 // Stable categories only. Never surface stored provider payloads, identifiers,
 // credential fingerprints, or arbitrary downstream error text to the board.
 const reasons = ["source_shape", "task_assignment", "delivery_binding", "runtime_fence",
-  "conversation_binding", "destination_binding", "automatic_policy", "task_privacy",
+  "conversation_binding", "destination_binding", "automatic_policy", "reviews_paused", "task_privacy",
   "principal_access", "source_comment", "retry_intent", "source_receipt", "app_binding",
   "connection_access", "runtime_generation", "batch_scope", "batch_source_link", "fork_head"] as const;
 export type ChatWakeAuthorityReason = typeof reasons[number];

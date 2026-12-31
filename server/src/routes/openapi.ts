@@ -397,7 +397,9 @@ import {
   // Chat channels
   githubChatConfigurationSchema,
   githubReviewAssessmentSchema,
+  GITHUB_AUTOMATIC_REVIEW_EVENTS,
   updateGitHubChatConfigurationSchema,
+  updateGitHubReviewPauseSchema,
   chatDeliveryStateSchema,
   chatEndpointStatusSchema,
   chatIdentityLinkStatusSchema,
@@ -2991,6 +2993,7 @@ registry.registerPath({
   },
 });
 
+const githubReviewPauseStateSchema = z.object({ endpointId: z.string().uuid(), paused: z.boolean(), pausedAt: z.string().datetime().nullable() });
 const githubConfigurationResponseSchema = z.object({
   companyId: z.string().uuid(),
   endpointId: z.string().uuid(),
@@ -3040,6 +3043,19 @@ const githubBotOperations: Array<{
     method: "put", suffix: "configuration", summary: "Save GitHub bot review configuration",
     description: "Compares the configuration revision and rechecks members, sponsors, repositories, and agent tool governance. Does not change the bot's assigned agent or enable formal reviews implicitly.",
     body: updateGitHubChatConfigurationSchema, response: githubConfigurationResponseSchema,
+  },
+  {
+    method: "get", suffix: "review-pause", summary: "Read the pause of a GitHub bot's automatic reviews",
+    description: "Says whether automatic pull request reviews are paused and since when, and what to tell a person before switching it: `reviews` lists the reviews that stop, by repository; `mergesCanWaitFor` names their checks, and during the pause a merge waits wherever a pull request needs one of them; `startAfterPause` counts the reviews that start by themselves if the pause ends now, for open pull requests pushed in the last `catchUpHours` hours. It is null while the reviews are not paused, or when GitHub could not be read. Requires connection-management access.",
+    response: githubReviewPauseStateSchema.extend({
+      reviews: z.array(z.object({ repositoryId: z.string(), repository: z.string(), events: z.array(z.enum(GITHUB_AUTOMATIC_REVIEW_EVENTS)), checkName: z.string() })),
+      mergesCanWaitFor: z.array(z.string()), catchUpHours: z.number().int(), startAfterPause: z.number().int().nullable(),
+    }),
+  },
+  {
+    method: "put", suffix: "review-pause", summary: "Pause or resume a GitHub bot's automatic reviews",
+    description: "While paused, new and updated pull requests start no review, reviews still waiting in line do not start, and the review sweep starts none. A review that is already running finishes. A mention of the bot still starts one, and new issues are not affected. Saving the review configuration keeps the pause. Read the pause first and tell the person what it says. Sending the state it already has changes nothing. Requires the same access as saving the review configuration.",
+    body: updateGitHubReviewPauseSchema, response: githubReviewPauseStateSchema,
   },
   {
     method: "post", suffix: "verify", summary: "Verify GitHub bot and assigned-agent capabilities",

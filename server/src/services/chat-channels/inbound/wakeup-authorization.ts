@@ -4,6 +4,7 @@ import { lifecycleRuntimeFence } from "./delivery-ledger.js";
 import type { DbTransaction, DbOrTransaction } from "../runtime-types.js";
 import { telegramDeliveryHasZeroMessageId } from "../telegram/messages.js";
 import { fastResponseTurnQueued } from "../../fast-responses.js";
+import type { InboundChatRefusal } from "../../durable-chat-wakeup.js";
 import { fastResponseRequests } from "@paperclipai/db";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -12,6 +13,7 @@ import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, issueComments, issues } from "@paperclipai/db";
 import { forbidden } from "../../../errors.js";
 import { resolveGitHubWakeAuthority, isGitHubAutomaticDelivery, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
+import { githubReviewHeldByPause } from "../github/review-pause.js";
 import { assertSlackWakeMention } from "../slack/wake-authority.js";
 import { githubTaskRetryRuntimeFence, githubTaskRetryDestinationMatches, createGitHubTaskRetryBatchAuthority, type TaskRetryWakeAuthority } from "../github/task-retry-authorization.js";
 import type { createChatInboundAuthority } from "./authorization.js";
@@ -282,8 +284,8 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     );
     if (notice?.taskRetry && !githubTaskRetryDestinationMatches(delivery, conversation, resource)) throw deny("destination_binding");
     if (endpoint.provider === "github") {
-      const automatic = await resolveGitHubWakeAuthority(tx, endpoint, delivery, githubLabels);
-      if (automatic.kind === "denied") throw deny("automatic_policy");
+      const automatic = await resolveGitHubWakeAuthority(tx, endpoint, delivery, githubLabels, !notice);
+      if (automatic.kind === "denied") throw deny(automatic.reason);
       if (automatic.kind === "allowed") authorization.userId = automatic.userId;
     }
     if (!(await canActorReadIssuePrivacy(tx, authorization.userId
@@ -362,9 +364,9 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     return current;
   }
 
-  /** At a run's start: may the sender of this message still start work? True for a message that is not inbound chat.
+  /** At a run's start: why this message may no longer start work, or null when it may, as every message that is not inbound chat.
    * It takes an incoming message's locks in a transaction of its own, so the caller must not hold the task's row. */
-  async function inboundSenderMayStart(input: { companyId: string; issueId: string; commentId: string }) {
+  async function inboundStartRefusal(input: { companyId: string; issueId: string; commentId: string }): Promise<InboundChatRefusal | null> {
     const [source] = await db.select({ endpoint: chatEndpoints, delivery: chatDeliveries, authorUserId: issueComments.authorUserId })
       .from(chatMessageLinks)
       .innerJoin(issueComments, and(eq(issueComments.id, chatMessageLinks.commentId), eq(issueComments.issueId, input.issueId)))
@@ -373,11 +375,12 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       .where(and(eq(chatMessageLinks.companyId, input.companyId), eq(chatMessageLinks.commentId, input.commentId),
         eq(chatMessageLinks.direction, "inbound"))).limit(1);
     const principalId = source?.delivery.principalId;
-    if (!source || !principalId) return true;
+    if (!source || !principalId) return null;
     const access = await db.transaction(tx => lockCurrentPrincipalAuthorization(tx, source.endpoint, principalId));
     // An automatic GitHub request runs for the policy's user, not its sender's; admission already judged that policy.
-    return access.allowed && (isGitHubAutomaticDelivery(source.delivery) || Boolean(source.delivery.normalizedEvent.githubIssue)
-      || access.userId === source.authorUserId);
+    if (!access.allowed || !(isGitHubAutomaticDelivery(source.delivery) || Boolean(source.delivery.normalizedEvent.githubIssue)
+      || access.userId === source.authorUserId)) return "chat_sender_access_ended";
+    return isGitHubAutomaticDelivery(source.delivery) && await githubReviewHeldByPause(db, source.endpoint, input) ? "github_reviews_paused" : null;
   }
 
   async function authorizeFastResponse(tx: Db, request: typeof fastResponseRequests.$inferSelect) {
@@ -395,5 +398,5 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       attachments: normalized.message?.attachments?.map(a => `${a.name ?? "Attachment"} (${a.mimeType ?? "unknown type"})`)
     };
   }
-  return { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, inboundSenderMayStart, authorizeFastResponse };
+  return { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, inboundStartRefusal, authorizeFastResponse };
 }

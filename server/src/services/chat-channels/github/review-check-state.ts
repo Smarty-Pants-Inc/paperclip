@@ -1,4 +1,5 @@
 import { githubRetryDecisionPending } from "./retry-decision.fork.js";
+import { wakeEndedWithoutRun } from "./review-sweep.js";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
@@ -422,7 +423,10 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
-  const terminal = Boolean(skipped) ||
+  // Fork: the pause ended this request before a run took it. The review sweep asks for the review again after the pause.
+  const heldByPause = Boolean(source.configuration.reviewsPausedAt) && !!review && !run && isUuidLike(review.deliveryId) &&
+    await wakeEndedWithoutRun(db, source.endpoint, review.deliveryId);
+  const terminal = Boolean(skipped) || heldByPause ||
     !retry && !!run &&
     [
       "succeeded",

@@ -746,6 +746,143 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     expect(await f.sweepLines()).toHaveLength(1);
   }, 180_000);
 
+  describe("while its connection's reviews are paused", () => {
+    type Fixture = Awaited<ReturnType<typeof sweptFixture>>;
+    const pause = (f: Fixture, paused: boolean) => f.service.githubReviewPause.set(f.endpoint.id, paused, "owner-user");
+    const facts = (f: Fixture) => f.service.githubReviewPause.read(f.endpoint.id);
+    /** As if a sweep had first passed over the connection three days ago. */
+    const sweptForDays = (f: Fixture) => db.update(chatActions).set({ createdAt: sql`${chatActions.createdAt} - interval '72 hours'` })
+      .where(and(eq(chatActions.endpointId, f.endpoint.id), sql`${chatActions.payload}->>'deliveryId' = 'review-sweep-first-on'`));
+    /** Runs every check that is due now, as its worker does. */
+    const publishChecks = async (f: Fixture) => {
+      await db.update(chatActions).set({ result: sql`${chatActions.result} - 'retryAt'` }).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"), eq(chatActions.status, "received")));
+      await githubReviewCheckService(db, f.providerFetch).processPending();
+    };
+
+    it("starts nothing from a delivery or the sweep, and afterwards starts each review pushed in the last 48 hours once", async () => {
+      const f = await sweptFixture();
+      await sweptForDays(f);
+      const [opened, updated, undelivered, old, assessed] = ["41", "42", "43", "44", "45"].map(byte => byte.repeat(20));
+      const pulls = [pull(401, opened!), pull(402, updated!), pull(403, undelivered!), pull(404, old!)];
+      f.pushed.set(old!, ago(49 * HOUR_MS));
+      expect(await facts(f)).toEqual({ endpointId: f.endpoint.id, paused: false, pausedAt: null, catchUpHours: 48, startAfterPause: null,
+        reviews: [{ repositoryId: "97531", repository: REPOSITORY.full_name, checkName: "Paperclip Review",
+          events: ["opened", "synchronize", "reopened", "ready_for_review"] }], mergesCanWaitFor: ["Paperclip Review"] });
+
+      const paused = await pause(f, true);
+      expect(paused).toMatchObject({ paused: true, pausedAt: expect.any(String) });
+      // Pausing twice keeps the first moment.
+      expect(await pause(f, true)).toEqual(paused);
+      f.setOpen(pulls);
+      await f.deliver("opened", pulls[0]!);
+      await f.deliver("synchronize", pulls[1]!);
+      await expect.poll(async () => (await Promise.all([opened!, updated!].map(f.checkActionsOf))).flat().map(row => row.payload.reason),
+        { timeout: 10_000 }).toEqual(["reviews_paused", "reviews_paused"]);
+      const t0 = Date.now();
+      for (const visit of [0, 1, 2]) expect(await f.sweep(t0 + visit * GRACE_MS)).toEqual({ started: 0 });
+      // The sweep does not even read GitHub for it.
+      expect(f.listReads).toHaveLength(0);
+      expect(await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.endpointId, f.endpoint.id))).toHaveLength(0);
+      expect(await f.sweepLines()).toHaveLength(0);
+      // The people at the pull request and in the connection's activity read why.
+      await expect.poll(async () => { await publishChecks(f); return f.checkWrites.length; }, { timeout: 10_000 }).toBe(2);
+      for (const write of f.checkWrites) expect(write).toMatchObject({ status: "completed", conclusion: "action_required",
+        output: { title: "Not reviewed: reviews were paused", summary: expect.stringContaining("in the last 48 hours") } });
+      expect((await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id)))
+        .filter(row => row.redactedError?.includes("Automatic reviews are paused for this connection"))).toHaveLength(2);
+
+      // The open pull request with an assessment and the one pushed 49 hours ago are not among those that start.
+      const reviewed = pull(405, assessed!);
+      f.setOpen([...pulls, reviewed]);
+      expect(await facts(f)).toMatchObject({ ...paused, startAfterPause: 4 });
+      const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+      const { configuration, revision } = await f.management.configuration(f.endpoint.id, "owner-user");
+      const [task] = await db.insert(issues).values({ companyId: f.companyId, title: "Reviewed", status: "done", assigneeAgentId: endpoint!.assignedAgentId }).returning();
+      await db.insert(chatGitHubReviews).values({ companyId: f.companyId, endpointId: f.endpoint.id, issueId: task!.id, repositoryId: "97531",
+        repository: REPOSITORY.full_name, pullNumber: 405, headSha: assessed!, deliveryId: randomUUID(), configurationRevision: revision,
+        policySnapshot: configuration.defaults, event: { deliveryId: "earlier" } as never, state: "completed", assessment: { score: 5 } as never });
+      expect(await facts(f)).toMatchObject({ ...paused, startAfterPause: 3 });
+      // GitHub cannot be read: the answer says so and still has the rest.
+      f.setOpen([...pulls, reviewed, { ...pull(406, "46".repeat(20)), updated_at: ago(0) }]);
+      f.pushed.set("46".repeat(20), "unreadable");
+      expect(await facts(f)).toMatchObject({ ...paused, startAfterPause: null, mergesCanWaitFor: ["Paperclip Review"] });
+      f.setOpen([...pulls, reviewed]);
+
+      expect(await pause(f, false)).toEqual({ endpointId: f.endpoint.id, paused: false, pausedAt: null });
+      expect(await facts(f)).toMatchObject({ paused: false, startAfterPause: null });
+      // The two whose deliveries came during the pause have waited long enough; the third is first seen now.
+      const started = [];
+      for (const visit of [1, 2, 3]) started.push((await f.sweep(t0 + visit * GRACE_MS)).started);
+      expect(started).toEqual([2, 1, 0]);
+      // A delivery that comes late for a head the sweep has started asks for no second review.
+      await f.queuedWake();
+      await f.deliver("synchronize", pulls[2]!);
+      const counts = async () => (await Promise.all([[401, opened!], [402, updated!], [403, undelivered!], [404, old!], [405, assessed!]]
+        .map(([number, head]) => f.reviewsOf(number as number, head as string)))).map(rows => rows.length);
+      await expect.poll(counts, { timeout: 10_000 }).toEqual([1, 1, 1, 0, 1]);
+      expect((await f.sweepLines()).map(row => row.payload.headSha).sort()).toEqual([opened, updated, undelivered]);
+      // A new push starts its review at once again.
+      const next = pull(401, "47".repeat(20));
+      await f.deliver("synchronize", next);
+      await expect.poll(async () => (await f.reviewsOf(401, next.head.sha)).length, { timeout: 10_000 }).toBe(1);
+    }, 120_000);
+
+    it("counts a pause that began before the first sweep as time the sweep was on", async () => {
+      const f = await fixture();
+      await pause(f, true);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      const head = "48".repeat(20);
+      f.setOpen([pull(407, head)]);
+      expect(await facts(f)).toMatchObject({ startAfterPause: 1 });
+      await pause(f, false);
+      expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
+      await expect.poll(async () => (await f.reviewsOf(407, head)).length, { timeout: 10_000 }).toBe(1);
+    });
+
+    it("lets the review that is running finish and publish, and a person's mention start one", async () => {
+      const f = await sweptFixture();
+      const head = "49".repeat(20);
+      const value = pull(418, head);
+      f.setOpen([value]);
+      await f.deliver("synchronize", value);
+      await expect.poll(async () => (await f.reviewsOf(418, head)).length, { timeout: 10_000 }).toBe(1);
+      await f.queuedWake();
+      const [review] = await f.reviewsOf(418, head);
+      const [link] = await db.select().from(chatMessageLinks).where(eq(chatMessageLinks.deliveryId, review!.deliveryId));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "running", runtimeMode: "native",
+        startedAt: new Date(), contextSnapshot: { issueId: review!.issueId, wakeCommentId: link!.commentId } }).returning();
+      await pause(f, true);
+      const github = fakeGitHub(f, async input => {
+        const url = String(input);
+        if (url.includes("/pulls/418/files?")) return Response.json([{ filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }]);
+        if (url.includes("/pulls/418/comments?")) return Response.json([]);
+        return undefined;
+      });
+      github.setOpen([value]);
+      const reviewer = githubChatReviewService(db, f.providerFetch);
+      const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId: review!.issueId, runId: run!.id };
+      await reviewer.execute(session, "begin_review", { reviewedCommit: head });
+      await reviewer.execute(session, "submit_review", { reviewedCommit: head, score: 5, complete: true,
+        summary: "Reviewed", rationale: "Reviewed the file", findings: [],
+        coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] } }, "submit-during-pause");
+      expect((await f.reviewsOf(418, head))[0]).toMatchObject({ assessment: expect.objectContaining({ score: 5 }) });
+
+      const mentioned = await f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
+        event: "issue_comment", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+        payload: { action: "created", installation: { id: 2468 }, repository: REPOSITORY, sender: { id: 42, login: "octocat", type: "User" },
+          issue: { number: 419, title: "Another change", body: "", user: { id: 42, login: "octocat", type: "User" }, pull_request: { url: "https://api.github.com/pulls/419" } },
+          comment: { id: 41901, body: `@${f.endpoint.botUsername} please review`, user: { id: 42, login: "octocat", type: "User" },
+            created_at: new Date().toISOString(), updated_at: new Date().toISOString(), html_url: "https://github.com/paperclipai/paperclip/pull/419#issuecomment-41901" } },
+      }));
+      expect(mentioned.status).toBeLessThan(300);
+      await expect.poll(async () => (await h.readChatConversationsByEndpointId(f.endpoint.id)).map(row => row.externalThreadId), { timeout: 10_000 })
+        .toContain("github:paperclipai/paperclip:419");
+    });
+  });
+
   describe("a head the policy refuses", () => {
     it.each([
       ["a draft, with draft reviews off", {}, { draft: true }],
