@@ -261,10 +261,6 @@ export function loadPlainText(editor: LexicalEditor, text: string) {
   editor.update(() => $loadPlainText(text), { tag: PLAIN_TEXT_LOAD_TAG, discrete: true });
 }
 
-export function readPlainText(editor: LexicalEditor): string {
-  return editor.getEditorState().read($readPlainText);
-}
-
 /** The caret as an offset in the text, while the person is in the editor; null otherwise. */
 export function readPlainCaret(editor: LexicalEditor): number | null {
   const root = editor.getRootElement();
