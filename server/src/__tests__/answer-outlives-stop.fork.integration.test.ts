@@ -323,6 +323,33 @@ describe("an answer given to a card just before the person's Stop", () => {
     expect((await kept.heard()).at(-1)).toEqual({ by: kept.ann, answers: [[kept.cardId, true]] });
   }, 120_000);
 
+  it.each(["its start was just refused", "its start and the second try were refused"])("two people: %s, and the colleague's message doesn't take the answer along", async when => {
+    const f = await ownStart("task");
+    await f.end(f.first.id, "refusal", "turn.submitted");
+    if (when.includes("second try")) {
+      await f.release(f.first.id);
+      const second = (await f.next()).at(-1)!;
+      await f.end(second.id, "refusal");
+      await f.release(second.id);
+    }
+    await f.say("Bob asks something else", f.bob);
+    expect((await f.heard()).at(-1), "Bob's turn, with Bob's access").toEqual({ by: f.bob, answers: [] });
+    await f.finishNext();
+    await f.say("Go on, please");
+    expect((await f.heard()).at(-1)).toEqual({ by: f.ann, answers: [[f.cardId, true]] });
+  }, 90_000);
+
+  it.each(["/new", "/new\n"])("a refused answer stays in the conversation that %j has ended", async reset => {
+    const f = await ownStart("chat");
+    await f.end(f.first.id, "refusal", "turn.submitted");
+    await f.say(reset);
+    await f.release(f.first.id);
+    await f.finishNext();
+    await f.passes();
+    await f.say("Something else now");
+    expect((await f.heard()).slice(1).flatMap(run => run.answers)).toEqual([]);
+  }, 90_000);
+
   it("the answer and the Stop in the same moment: neither lost nor given twice, 20 rounds", async () => {
     for (let round = 0; round < 20; round++) {
       const f = await turnWithCard("chat");

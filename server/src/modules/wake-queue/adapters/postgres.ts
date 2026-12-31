@@ -957,7 +957,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Only the settled-hold release can authorize a checked dependency continuation.
       delete input.contextSnapshot.settledDependencyDecision;
       delete input.contextSnapshot.savedPersonDecision;
-      const held = await takeHeldAnswers(tx, { companyId: input.companyId, wakeId: input.wakeId, context: input.contextSnapshot });
+      const held = await takeHeldAnswers(tx, { companyId: input.companyId, wakeId: input.wakeId, context: input.contextSnapshot, responsibleUserId: input.responsibleUserId });
       input.contextSnapshot = held.context;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
@@ -2572,7 +2572,7 @@ export function createFreshIssueRunStore(
     },
     async insertQueuedRun(seed) {
       await notifyQueuedRunCommitted(tx, { companyId, agentId: seed.agentId, issueId: seed.issueId });
-      const held = await takeHeldAnswers(tx, { companyId, wakeId: seed.wakeupRequestId, context: seed.contextSnapshot });
+      const held = await takeHeldAnswers(tx, { companyId, wakeId: seed.wakeupRequestId, context: seed.contextSnapshot, responsibleUserId: seed.responsibleUserId });
       const [run] = await tx.insert(heartbeatRuns).values({
         ...seed, contextSnapshot: held.context, companyId, status: "queued",
       }).returning();

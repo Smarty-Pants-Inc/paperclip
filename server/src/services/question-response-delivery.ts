@@ -22,7 +22,7 @@ import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index
 import { alias } from "drizzle-orm/pg-core";
 import { isUniqueViolation } from "../db-errors.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
-import { isConversation } from "../lib/conversation-wake-policy.js";
+import { isConversation, RESET_WHITESPACE } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -115,7 +115,7 @@ export async function holdStoppedAnswers(tx: Pick<Db, "update">, wakes: WakeRow[
     where card.company_id = ${companyId} and card.id::text = ${payload}->>'interactionId' and card.resolved_at <= ${stop.pressedAt}::timestamptz)`));
 }
 
-type AnswerStep = { companyId: string; wakeId: string; context: Record<string, unknown> };
+type AnswerStep = { companyId: string; wakeId: string; context: Record<string, unknown>; responsibleUserId: string };
 type AnswerRelease = { companyId: string; agentId: string; issueId: string; runId: string };
 
 /** Both sides of the race take the task lock. Admission can win before release, or find a wake
@@ -137,7 +137,7 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
     or(and(ended, stopped), heldByStop));
   const scoped = "wakeId" in input ? query.innerJoin(step, and(eq(step.companyId, w.companyId), eq(step.id, input.wakeId),
     eq(step.agentId, w.agentId), sql`${step.id} <> ${w.id} and coalesce(${step.payload}->>'issueId', ${compactLine(input.context.issueId)}::text) = ${w.payload}->>'issueId'`,
-    or(fallen, waiting, ownStop))) : query;
+    eq(w.requestedByActorId, input.responsibleUserId), or(fallen, waiting, ownStop))) : query;
   const held = await scoped.where(and(eq(w.companyId, input.companyId), eq(w.requestedByActorType, "user"),
       "runId" in input ? and(eq(w.runId, input.runId), eq(w.agentId, input.agentId), sql`${w.payload}->>'issueId' = ${input.issueId}`, fallen) : undefined,
       sql`${w.idempotencyKey} like 'question-response:%' and ${w.idempotencyKey} = 'question-response:' || (${w.payload}->>'interactionId')
@@ -148,10 +148,10 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
       sql`not exists (select 1 from agent_wakeup_requests other where other.company_id = ${w.companyId} and other.idempotency_key = ${w.idempotencyKey}
         and other.id <> ${w.id} and other.idempotency_key like 'question-response:%' and other.status not in ('skipped', 'failed', 'cancelled'))`,
       sql`not exists (select 1 from issue_comments said where said.company_id = ${w.companyId}
-        and said.id = ${canonicalExecutionUuid(sql`${"context" in input ? compactLine(input.context.wakeCommentId) : null}::text`)} and btrim(said.body) = '/new')`,
+        and said.id = ${canonicalExecutionUuid(sql`${"context" in input ? compactLine(input.context.wakeCommentId) : null}::text`)} and btrim(said.body, ${RESET_WHITESPACE}) = '/new')`,
       // An answer from before a '/new' belongs to the conversation that ended there.
       sql`not exists (select 1 from issue_comments reset where reset.company_id = ${w.companyId} and reset.issue_id = ${canonicalExecutionUuid(sql`${w.payload}->>'issueId'`)}
-        and btrim(reset.body) = '/new' and reset.created_at > ${w.requestedAt})`))
+        and btrim(reset.body, ${RESET_WHITESPACE}) = '/new' and reset.created_at > ${w.requestedAt})`))
     .orderBy(asc(w.requestedAt), asc(w.id)).for("update", { of: w });
   if (!held.length) return held;
   const { readQueuedInteractionResponse } = await import("./queued-interaction-response.js");
@@ -173,14 +173,15 @@ async function unheardAnswers(tx: Db, input: AnswerStep | AnswerRelease) {
           and (h.id = ${answer.runId}::uuid or h.context_snapshot->'interactionIds' ? ${card}
             or (h.context_snapshot->>'interactionId' = ${card} and h.context_snapshot->>'interactionStatus' = 'answered'))
           and (h.status in ('queued', 'running', 'scheduled_retry', 'succeeded')
-            -- Native reserves dispatch before asking the provider. Neither that write nor turn.submitted is acceptance.
-            -- Other adapters need not record provider events; retain their existing dispatch fence.
+            -- A proved local refusal never sent the order. A lost acknowledgement might have.
             or (h.runtime_mode is distinct from 'native' and (h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb
               or (h.runtime_mode_resolved_at is not null and h.started_at is not null)))
+            or (h.error_code is distinct from 'native_turn_start_refused' and h.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb)
             or h.result_json#>'{executionRecovery,providerWorkStarted}' = 'true'::jsonb
             or exists (select 1 from native_run_results result where result.company_id = h.company_id and result.run_id = h.id)
             or exists (select 1 from heartbeat_run_events turn where turn.company_id = h.company_id and turn.run_id = h.id
-              and ((turn.event_type like 'turn.%' and turn.event_type <> 'turn.submitted') or turn.event_type like 'tool.%'
+              and ((turn.event_type like 'turn.%' and (turn.event_type <> 'turn.submitted' or h.error_code is distinct from 'native_turn_start_refused'))
+                or turn.event_type like 'tool.%' or turn.event_type like 'semantic_tool.%'
                 or turn.event_type like 'item.%' or turn.event_type in ('provider.event', 'provider.rpc_result', 'run.result.proposed')
                 or (turn.event_type = 'interaction.response_read' and turn.payload->>'interactionId' = ${card}
                   and turn.payload->>'status' = 'answered'))))
