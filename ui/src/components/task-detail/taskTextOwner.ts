@@ -8,7 +8,7 @@ import { startConfirmedIssueTextRead } from "@/hooks/useUpdateIssueMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { MAX_ONLINE_RESENDS, resendDelayFor } from "@/lib/pending-send";
 import { queryKeys } from "@/lib/queryKeys";
-import { canBoardManageRuntime } from "@/lib/recovery-reconcile";
+import { canBoardWriteTask } from "@/lib/recovery-reconcile";
 import { TaskTextCopies, fields, type Copy, type TextField } from "./taskTextCopies";
 
 const IDLE_SEND_MS = 5 * 60_000;
@@ -147,7 +147,7 @@ export class TaskTextOwner {
   private allowed() {
     const access = this.client.getQueryData<CurrentBoardAccess>(queryKeys.access.currentBoardAccess);
     return this.current() && !this.parked && !this.refused && this.transport.canEdit &&
-      (access === undefined || canBoardManageRuntime(this.source.issue.companyId, access));
+      (access === undefined || canBoardWriteTask(this.source.issue.companyId, access));
   }
   update(transport: Transport) {
     const before = this.transport?.canEdit;
@@ -203,7 +203,7 @@ export class TaskTextOwner {
     }
   }
   private hide = () => {
-    if (this.account.isCurrentAccount() && canBoardManageRuntime(this.source.issue.companyId,
+    if (this.account.isCurrentAccount() && canBoardWriteTask(this.source.issue.companyId,
       this.client.getQueryData(queryKeys.access.currentBoardAccess))) this.handIn(true, true);
     this.parked = true;
     this.copies.stop();
