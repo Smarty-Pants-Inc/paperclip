@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { and, desc, eq, gt, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, companies, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { alias } from "drizzle-orm/pg-core";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -18,7 +18,7 @@ import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
 import { readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
-import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
+import { BASE_INVALID, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { INITIAL_RECIPE, initialRecipe } from "./remote-workspace-initial-recipe.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -83,24 +83,31 @@ const NOT_WHOLE = /^remote_workspace_snapshot_(?!download_stalled)[a-z_]+$/u;
 /**
  * The newest older save of the same folder that is in the store and whole. The store's own bytes are read to their end before
  * anything is given up for it: a copy in the server's cache can be whole when the store's is damaged, and a later start would find
- * only that one. A save that is to be deleted, or that its owner gave up, isn't taken.
+ * only that one. A save that is to be deleted, or that its owner gave up, isn't taken. Many saves can need one lost base, so the newest whole
+ * ones are asked too, however far back. `passedOver` gets the saves that were looked for in vain.
  */
-export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder): Promise<OlderSave | null> {
-  const older = await db.select({ id: executionWorkspaceSnapshots.id, savedAt: executionWorkspaceSnapshots.createdAt }).from(executionWorkspaceSnapshots)
+export async function findOlderSave(db: Db, storage: StorageService, missing: SavedFolder, passedOver: string[] = []): Promise<OlderSave | null> {
+  const newest = (which?: SQL) => db.select({ id: executionWorkspaceSnapshots.id, savedAt: executionWorkspaceSnapshots.createdAt, generation: executionWorkspaceSnapshots.generation,
+    baseId: executionWorkspaceSnapshots.baseSnapshotId }).from(executionWorkspaceSnapshots)
     .where(and(eq(executionWorkspaceSnapshots.companyId, missing.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, missing.workspaceId),
-      lt(executionWorkspaceSnapshots.generation, missing.generation), canBeTaken))
+      lt(executionWorkspaceSnapshots.generation, missing.generation), canBeTaken, which))
     .orderBy(desc(executionWorkspaceSnapshots.generation)).limit(OLDER_ASKED);
-  for (const save of older) {
+  const older = [...new Map([...await newest(), ...await newest(isNull(executionWorkspaceSnapshots.baseSnapshotId))].map(save => [save.id, save])).values()].sort((a, b) => b.generation - a.generation);
+  for (const { generation: _, baseId, ...save } of older) {
+    if (passedOver.includes(save.id)) continue;
+    // Its base was looked for already, for a newer save.
+    if (baseId && passedOver.includes(baseId)) { passedOver.push(save.id); continue; }
     const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-older-"));
     try {
       const reference = await getWorkspaceSnapshot(db, { companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id });
-      if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) continue;
+      if (!reference || !(await storage.headObject(missing.companyId, reference.objectKey)).exists) { passedOver.push(save.id); continue; }
       const archivePath = path.join(scratch, "workspace.pcws");
       await loadWorkspaceSnapshotArchive({ storage, reference, targetPath: archivePath, temporaryParent: scratch, bypassCache: true });
       return { ...save, directories: await readRemoteWorkspaceArchiveDirectories(archivePath, reference.manifestDigest) };
     } catch (error) {
       if (!(error instanceof HttpError && error.status === 404) && !(error instanceof Error && NOT_WHOLE.test(error.message))) throw error;
       logger.warn({ err: error, companyId: missing.companyId, workspaceId: missing.workspaceId, snapshotId: save.id }, "An older saved workspace can't be opened whole either");
+      passedOver.push(save.id, ...(baseId && error instanceof Error && error.message === BASE_INVALID ? [baseId] : []));
     } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
   }
   return null;
@@ -183,7 +190,9 @@ async function manyFoldersLostTheirs(tx: Transaction, missing: { companyId: stri
 
 /** The task's own record of a save that isn't there, with the key by which the store's keeper finds it. */
 export async function recordMissingSave(db: Db, input: { companyId: string; workspaceId: string; runId: string; snapshotId: string; epoch: number;
-  objectKey: string; setAside: boolean; olderSnapshotId?: string; manyAtOnce?: true }) {
+  objectKey: string; setAside: boolean; olderSnapshotId?: string; manyAtOnce?: true;
+  /** Older saves of the folder that a start looked for in vain too, on its way to the one it took. */
+  passedOver?: string[] }) {
   const { companyId, workspaceId, runId, ...details } = input;
   await persistActivity(db, { companyId, actorType: "system", actorId: "remote-workspaces", action: RECORDED,
     entityType: "execution_workspace", entityId: workspaceId, runId, details });
@@ -209,14 +218,15 @@ export async function lookedBefore(db: Db, input: { companyId: string; workspace
  * `many_at_once`: a person decides, and only the record is written.
  */
 export async function setMissingSaveAside(tx: Transaction, input: { workspace: Workspace; authority: RemoteWorkspaceAuthority; runId: string; directory: string; objectKey: string;
-  older: OlderSave | null; lease: Lease; askedByPerson: boolean }) {
+  older: OlderSave | null; passedOver?: string[]; lease: Lease; askedByPerson: boolean }) {
   const scope = and(eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id));
   const [workspace] = await tx.select().from(executionWorkspaces).where(scope).for("update");
   const current = readRemoteWorkspaceAuthority(workspace?.metadata), { snapshotId, epoch } = input.authority;
   if (!workspace || !current || !snapshotId || current.snapshotId !== snapshotId || current.epoch !== epoch
     || current.writerRunId !== input.runId || current.dirty) throw new Error("remote_workspace_authority_changed");
   if (!await stillHolds(tx, { companyId: workspace.companyId, runId: input.runId, lease: input.lease })) return "as_before" as const;
-  const { older } = input, record = { companyId: workspace.companyId, workspaceId: workspace.id, runId: input.runId, snapshotId, epoch, objectKey: input.objectKey };
+  const { older } = input, record = { companyId: workspace.companyId, workspaceId: workspace.id, runId: input.runId, snapshotId, epoch, objectKey: input.objectKey,
+    ...(input.passedOver?.length ? { passedOver: input.passedOver } : {}) };
   const own = older ? and(eq(executionWorkspaceSnapshots.id, older.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
     eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)) : null;
   const [row] = own ? await tx.select().from(executionWorkspaceSnapshots).where(and(own, canBeTaken)).for("update") : [];
