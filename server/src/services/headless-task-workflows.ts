@@ -25,6 +25,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import { reviewPatchOnReopen } from "./issue-execution-policy.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import {
   ensureChannel,
   resolveAssigneeAgent,
@@ -220,6 +221,7 @@ export async function assignTask(
       .set({
         assigneeAgentId: resolvedAgentId,
         assigneeUserId: null,
+        ...(await settingsForNewHolder(tx, { task: issue, agentId: resolvedAgentId, actor })),
         status: nextStatus,
         ...(clearingLease
           ? {
@@ -526,6 +528,7 @@ export async function handoffTask(
         ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
         assigneeAgentId: nextAssigneeAgentId,
         assigneeUserId: nextAssigneeUserId,
+        ...(await settingsForNewHolder(tx, { task: issue, agentId: nextAssigneeAgentId, actor })),
         ...(input.priority !== undefined ? { priority: input.priority } : {}),
         resultSchemaRef: nextResultSchemaRef,
         ...(hadActiveLease

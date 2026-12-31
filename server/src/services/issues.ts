@@ -103,6 +103,7 @@ import {
   pendingFileSaveIssueIds,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
+import { settingsForNewHolder } from "./main-agent-task-settings.fork.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
@@ -2293,6 +2294,8 @@ type AcceptedPlanDecompositionInput = {
   actorRunId?: string | null;
   /** Route check for a new claim only: runs in the claim transaction once its lookup finds no claim, before any write. */
   assertNewClaimAllowed?: () => Promise<void>;
+  /** Route checks for one child, asked in the transaction that makes it. */
+  childChecks?: (child: IssueChildCreateInput) => Pick<IssueChildCreateInput, "assertCanCreateIssue">;
 };
 type AcceptedPlanDocumentInteraction = {
   id: string;
@@ -12213,6 +12216,7 @@ export function issueService(db: Db) {
             tx as unknown as Db,
           ).createChild(sourceIssue.id, {
             ...nextChildInput,
+            ...data.childChecks?.(nextChildInput),
             onDeduplicated: reason => {
               childReused = true;
               nextChildInput.onDeduplicated?.(reason);
@@ -13237,6 +13241,7 @@ export function issueService(db: Db) {
       rows: ImportIssueRow[],
       actorAgentId?: string | null,
       actorCompanyId?: string | null,
+      assertMayImport?: (tx: Db) => Promise<void>,
     ): Promise<void> => {
       if (rows.length === 0) return;
       const isolatedWorkspacesEnabled = (
@@ -13250,6 +13255,7 @@ export function issueService(db: Db) {
         for (const agentId of [...new Set(rows.map(row => row.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort()) {
           await lockAgentWork(tx as unknown as Db, companyId, agentId);
         }
+        await assertMayImport?.(tx as unknown as Db);
         const newIssueIds = new Set(rows.map(row => row.id));
         for (const row of rows) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
@@ -14039,6 +14045,10 @@ export function issueService(db: Db) {
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
         }
+        if (patch.assigneeAdapterOverrides === undefined) {
+          Object.assign(patch, await settingsForNewHolder(tx, { task: receiptExisting, agentId: patch.assigneeAgentId,
+            actor: { agentId: actorAgentId, userId: actorUserId, runId: actorRunId } }));
+        }
         // A run can gain a blocker before Stop saves its decision. Only a move
         // into work needs clearance; distinguish it under the task row lock.
         if (patch.status === "in_progress" && receiptExisting.status !== "in_progress") {
@@ -14197,8 +14207,8 @@ export function issueService(db: Db) {
                 nextProjectId: effectiveNextProjectId ?? null,
                 assigneeAgentId: nextAssigneeAgentId,
                 assigneeAdapterOverrides:
-                  issueData.assigneeAdapterOverrides !== undefined
-                    ? issueData.assigneeAdapterOverrides
+                  patch.assigneeAdapterOverrides !== undefined
+                    ? patch.assigneeAdapterOverrides
                     : receiptExisting.assigneeAdapterOverrides,
                 executionPolicy:
                   issueData.executionPolicy !== undefined
@@ -15147,6 +15157,22 @@ export function issueService(db: Db) {
             eq(issues.executionRunId, checkoutRunId),
           )
         : isNull(issues.executionRunId);
+      // A checkout can give the task to its agent. Decide its settings on the row as it is before the claim.
+      const claimTask = async (
+        tx: DbTransaction,
+        claim: () => Promise<typeof issues.$inferSelect | null>,
+      ) => {
+        const [before] = await tx
+          .select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
+            assigneeAdapterOverrides: issues.assigneeAdapterOverrides })
+          .from(issues).where(and(eq(issues.id, id), eq(issues.companyId, companyId))).for("update");
+        const row = await claim();
+        if (!row || !before) return row;
+        const patch = await settingsForNewHolder(tx, { task: before, agentId,
+          actor: { agentId: options.actorUserId ? null : agentId, userId: options.actorUserId, runId: checkoutRunId } });
+        if (Object.keys(patch).length === 0) return row;
+        return (await tx.update(issues).set(patch).where(eq(issues.id, id)).returning())[0] ?? null;
+      };
       const checkoutResult = await db.transaction(async tx => {
         await assertAgentInteraction(tx as unknown as Db, {
           companyId, actorAgentId: agentId, operation: "assign",
@@ -15206,7 +15232,7 @@ export function issueService(db: Db) {
           notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
           notifyRoutineExecutionStatus(tx, id),
         ]);
-        const row = await tx
+        const row = await claimTask(tx, () => tx
           .update(issues)
           .set({
             assigneeAgentId: agentId,
@@ -15253,7 +15279,7 @@ export function issueService(db: Db) {
             ),
           )
           .returning()
-          .then((rows) => rows[0] ?? null);
+          .then((rows) => rows[0] ?? null));
         if (row && claimedResponsibleUserId !== undefined) {
           await ensurePreviousResponsibleUserAccessGrant(tx, row, checkoutPrevious, {
             userId: options.actorUserId ?? null,
@@ -15409,7 +15435,7 @@ export function issueService(db: Db) {
               notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
               notifyRoutineExecutionStatus(tx, id),
             ]);
-            return tx
+            return claimTask(tx, () => tx
               .update(issues)
               .set(adoptionSet)
               .where(
@@ -15425,7 +15451,7 @@ export function issueService(db: Db) {
                 ),
               )
               .returning()
-              .then((rows) => rows[0] ?? null);
+              .then((rows) => rows[0] ?? null));
           });
           if (adopted) {
             const [enriched] = await withIssueLabels(db, [adopted]);

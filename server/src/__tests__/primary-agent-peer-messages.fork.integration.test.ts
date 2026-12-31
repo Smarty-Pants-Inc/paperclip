@@ -183,7 +183,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
   });
 
-  it.each(["member", "owner", "instance_admin"] as const)("worker acting for a different %s cannot direct another person's primary agent", async role => {
+  it.each(["member", "owner", "instance_admin"] as const)("worker acting for a different %s can give a main agent a task but cannot direct it", async role => {
     const { call, companyId, peer, chat, agentId, runId, sender } = await conversation(role, "open", false);
     const access = authorizationService(server.db);
     for (const action of ["agent_config:update", "agent_instructions:update", "skill_config:update"] as const) {
@@ -195,7 +195,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect.soft(await call(`/issues/${chat}/comments`, { body: "Not a primary agent" })).toBe(403);
     expect.soft(await call(`/agents/${peer}/wakeup`, { source: "on_demand" })).toBe(403);
     expect.soft(await call(`/agents/${peer}/heartbeat/invoke`, {})).toBe(403);
-    expect.soft(await call(`/companies/${companyId}/issues`, { title: "Not authorized to direct this peer", assigneeAgentId: peer })).toBe(403);
+    expect.soft(await call(`/companies/${companyId}/issues`, { title: "One task for this peer", assigneeAgentId: peer })).toBe(201);
     expect.soft(await call(`/agents/${peer}/task-sessions`)).toBe(403);
     expect.soft(await call(`/agents/${peer}/runtime-state`)).toBe(403);
   });
@@ -218,9 +218,9 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       .where(and(eq(issues.companyId, companyId), eq(issues.title, title)))).toEqual([{ assigned: peer }]);
   });
 
-  it("an unattended worker retains assignment but gets no peer wake, message or session read", async () => {
+  it("a worker without a person cannot give a main agent work, wake it, message it or read its session", async () => {
     const { call, companyId, peer, chat } = await conversation("unattended", "open", false);
-    expect(await call(`/companies/${companyId}/issues`, { title: "Existing assignment", assigneeAgentId: peer })).toBe(201);
+    expect(await call(`/companies/${companyId}/issues`, { title: "One task", assigneeAgentId: peer })).toBe(403);
     expect(await call(`/issues/${chat}/comments`, { body: "Worker" })).toBe(403);
     expect(await call(`/agents/${peer}/wakeup`, { source: "on_demand" })).toBe(403);
     expect(await call(`/agents/${peer}/task-sessions`)).toBe(403);
