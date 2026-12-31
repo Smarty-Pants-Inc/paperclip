@@ -605,6 +605,8 @@ import { readNativeRunnerRetirement, recordNativeRunnerRetirementStopped, rememb
   supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 
 type ActiveNativeSession = {
+  /** Fork: whose run it is. */
+  companyId: string;
   /** Fork: the watchdog may judge this session's turn (recordSessionAttachedAgain). */
   stallClockReady?: boolean;
   unloggedOutput?: { turnId: string; at: Date };
@@ -15258,15 +15260,22 @@ export async function interruptAttachedPersonTurn(runId: string, expectedTurnId:
   return interruptNativeTurn({ runId, reason: "person_stop", expectedTurnId });
 }
 
+type RunOfCompany = { companyId: string; runId: string };
+/** Fork: the run's live session here, for a caller that names the run's company as well. */
+function sessionOfCompany({ companyId, runId }: RunOfCompany): ActiveNativeSession | undefined {
+  const active = activeNativeSessions.get(runId);
+  return active?.companyId === companyId ? active : undefined;
+}
+
 /** Output seen while the stop was off is not in the run log. Turning it on must not stop a busy turn. */
-export function unloggedCommandOutput(runId: string, turnId: string): Date | undefined {
-  const output = activeNativeSessions.get(runId)?.unloggedOutput;
+export function unloggedCommandOutput(run: RunOfCompany, turnId: string): Date | undefined {
+  const output = sessionOfCompany(run)?.unloggedOutput;
   return output?.turnId === turnId ? output.at : undefined;
 }
 
 /** Fork: whether this controller holds the run's live session and knows since when. Only such a run can be judged as stalled. */
-export function holdsWatchedNativeSession(runId: string): boolean {
-  return activeNativeSessions.get(runId)?.stallClockReady === true;
+export function holdsWatchedNativeSession(run: RunOfCompany): boolean {
+  return sessionOfCompany(run)?.stallClockReady === true;
 }
 
 /** Fork: the sessions of the runs that the watchdog cancels, until their stop is settled. A turn that ends on the
@@ -15277,8 +15286,8 @@ const stalledKey = (companyId: string, runId: string) => `${companyId}:${runId}`
  * Fork: the watchdog is about to cancel this run as stalled, so its session stays at hand from here until `settle` or
  * `giveUp`. `taskSession` has the session parameters that this controller prepared for the run; they live only here.
  */
-export function beginStalledCancellation({ companyId, runId }: { companyId: string; runId: string }) {
-  const active = activeNativeSessions.get(runId), key = stalledKey(companyId, runId);
+export function beginStalledCancellation({ companyId, runId }: RunOfCompany) {
+  const active = sessionOfCompany({ companyId, runId }), key = stalledKey(companyId, runId);
   if (active) stalledSessions.set(key, active.session);
   const giveUp = () => { stalledSessions.delete(key); };
   return { taskSession: active?.taskSessionContext, giveUp,
@@ -20691,7 +20700,7 @@ async function executePaperclipNativeSessionAttempt(
                 }
               }
               if (session) {
-                const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
+                const active: ActiveNativeSession = { companyId: input.execution.binding.companyId, session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
                   claim: { leaseOwner, generation: controllerGeneration }, cancelStoppedTurn: input.cancelStoppedTurn, taskSessionContext: input.taskSessionPublication };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {

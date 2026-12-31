@@ -35,7 +35,7 @@ import type { NativeTaskSessionPublicationContext } from "./native-runtime/nativ
 import { sharedAudienceSessionParams } from "./managed-ai-session-personal-use.js";
 import { readUnreadSteeredMessages } from "./native-runtime/unread-steered-messages.js";
 import type { NativeExecutionInput, PrpEvent, PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
-import { requestedRunCancellation, type RunCancellation } from "./run-cancellation.js";
+import { readRunCancellation, requestedRunCancellation, type RunCancellation } from "./run-cancellation.js";
 import { returnSteeredToOwnReceipt, wakeCarrying, withoutEarlierRuns } from "./person-stop-before-turn.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 import { isTransientLockContention, retryTransientLockContention } from "./transient-lock-contention.js";
@@ -279,7 +279,7 @@ async function claimStalledTurn(db: Db, companyId: string, runId: string, limits
     if (!progress.turnId) return { kind: "none" };
     if (progress.toolCallOpen) {
       const { unloggedCommandOutput } = await import("./native-runtime/native-session-executor.js");
-      const output = unloggedCommandOutput(runId, progress.turnId);
+      const output = unloggedCommandOutput({ companyId, runId }, progress.turnId);
       if (output && output > progress.lastProgressAt) progress.lastProgressAt = output;
     }
     const dueAt = stalledTurnDueAt(progress, limits);
@@ -333,7 +333,7 @@ export function createStalledTurnStop(db: Db, cancelRun: CancelRun, enabled: (tx
     // Only the controller that runs the turn holds its live session. After a restart a healthy run waits, silent, until a
     // controller attaches it again: it is not interrupted, cancelled or held as a stall.
     const { beginStalledCancellation, holdsWatchedNativeSession } = await import("./native-runtime/native-session-executor.js");
-    if (!processMayOwnRuns() || !activeNativeExecutionRunIds.has(runId) || !holdsWatchedNativeSession(runId)) return { stopped: false };
+    if (!processMayOwnRuns() || !activeNativeExecutionRunIds.has(runId) || !holdsWatchedNativeSession({ companyId, runId })) return { stopped: false };
     const claim = await claimStalledTurn(db, companyId, runId, limits, enabled);
     if (claim.kind === "none") return { stopped: false, ...(claim.retryAt ? { retryAt: claim.retryAt } : {}) };
     const { run, issueId, stop } = claim;
@@ -828,6 +828,13 @@ export async function stalledTurnHold(db: Pick<Db, "select">, run: Run, issueId:
 export function cancelledByInterrupt(stop: StallTurnStop): RunCancellation {
   return { ...requestedRunCancellation({}, `The active-run watchdog interrupted this run: its turn made no progress for ${quietFor(stop)}.`),
     recordedAt: stop.interrupt?.at ?? stop.requestedAt };
+}
+
+/** Whether that is the cancellation this run has on record. The mark alone says that an interrupt was sent, not that it ended the run. */
+export function endedAsInterrupted(resultJson: Run["resultJson"]): boolean {
+  const stop = readStallTurnStop(resultJson), recorded = readRunCancellation(resultJson);
+  if (!stop?.interrupt || !recorded?.expected) return false;
+  return recorded.source === "control_plane" && recorded.initiator.type === "system" && recorded.recordedAt === (stop.interrupt.at ?? stop.requestedAt);
 }
 
 /** What cleans up the run itself stays, whatever becomes of its task. */

@@ -301,7 +301,8 @@ const support = await getEmbeddedPostgresTestSupport();
   // the native cancellation. Nobody asked for it, so a person's message goes on. Another stop's mark beside them still counts.
   const stalledStop = { cancellation: { source: "control_plane", expected: true, initiator: { type: "system" }, reason: "Paperclip stopped this run.", recordedAt: at },
     startupCancellation: { errorCode: "run_stalled", requestedAt: at, beforeNativeSelection: false },
-    nativeCancellation: { schema: "paperclip.native-cancellation.v1", dispatchState: "acknowledged", dispatched: true },
+    executionCancellation: { state: "requested", requestedAt: at, request: { reason: "Paperclip stopped this run.", errorCode: "run_stalled" } },
+    nativeCancellation: { schema: "paperclip.native-cancellation.v1", dispatchState: "acknowledged", dispatched: true, recordedAt: at },
     stallTurnStop: { turnId: "turn-1", requestedAt: at, cancelAttempts: [at], settlement: { at, settled: true } } };
   it("a person's message goes on after the watchdog's own stop of a stalled turn", async () => {
     const f = await seedCommittedCancel({ marks: stalledStop, errorCode: "run_stalled" });
@@ -316,8 +317,31 @@ const support = await getEmbeddedPostgresTestSupport();
     ["a cancellation that the watchdog did not order", { startupCancellation: { requestedAt: at } }],
     ["no record of the watchdog's stop", { stallTurnStop: undefined }],
     ["a cancellation of unknown source", { cancellation: { ...stalledStop.cancellation, source: "unknown", expected: false } }],
+    ["another caller's cancel request", { executionCancellation: { state: "requested", requestedAt: at, request: { reason: "Cancelled by control plane" } } }],
+    ["a cancel request that names no caller", { executionCancellation: { state: "requested", requestedAt: at } }],
+    ["a native cancel intent from before the watchdog's stop", { nativeCancellation: { ...stalledStop.nativeCancellation, recordedAt: new Date(Date.parse(at) - 1_000).toISOString() } }],
   ])("a requested stop beside the watchdog's stays held for a person's message: %s", async (_name, marks) => {
     const f = await seedCommittedCancel({ marks: { ...stalledStop, ...marks }, errorCode: "run_stalled" });
+    await deliver(f, "message");
+    await sweep(f);
+    expect(await successors(f)).toEqual([]);
+    expect(await hold(f)).not.toMatchObject({ status: "resolved" });
+    await expectHeldHistory(f);
+  });
+
+  // The watchdog first interrupts the turn. That mark says that an interrupt was sent, not that it ended the run. Only the
+  // cancellation that the finalizer writes for the interrupt says so, and it has the interrupt's own time.
+  const interrupted = (state: string, recordedAt: string) => ({ cancellation: { ...stalledStop.cancellation, recordedAt },
+    stallTurnStop: { turnId: "turn-1", requestedAt: at, interrupt: { state, at } } });
+  it("a person's message goes on after a turn that the watchdog's interrupt ended as cancelled", async () => {
+    const f = await seedCommittedCancel({ marks: interrupted("acknowledged", at) });
+    await deliver(f, "message");
+    await sweep(f);
+    expect(await waits(f)).toEqual([]);
+    expect(await successors(f)).toHaveLength(1);
+  });
+  it.each(["sent", "unconfirmed", "acknowledged"])("another cancellation of the control plane stays held although the watchdog's interrupt is %s", async state => {
+    const f = await seedCommittedCancel({ marks: interrupted(state, new Date(Date.parse(at) + 1_000).toISOString()) });
     await deliver(f, "message");
     await sweep(f);
     expect(await successors(f)).toEqual([]);

@@ -12,10 +12,10 @@ import { readBoundAcceptedInteractionId, readStrandedAcceptedConfirmation } from
 import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
-import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { hasRecordedUserStopRequest, isAcknowledgedNativeStop, recordedStopRequest } from "./acknowledged-native-stop.js";
 import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay, stoppedAsStalled } from "./native-runtime/kept-restart-source.fork.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
-import { readStallTurnStop, settleStalledHold, stalledRunStillOwned } from "./stalled-turn.fork.js";
+import { endedAsInterrupted, readStallTurnStop, settleStalledHold, stalledRunStillOwned } from "./stalled-turn.fork.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
@@ -146,13 +146,20 @@ function hasRequestedStopMark(run: Run): boolean {
     || REQUESTED_STOP_CONTEXT_MARKS.some(mark => isMarked(context?.[mark]));
 }
 
-/** Fork: the watchdog's own cancellation of a stalled turn (stalled-turn.fork.ts), and no other stop of the run. */
+/**
+ * Fork: the watchdog's own cancellation of a stalled turn (stalled-turn.fork.ts), and no other stop of the run. Its own records are
+ * only those that say so: the fence and the request with its code, and a native cancellation that came after that fence.
+ */
 function onlyTheWatchdogStopped(run: Run): boolean {
-  const { startupCancellation, executionCancellation: _request, nativeCancellation: _native, ...others } = run.resultJson ?? {};
+  const { startupCancellation, executionCancellation, nativeCancellation, ...others } = run.resultJson ?? {};
   const cancellation = readRunCancellation(run.resultJson);
-  return readStallTurnStop(run.resultJson) !== null && cancellation?.expected === true && cancellation.source === "control_plane"
-    && cancellation.initiator.type === "system" && (startupCancellation as { errorCode?: unknown } | null | undefined)?.errorCode === RUN_STALLED_CODE
-    && !hasRequestedStopMark({ ...run, resultJson: others });
+  const fence = startupCancellation as { errorCode?: unknown; requestedAt?: unknown } | null | undefined;
+  const native = nativeCancellation as { recordedAt?: unknown } | null | undefined;
+  const ownNative = Date.parse(String(native?.recordedAt)) >= Date.parse(String(fence?.requestedAt));
+  return readStallTurnStop(run.resultJson) !== null && fence?.errorCode === RUN_STALLED_CODE
+    && cancellation?.expected === true && cancellation.source === "control_plane" && cancellation.initiator.type === "system"
+    && !hasRequestedStopMark({ ...run, resultJson: { ...others, ...(ownNative ? {} : { nativeCancellation }),
+      ...(recordedStopRequest(run)?.errorCode === RUN_STALLED_CODE ? {} : { executionCancellation }) } });
 }
 
 function isUnrequestedNativeCancellation(run: Run, coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {
@@ -160,8 +167,8 @@ function isUnrequestedNativeCancellation(run: Run, coordinator: typeof nativeRun
   // The mark of anyone else's stop beside them does.
   if (run.runtimeMode === "native" && stoppedAsStalled(run)) return onlyTheWatchdogStopped(run);
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || hasRequestedStopMark(run)) return false;
-  // Fork: nor for its interrupt, when the turn then ended as cancelled.
-  if (readStallTurnStop(run.resultJson)?.interrupt) return true;
+  // Fork: nor for its interrupt, when that ended the turn as cancelled.
+  if (endedAsInterrupted(run.resultJson)) return true;
   // A graceful drain can hand an accepted result to the next finalizer. It projects
   // the cancelled terminal without the executor's cancellation receipt. Only the
   // unconsumed handoff explains an absent receipt; never override a recorded Stop.

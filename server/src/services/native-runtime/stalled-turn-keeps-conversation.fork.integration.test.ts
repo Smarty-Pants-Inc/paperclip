@@ -34,7 +34,7 @@ import { createPluginEventBus } from "../plugin-event-bus.js";
 import { buildHostServices } from "../plugin-host-services.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { readProcessStartedAt } from "../hot-restart.js";
-import { confirmedStop, detachNativeSessionsForRestart, restoreRemoteSuspendedRunnerCheckpoint, scopedRunnerdStateRoot, verifyStoppedNativeSessionForAutomaticReplacement } from "./native-session-executor.js";
+import { confirmedStop, detachNativeSessionsForRestart, holdsWatchedNativeSession, restoreRemoteSuspendedRunnerCheckpoint, scopedRunnerdStateRoot, verifyStoppedNativeSessionForAutomaticReplacement } from "./native-session-executor.js";
 import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRegistration } from "./native-runner-checkpoint.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
@@ -895,6 +895,8 @@ child.on('exit', code => process.exit(code ?? 0));
   scenario("the instance's switch works while the server runs: off, a stalled run is left alone; on again, it is stopped", async () => {
     const t = await task();
     const run = await t.openTurn();
+    // The live session is found only by its run and that run's company.
+    for (const companyId of [t.companyId, randomUUID()]) expect(holdsWatchedNativeSession({ companyId, runId: run })).toBe(companyId === t.companyId);
     await t.quiet(run, 31);
     expect((await t.setting({ enableStalledRunStop: false })).status).toBe(200);
     try {
