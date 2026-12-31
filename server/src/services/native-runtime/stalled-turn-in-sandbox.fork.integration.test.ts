@@ -11,6 +11,7 @@ import { authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issue
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { owesBrokenOffRecord } from "./broken-off-turn.fork.js";
 
 const SETTINGS = ["PAPERCLIP_CROSS_PROCESS_WORK", "PAPERCLIP_SERVER_ROLE", "HEARTBEAT_SCHEDULER_ENABLED", "PAPERCLIP_STALLED_RUN_STOP_MINUTES"] as const;
 
@@ -91,6 +92,10 @@ describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () =>
     // The files of the ended run are put away a moment later.
     for (let n = 0; n < 15; n++) await pass(async () => false, 1_000);
     expect(await saves(), await seen()).toEqual(saved);
+    // No save has the stalled turn. Its conversation is kept as a record beside them, or its sandbox is kept until that is made.
+    const [record] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
+      eq(nativeHarnessBackups.runId, stalled!.id), eq(nativeHarnessBackups.status, "broken_off")));
+    expect(record !== undefined || await owesBrokenOffRecord(db, { companyId, runId: stalled!.id }), await seen()).toBe(true);
     expect(await runs(), "nothing goes on by itself").toHaveLength(2);
 
     void servers[0]!.say("Please go on.").catch(() => undefined);

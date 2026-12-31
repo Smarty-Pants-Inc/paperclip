@@ -28,6 +28,7 @@ import { nativeHarnessBackupExpirationService } from "./native-harness-backup-ex
 import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { LAST_SAVED_TURN_KEY } from "./last-saved-turn-pin.fork.js";
+import { RUN_STALLED_CODE } from "./kept-restart-source.fork.js";
 import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 
 // A server waits seven minutes for a Runner that went away. Every case here takes one away, and the clean-up of the next waits for all of them.
@@ -79,6 +80,10 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   /** As app.ts stops a review that a newer commit overtook. */
   const reviewIsOvertaken = (runId: string) => t.heartbeat.cancelRun(runId, "A replacement GitHub review is queued for the current head",
     { errorCode: "github_review_superseded", expectedStatus: "running", suppressImmediateRecovery: true });
+
+  /** As stalled-turn.fork.ts cancels a turn that made no progress and never ended on its interrupt. */
+  const watchdogStops = (runId: string) => t.heartbeat.cancelRun(runId, "Paperclip stopped this run: its turn made no progress for 30 min.",
+    { errorCode: RUN_STALLED_CODE, expectedStatus: "running", finishRecordedStop: true, suppressImmediateRecovery: true });
 
   /** The server's background work, with the pass that index.ts registers for stopped runs besides. */
   async function serverWorks(done: () => Promise<boolean>, ms: number, skipMs?: number) {
@@ -132,7 +137,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       t.provider.files = () => "whole";
       return;
     }
-    await (how === "a person stops it" ? personStops(runId) : reviewIsOvertaken(runId));
+    await (how === "a person stops it" ? personStops(runId) : how === "the watchdog stops it as stalled" ? watchdogStops(runId) : reviewIsOvertaken(runId));
     // Pi ends the turn in order when a person stops it, and the run with it. The server's own Stop breaks it off.
     await expect.poll(async () => (await t.runs())[1]!.status, { timeout: 60_000 }).toBe(how === "a person stops it" ? "succeeded" : "cancelled");
   };
@@ -208,7 +213,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
     return turn;
   }
 
-  boxIt.each(["a newer commit overtakes its review", "the line to its sandbox breaks"])("is in the store when %s", async how => {
+  boxIt.each(["a newer commit overtakes its review", "the watchdog stops it as stalled", "the line to its sandbox breaks"])("is in the store when %s", async how => {
     await onTask(async () => {
       const { first, cut, box } = await inItsTurn();
       await end(how, cut.id, box);
@@ -218,7 +223,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       await serverWorks(async () => (await ofRun(cut.id)).length > 0, 90_000);
       await expectRecord(first, cut.id, live);
       // After a broken line the server goes on by itself in that sandbox. Nobody goes on in the other.
-      if (how === "a newer commit overtakes its review") await stopped(box);
+      if (how !== "the line to its sandbox breaks") await stopped(box);
     });
   }, 420_000);
 
