@@ -40,3 +40,11 @@ export const savedFilesMissing = (error: string | null | undefined) => retryGoes
 /** The same in one text, for the notice in the task and for its card. */
 export const savedFilesMissingText = ({ message, lost }: { message: string; lost: string }) => `${message} ${WITHOUT_SAVED_FILES} only if you can do without them: ${
   lost.charAt(0).toLowerCase()}${lost.slice(1)}`;
+
+/** What the person reads when the save itself is there, but the older one that it builds on is gone or damaged. No try can help before that is back, so
+ * nothing here offers one. */
+export const savedFilesNotWhole = (error: string | null | undefined) => /; remote_workspace_snapshot_(?:base|delta)_invalid$/u.test(error ?? "") ? {
+  title: "Saved files can't be opened",
+  nextAction: "A part of this task's saved files is missing or damaged in the storage, so nothing was started, and nothing was given up. Trying again doesn't "
+    + "help until that part is back. Please tell whoever runs this server. Once it's repaired, write a message here, and the task goes on with all its files.",
+} : null;
