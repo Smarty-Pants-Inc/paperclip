@@ -64,7 +64,7 @@ function historicalQuestionExpr(alias: string, byAddresseeOnly = false): string 
     select 1 from issue_comments historical_comment
     where historical_comment.company_id = ${a}.company_id
       and historical_comment.issue_id = ${a}.issue_id
-      and historical_comment.created_at > ${a}.created_at
+      and historical_comment.created_at > ${byAddresseeOnly ? `greatest(${a}.created_at, ${a}.updated_at)` : `${a}.created_at`}
       and historical_comment.deleted_at is null
       and historical_comment.author_user_id is not null
       and historical_comment.author_agent_id is null
@@ -163,8 +163,10 @@ export function activeIssueInteractionCondition(input: {
 /**
  * Fork: an explicit false keeps even unaddressed questions in the Inbox after
  * a comment. Without the field, a named question stays until the addressee
- * comments on the task. With true, any person's comment on a task has already
- * expired the question. In a chat, a named question stays after any message.
+ * comments on the task. Their comments from before the question was handed to
+ * them do not count (claim and transfer set updated_at). With true, any person's
+ * comment on a task has already expired the question. In a chat, a named question
+ * stays after any message.
  * Waiting and completion still use activeIssueInteractionCondition.
  */
 export function listedForPersonCondition() {
