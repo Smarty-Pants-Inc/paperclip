@@ -304,8 +304,9 @@ describeEmbeddedPostgres("the second start in a row that Pi does not answer", ()
     expect(end.status).not.toBe("blocked");
   }, 400_000);
 
-  boxIt("opens no new conversation in a start that the person stops", async () => {
-    const end = await twoFalls("message", { whileItHangs: runId => t.heartbeat.cancelRun(runId, "Stopped from the board",
+  boxIt.each([{ start: "the server's own", ask: "message" }, { start: "her own", ask: "called off" }] as const)(
+    "opens no new conversation in a start that the person stops: $start", async ({ ask }) => {
+    const end = await twoFalls(ask, { whileItHangs: runId => t.heartbeat.cancelRun(runId, "Stopped from the board",
       { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } }) });
     expect(end.third, end.why).toEqual({ status: "cancelled", opens: ["start", "resume", "resume"] });
   }, 400_000);
