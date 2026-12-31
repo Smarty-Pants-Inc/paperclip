@@ -261,7 +261,18 @@ export const companySearchExtractQuerySchema = z.object({
   updatedAfter: z.unknown()
     .optional()
     .transform((value, ctx) => parseUpdatedAfter(value, ctx)),
+  createdAfter: z.string().trim().datetime({
+    offset: true,
+    message: "createdAfter must be a valid ISO timestamp with a time zone",
+  }).refine(
+    // PostgreSQL has no year zero and accepts UTC offsets below 16 hours.
+    (value) => !value.startsWith("0000-") && !/[+-](?:1[6-9]|2\d):\d\d$/.test(value),
+    "createdAfter must be a valid ISO timestamp with a supported year and offset",
+  ).optional(),
 }).superRefine((value, ctx) => {
+  if (value.createdAfter && value.scope !== "comments") {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "createdAfter requires scope=comments" });
+  }
   if (value.updatedWithin && value.updatedAfter) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,

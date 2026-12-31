@@ -134,6 +134,9 @@ export interface CompanySearchExtractMatch {
   excerpt: string;
   excerptTruncated: boolean;
   source: CompanySearchExtractSourceRef;
+  /** Present only for comment searches with createdAfter. */
+  createdAt?: string;
+  authorAgentId?: string | null;
 }
 
 export interface CompanySearchExtractIssueResult {

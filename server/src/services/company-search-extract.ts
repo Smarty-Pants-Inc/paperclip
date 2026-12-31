@@ -20,6 +20,7 @@ type ExtractSource = {
   label: string;
   text: string;
   source: CompanySearchExtractSourceRef;
+  comment?: { createdAt: string; authorAgentId: string | null };
 };
 
 function escapeLikePattern(value: string): string {
@@ -122,18 +123,16 @@ function excerpt(text: string, start: number, length: number) {
 function extractMatches(sources: ExtractSource[], query: CompanySearchExtractQuery) {
   const matches: CompanySearchExtractMatch[] = [];
   const seen = new Set<string>();
-  let matchesTruncated = false;
 
   for (const source of sources) {
     const occurrences = sourceOccurrences(source.text, query);
     for (const occurrence of occurrences) {
-      const dedupeKey = occurrence.value.toLowerCase();
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      if (matches.length >= query.matchesPerIssue) {
-        matchesTruncated = true;
-        continue;
+      if (!source.comment) {
+        const dedupeKey = occurrence.value.toLowerCase();
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
       }
+      if (matches.length >= query.matchesPerIssue) return { matches, matchesTruncated: true };
       const matchExcerpt = excerpt(source.text, occurrence.start, occurrence.value.length);
       matches.push({
         value: occurrence.value,
@@ -142,11 +141,13 @@ function extractMatches(sources: ExtractSource[], query: CompanySearchExtractQue
         excerpt: matchExcerpt.value,
         excerptTruncated: matchExcerpt.truncated,
         source: source.source,
+        ...source.comment,
       });
+      if (source.comment) break; // One hit per comment, even for multiple distinct URLs.
     }
   }
 
-  return { matches, matchesTruncated };
+  return { matches, matchesTruncated: false };
 }
 
 export function companySearchExtractService(db: Db) {
@@ -158,6 +159,20 @@ export function companySearchExtractService(db: Db) {
     ): Promise<CompanySearchExtractResponse> => {
       const containsPattern = `%${escapeLikePattern(query.contains)}%`;
       const urlPattern = urlContainsPattern(query.contains);
+      const matchingComment = and(
+        eq(issueComments.companyId, companyId),
+        isNull(issueComments.deletedAt),
+        // Keep PostgreSQL's microsecond precision instead of rounding down through Date.
+        query.createdAfter ? sql`${issueComments.createdAt} >= ${query.createdAfter}::timestamptz` : undefined,
+        contentMatch(issueComments.body, query, containsPattern, urlPattern),
+      );
+      // Page by the newest matching comment, not by unrelated edits to the issue.
+      const recentComments = query.createdAfter
+        ? db.select({
+          issueId: issueComments.issueId,
+          newest: sql`max(${issueComments.createdAt})`.as("newest"),
+        }).from(issueComments).where(matchingComment).groupBy(issueComments.issueId).as("recent_comments")
+        : undefined;
       const scopeConditions: SQL[] = [];
       if (scopeIncludes(query.scope, "issues")) {
         scopeConditions.push(or(
@@ -165,16 +180,10 @@ export function companySearchExtractService(db: Db) {
           contentMatch(issues.description, query, containsPattern, urlPattern),
         )!);
       }
-      if (scopeIncludes(query.scope, "comments")) {
+      if (!recentComments && scopeIncludes(query.scope, "comments")) {
         scopeConditions.push(sql`EXISTS (
-          SELECT 1
-          FROM issue_comments extract_comments
-          WHERE extract_comments.company_id = ${companyId}
-            AND extract_comments.issue_id = ${issues.id}
-            AND extract_comments.deleted_at IS NULL
-            AND ${query.kind === "url"
-              ? sql`extract_comments.body ~* ${urlPattern}`
-              : sql`extract_comments.body ILIKE ${containsPattern}`}
+          SELECT 1 FROM ${issueComments}
+          WHERE ${issueComments.issueId} = ${issues.id} AND ${matchingComment}
         )`);
       }
       if (scopeIncludes(query.scope, "documents")) {
@@ -200,15 +209,15 @@ export function companySearchExtractService(db: Db) {
       const conditions: SQL[] = [
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
-        or(...scopeConditions)!,
       ];
+      if (scopeConditions.length) conditions.push(or(...scopeConditions)!);
       if (options?.issueReadCondition) conditions.push(options.issueReadCondition);
       if (query.status.length > 0) conditions.push(inArray(issues.status, query.status));
       const updatedWithin = updatedWithinStart(query.updatedWithin);
       if (updatedWithin) conditions.push(gte(issues.updatedAt, updatedWithin));
       if (query.updatedAfter) conditions.push(gte(issues.updatedAt, new Date(query.updatedAfter)));
 
-      const candidateRows = await db
+      const candidates = db
         .select({
           id: issues.id,
           identifier: issues.identifier,
@@ -218,9 +227,12 @@ export function companySearchExtractService(db: Db) {
           assigneeAgentId: issues.assigneeAgentId,
           updatedAt: issues.updatedAt,
         })
-        .from(issues)
+        .from(issues);
+      const candidateRows = await (recentComments
+        ? candidates.innerJoin(recentComments, eq(recentComments.issueId, issues.id))
+        : candidates)
         .where(and(...conditions))
-        .orderBy(desc(issues.updatedAt), desc(issues.id))
+        .orderBy(desc(recentComments?.newest ?? issues.updatedAt), desc(issues.id))
         .limit(query.limit + 1)
         .offset(query.offset);
 
@@ -258,16 +270,18 @@ export function companySearchExtractService(db: Db) {
       }
 
       if (issueIds.length > 0 && scopeIncludes(query.scope, "comments")) {
+        const order = query.createdAfter ? desc : asc;
         const commentRows = await db
-          .select({ id: issueComments.id, issueId: issueComments.issueId, body: issueComments.body })
+          .select({
+            id: issueComments.id,
+            issueId: issueComments.issueId,
+            body: issueComments.body,
+            createdAt: issueComments.createdAt,
+            authorAgentId: issueComments.authorAgentId,
+          })
           .from(issueComments)
-          .where(and(
-            eq(issueComments.companyId, companyId),
-            inArray(issueComments.issueId, issueIds),
-            isNull(issueComments.deletedAt),
-            contentMatch(issueComments.body, query, containsPattern, urlPattern),
-          ))
-          .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+          .where(and(matchingComment, inArray(issueComments.issueId, issueIds)))
+          .orderBy(order(issueComments.createdAt), order(issueComments.id));
         for (const row of commentRows) {
           addSource({
             issueId: row.issueId,
@@ -275,6 +289,9 @@ export function companySearchExtractService(db: Db) {
             label: "Comment",
             text: row.body,
             source: { type: "comment", commentId: row.id },
+            comment: query.createdAfter
+              ? { createdAt: row.createdAt.toISOString(), authorAgentId: row.authorAgentId }
+              : undefined,
           });
         }
       }
