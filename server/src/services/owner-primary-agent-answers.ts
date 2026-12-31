@@ -322,6 +322,37 @@ async function companyCapRequiresHuman(db: Db, companyId: string, kind: string) 
 }
 
 /**
+ * P's own preference row while it names `agentId` as P's current primary agent in this company and P is an active
+ * member with a role other than viewer; null otherwise. The company access gate can be report-only, so a delegated act
+ * reads this itself. With `lock` the read is FOR SHARE, which holds the preference and membership rows together until
+ * the caller's transaction ends.
+ */
+export async function activeNonViewerPrimaryAgentPreference(db: Db, input: {
+  companyId: string; userId: string; agentId: string; lock?: boolean;
+}) {
+  const query = db
+    .select({
+      enabled: userCompanyPreferences.primaryAgentAnswersEnabled,
+      authorityConfirmedAt: userCompanyPreferences.primaryAgentAuthorityConfirmedAt,
+    })
+    .from(userCompanyPreferences)
+    .innerJoin(companyMemberships, and(
+      eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userCompanyPreferences.userId),
+      eq(companyMemberships.status, "active"),
+      ne(companyMemberships.membershipRole, "viewer"),
+    ))
+    .where(and(
+      eq(userCompanyPreferences.companyId, input.companyId),
+      eq(userCompanyPreferences.userId, input.userId),
+      eq(userCompanyPreferences.primaryAgentId, input.agentId),
+    ));
+  const [preference] = input.lock ? await query.for("share") : await query;
+  return preference ?? null;
+}
+
+/**
  * Evaluate one answer by an agent. `lock` reads P's switch row for share inside the caller's transaction, so a
  * concurrent change of the switch waits for the answer (the routes run it again under the card's lock).
  */
@@ -390,22 +421,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
 
   // The company gate can be report-only. Require a current non-viewer membership here and hold it
   // together with the primary-agent binding and switch during the locked recheck.
-  const preferenceQuery = db
-    .select({ enabled: userCompanyPreferences.primaryAgentAnswersEnabled })
-    .from(userCompanyPreferences)
-    .innerJoin(companyMemberships, and(
-      eq(companyMemberships.companyId, userCompanyPreferences.companyId),
-      eq(companyMemberships.principalType, "user"),
-      eq(companyMemberships.principalId, userCompanyPreferences.userId),
-      eq(companyMemberships.status, "active"),
-      ne(companyMemberships.membershipRole, "viewer"),
-    ))
-    .where(and(
-      eq(userCompanyPreferences.companyId, companyId),
-      eq(userCompanyPreferences.userId, forUserId),
-      eq(userCompanyPreferences.primaryAgentId, agentId),
-    ));
-  const [preference] = input.lock ? await preferenceQuery.for("share") : await preferenceQuery;
+  const preference = await activeNonViewerPrimaryAgentPreference(db, { companyId, userId: forUserId, agentId, lock: input.lock });
   if (!preference) return NOT_APPLICABLE;
 
   // The agent may see more than the person. Check the person's read independently of the fresh audience.

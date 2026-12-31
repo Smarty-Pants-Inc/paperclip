@@ -49,7 +49,11 @@ export async function retainNativeRecoverySource(db: Db, input: WorkspaceRecover
       if (!request || !intent || intent.generationId !== request.id || intent.actorId !== request.requestedByActorId
         || intent.chatActionId || intent.boardMessageOrigin || intent.canonicalIntentId
         || !await taskRetryMutationAllowed(tx as unknown as Db, { companyId: input.companyId,
-          issueId: input.issueId, actorId: intent.actorId, actorSource: intent.actorSource })) return null;
+          issueId: input.issueId, actorId: intent.actorId, actorSource: intent.actorSource, pressedBy: intent.pressedBy })
+        // An agent's press is held to its original basis at each call, retention included.
+        || (intent.pressedBy?.kind === "agent" && !await (await import("../owner-agent-retry.js")).delegatedRetryStillHolds(
+          tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, presser: intent.pressedBy, sourceRunId: intent.sourceRunId, receiptId: request.id })))
+        return null;
       const inspected = await inspectWorkspaceRecoverySource(tx as unknown as Db, input, { maximumSources: 1, prepareNativeRetention: true });
       const source = inspected.sources[0];
       if (!source?.reference || source.reference.state !== "prepared" || source.reference.resourceDisposition !== "keep_running"

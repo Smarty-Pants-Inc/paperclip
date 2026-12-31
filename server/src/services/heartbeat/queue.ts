@@ -35,6 +35,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { isCanonicalUuid } from "../../database-id-filter.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { blockedAfterContinuation, continuationDecisionCurrent, continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
@@ -79,7 +80,8 @@ import { notifyChatResponseAvailability } from "../chat-response-availability.js
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
-  restartHasSavedInput, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+  restartHasSavedInput, retireSupersededTaskRetry, RETRY_DELEGATION_ENDED_MESSAGE, taskRetryMutationAllowed } from "../task-retry.js";
+import { personPressedRetryReceiptSql, TASK_RETRY_INITIATED_BY_KEY, TASK_RETRY_PRESSED_BY_KEY } from "../task-retry-presser.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -1738,13 +1740,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * none running, and no queued non-recovery run (a person's or an
    * assignment's). Of two queued recovery runs for one task, the newer one stays.
    */
+  /** The canonical receipt a Task Retry dispatch key names records the person's own press. */
+  async function dispatchIsPersonPress(companyId: string, dispatchKey: string, requestedByActorId: string | null | undefined) {
+    const receiptId = dispatchKey.slice("task-retry-dispatch:".length);
+    if (!isCanonicalUuid(receiptId)) return false;
+    const [receipt] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, receiptId),
+      eq(agentWakeupRequests.requestedByActorId, requestedByActorId ?? ""),
+      personPressedRetryReceiptSql({ payload: sql`${agentWakeupRequests.payload}`, id: sql`${agentWakeupRequests.id}`,
+        requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, requestedByActorId: sql`${agentWakeupRequests.requestedByActorId}` })));
+    return Boolean(receipt);
+  }
+
   async function recoveryRunNoLongerNeeded(run: typeof heartbeatRuns.$inferSelect, issueId: string,
     task: { assigneeAgentId: string | null }, seen?: { finishedTurn?: boolean }) {
     if (run.wakeupRequestId) {
-      const [request] = await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
+      const [request] = await db.select({ actor: agentWakeupRequests.requestedByActorType, key: agentWakeupRequests.idempotencyKey,
+        actorId: agentWakeupRequests.requestedByActorId })
+        .from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId)));
-      // A person asked for this one (a board restore): it is theirs to keep.
-      if (request?.actor === "user") return false;
+      // A person asked for this one (a board restore): it is theirs to keep. A Task Retry's run is kept so only when
+      // its canonical receipt records the person's own press; an agent's press, an automatic Retry and a receipt
+      // from before the presser was recorded fall to the lineage test below.
+      if (request?.actor === "user" && (!request.key?.startsWith("task-retry-dispatch:")
+        || await dispatchIsPersonPress(run.companyId, request.key, request.actorId))) return false;
     }
     if (task.assigneeAgentId !== run.agentId) return true;
     const owes = await finishedChatTurnOwes(run, issueId);
@@ -5121,6 +5140,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
       delete payload.taskRetry;
+      delete payload[TASK_RETRY_PRESSED_BY_KEY];
+      delete payload[TASK_RETRY_INITIATED_BY_KEY];
       delete payload.runDetailRetryOfRunId;
       delete payload[WAKE_DISPATCH_SLOT];
       delete payload.dependencyWait;
@@ -5188,6 +5209,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let startRefused = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
+    delete enrichedContextSnapshot[TASK_RETRY_PRESSED_BY_KEY];
+    delete enrichedContextSnapshot[TASK_RETRY_INITIATED_BY_KEY];
     if (opts.taskRetryRequestId) {
       const [receipt] = await db.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.id, opts.taskRetryRequestId), eq(agentWakeupRequests.agentId, agentId),
@@ -5216,6 +5239,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
+      // A copy of the receipt's presser, for display. Readers take the presser from the receipt.
+      if (retry.pressedBy) {
+        enrichedContextSnapshot[TASK_RETRY_PRESSED_BY_KEY] = retry.pressedBy;
+        payload = { ...payload, [TASK_RETRY_PRESSED_BY_KEY]: retry.pressedBy };
+      }
+      const automatic = retry.initiatedBy ?? retry.automaticOrigin;
+      if (automatic) enrichedContextSnapshot[TASK_RETRY_INITIATED_BY_KEY] = automatic;
     }
 
 
@@ -6231,9 +6261,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 logger.warn({ requestId: pending.id, issueId, reason }, "Task Retry could not start");
                 return { kind: "deferred" as const };
               };
+              // An agent's press that newer work replaced ends here; to decline it would blame the switch or the grant.
+              if (retry.pressedBy?.kind === "agent" && await retireSupersededTaskRetry(tx as unknown as Db, {
+                companyId: agent.companyId, issueId, requestId: pending.id, sourceRunId: retry.sourceRunId }))
+                return { kind: "deferred" as const };
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
-                actorId: retry.actorId, actorSource: retry.actorSource }))
+                actorId: retry.actorId, actorSource: retry.actorSource, pressedBy: retry.pressedBy }))
                 return declineRetry("retry_authority_denied", "The user who requested Retry can no longer change this task.");
+              // An agent's accepted press starts only while its original basis still holds, read now under the
+              // task's lock: the same switch and binding, or the same grant. Nothing else rescues it, and the
+              // pressing run is not read again.
+              if (retry.pressedBy?.kind === "agent" && !await (await import("../owner-agent-retry.js")).delegatedRetryStillHolds(
+                tx as unknown as Db, { companyId: agent.companyId, issueId, presser: retry.pressedBy, sourceRunId: retry.sourceRunId, receiptId: pending.id }))
+                return declineRetry("retry_delegation_ended", RETRY_DELEGATION_ENDED_MESSAGE);
               if (lockedIssue?.originKind === "chat_channel" && !retry.initiatedBy && !retry.boardMessageOrigin && !retry.acceptedConfirmationOrigin) {
                 const origin = await githubBoardRetryOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
@@ -6866,7 +6906,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             // The hourly back-off paces only Paperclip's own attempts: once the
             // person's own message or Retry is saved, its backed-off task continues now.
-            if (opts.requestedByActorType === "user") {
+            // A Retry's dispatch counts only as the person's own recorded press; an agent's press, an automatic
+            // Retry and a receipt from before the presser was recorded keep Paperclip's back-off.
+            if (opts.requestedByActorType === "user" && (!opts.taskRetryRequestId
+              || await dispatchIsPersonPress(issue.companyId, `task-retry-dispatch:${opts.taskRetryRequestId}`, opts.requestedByActorId))) {
               await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
             }
             // Fork: this wake is not kept. The held run's own continuation takes its place.

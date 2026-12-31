@@ -25,6 +25,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from 
 export const ANTIGRAVITY_SWARM_COMMAND = "swarm" as const;
 export { ANTIGRAVITY_SWARM_REQUESTED_ACTION, ANTIGRAVITY_SWARM_UNAVAILABLE, isAntigravityAgent } from "./antigravity-swarm-refusal.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE, ANTIGRAVITY_SWARM_REQUESTED_ACTION, ANTIGRAVITY_SWARM_UNAVAILABLE, isAntigravityAgent } from "./antigravity-swarm-refusal.js";
+import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "./task-retry-presser.js";
 import { PROVIDER_QUOTA_SCOPE_CONTEXT_KEY } from "./native-runtime/native-startup-retry.js";
 /** Automatic wakes (recovery, sweeps) attempt one swarm request at most this often; the user can always ask again. */
 export const ANTIGRAVITY_SWARM_AUTOMATIC_ATTEMPTS = 3;
@@ -420,21 +421,34 @@ async function selectSwarm(tx: Db, input: Parameters<typeof resolveAntigravitySw
  * A Retry the signed-in user asked for on this task and agent after `since`
  * that started this run: its request is this run's wake, or is linked to this
  * run (automatic retries excluded). Promotion renames a deferred Retry's wake
- * reason, so a Retry is also known by its own retry intent.
+ * reason, so a Retry is also known by its own retry intent. A Task Retry counts
+ * only with positive evidence that the person pressed it themselves: its
+ * receipt (bound to this run, or named by this run's own dispatch wake)
+ * records a person's own press. An agent's press for the person, and a receipt
+ * from before the presser was recorded, are automation here.
  */
 async function userRetryStartedRun(db: Db, input: { companyId: string; agentId: string; issueId: string; runId: string; since: Date }): Promise<boolean> {
-  const [retry] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
-    or(inArray(agentWakeupRequests.reason, ["task_retry", "retry_failed_run"]),
-      sql`${agentWakeupRequests.payload}->'taskRetry'->>'schema' = 'paperclip.task-retry.v1'`),
-    eq(agentWakeupRequests.requestedByActorType, "user"), isNotNull(agentWakeupRequests.requestedByActorId),
-    gt(agentWakeupRequests.requestedAt, input.since),
-    sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId') = ${input.issueId}`,
-    sql`${agentWakeupRequests.payload}->'taskRetry'->>'initiatedBy' is null`,
-    or(eq(agentWakeupRequests.runId, input.runId), sql`exists (select 1 from ${heartbeatRuns} started
-      where started.company_id = ${input.companyId} and started.id = ${input.runId}
-        and started.wakeup_request_id = ${agentWakeupRequests.id})`),
-  )).limit(1);
+  // Only this run's own initiating wake counts: the board's run Retry (a person's route), or a Task Retry dispatch
+  // whose canonical receipt records the person's own press. A receipt merely bound to the run, a joined press, a
+  // copied context id, an agent's press, an automatic Retry or a receipt from before the presser was recorded is not.
+  const [retry] = await db.select({ id: agentWakeupRequests.id }).from(heartbeatRuns)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+      eq(agentWakeupRequests.companyId, heartbeatRuns.companyId), eq(agentWakeupRequests.runId, heartbeatRuns.id)))
+    .where(and(
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), isNotNull(agentWakeupRequests.requestedByActorId),
+      sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId') = ${input.issueId}`,
+      or(
+        sql`${agentWakeupRequests.reason} = 'retry_failed_run' and ${agentWakeupRequests.source} = 'on_demand'
+          and ${agentWakeupRequests.triggerDetail} = 'manual' and ${agentWakeupRequests.payload}->'taskRetry' is null
+          and ${heartbeatRuns.retryOfRunId} is not null and ${agentWakeupRequests.requestedAt} > ${input.since.toISOString()}::timestamptz`,
+        sql`exists (select 1 from ${agentWakeupRequests} swarm_receipt where swarm_receipt.company_id = ${input.companyId}
+          and swarm_receipt.id = ${dispatchedRetryReceiptId(sql`${agentWakeupRequests.idempotencyKey}`)}
+          and swarm_receipt.requested_at > ${input.since.toISOString()}::timestamptz
+          and swarm_receipt.requested_by_actor_id = ${agentWakeupRequests.requestedByActorId}
+          and ${personPressedRetryReceiptSql({ payload: sql`swarm_receipt.payload`, id: sql`swarm_receipt.id`,
+            requestedByActorType: sql`swarm_receipt.requested_by_actor_type`, requestedByActorId: sql`swarm_receipt.requested_by_actor_id` })})`),
+    )).limit(1);
   return Boolean(retry);
 }
 

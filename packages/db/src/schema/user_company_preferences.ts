@@ -16,6 +16,8 @@ export const userCompanyPreferences = pgTable("user_company_preferences", {
    * only they set it.
    */
   primaryAgentAnswersEnabled: boolean("primary_agent_answers_enabled").notNull().default(false),
+  /** When this person confirmed, signed in, the switch's wider meaning ("acts with my authority here") once; empty for everyone at first. A record of that one act, not a state of the switch. */
+  primaryAgentAuthorityConfirmedAt: timestamp("primary_agent_authority_confirmed_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => ({

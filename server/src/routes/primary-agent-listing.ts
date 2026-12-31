@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
-import { updatePrimaryAgentAnswersSchema, updatePrimaryAgentListingSchema } from "@paperclipai/shared";
+import { PRIMARY_AGENT_AUTHORITY_MEANING, updatePrimaryAgentAnswersSchema, updatePrimaryAgentListingSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { isCloudSupportSession } from "../services/cloud-support-session.js";
@@ -50,7 +50,8 @@ export function primaryAgentListingRoutes(db: Db) {
       throw forbidden("User does not have active company access");
     }
     if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
-    res.json(await svc.setAnswersEnabled(companyId, req.actor.userId!, req.body.enabled as boolean));
+    res.json(await svc.setAnswersEnabled(companyId, req.actor.userId!, req.body.enabled as boolean,
+      req.body.confirmMeaning === PRIMARY_AGENT_AUTHORITY_MEANING));
   });
   return router;
 }

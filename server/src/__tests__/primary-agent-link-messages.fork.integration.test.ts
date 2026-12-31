@@ -6,7 +6,7 @@
 // task-bound run. What each server stored is read back from its own database and routes.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -21,6 +21,7 @@ import {
 } from "@paperclipai/db";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON } from "@paperclipai/shared";
 import { getServerAdapter } from "../adapters/index.js";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createApp } from "../app.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -37,6 +38,7 @@ const SESSION_HEADER = "x-test-session-user";
 const env = {
   PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK: "true",
   PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"),
+  PAPERCLIP_AGENT_JWT_SECRET: randomBytes(32).toString("hex"),
 } as const;
 
 type TestServer = {
@@ -1697,4 +1699,77 @@ const support = await getEmbeddedPostgresTestSupport();
       startPrimaryAgentLinkMessageWork(s2.db, coordinator, { wakeup });
     }
   });
+
+  it("a turn that a delivered link message started presses Retry for its own person by their switch, not on another person's task, and the retried task shows nothing of the private thread", async () => {
+    const p = await linkedPerson("kit", { enabled: false, wakeOnDemand: true });
+    // The agent's process ends when the case writes this file, so its run is a live one while it presses.
+    const directory = await mkdtemp(join(tmpdir(), "link-retry-"));
+    const release = join(directory, "release");
+    const waits = `const fs=require("node:fs");const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(t);}},50);`;
+    await s2.db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", waits], cwd: directory } })
+      .where(eq(agents.id, p.agentTwo));
+    const builder = await agent(s2, w.b1, "Builder");
+    await s2.db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", ""], cwd: directory },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).where(eq(agents.id, builder));
+    const stopped = async (personId: string, title: string) => {
+      const issueId = randomUUID(), runId = randomUUID();
+      issueCounter += 1;
+      await s2.db.insert(issues).values({ id: issueId, companyId: w.b1, issueNumber: 1000 + issueCounter, identifier: `RUN-${issueCounter}-${issueId.slice(0, 6)}`,
+        title, status: "in_progress", workMode: "standard", assigneeAgentId: builder, visibility: "open", responsibleUserId: personId });
+      await s2.db.insert(heartbeatRuns).values({ id: runId, companyId: w.b1, agentId: builder, issueId, status: "failed", finishedAt: new Date(),
+        responsibleUserId: personId, invocationSource: "assignment", contextSnapshot: { issueId },
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      return { issueId, runId };
+    };
+    const own = await stopped(p.two, "Build the page"), bens = await stopped(w.ben2, "Ben's page");
+    const turnOn = (body: Record<string, unknown>) => request(s2.origin).put(`/api/companies/${w.b1}/primary-agent/me/answers`).set(asPerson(p.two)).send(body);
+    // A predecessor knows only the older page's body: the turn-on works there too, and the case fails on the press itself.
+    let turnedOn = await turnOn({ enabled: true, confirmMeaning: "acts_with_my_authority" });
+    if (turnedOn.status === 400) turnedOn = await turnOn({ enabled: true });
+    expect(turnedOn.status, JSON.stringify(turnedOn.body)).toBe(200);
+
+    try {
+      // Kit's agent on the first server writes over the link; the second server delivers it and starts Kit's agent there.
+      const words = "The quokka page stopped. Please start it again.";
+      const sent = await send(s1, p.run, p.link1, { body: words, idempotencyKey: "press-retry" });
+      expect([sent.status, sent.body.state], JSON.stringify(sent.body)).toEqual([201, "delivered"]);
+      const messageId = sent.body.messageId as string;
+      const threadId = (await threadOf(s2, p.link2))!;
+      const [thread] = await s2.db.select().from(issues).where(eq(issues.id, threadId));
+      const started = async () => (await s2.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, p.agentTwo),
+        eq(heartbeatRuns.issueId, threadId), eq(heartbeatRuns.status, "running"))))[0];
+      await expect.poll(async () => Boolean(await started()), { timeout: 30_000 }).toBe(true);
+      const run = (await started())!;
+      expect(run).toMatchObject({ responsibleUserId: p.two });
+      expect(run.contextSnapshot).toMatchObject({ wakeReason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON });
+      expect((await wakes(s2, p.agentTwo)).filter((row) => row.runId === run.id).map((row) => (row.payload as { messageId?: string }).messageId))
+        .toEqual([messageId]);
+
+      const press = (task: { issueId: string; runId: string }) => request(s2.origin).post(`/api/issues/${task.issueId}/retry`)
+        .set({ authorization: `Bearer ${createLocalAgentJwt(p.agentTwo, w.b1, "process", run.id, p.two)}` })
+        .send({ idempotencyKey: randomUUID(), observedRunId: task.runId });
+      const accepted = await press(own);
+      expect([accepted.status, accepted.body.accepted], JSON.stringify(accepted.body)).toEqual([202, true]);
+      const refused = await press(bens);
+      expect([refused.status, refused.body.details?.code], JSON.stringify(refused.body)).toEqual([403, "task_answers_to_another_person"]);
+
+      // What another member of the company reads of the retried task names the agent that pressed, and nothing of the thread.
+      const read = async (path: string) => {
+        const res = await request(s2.origin).get(path).set(asPerson(w.owner2));
+        expect(res.status, path).toBe(200);
+        return res;
+      };
+      const feed = (await read(`/api/companies/${w.b1}/activity?limit=500`)).body as Array<{ entityId: string }>;
+      const shown = { company: JSON.stringify(feed.filter((row) => row.entityId === own.issueId)) } as Record<string, string>;
+      for (const part of ["", "/activity", "/comments", "/runs"]) shown[part || "task"] = (await read(`/api/issues/${own.issueId}${part}`)).text;
+      for (const [where, text] of Object.entries(shown))
+        for (const secret of [threadId, thread!.title, "quokka", p.link2, messageId]) expect(text, `${where} names ${secret}`).not.toContain(secret);
+      for (const where of ["company", "/activity"]) expect(shown[where]).toContain(p.agentTwo);
+      expect((await request(s2.origin).get(`/api/issues/${threadId}`).set(asPerson(w.owner2))).status).toBe(404);
+    } finally {
+      await writeFile(release, "");
+      await heartbeatService(s2.db).drainActiveRunExecutions();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

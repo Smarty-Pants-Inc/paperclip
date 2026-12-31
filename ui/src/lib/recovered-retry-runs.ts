@@ -51,6 +51,10 @@ function resolveScopeIssueId(run: RecoverableRunRecord): string | null {
  * retries so user intervention is never presented as automatic self-healing.
  */
 export function isAutomaticRetryChild(run: RecoverableRunRecord): boolean {
+  // Positive automatic evidence first: a run started by automation, or an automatic Retry (dispatched as a manual board
+  // wake, but marked taskRetryInitiatedBy in its context), stays automatic whatever Retry its context copied.
+  if (run.invocationSource === "automation" || run.triggerDetail === "system") return true;
+  if (typeof run.contextSnapshot?.taskRetryInitiatedBy === "string") return true;
   if (run.invocationSource === "on_demand" || run.triggerDetail === "manual") {
     return false;
   }
@@ -65,7 +69,6 @@ export function isAutomaticRetryChild(run: RecoverableRunRecord): boolean {
   }
   if (readId(run.scheduledRetryReason)) return true;
   if (typeof run.scheduledRetryAttempt === "number" && run.scheduledRetryAttempt > 0) return true;
-  if (run.invocationSource === "automation" || run.triggerDetail === "system") return true;
   return false;
 }
 

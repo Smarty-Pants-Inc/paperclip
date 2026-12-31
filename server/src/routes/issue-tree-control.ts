@@ -27,6 +27,7 @@ import {
   logActivity,
 } from "../services/index.js";
 import { assertBoard, getAccessibleResource, getActorInfo } from "./authz.js";
+import { subtreeHoldCancellationReason } from "../services/run-cancellation.js";
 import { assertMayWriteConversation } from "./primary-agent-gates.js";
 
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -218,7 +219,7 @@ export function issueTreeControlRoutes(
               && await stopTaskPauseTurn(db, heartbeatRunId, req.actor.userId ?? null, result.hold.id).catch(() => false);
             if (!turnStopped) await heartbeat.cancelRun(
               heartbeatRunId,
-              `Cancelled by a user's subtree ${result.hold.mode}`,
+              subtreeHoldCancellationReason(result.hold.mode),
               {
                 resultJson: {
                   cancelledByActorType: "user",

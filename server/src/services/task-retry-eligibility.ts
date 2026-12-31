@@ -35,6 +35,12 @@ export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.s
     or coalesce(${run.errorCode}, '') in (${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}, ${PRE_DISPATCH_SUPERSEDED_COMPLETION_CODE})))`;
 }
 
+/** The order in which Retry looks for the task's latest attempt. A run that retries another one comes after it, also when
+ * both rows have the same time; without that, their random ids would decide which of them a press is for. */
+export function newestAttemptFirst() {
+  return [desc(heartbeatRuns.createdAt), desc(sql`(${heartbeatRuns.retryOfRunId} is not null)`), desc(heartbeatRuns.id)];
+}
+
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
   return sql`${heartbeatRuns.status} in ('queued', 'running') and ${heartbeatRuns.id} = (select ${issues.executionRunId} from ${issues}
     where ${issues.companyId} = ${companyId} and ${issues.id} = ${issueId})`;

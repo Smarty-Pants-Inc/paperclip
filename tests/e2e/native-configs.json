@@ -68,6 +68,11 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-main-agent-retry.config.ts",
+      "mode": "report",
+      "reason": "new: it passes on its head in a local run, and has not run in the native CI job yet"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,

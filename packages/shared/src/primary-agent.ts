@@ -10,6 +10,10 @@ export interface PrimaryAgentPreference {
   listed: boolean;
   /** The person's own switch: their primary agent may answer the cards and approvals that are theirs, and read their Inbox, in a run their own chat message started. Default false. */
   answersEnabled?: boolean;
+  /** When the person confirmed the switch's wider meaning ("acts with my authority here") once; absent until then. */
+  authorityConfirmedAt?: string;
+  /** Present once the person has set their switch, on or off: from then on no Retry grant counts on their primary agent. */
+  answersEverSet?: true;
 }
 
 export const updatePrimaryAgentSchema = z.object({

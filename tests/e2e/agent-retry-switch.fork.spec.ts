@@ -14,7 +14,8 @@ const runTag = process.env.PAPERCLIP_E2E_PORT ?? "3199";
 const ann = { name: "Ann Archer", email: `ann-retry-${runTag}@example.test`, password: "retry-ann-password" };
 const bea = { name: "Bea Burns", email: `bea-retry-${runTag}@example.test`, password: "retry-bea-password" };
 
-const SENTENCE = "This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is.";
+const SENTENCE = "This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is. "
+  + "On your main agent, this counts only if you turned it on yourself, and only until you first set \"My Smarty acts with my authority here\".";
 
 let annContext: BrowserContext;
 let beaContext: BrowserContext;
@@ -113,8 +114,8 @@ async function addBea(company: Company, humanRole: "operator" | "owner") {
   if (accepted.status >= 300) throw new Error(`invite accept answered ${accepted.status}`);
 }
 
-async function createAgent(company: Company, name: string, role?: string) {
-  return ok<AgentRecord>(annPage, "POST", `/api/companies/${company.id}/agents`, {
+async function createAgent(company: Company, name: string, role?: string, page = annPage) {
+  return ok<AgentRecord>(page, "POST", `/api/companies/${company.id}/agents`, {
     name,
     ...(role ? { role } : {}),
     adapterType: "process",
@@ -272,6 +273,46 @@ test("if somebody else had turned it on, turning it off and on again makes it th
   expect(await grantor()).toBe(annId);
 });
 
+test("on the signed-in person's own main agent only their own grant shows, and it is greyed out once they have set their switch", async () => {
+  const company = await createCompany(annPage, "retry own main");
+  await addBea(company, "owner");
+  await createAgent(company, "Ann Main");
+  const beaMain = await createAgent(company, "Bea Main", undefined, beaPage);
+  expect(await ok(beaPage, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: beaMain.id });
+  const grantor = async () => (await readAgent(beaPage, company, beaMain.id)).access?.grants
+    ?.find((grant) => grant.permissionKey === "tasks:retry")?.grantedByUserId ?? null;
+  const retrySwitch = beaPage.getByRole("switch", { name: "Can retry tasks" });
+
+  // Ann, an instance admin, saved it: on Bea's main agent that counts for nothing, so Bea sees it off.
+  await ok(annPage, "PATCH", `/api/agents/${beaMain.id}/permission-grants`, { permissionKey: "tasks:retry", enabled: true });
+  expect(await grantor()).toBe(annId);
+  await goToPermissions(beaPage, company, beaMain.id);
+  await expect(retrySwitch).toBeEnabled();
+  await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
+  await shot(beaPage, "own-main-somebody-elses");
+  // One press saves it as Bea's own.
+  const saved = beaPage.waitForResponse(isPatchTo(beaMain.id, "/permission-grants"));
+  await retrySwitch.click();
+  expect((await saved).status()).toBe(200);
+  await expect(retrySwitch).toHaveAttribute("aria-checked", "true");
+  expect(await grantor()).toBe(beaId);
+
+  // Bea sets her own switch, on and off again: the grant is still saved, and the page says that it no longer counts.
+  const authority = beaPage.getByRole("switch", { name: "My Smarty acts with my authority here" });
+  for (const checked of ["true", "false"]) {
+    await beaPage.goto(`/${company.issuePrefix}/agents/${beaMain.id}/instructions`);
+    const set = beaPage.waitForResponse((response) => response.request().method() === "PUT" && response.url().endsWith("/primary-agent/me/answers"));
+    await authority.click();
+    expect((await set).status()).toBe(200);
+    await expect(authority).toHaveAttribute("aria-checked", checked);
+    await goToPermissions(beaPage, company, beaMain.id);
+    await expect(retrySwitch).toBeDisabled();
+    await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
+    expect(await grantor()).toBe(beaId);
+  }
+  await shot(beaPage, "own-main-greyed-out");
+});
+
 test("the three existing capability switches keep their behavior", async () => {
   const company = await createCompany(annPage, "existing switches");
   const target = await createAgent(company, "Existing Switches");
@@ -341,19 +382,18 @@ test("a person who may not grant the retry capability gets the server refusal sh
     .not.toContainEqual(expect.objectContaining({ permissionKey: "tasks:retry" }));
 
   const retrySwitch = beaPage.getByRole("switch", { name: "Can retry tasks" });
-  if (await retrySwitch.count()) {
-    await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
-    const refused = beaPage.waitForResponse(isPatchTo(target.id, "/permission-grants"));
-    await retrySwitch.click();
-    expect((await refused).status()).toBe(403);
-    await expect(beaPage.getByText("Missing permission: users:manage_permissions").first()).toBeVisible();
-    await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
-  }
+  await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
+  const refused = beaPage.waitForResponse(isPatchTo(target.id, "/permission-grants"));
+  await retrySwitch.click();
+  expect((await refused).status()).toBe(403);
+  await expect(beaPage.getByText("Missing permission: users:manage_permissions").first()).toBeVisible();
+  await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
 });
 
 test("another person's main agent keeps its owner-only refusal for the retry switch", async () => {
   const company = await createCompany(annPage, "owner only");
-  await addBea(company, "operator");
+  // An owner of the company may manage permissions, but not those of another person's main agent.
+  await addBea(company, "owner");
   const annMain = await createAgent(company, "Ann Main");
   await createAgent(company, "Shared Target");
   expect(await ok(annPage, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: annMain.id });
@@ -376,13 +416,11 @@ test("another person's main agent keeps its owner-only refusal for the retry swi
   await expect(beaPage.getByText(/Only its owner or an instance admin/i).first()).toBeVisible();
 
   const retrySwitch = beaPage.getByRole("switch", { name: "Can retry tasks" });
-  if (await retrySwitch.count()) {
-    const refused = beaPage.waitForResponse(isPatchTo(annMain.id, "/permission-grants"));
-    await retrySwitch.click();
-    expect((await refused).status()).toBe(403);
-    await expect(beaPage.getByText(/Only its owner or an instance admin/i).first()).toBeVisible();
-    await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
-  }
+  const refused = beaPage.waitForResponse(isPatchTo(annMain.id, "/permission-grants"));
+  await retrySwitch.click();
+  expect((await refused).status()).toBe(403);
+  await expect(beaPage.getByText(/Only its owner or an instance admin/i).first()).toBeVisible();
+  await expect(retrySwitch).toHaveAttribute("aria-checked", "false");
 
   await ok(annPage, "PATCH", `/api/agents/${annMain.id}/permission-grants`, { permissionKey: "tasks:retry", enabled: true });
   const ownerGrants = (await readAgent(annPage, company, annMain.id)).access?.grants ?? [];

@@ -19,6 +19,8 @@ import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { readTaskRetryIntent, retireSupersededTaskRetry } from "../../../services/task-retry.js";
+import { agentPressedRetryReceiptSql, isAgentPressedRetryReceipt } from "../../../services/task-retry-presser.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -52,7 +54,7 @@ import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-run
 import { personStoppedBeforeRunner } from "../../../services/native-runtime/stopped-before-runner.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
-import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, ne, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
   carriesInput, QUOTA_INPUT_HELD, saveStoppedPreProviderInputForAuthor, STOPPED_PRE_PROVIDER_INPUT_KEY_PREFIX,
@@ -146,7 +148,6 @@ import type {
 } from "../application/ports.js";
 import type { AnswerContinuation, FreshIssueRunStore } from "../application/fresh-issue-run.js";
 import { answerCustody } from "../../../services/question-response-delivery.js";
-import { readTaskRetryIntent } from "../../../services/task-retry.js";
 import type { IssueWakeAdmissionOutcome } from "../application/issue-wake-admission.js";
 import type { RunSummary } from "../application/types.js";
 
@@ -357,6 +358,7 @@ async function insertIssueRun(tx: Db, seed: IssueRunSeed, continuation?: AnswerC
     ));
     const retry = readTaskRetryIntent(receipt?.payload);
     if (retry?.generationId !== continuation.retryId || retry.initiatedBy || retry.actorId !== continuation.userId ||
+        retry.pressedBy?.kind !== "person" ||
         receipt.idempotencyKey === `task-retry:budget-resume:${retry.sourceRunId}`) continuation = undefined;
   } else if (issueId && continuation?.commentId &&
       !(await undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, [continuation.commentId], continuation.userId)).length) {
@@ -471,7 +473,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds: excludedByDrain }) {
+      const excludedWakeIds = [...(excludedByDrain ?? [])];
       while (true) {
         const row = await tx
           .select()
@@ -483,7 +486,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-              excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              excludedWakeIds.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
@@ -495,6 +498,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // Fork: the queue never starts an agent's Retry for a person. Newer work ends it; otherwise it waits for its
+        // own dispatch, which reads the agent's basis, the task and the person's access again.
+        if (isAgentPressedRetryReceipt(row)) {
+          const sourceRunId = readTaskRetryIntent(row.payload)?.sourceRunId;
+          if (!sourceRunId || !await retireSupersededTaskRetry(tx, { companyId, issueId, requestId: row.id, sourceRunId }))
+            excludedWakeIds.push(row.id);
+          continue;
+        }
         // Fork: a refused assignment can be newer than the stopped review.
         // The reservation belongs to the task, not the run releasing its queue.
         if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
@@ -1749,6 +1760,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
               or coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%')`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
+            // Nor an agent's Retry for a person: it may never start, and the request would wait with it.
+            not(agentPressedRetryReceiptSql(sql`${agentWakeupRequests.payload}`)),
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,

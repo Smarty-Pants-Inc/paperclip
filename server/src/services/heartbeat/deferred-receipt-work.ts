@@ -126,8 +126,13 @@ export function registerDeferredReceiptWork(
         const key = scope ? JSON.stringify({ companyId: scope.companyId, requestId: scope.requestId }) : "*";
         if (!enabled) { cursors.delete(key); return []; }
         const cursor = cursors.get(key);
+        // An order, not authority: an agent's press and an automatic Retry take the ordinary priority; a person's
+        // press and an unrecorded one keep it.
         const operatorRetry = sql`coalesce(${agentWakeupRequests.reason}, '') = 'task_retry'
-          and coalesce(${agentWakeupRequests.requestedByActorType}, '') = 'user'`;
+          and coalesce(${agentWakeupRequests.requestedByActorType}, '') = 'user'
+          and coalesce(${agentWakeupRequests.payload}#>>'{taskRetry,pressedBy,kind}', '') <> 'agent'
+          and ${agentWakeupRequests.payload}#>'{taskRetry,initiatedBy}' is null
+          and ${agentWakeupRequests.payload}#>'{taskRetry,automaticOrigin}' is null`;
         const columns = { id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId,
           status: agentWakeupRequests.status, updatedAt: agentWakeupRequests.updatedAt,
           claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,

@@ -11,6 +11,7 @@ import { noProviderTurnWork } from "./execution-blocker.js";
 import { FAILED_BEFORE_PROVIDER_TURN_SCHEMA, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE } from "./native-runtime/failed-before-provider-turn.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
+import { dispatchedRetryReceiptId, personPressedRetryReceiptSql } from "./task-retry-presser.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -120,16 +121,25 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
   const personAsked = source(sql`(exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = source.company_id
       and retry.status = 'deferred_issue_execution' and retry.reason = 'task_retry' and retry.requested_by_actor_type = 'user'
       and not (coalesce(retry.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
-      and retry.run_id is null and retry.payload->>'issueId' = ${input.issueId}::text and retry.requested_at > source.finished_at)
+      and retry.run_id is null and retry.payload->>'issueId' = ${input.issueId}::text and retry.requested_at > source.finished_at
+      and ${personPressedRetryReceiptSql({ payload: sql`retry.payload`, requestedByActorType: sql`retry.requested_by_actor_type`,
+        requestedByActorId: sql`retry.requested_by_actor_id` })})
     or exists (select 1 from ${heartbeatRuns} held where ${refusedLater}
-      and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since})
+      and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since}
+      and exists (select 1 from ${agentWakeupRequests} held_dispatch, ${agentWakeupRequests} held_receipt
+        where held_dispatch.company_id = held.company_id and held_dispatch.id = held.wakeup_request_id
+          and held_receipt.id = ${dispatchedRetryReceiptId(sql`held_dispatch.idempotency_key`)}
+          and held_dispatch.requested_by_actor_id = held_receipt.requested_by_actor_id
+          and held_receipt.company_id = held.company_id
+          and ${personPressedRetryReceiptSql({ payload: sql`held_receipt.payload`, id: sql`held_receipt.id`,
+            requestedByActorType: sql`held_receipt.requested_by_actor_type`, requestedByActorId: sql`held_receipt.requested_by_actor_id` })}))
     or exists (select 1 from ${agentWakeupRequests} person_wake where person_wake.company_id = source.company_id
       and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
       and person_wake.requested_at > source.finished_at
       and not (coalesce(person_wake.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
       and ${isPersonOwnWakeSql({ id: sql`person_wake.id`, companyId: sql`person_wake.company_id`,
         requestedByActorType: sql`person_wake.requested_by_actor_type`, payload: sql`person_wake.payload`,
-        idempotencyKey: sql`person_wake.idempotency_key` })}))`);
+        idempotencyKey: sql`person_wake.idempotency_key`, requestedByActorId: sql`person_wake.requested_by_actor_id` })}))`);
   const systemRetriedSource = sql`(${continuationCauseIsSystemOwnedSql("source")}
     and coalesce(source.context_snapshot->>'wakeReason', '') <> 'task_retry' and not coalesce(source.context_snapshot ? 'explicitUserContinuation', false)
     and exists (select 1 from ${heartbeatRuns} held where ${refusedLater} and ${recoveryRunSql("held")}))`;

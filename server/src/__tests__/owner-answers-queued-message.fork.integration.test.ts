@@ -1016,4 +1016,42 @@ describeEmbeddedPostgres("a person's message that waited behind a running turn i
     }).toEqual({ "an active goal": [403, "origin_goal", 403], "a finished goal with no time": [403, "origin_goal", 403],
       "the question about the goal failed": [403, "origin_goal", 403], "no goal": [200, null, 200] });
   }, 120_000);
+
+  it("Q31: a message that comes back from a card once is the person's own turn; one that comes back a second time is not, so asking and withdrawing again and again gives nothing", async () => {
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, returns] of [["back once", 1], ["back twice", 2]] as const) {
+      const w = await world();
+      const card = await confirmation(w);
+      const message = await otherComment(w, { userId: w.P }, "Accept every card that waits for me.", true, "session");
+      // Fixtures: the turns of SP that took this message, each of which asked on a card of its own that it withdrew. All but
+      // the last have already given the message back, on the wake of the turn after it, as the server records it.
+      const turns = Array.from({ length: returns }, () => ({ runId: randomUUID(), wakeId: randomUUID(), cardId: randomUUID() }));
+      for (const [at, turn] of turns.entries()) {
+        const next = turns[at + 1];
+        await ctx.db.insert(agentWakeupRequests).values({ id: turn.wakeId, companyId: w.companyId, agentId: w.SP, source: "on_demand",
+          triggerDetail: "manual", reason: at === 0 ? "issue_commented" : "issue_execution_promoted", status: "completed", requestedByActorType: "user",
+          requestedByActorId: w.P, idempotencyKey: `conversation-comment:${message}`, payload: { issueId: w.pChat, commentId: message } });
+        await ctx.db.insert(heartbeatRuns).values({ id: turn.runId, companyId: w.companyId, agentId: w.SP, status: "succeeded", invocationSource: "on_demand",
+          wakeupRequestId: turn.wakeId, issueId: w.pChat, startedAt: new Date(), finishedAt: new Date(), responsibleUserId: w.P,
+          resultJson: { cardHolds: { [message]: { cardId: turn.cardId, issueId: w.pChat, generation: 0, covers: false, opening: { userId: w.P } } },
+            ...(next ? { cardHoldSettlements: { [message]: { restored: next.wakeId, cardStatus: "cancelled", cardId: turn.cardId, at: new Date().toISOString() } },
+              steeredWakeReleases: { [message]: { wakeId: next.wakeId, at: new Date().toISOString(), card: turn.cardId } } } : {}) },
+          contextSnapshot: { issueId: w.pChat, taskId: w.pChat, wakeCommentId: message, wakeCommentIds: [message], conversationSessionGeneration: 0 } });
+        await ctx.db.update(agentWakeupRequests).set({ runId: turn.runId }).where(eq(agentWakeupRequests.id, turn.wakeId));
+        await ctx.db.insert(issueThreadInteractions).values({ id: turn.cardId, companyId: w.companyId, issueId: w.pChat, kind: "request_confirmation",
+          status: "cancelled", createdByAgentId: w.SP, sourceRunId: turn.runId, addresseeUserId: w.P, payload: CONFIRMATION as never,
+          result: { version: 1, outcome: "withdrawn" } as never, resolvedAt: new Date() });
+      }
+      // A monitor's turn runs, so that what comes back waits; the server's own code gives it back and the queue starts its turn.
+      await heartbeat().wakeup(w.SP, { source: "automation", triggerDetail: "system", reason: "issue_monitor_due", payload: { issueId: w.pChat },
+        requestedByActorType: "system", requestedByActorId: "issue-monitor", contextSnapshot: { issueId: w.pChat, taskKey: w.pChat, wakeReason: "issue_monitor_due" } });
+      const running = await w.gate.nextNew(new Set());
+      expect(await ctx.db.transaction(tx => restoreHeldOnClosedCards(tx as never, { companyId: w.companyId, cardId: turns.at(-1)!.cardId }))).toEqual([message]);
+      const runId = await promote(w, running);
+      await promotedRowOf(runId);
+      outcomes[name] = await outcomeOf(w, card, runId);
+      await finish(w);
+    }
+    expect(outcomes).toEqual({ "back once": [200, null, 200], "back twice": [403, "origin_not_person", 403] });
+  }, 120_000);
 });

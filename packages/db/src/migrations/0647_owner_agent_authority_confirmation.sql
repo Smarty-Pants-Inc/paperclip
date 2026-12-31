@@ -1,0 +1,1 @@
+ALTER TABLE "user_company_preferences" ADD COLUMN "primary_agent_authority_confirmed_at" timestamp with time zone;

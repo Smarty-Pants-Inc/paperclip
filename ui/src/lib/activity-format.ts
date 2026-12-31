@@ -536,6 +536,33 @@ function formatStructuredIssueChange(input: {
   return null;
 }
 
+/**
+ * A Retry's request row says who pressed it: an agent for a named person, the person, or, on a row from before the
+ * presser was recorded, that the record does not show who pressed it (an agent's press by a grant then wrote the same
+ * row as the person's own). An automatic Retry keeps its own wording.
+ */
+/**
+ * A Retry row from before the presser was recorded: a user-actor request (or a task Retry's scheduled advance) with no
+ * presser and no automatic marker. Its actor is the person it was for, not necessarily who pressed, so the actor is not
+ * shown as the clicker.
+ */
+export function isUnknownRetryPresser(action: string, actorType: string, details?: Record<string, unknown> | null): boolean {
+  if (actorType !== "user" || details?.initiatedBy || details?.pressedBy) return false;
+  return action === "issue.retry_requested" || (action === "issue.scheduled_retry_retry_now" && details?.source === "task_retry");
+}
+
+function formatRetryPressLabel(action: string, details: ActivityDetails | null | undefined, options: ActivityFormatOptions): string | null {
+  if (action === "issue.retry_press_outcome") {
+    const outcome = readText(details?.outcome);
+    return outcome ? `pressed Retry for ${formatUserLabel(readText(details?.onBehalfOfUserId), options)} (${humanizeValue(outcome)})` : null;
+  }
+  if (action !== "issue.retry_requested" || details?.initiatedBy) return null;
+  const pressedBy = asRecord(details?.pressedBy);
+  if (pressedBy?.kind === "agent") return `pressed Retry for ${formatUserLabel(readText(details?.onBehalfOfUserId), options)}`;
+  if (pressedBy?.kind === "person") return "pressed Retry";
+  return "pressed Retry (the record does not show who pressed it)";
+}
+
 export function formatActivityVerb(
   action: string,
   details?: Record<string, unknown> | null,
@@ -562,6 +589,9 @@ export function formatActivityVerb(
 
   const namedDecision = formatNamedDecision(action, details);
   if (namedDecision) return `${namedDecision} on`;
+
+  const retryLabel = formatRetryPressLabel(action, details, options);
+  if (retryLabel) return `${retryLabel} on`;
 
   const outcomeLabel = formatInteractionOutcomeLabel(action, details);
   if (outcomeLabel) return `${outcomeLabel} on`;
@@ -602,6 +632,9 @@ export function formatIssueActivityAction(
 
   const namedDecision = formatNamedDecision(action, details);
   if (namedDecision) return namedDecision;
+
+  const retryLabel = formatRetryPressLabel(action, details, options);
+  if (retryLabel) return retryLabel;
 
   const outcomeLabel = formatInteractionOutcomeLabel(action, details);
   if (outcomeLabel) return outcomeLabel;

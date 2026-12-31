@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   agents,
   agentSessionGoalActions,
@@ -46,7 +46,12 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  *   it began with was deleted since; one that was taken back while it waited drops out;
  * - the run's context agrees: every comment the run was woken for is one of those messages;
  * - a retry counts only with a recorded start of its own;
- * - a run whose person came from the company's default is never the person's own.
+ * - a run whose person came from the company's default is never the person's own;
+ * - no Retry makes it, the person's own click and an automatic retry included: the run has no `retry_of_run_id`, its
+ *   context (and its continuation object) names no Retry, failed run, interrupt, recovery or fresh workspace, no Retry's
+ *   wake is bound to it, and its initiating wake started it and no other run. A continuation object that holds only an
+ *   earlier run and a comment does not refuse by itself, and its comment id proves nothing: only the initiating
+ *   delivery does.
  *
  * Missing evidence refuses. The result names the message that started the run; callers record its id, never its text.
  */
@@ -121,6 +126,40 @@ function readObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/** Run-context keys that a Retry, a failed-run retry, an interrupt, a recovery or a fresh workspace writes. */
+export const RETRY_OR_RECOVERY_CONTEXT_KEYS = [
+  "taskRetryRequestId", "taskRetryPressedBy", "failedRunId", "queuedCommentInterruptId", "retryOfRunId", "retryReason",
+  "runDetailRetryOfRunId", "chatFailedRunRetry", "boardMessageRetry", "retryWorkspaceRefusal", "freshContinuationIsolation",
+  "livenessContinuationAttempt", "dispositionRepairAttempt", "legacyDispositionEpisode",
+] as const;
+/** The same, inside the continuation object (`explicitUserContinuation`). */
+export const RETRY_OR_RECOVERY_CONTINUATION_KEYS = [
+  "taskRetryRequestId", "failedRunId", "queuedCommentInterruptId", "automaticRetry", "readiness",
+] as const;
+/** Wake reasons of a Retry or of automatic continuation and recovery. */
+const RETRY_OR_RECOVERY_WAKE_REASONS = new Set(["task_retry", "retry_failed_run", "issue_continuation_needed",
+  "issue_assignment_recovery", "issue_recovery_action_restored", "transient_failure_retry"]);
+
+function contextNamesRetryOrRecovery(context: Record<string, unknown>) {
+  const has = (record: Record<string, unknown>, key: string) => record[key] !== undefined && record[key] !== null;
+  if (RETRY_OR_RECOVERY_CONTEXT_KEYS.some(key => has(context, key))) return true;
+  if (typeof context.wakeReason === "string" && RETRY_OR_RECOVERY_WAKE_REASONS.has(context.wakeReason)) return true;
+  const continuation = readObject(context.explicitUserContinuation);
+  return RETRY_OR_RECOVERY_CONTINUATION_KEYS.some(key => has(continuation, key));
+}
+
+function isRetryWake(row: WakeRow) {
+  return Boolean(readObject(row.payload).taskRetry) || row.reason === "task_retry" || row.reason === "retry_failed_run"
+    || Boolean(row.idempotencyKey?.startsWith("task-retry"));
+}
+
+/** A press recorded against the run while it was busy (its receipt, coalesced into the run): nothing was delivered to
+ * the live run, so it neither mixes the run nor removes its origin. A dispatch or any other delivered wake does. */
+function isUndeliveredJoin(row: WakeRow & { status?: string | null }) {
+  return row.reason === "task_retry" && row.status === "coalesced" && Boolean(row.idempotencyKey?.startsWith("task-retry:"))
+    && Boolean(readObject(row.payload).taskRetry);
+}
+
 type WakeRow = {
   id: string;
   source: string;
@@ -129,6 +168,7 @@ type WakeRow = {
   requestedByActorId: string | null;
   idempotencyKey: string | null;
   payload: Record<string, unknown> | null;
+  status?: string | null;
 };
 
 /**
@@ -256,6 +296,12 @@ export async function evaluatePersonMessageOrigin(
      * message. Off unless the caller passes it: only the owner answers and the switch's Inbox read ask for it.
      */
     promotedChatMessage?: boolean;
+    /**
+     * Read a message with no record of how it was sent (from before the record existed) as the person's. Only for an
+     * agent's edit of its own instructions, which never asked for that record. A sign-in on record that may not speak
+     * for the person is refused there too.
+     */
+    unmarkedMessageCounts?: boolean;
   },
 ): Promise<PersonMessageOriginResult> {
   const promotedChatMessage = input.promotedChatMessage === true;
@@ -310,9 +356,12 @@ export async function evaluatePersonMessageOrigin(
 
   // A recorded start of its own; a retry without one is refused.
   if (!run.wakeupRequestId) return refuse("origin_unproven");
+  // No Retry makes origin A: not a retried run, and not a run whose context names a Retry or a recovery.
+  if (run.retryOfRunId || contextNamesRetryOrRecovery(context)) return refuse("origin_not_person");
 
   const wakeColumns = {
     id: agentWakeupRequests.id,
+    status: agentWakeupRequests.status,
     source: agentWakeupRequests.source,
     reason: agentWakeupRequests.reason,
     requestedByActorType: agentWakeupRequests.requestedByActorType,
@@ -373,7 +422,7 @@ export async function evaluatePersonMessageOrigin(
       takenBack.add(commentId);
     }
     if (endedByStop(comment.senderCredential)) return "ended" as const;
-    if (!comment.senderCredential) return "unmarked" as const;
+    if (!comment.senderCredential) return input.unmarkedMessageCounts ? "person" as const : "unmarked" as const;
     return credentialMayAnswer(comment.senderCredential) ? "person" as const : "limited" as const;
   }
 
@@ -461,8 +510,20 @@ export async function evaluatePersonMessageOrigin(
     .select(wakeColumns)
     .from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.runId, run.id)));
+  // No Retry's wake was delivered to the run (a press only recorded against it while it was busy is no delivery).
+  if (joined.some(row => isRetryWake(row) && !isUndeliveredJoin(row))) return refuse("origin_not_person");
+  // The initiating wake started this run and no other, and no earlier run of this agent was started for this message.
+  const [other] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), ne(heartbeatRuns.id, run.id),
+    or(eq(heartbeatRuns.wakeupRequestId, initiating.id), and(lt(heartbeatRuns.createdAt, run.createdAt),
+      or(sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${originCommentId}`,
+        sql`coalesce(${heartbeatRuns.contextSnapshot}->'wakeCommentIds', '[]'::jsonb) ? ${originCommentId}`),
+      // Not a second start: that run held the message for a card of its own, and when the card closed unanswered the
+      // server gave the message back once, on exactly this wake (restoreHeldOnClosedCards writes the record).
+      sql`(${heartbeatRuns.resultJson}->'cardHoldSettlements'->(${originCommentId}::text)->>'restored') is distinct from ${initiating.id}::text`)))).limit(1);
+  if (other) return refuse("origin_not_person");
   for (const row of joined) {
-    if (row.id === initiating.id) continue;
+    if (row.id === initiating.id || isUndeliveredJoin(row)) continue;
     const message = chatMessageWake(row, input.personUserId, issueId, promotedChatMessage);
     if (!message) return refuse("origin_mixed");
     const author = await directHumanComment(message.commentId);

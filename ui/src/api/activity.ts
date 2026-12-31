@@ -42,8 +42,17 @@ export interface RunForIssue {
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: string | null;
   retryExhaustedReason?: string | null;
-  /** Who started a retry run: a named person who pressed Retry, or automatic recovery. */
-  retriedBy?: { kind: "person"; personName: string; summary: string } | { kind: "automatic"; summary: string } | null;
+  /** Who started a retry run: a named person who pressed Retry, an agent that pressed it for a named person, a Retry
+   * whose record does not show who pressed it, a run a Retry earlier in its chain led to, or automatic recovery. */
+  retriedBy?:
+    | { kind: "person"; personName: string; summary: string }
+    | { kind: "agent"; agentName: string; personName: string; summary: string }
+    | { kind: "unknown"; personName: string; summary: string }
+    | { kind: "earlier_in_chain"; summary: string }
+    | { kind: "automatic"; summary: string }
+    | null;
+  /** A Retry pressed on this run that is accepted and has not started a run yet. */
+  pendingRetry?: { kind: "accepted_not_started"; summary: string } | null;
   livenessState?: RunLivenessState | null;
   livenessReason?: string | null;
   continuationAttempt?: number;

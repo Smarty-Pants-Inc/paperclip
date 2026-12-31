@@ -11,7 +11,7 @@ import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrim
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { PrimaryAgentLinks } from "@/components/primary-agent/PrimaryAgentLinks";
 import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
-import { OwnerAgentAnswersControl } from "@/components/primary-agent/OwnerAgentAnswersControl";
+import { OWNER_AGENT_ANSWERS_LABEL, OwnerAgentAnswersControl } from "@/components/primary-agent/OwnerAgentAnswersControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -210,6 +210,7 @@ import {
   resolvePromptsTabPageContentReady,
 } from "./agent-detail/agent-detail-readiness";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { usePrimaryAgent } from "../hooks/usePrimaryAgent";
 import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
@@ -2041,8 +2042,14 @@ export function ConfigurationTab({
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
   // On when a person saved the grant and it has no scope. Whether that person may still act, only the server checks.
-  const canRetryTasks = Boolean(agent.access?.grants?.some((grant) =>
-    grant.permissionKey === "tasks:retry" && grant.grantedByUserId && Object.keys(grant.scope ?? {}).length === 0));
+  // On the viewer's own main agent only their own grant counts, and none once they have set the switch "My Smarty acts
+  // with my authority here", on or off.
+  const { data: mine } = usePrimaryAgent(agent.companyId);
+  const isMyMainAgent = mine?.primaryAgentId === agent.id;
+  const retryBySwitchOnly = isMyMainAgent && mine?.answersEverSet === true;
+  const canRetryTasks = !retryBySwitchOnly && Boolean(agent.access?.grants?.some((grant) =>
+    grant.permissionKey === "tasks:retry" && grant.grantedByUserId && Object.keys(grant.scope ?? {}).length === 0
+    && (!isMyMainAgent || grant.grantedByUserId === mine?.userId)));
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";
   const taskAssignLocked = agent.role === "ceo" || canCreateAgents;
   const taskAssignHint =
@@ -2173,6 +2180,8 @@ export function ConfigurationTab({
               <div id="agent-retry-tasks-label">Can retry tasks</div>
               <p id="agent-retry-tasks-hint" className="text-xs text-muted-foreground">
                 This agent can press Retry as the person who turned this on: at most three times a day for each task, never in a chat. The work that follows runs in the name of that person or of somebody else on the task, and can use the connected apps of whoever that is.
+                {" "}On your main agent, this counts only if you turned it on yourself, and only until you first set
+                {" "}"{OWNER_AGENT_ANSWERS_LABEL}".
               </p>
             </div>
             <ToggleSwitch
@@ -2185,7 +2194,7 @@ export function ConfigurationTab({
                   enabled: next,
                 })
               }
-              disabled={updatePermissionGrant.isPending || updatePermissions.isPending}
+              disabled={updatePermissionGrant.isPending || updatePermissions.isPending || retryBySwitchOnly}
             />
           </div>
         </div>

@@ -1001,6 +1001,13 @@ export function IssueRunLedgerContent({
                   </div>
                 </div>
 
+                {run.retriedBy || run.pendingRetry ? (
+                  <div className={cn("text-xs leading-5 text-muted-foreground", ANALYTICS_MASK_CLASS)} data-testid="run-retry-presser">
+                    {run.retriedBy ? <p>{run.retriedBy.summary}</p> : null}
+                    {run.pendingRetry ? <p>{run.pendingRetry.summary}</p> : null}
+                  </div>
+                ) : null}
+
                 {retryState ? (
                   <div className={cn("rounded-md border border-border/70 bg-accent/20 px-2 py-2 text-xs leading-5 text-muted-foreground", ANALYTICS_MASK_CLASS)}>
                     {retryState.detail ? <p>{retryState.detail}</p> : null}

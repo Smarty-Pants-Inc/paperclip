@@ -383,7 +383,7 @@ import {
 } from "@/components/ui/tooltip";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { formatIssueActivityAction } from "@/lib/activity-format";
+import { formatIssueActivityAction, isUnknownRetryPresser } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
 import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
@@ -912,6 +912,8 @@ function ActorIdentity({
   >;
 }) {
   const id = evt.actorId;
+  // A Retry row from before the presser was recorded does not name its actor as the clicker.
+  if (isUnknownRetryPresser(evt.action, evt.actorType, evt.details)) return <Identity name="Someone" size="sm" />;
   if (evt.actorType === "agent") {
     const agent = agentMap.get(id);
     return <AgentIdentity agent={agent ?? { id, name: id.slice(0, 8) }} size="sm" />;

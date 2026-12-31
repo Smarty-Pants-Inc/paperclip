@@ -5045,7 +5045,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       "issue.queued_comments_reordered", "issue.reassigned", "issue.recovery_action_created", "issue.recovery_action_resolved",
       "issue.recovery_generation_replaced", "issue.relations.updated", "issue.released", "issue.reopened",
       "issue.reopened_for_resume", "issue.response_publication_failed", "issue.retry_continued_from_saved_work",
-      "issue.retry_inputs_restored", "issue.retry_requested", "issue.retry_workspace_reused",
+      "issue.retry_inputs_restored", "issue.retry_press_outcome", "issue.retry_requested", "issue.retry_workspace_reused",
       "issue.review_path_recovery_exhausted", "issue.review_path_recovery_queued", "issue.review_resumed",
       "issue.reviewers_updated", "issue.run_stop_confirmed", "issue.saved_result_finalization_resumed",
       "issue.scheduled_retry_retry_now", "issue.session_goal_changed", "issue.stale_lock_cleared", "issue.stalled_review_decided",

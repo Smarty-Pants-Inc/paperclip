@@ -5,6 +5,10 @@ import type { Db } from "@paperclipai/db";
  * A direct owner-chat turn may edit its own instructions, subject to the normal
  * instruction permissions. Inherited responsible-user identity is not consent.
  * Keep this authority out of trust policies and task inheritance entirely.
+ * Only the turn the person's own message started counts: no Retry carries it,
+ * the person's own click and an automatic retry included. A run with a
+ * `retry_of_run_id` never has it, and the accepted identity chain is followed
+ * only within the run itself. After a Retry the person writes again.
  */
 export async function hasOwnerChatInstructionAuthority(
   db: Pick<Db, "execute">,
@@ -29,19 +33,13 @@ export async function hasOwnerChatInstructionAuthority(
         AND i.conversation_agent_id = r.agent_id AND i.conversation_user_id = ${input.userId}
         AND identity.responsible_user_id = ${input.userId} AND r.responsible_user_id = ${input.userId}
         AND coalesce(r.context_snapshot->>'conversationSessionGeneration', '0') = i.conversation_session_generation::text
+        AND r.retry_of_run_id IS NULL
     ), task_runs AS (
-      SELECT r.id, r.retry_of_run_id
-      FROM heartbeat_runs r JOIN current_chat c ON c.run_id = r.id
-      UNION
-      SELECT parent.id, parent.retry_of_run_id
-      FROM heartbeat_runs parent JOIN task_runs child ON parent.id = child.retry_of_run_id
-      JOIN current_chat c ON c.id::text = coalesce(parent.context_snapshot->>'issueId', parent.context_snapshot->>'taskId')
-      WHERE parent.company_id = ${input.companyId}::uuid AND parent.agent_id = ${input.agentId}::uuid
-        AND parent.status IN ('running', 'succeeded', 'failed', 'timed_out')
-        AND coalesce(parent.context_snapshot->>'conversationSessionGeneration', '0') = c.generation::text
+      SELECT c.run_id AS id FROM current_chat c
     ), instruction_identity AS (
       SELECT identity.id, identity.parent_context_id, identity.message_id
       FROM run_identity_contexts identity JOIN current_chat c ON c.identity_id = identity.id
+      WHERE identity.company_id = ${input.companyId}::uuid
       UNION
       SELECT parent.id, parent.parent_context_id, parent.message_id
       FROM run_identity_contexts parent JOIN instruction_identity child ON parent.id = child.parent_context_id
@@ -78,8 +76,8 @@ export async function hasOwnerChatInstructionAuthority(
         AND w.idempotency_key = 'conversation-comment:' || message.id::text
         AND w.source = 'on_demand' AND w.trigger_detail = 'manual'
         -- Use the current instruction, never an earlier message superseded by
-        -- another sender. Retries follow their precise accepted identity chain,
-        -- and only through server-linked retries of this same chat session.
+        -- another sender. The identity chain stays within this run: no retry
+        -- of an earlier turn carries the message's authority.
         AND message.id IN (SELECT message_id FROM instruction_identity)
     )
   `);

@@ -20,7 +20,7 @@ import { preparedStatement, preparedStatements } from "./prepared-statements.js"
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
-import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
+import { evaluatePersonMessageOrigin } from "./person-message-origin.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import {
   agents,
@@ -2780,12 +2780,17 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
 
     if (input.action === "agent_instructions:update") {
       if (input.resource.type === "agent" && input.resource.agentId === input.actorAgentId &&
-          await hasOwnerChatInstructionAuthority(db, {
+          input.actor.runId && input.actor.onBehalfOfUserId &&
+          // The same origin test as cards: the run's own initiating delivery is the person's own new message in their
+          // chat, and no Retry, recovery or other input made or joined it (it calls the chat reader itself). One
+          // difference: a message from before its sign-in was recorded still counts here, as it did.
+          (await evaluatePersonMessageOrigin(db as Db, {
             companyId: boundary.companyId,
             agentId: input.actorAgentId,
             runId: input.actor.runId,
-            userId: input.actor.onBehalfOfUserId,
-          })) {
+            personUserId: input.actor.onBehalfOfUserId,
+            unmarkedMessageCounts: true,
+          })).ok) {
         // Continue through self-instruction permissions, explicit protected
         // change restrictions, and the responsible user's current edit access.
         return null;

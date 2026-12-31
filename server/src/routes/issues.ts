@@ -285,6 +285,8 @@ import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { emitArtifactCreatedAfterCommit } from "../services/product-telemetry.js";
 import { isUniqueViolation } from "../db-errors.js";
+import type { TaskRetryPresser } from "../services/task-retry-presser.js";
+import type { TaskRetryPressOutcome } from "../services/owner-agent-retry.js";
 import type { StorageService } from "../storage/types.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
 import * as serviceIndex from "../services/index.js";
@@ -368,7 +370,7 @@ import {
 import { ContextCompactionError, contextCompactionService } from "../services/context-compaction.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
-import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
+import { answersWaitingFor, questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { emitAgentTaskRunById, telemetryAdapterType } from "../services/agent-task-run-telemetry.js";
 import {
   createAutomaticGoalCommentSteering,
@@ -12315,65 +12317,147 @@ export function issueRoutes(
   }
 
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {
-    // An agent holding a board user's tasks:retry grant presses Retry as that
-    // person, so the person's gates apply, within a per-task daily cap.
+    // An agent presses Retry for a person in one of two ways, decided by a fact of now. On anyone's current main agent
+    // here, only the owner pass decides: the run's person's own switch, read for that person (owner-agent-retry.ts);
+    // the route stays the agent's (no borrowed caller). On any other agent, only a board user's tasks:retry grant
+    // decides: the agent presses as the grantor, so the person's gates apply. A grant that a person saved for their own
+    // main agent also counts until that person sets the switch for the first time. Either way the agent's
+    // own limits come first, the press is plain, no scheduled retry is brought forward, no chat opens, the press is
+    // counted within a per-task daily cap after every check at the door, and its outcome is recorded after the answer.
     let agentRetry: { companyId: string; agentId: string; runId: string } | null = null;
+    let presser: TaskRetryPresser | undefined;
     if (req.actor.type === "agent" && req.actor.agentId && req.actor.companyId) {
       const { agentOwnsRun, agentTaskRetryActor } = await import("../services/agent-task-retry.js");
-      const grantor = await agentTaskRetryActor(db, { companyId: req.actor.companyId, agentId: req.actor.agentId,
-        runId: req.actor.runId });
-      if (grantor) {
-        // The agent's own limits apply first: scoped keys never use the grant,
-        // the run must be the agent's, and the agent's own issue:read and
-        // issue:mutate checks (trust boundary, company policy, interaction
-        // rules, and responsible-user ceiling) must pass. The grant lifts only
-        // the board-only gate and task-assignee ownership rule.
+      const ownerRetry = await import("../services/owner-agent-retry.js");
+      const companyId = req.actor.companyId, agentId = req.actor.agentId;
+      const saved = await agentTaskRetryActor(db, { companyId, agentId, runId: req.actor.runId });
+      const grant = saved && await ownerRetry.retryGrantCounts(db, { companyId, agentId, grantorUserId: saved.actor.userId }) ? saved : null;
+      const mainAgent = !grant && await ownerRetry.isAnyonesMainAgent(db, companyId, agentId);
+      if (mainAgent || grant) {
         if (req.actor.keyScope && req.actor.keyScope.kind !== "standard")
-          throw forbidden("Scoped credentials cannot use the Retry grant");
+          throw forbidden("Scoped credentials cannot press Retry for a person");
         const runId = requireAgentRunId(req, res);
         if (!runId) return;
-        if (!(await agentOwnsRun(db, { companyId: req.actor.companyId, agentId: req.actor.agentId, runId })))
+        if (!(await agentOwnsRun(db, { companyId, agentId, runId })))
           throw forbidden("Run does not belong to this agent");
+        const person = mainAgent ? await ownerRetry.ownerAgentRetryPerson(db, { source: req.actor.source, companyId, agentId, runId,
+          keyScope: req.actor.keyScope, onBehalfOfUserId: req.actor.onBehalfOfUserId, authorizingUserId: req.actor.authorizingUserId })
+          : null;
+        // The agent's own limits: its read and change of the task (trust boundary, company policy, interaction rules,
+        // responsible-user ceiling).
         const own = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
         if (!own || !(await assertIssueReadAllowed(req, res, own))) return;
         const ownWrite = await decideIssueAccess(req, own, "issue:mutate");
         if (!ownWrite.allowed)
           throw forbidden(ownWrite.explanation, authorizationDeniedDetails(ownWrite));
-        agentRetry = { companyId: req.actor.companyId, agentId: req.actor.agentId, runId };
-        req.actor = grantor;
+        // Only the two fields of a plain Retry pass: every other choice, also one added later, is the person's own.
+        if (!req.body.observedRunId || Object.keys(req.body).some(field => field !== "idempotencyKey" && field !== "observedRunId"))
+          throw ownerRetry.ownerAgentRetryRefusal("retry_plain_only");
+        agentRetry = { companyId, agentId, runId };
+        if (person) {
+          // P himself could press it now: the route's read and change, run for P as a member of the company (a stored
+          // instance admin role is not looked up), on a copy of the request. The route's caller stays the agent.
+          const [membership] = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
+            .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, person.forUserId), eq(companyMemberships.status, "active"))).limit(1);
+          if (!membership) throw ownerRetry.ownerAgentRetryRefusal("retry_not_persons_main_agent");
+          const forPerson = Object.assign(Object.create(Object.getPrototypeOf(req)), req, { actor: {
+            type: "board", userId: person.forUserId, companyIds: [companyId], isInstanceAdmin: false, ignoreInstanceAdmin: true,
+            memberships: [{ companyId, membershipRole: membership.role, status: "active" }], source: "session",
+          } satisfies Express.Request["actor"] }) as typeof req;
+          if (!(await assertIssueReadAllowed(forPerson, res, own))) return;
+          const personWrite = await decideIssueAccess(forPerson, own, "issue:mutate");
+          if (!personWrite.allowed) throw forbidden(personWrite.explanation, authorizationDeniedDetails(personWrite));
+          presser = { kind: "agent", agentId, runId, forUserId: person.forUserId, basis: "switch" };
+        } else {
+          presser = { kind: "agent", agentId, runId, forUserId: grant!.actor.userId, basis: "grant", grantId: grant!.grantId };
+          req.actor = grant!.actor;
+        }
       }
     }
-    assertBoard(req);
+    if (!agentRetry) assertBoard(req);
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     if (agentRetry && issue.companyId !== agentRetry.companyId) throw notFound("Issue not found");
-    const decision = await decideIssueAccess(req, issue, "issue:mutate");
-    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
-    if (agentRetry) {
+    if (presser?.kind !== "agent" || presser.basis === "grant") {
+      const decision = await decideIssueAccess(req, issue, "issue:mutate");
+      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+    if (presser?.kind === "agent") {
       if (issue.conversationAgentId) throw forbidden("Only the conversation owner can retry a chat run");
       // A connected chat (Slack, GitHub, other channels) is a person's conversation too.
       const [chatBinding] = issue.originKind === "chat_channel" ? [{ id: issue.id }] : await db
         .select({ id: chatConversations.id }).from(chatConversations)
         .where(and(eq(chatConversations.companyId, issue.companyId), eq(chatConversations.issueId, issue.id))).limit(1);
       if (chatBinding) throw forbidden("Only a person can retry a chat run");
-      const { recordAgentTaskRetry } = await import("../services/agent-task-retry.js");
-      await recordAgentTaskRetry(db, { issueId: issue.id, ...agentRetry, grantedByUserId: req.actor.userId!,
-        idempotencyKey: req.body.idempotencyKey });
-    }
-    if (issue.conversationAgentId) {
+      const ownerRetry = await import("../services/owner-agent-retry.js");
+      if (presser.basis === "switch") {
+        // Conditions 10 to 12 at the door; admission decides them again under the task's lock.
+        await ownerRetry.ownerAgentRetryTask(db, { issue, forUserId: presser.forUserId, observedRunId: req.body.observedRunId,
+          pressing: { agentId: presser.agentId, runId: presser.runId } });
+      } else {
+        const latest = await ownerRetry.latestTaskAttempt(db, issue, req.body.observedRunId);
+        if (latest?.id === req.body.observedRunId && latest.status === "scheduled_retry")
+          throw ownerRetry.ownerAgentRetryRefusal("retry_scheduled_not_delegable");
+      }
+      const { recordAgentTaskRetry, recordedAgentTaskRetryOutcome } = await import("../services/agent-task-retry.js");
+      const counted = await recordAgentTaskRetry(db, { issueId: issue.id, ...agentRetry!, forUserId: presser.forUserId,
+        basis: presser.basis, idempotencyKey: req.body.idempotencyKey, observedRunId: req.body.observedRunId });
+      if (counted.replay) {
+        // The same key from the same agent for the same person: not a second attempt. It returns only the outcome
+        // recorded for the first press (or "unknown"), and never counts, admits or dispatches again, even at the cap.
+        // The same request: the original observed run, its absence included (agents press only a plain Retry).
+        if ((counted.observedRunId ?? null) !== (req.body.observedRunId ?? null))
+          throw conflict("This retry request already names a different run.");
+        const recorded = await recordedAgentTaskRetryOutcome(db, { companyId: issue.companyId, issueId: issue.id,
+          agentId: presser.agentId, forUserId: presser.forUserId, idempotencyKey: req.body.idempotencyKey });
+        const accepted = recorded ? ["accepted", "joined", "saved_result"].includes(recorded.outcome) : false;
+        res.status(accepted ? 202 : 200).json({ replayed: true, accepted, outcome: recorded?.outcome ?? "unknown",
+          requestId: recorded?.requestId ?? null, ...(recorded?.code ? { code: recorded.code } : {}),
+          ...(accepted ? await answersWaitingFor(db, { companyId: issue.companyId, issueId: issue.id }, presser.forUserId) : {}) });
+        return;
+      }
+    } else if (issue.conversationAgentId) {
       if (!req.actor.userId || req.actor.userId !== issue.conversationUserId)
         throw forbidden("Only the conversation owner can retry a chat run");
     }
-    const { requestTaskRetry } = await import("../services/task-retry.js");
-    const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
-      ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
-      prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
-      // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
-      validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,
-        req.actor.userId ?? issue.responsibleUserId ?? null, overrides,
-        { id: issue.id, environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx), send: true }) });
     const actor = getActorInfo(req);
-    const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
+    presser ??= { kind: "person", forUserId: actor.actorId };
+    const agentPresser = presser.kind === "agent" ? presser : null;
+    const recordOutcome = async (outcome: TaskRetryPressOutcome,
+      extra: { code?: string | null; requestId?: string | null; joinedRequestId?: string | null } = {}) => {
+      if (!agentPresser) return;
+      const { recordTaskRetryPressOutcome } = await import("../services/owner-agent-retry.js");
+      await recordTaskRetryPressOutcome(db, { companyId: issue.companyId, issueId: issue.id, presser: agentPresser,
+        idempotencyKey: req.body.idempotencyKey, outcome, ...extra }).catch(err =>
+        logger.warn({ err, issueId: issue.id }, "Task Retry press outcome could not be recorded"));
+    };
+    const { requestTaskRetry } = await import("../services/task-retry.js");
+    let receipt: Awaited<ReturnType<typeof requestTaskRetry>>;
+    try {
+      receipt = agentPresser
+        ? await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id, idempotencyKey: req.body.idempotencyKey,
+          observedRunId: req.body.observedRunId, actorId: agentPresser.forUserId,
+          actorSource: agentPresser.basis === "grant" ? req.actor.source : "session", pressedBy: agentPresser })
+        : await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
+          ...req.body, actorId: actor.actorId, actorSource: req.actor.source, pressedBy: presser,
+          prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
+          // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
+          validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,
+            req.actor.userId ?? issue.responsibleUserId ?? null, overrides,
+            { id: issue.id, environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx), send: true }) });
+    } catch (error) {
+      const { refusalCode } = await import("../services/owner-agent-retry.js");
+      const code = refusalCode(error);
+      await recordOutcome(error instanceof HttpError && error.status < 500 ? "refused" : "error",
+        { code: code ?? (error instanceof HttpError ? `http_${error.status}` : null) });
+      throw error;
+    }
+    // An agent never brings a scheduled retry forward (admission refuses it); only a person's press does.
+    // A replay returns the first answer only: it never advances, admits, dispatches or re-finalizes again; durable
+    // redelivery stays with maintenance. An agent never brings a scheduled retry forward.
+    const replayed = "replayed" in receipt && receipt.replayed === true;
+    const scheduledRetryRunId = !agentPresser && !replayed && "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
       ? await heartbeat.retryScheduledRetryNow({ issueId: issue.id, actor: { actorType: actor.actorType, actorId: actor.actorId } })
       : null;
@@ -12382,18 +12466,21 @@ export function issueRoutes(
         action: "issue.scheduled_retry_retry_now", entityType: "issue", entityId: issue.id,
         agentId: scheduledRetry.scheduledRetry?.agentId ?? issue.assigneeAgentId ?? null,
         runId: scheduledRetry.scheduledRetry?.runId ?? scheduledRetryRunId ?? null,
-        details: { outcome: scheduledRetry.outcome, message: scheduledRetry.message, source: "task_retry" } });
+        details: { outcome: scheduledRetry.outcome, message: scheduledRetry.message, source: "task_retry", pressedBy: presser } });
     }
-    const chatActionId = "chatActionId" in receipt ? receipt.chatActionId : undefined;
-    const finalizeRunId = "finalizeRunId" in receipt ? receipt.finalizeRunId : undefined;
+    const chatActionId = !replayed && "chatActionId" in receipt ? receipt.chatActionId : undefined;
+    const finalizeRunId = !replayed && "finalizeRunId" in receipt ? receipt.finalizeRunId : undefined;
     // Admit a plain Retry before answering, so the answer never reports as
     // accepted a request that admission refused for a reason another click
     // cannot change. The receipt is already committed. Admission that waits
     // (for example on the agent's start lock) keeps running after the answer,
     // which then stays "accepted"; maintenance redelivers it after a crash.
+    // Accepted is not started: a run is started only when it is seen to start.
     let refused: { reason: string; message: string } | null = null;
     let admissionSettled: string | null = null;
-    if (receipt.accepted && receipt.requestId && !finalizeRunId && !chatActionId) {
+    // An agent's joined press starts nothing of its own and takes no answer of the request it joined.
+    const joinedByAgent = Boolean(agentPresser && "joined" in receipt && receipt.joined);
+    if (receipt.accepted && receipt.requestId && !finalizeRunId && !chatActionId && !joinedByAgent && !replayed) {
       const requestId = receipt.requestId;
       const admitted = heartbeat.resumeTaskRetry(issue.companyId, requestId).then(() => true, err => {
         logger.warn({ err, issueId: issue.id }, "Task Retry remains queued");
@@ -12413,9 +12500,16 @@ export function issueRoutes(
         logger.warn({ err, issueId: issue.id }, "Task Retry admission state could not be read");
         return null;
       });
+    await recordOutcome(!receipt.accepted ? "stale" : refused ? "refused" : finalizeRunId || "savedResult" in receipt ? "saved_result"
+      : joinedByAgent ? "joined" : "accepted",
+    { code: refused?.reason ?? null, requestId: ("receiptId" in receipt ? receipt.receiptId : null) ?? receipt.requestId ?? null,
+      joinedRequestId: joinedByAgent ? receipt.requestId ?? null : null });
     res.status(receipt.accepted && !refused ? 202 : 200).json({ ...receipt,
       ...(refused ? { accepted: false, refused } : {}),
       ...(scheduledRetry ? { scheduledRetry: { outcome: scheduledRetry.outcome, message: scheduledRetry.message } } : {}),
+      // An agent's press leaves the person's answers from before a Stop with that person; the agent can tell them so.
+      ...(agentPresser && receipt.accepted && !refused
+        ? await answersWaitingFor(db, { companyId: issue.companyId, issueId: issue.id }, agentPresser.forUserId) : {}),
       presentation });
     if (finalizeRunId) {
       // The saved result is applied again; no provider run starts. The
