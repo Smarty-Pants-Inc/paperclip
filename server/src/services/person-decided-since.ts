@@ -26,6 +26,7 @@ import {
   recordRequirements,
   responsibilities,
   responsibilityAreas,
+  routineRevisions,
   routines,
   toolActionRequests,
   type Db,
@@ -606,7 +607,7 @@ export async function decidedSince(
   const pageEntry = { action: activityLog.action, entityType: activityLog.entityType, entityId: activityLog.entityId, details: activityLog.details, createdAt: activityLog.createdAt };
   // The turns are read first: as values, so that the database can use its index on the runs.
   const turnIds = onItsPage ? [] : (await turns).map(({ id }) => id);
-  const inTheTurns = (runId: PgColumn) => or(inArray(runId, turnIds), and(isNull(runId), gte(activityLog.createdAt, firstMessage)));
+  const inTheTurns = (runId: PgColumn, at: PgColumn = activityLog.createdAt) => or(inArray(runId, turnIds), and(isNull(runId), gte(at, firstMessage)));
   const ofTheTurns = onItsPage ? [] : [
     ...await db.select(pageEntry).from(activityLog).where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.agentId, input.agentId),
       eq(activityLog.actorType, "agent"), inArray(activityLog.entityType, PAGES), inTheTurns(activityLog.runId))),
@@ -629,6 +630,32 @@ export async function decidedSince(
   if (onAPage) {
     return { responsibility: "a responsibility that you proposed or changed", responsibility_area: "an area that you made or changed",
       responsibility_dashboard_version: "your change of their Dashboard" }[onAPage] ?? "a routine that you made, changed or noted on";
+  }
+
+  // On a routine the turn made, replaceSchedule changes "schedule" but switching a trigger back on changes "enabled".
+  // The revisions already record exactly which schedules went from on to off. Compare those privately, without putting
+  // trigger ids into the routine's activity entry or counting a different trigger that was already off.
+  const enabled = afterwards.flatMap(({ action, page, fields, details, createdAt }) =>
+    action.startsWith("routine.trigger_") && madeByTurn.has(page) && UUID_RE.test(page) && details?.kind === "schedule"
+      && details.enabled === true && fields?.includes("enabled") && typeof details.triggerId === "string"
+      ? [{ page, triggerId: details.triggerId, at: createdAt.toISOString() }] : []);
+  if (enabled.length) {
+    const previous = alias(routineRevisions, "previous_schedule");
+    const switches = sql`unnest(
+      ${sql.param(enabled.map(e => e.page))}::uuid[],
+      ${sql.param(enabled.map(e => e.triggerId))}::text[],
+      ${sql.param(enabled.map(e => e.at))}::text[]::timestamptz[]
+    ) as switched(routine_id, trigger_id, at_time)`;
+    const schedule = (on: boolean) => sql`jsonb_build_array(jsonb_build_object('id', switched.trigger_id, 'kind', 'schedule', 'enabled', ${on}::boolean))`;
+    const [undone] = await db.select({ id: routineRevisions.id }).from(routineRevisions)
+      .innerJoin(switches, sql`switched.routine_id = ${routineRevisions.routineId}`)
+      .innerJoin(previous, and(eq(previous.companyId, input.companyId), eq(previous.routineId, routineRevisions.routineId),
+        eq(previous.revisionNumber, sql`${routineRevisions.revisionNumber} - 1`)))
+      .where(and(eq(routineRevisions.companyId, input.companyId), eq(routineRevisions.createdByAgentId, input.agentId),
+        inTheTurns(routineRevisions.createdByRunId, routineRevisions.createdAt),
+        sql`${routineRevisions.createdAt} < switched.at_time + interval '1 millisecond'`,
+        sql`${previous.snapshot} -> 'triggers' @> ${schedule(true)}`, sql`${routineRevisions.snapshot} -> 'triggers' @> ${schedule(false)}`)).limit(1);
+    if (undone) return "a routine that you made, changed or noted on";
   }
 
   // A piece of work or a file that the agent handed in, in whatever turn, in the chat or on a task: whatever they do with it, except what

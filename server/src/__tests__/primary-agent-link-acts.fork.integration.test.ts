@@ -2970,18 +2970,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect([refused.status, refused.body.error]).toEqual([404, "Issue comment not found"]);
     const outcomes: Record<string, unknown> = {};
     for (const [name, step] of [["edit", edit], ["file", file]] as const) {
-      for (const by of ["signed in", "board key"] as const) {
+      for (const by of ["signed in", "board key", "Cloud"] as const) {
         const who = await linkedPerson("Ira");
         const change = await who.change("after");
         const run = await who.message();
         const waiting = await writeAs(a, asPerson(who.userA), run.issueId);
-        await step(by === "signed in" ? asPerson(who.userA) : await boardKeyOf(who.userA))(run.issueId, waiting);
+        if (by === "Cloud") await withCloud(() => step(cloud(who.userA, false))(run.issueId, waiting));
+        else await step(by === "signed in" ? asPerson(who.userA) : await boardKeyOf(who.userA))(run.issueId, waiting);
         await steers(run, waiting);
+        const saved = await who.saved();
         const res = await change.send(run);
         outcomes[`${name}, ${by}`] = res.body.code ?? res.body.state;
+        if (by === "Cloud") expect.soft([name, res.status, await who.saved()]).toEqual([name, 403, saved]);
       }
     }
-    expect(outcomes).toEqual({ "edit, signed in": "settled", "edit, board key": "origin_not_person", "file, signed in": "settled", "file, board key": "origin_not_person" });
+    expect(outcomes).toEqual({
+      "edit, signed in": "settled", "edit, board key": "origin_not_person", "edit, Cloud": "origin_mixed",
+      "file, signed in": "settled", "file, board key": "origin_not_person", "file, Cloud": "origin_mixed",
+    });
   }, 240_000);
 
   it("shows nobody how the sender of a chat message signed in", async () => {
@@ -5263,6 +5269,41 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(moved.length).toBeGreaterThan(0);
     expect([outcomeOf(await change.send(run)), await who.saved()]).toEqual([["settled", 200, null], change.model]);
   }, 180_000);
+
+  it.each(["team routine", "direct routine", "different trigger"] as const)(
+    "checks which schedule the turn disabled on its new routine: %s", async (which) => {
+      const who = await linkedPerson("Schedule");
+      await a.db.update(companyMemberships).set({ membershipRole: "owner" }).where(and(eq(companyMemberships.companyId, w.oa), eq(companyMemberships.principalId, who.userA)));
+      const run = await who.message();
+      let id: string;
+      if (which === "team routine") {
+        const [defaults] = await a.db.select({ defaultResponsibleUserId: companies.defaultResponsibleUserId,
+          requireBoardApprovalForNewAgents: companies.requireBoardApprovalForNewAgents }).from(companies).where(eq(companies.id, w.oa));
+        await a.db.insert(principalPermissionGrants).values({ companyId: w.oa, principalType: "agent", principalId: who.agentA, permissionKey: "agents:create" });
+        await a.db.update(companies).set({ defaultResponsibleUserId: who.userA, requireBoardApprovalForNewAgents: false }).where(eq(companies.id, w.oa));
+        try {
+          id = (await sends("post", `/api/companies/${w.oa}/teams/catalog/product-engineering/install`, run.headers)).portabilityImport.routines[0].id;
+        } finally {
+          await a.db.update(companies).set(defaults!).where(eq(companies.id, w.oa));
+        }
+      } else {
+        id = await routine(who, run.headers);
+      }
+      await onRoutine(id, run.headers, { schedule: { cronExpression: "0 9 * * 1", timezone: "UTC" } });
+      const [monday] = await a.db.select().from(routineTriggers).where(and(eq(routineTriggers.routineId, id),
+        eq(routineTriggers.kind, "schedule"), eq(routineTriggers.enabled, true)));
+      const target = which === "different trigger" ? (await sends("post", `/api/routines/${id}/triggers`, run.headers,
+        { kind: "schedule", cronExpression: "0 9 * * 5", timezone: "UTC", enabled: false })).trigger.id : monday!.id;
+      await onRoutine(id, run.headers, { schedule: null });
+      const [off] = await a.db.select().from(routineTriggers).where(eq(routineTriggers.id, monday!.id));
+      expect(off?.enabled).toBe(false);
+      expect(shapeOf(await act(a, run, who.linkA, { operation: "agent.model.read", idempotencyKey: "after-disable" }))).toEqual(["settled", 200, null]);
+      expect(await onSchedule(target, me(who), { enabled: true })).toMatchObject({ id: target, enabled: true });
+      const change = await who.change("after-enable");
+      const saved = await who.saved();
+      expect([outcomeOf(await change.send(run)), await who.saved()]).toEqual(
+        which === "different trigger" ? [["settled", 200, null], change.model] : [declined, saved]);
+    }, 180_000);
 
   it("shows other members neither whose turn made a plugin act, nor a line on a routine that lost a setting with its secret", async () => {
     const who = await linkedPerson("Page");

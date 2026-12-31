@@ -497,7 +497,9 @@ signed in. The server saves with each chat message which kind of sign-in sent
 it. A message sent with a board key, by an assistant the person connected or by
 a support login does not count, and neither does a message from before that
 record existed. If another kind of sign-in edits a waiting message or adds a
-file to it, it stops counting. When somebody else acts under the person's name,
+file to it, it stops counting. This includes switching between the person's
+browser and Cloud sign-ins: the message can still answer their cards here,
+but it cannot start an act over a link. When somebody else acts under the person's name,
 every message that their chat holds by then stops counting: any write by a
 support login, a connected assistant's change in the chat or on a run of it, a
 file or a work product that such an assistant adds, changes or takes from the
@@ -617,7 +619,9 @@ These end it:
   with their project. What the turn made itself they can turn on, sort and use,
   also after the turn changed something else about it in a further step. This stops
   one yes too many: when the turn made a routine and then paused it, and they turn
-  it on, the turn ends;
+  it on, the turn ends. Likewise, when the turn switches off a schedule on a
+  routine it made or installed with a team, turning that same trigger back on
+  ends the turn. Turning on a different trigger does not;
 - whatever they write there, under any sign-in: on the approval, on a task that
   it is linked to, on the task of the card or the decision, on the task under
   review, or under the turn's own comment. A deleted comment does not count, and

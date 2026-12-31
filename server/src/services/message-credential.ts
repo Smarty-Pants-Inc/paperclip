@@ -239,13 +239,13 @@ export function credentialIsSignedInPerson(credential: string | null | undefined
 }
 
 /**
- * The mark of a message after its text or its files were changed by this sign-in. A mark that has ended stays as it is, and the
- * person's own change leaves theirs, whichever of their own sign-ins made it. A full board key's change lowers a signed-in
- * person's mark to the key's: it may still answer cards here, and it starts no act over a link. Any other change leaves nobody's word.
+ * Only the same kind of sign-in preserves a signed-in message for an act over a link. Mixing the person's browser and
+ * Cloud sign-ins leaves the same authority as a full board key: the message can still answer cards here. Changing it
+ * again never restores the right to act over a link or revives a mark that has ended.
  */
 export function markAfterChange(mark: string | null, by: string | null | undefined): string | null {
   if (!mark || mark.includes(":") || mark === by) return mark;
-  if (credentialIsSignedInPerson(by) && (credentialIsSignedInPerson(mark) || mark === "board_key")) return mark;
-  if (by === "board_key" && credentialIsSignedInPerson(mark)) return "board_key";
+  if ((credentialIsSignedInPerson(mark) || mark === "board_key")
+    && (credentialIsSignedInPerson(by) || by === "board_key")) return "board_key";
   return null;
 }
