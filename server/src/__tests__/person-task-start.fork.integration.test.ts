@@ -8,6 +8,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns, issues, startEmbeddedPostgresTestDatabase, type Db } from "@paperclipai/db";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -27,6 +28,25 @@ describe("a person writes on a task", () => {
     vi.unstubAllEnvs();
   });
   afterAll(async () => { await db?.$client.end(); await pg?.cleanup(); });
+
+  it("lets a person restart a blocked task after a Claude Code version failure", async () => {
+    const t = await setup();
+    const { id } = await t.issue("blocked");
+    await db.update(agents).set({ adapterType: "claude_local", adapterConfig: { model: "claude-fable-5-2", engine: "acp" } })
+      .where(eq(agents.id, t.work.agentId));
+    await db.insert(heartbeatRuns).values({ ...t.work, issueId: id, status: "failed", startedAt: new Date(), finishedAt: new Date(),
+      errorCode: "claude_cli_version_incompatible", resultJson: { claudeCodeEngine: "acp" }, contextSnapshot: { issueId: id } });
+    // Stop at queued so the test never sends the request to an outside model.
+    closeProcessRunAdmission();
+    try {
+      await t.comment(id);
+      await expect.poll(async () => (await t.runs(id)).map(run => run.status)).toContain("queued");
+    } finally {
+      // A later test can resume the whole server. Keep this queued fixture offline.
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.work.agentId));
+      resetProcessRunAdmissionForTests();
+    }
+  });
 
   async function setup(count = 1, heartbeat = {}, adapterConfig: Record<string, unknown> = { command: "true" }) {
     const users = Array.from({ length: count }, () => randomUUID()), owner = users[0]!;

@@ -4972,6 +4972,17 @@ export function issueRoutes(
     return row?.sourceTrust ?? null;
   }
 
+  // The compatibility check still gates automated retries. A direct board
+  // message asks for a new attempt, not a replay of the failed run.
+  async function versionBlocksComment(issue: Parameters<typeof readTaskClaudeCodeRetryBlock>[1],
+    actor: ReturnType<typeof getActorInfo>, overrides?: unknown) {
+    if (!await readTaskClaudeCodeRetryBlock(db, issue, overrides)) return false;
+    if (actor.actorType !== "user" || actor.runId) return true;
+    const [org] = await db.select({ serviceUsers: companies.serviceAccountUserIds })
+      .from(companies).where(eq(companies.id, issue.companyId));
+    return !org || org.serviceUsers.includes(actor.actorId);
+  }
+
   async function cancelScheduledRetrySupersededByComment(input: {
     scheduledRetryRunId: string | null | undefined;
     issue: { id: string; companyId: string };
@@ -17407,7 +17418,7 @@ export function issueRoutes(
         });
       // Fork: an agent's note cannot reopen a task awaiting a person's policy decision.
       const commentWakeBlocked = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
-        (Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides)) ||
+        (await versionBlocksComment(existing, actor, updateFields.assigneeAdapterOverrides) ||
           (actor.actorType === "agent" && await refusedTaskAwaitsPerson(db, existing)));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
@@ -23393,7 +23404,7 @@ export function issueRoutes(
       // Fork: keep the comment, but not its request to restart a refused task.
       const [claudeCodeRetryBlock, executionBlocker, policyRefused] = isBlocked
         ? await Promise.all([
-            readTaskClaudeCodeRetryBlock(db, issue),
+            versionBlocksComment(issue, actor),
             getExecutionBlocker(db, issue.companyId, issue.id),
             actor.actorType === "agent" && refusedTaskAwaitsPerson(db, issue),
           ])
