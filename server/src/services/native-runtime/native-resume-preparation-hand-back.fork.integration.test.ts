@@ -23,6 +23,7 @@ import { currentControllerProcess } from "../controller-process-identity.js";
 import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, NativeControllerRecoveryWaitingError, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 import { waitForWarmPredecessorOfSameRunRetry } from "./remote-warm-session-recovery.js";
 import { predecessorWarmOwner } from "./native-restart-recovery.js";
+import { noteConversationSource } from "./conversation-copies.fork.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -112,13 +113,17 @@ describe("a same-run retry whose preparation fails before provider work", () => 
     }
   }
 
-  it("hands the run back to its same-run retry instead of leaving it leased and silent", async () => {
-    const { runId, environment } = await waitingRetry();
+  it.each([false, true])("hands the run back to its same-run retry instead of leaving it leased and silent (source noted: %s)", async noted => {
+    const { companyId, agentId, issueId, runId, environment } = await waitingRetry();
+    const [prior] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
+      nativeSessionId: randomUUID(), runtimeMode: "native", driverKind: "pi_rpc", status: "succeeded",
+      createdAt: new Date(Date.now() - 60_000), startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 50_000) }).returning();
     // The step that failed on the holder tonight was its agent-files copy; any failure before provider work is the same.
     const failedPreparations: string[] = [];
     const readOwner = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]!);
     await retryWith(environment, async () => {
       failedPreparations.push(runId);
+      if (noted && failedPreparations.length === 1) await noteConversationSource(db, prior!, runId);
       throw new Error("agent_files_copy_insert_failed");
     }, async heartbeat => {
       heartbeat.scheduleNativeSessionResumeDispatch(runId, new Date());
@@ -143,6 +148,9 @@ describe("a same-run retry whose preparation fails before provider work", () => 
       // keeps the session (the continuity tests cover what follows from this).
       const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       expect(failed.contextSnapshot).toMatchObject({ resumePreparationExhausted: true });
+      const note = failed.contextSnapshot?.paperclipConversationSource as Record<string, string> | undefined;
+      if (noted) expect(Date.parse(note![runId]!)).toBe(+prior!.startedAt!);
+      else expect(note).toBeUndefined();
       expect(failedOnlyOnControllerLease(failed)).toBe(true);
     });
   }, 90_000);

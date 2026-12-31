@@ -2,7 +2,8 @@
 // Its name holds only the company and the run, so that it can be found whatever else has changed, also when no receipt was ever written:
 // the copy is stored first, and the receipt only once the work folder is saved.
 // It is a copy of a trace. So it is queued as one, and goes when run logs go: while deletion is switched off it waits with them.
-import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { heartbeatRuns, storedObjectDeletions, workspaceOperations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 
@@ -21,32 +22,67 @@ export const companyConversationCopiesSql = (companyId: string) => sql`select ${
 export const conversationCopyRemainsSql = (run: { id: unknown; companyId: unknown }) => sql`exists (select 1 from ${workspaceOperations} saved
   where saved.company_id = ${run.companyId} and saved.heartbeat_run_id = ${run.id} and saved.metadata ? 'conversationObject')`;
 
+// As in last-saved-turn: a queued run can start after one created later. Keep full database precision.
+// Only a proved /new boundary separates two runs: a fresh session can still read its predecessor.
+const other = alias(heartbeatRuns, "other_run");
+type Turn = typeof heartbeatRuns | typeof other;
+function canFollow(first: Turn, next: Turn) {
+  const order = (t: Turn) => sql`(coalesce(${t.startedAt}, ${t.createdAt}), ${t.createdAt}, ${t.id})`;
+  const generation = (t: Turn) => sql`${t.contextSnapshot}->>'conversationSessionGeneration'`;
+  return sql`${order(next)} >= ${order(first)} and (${generation(first)} is null or ${generation(next)} is null
+    or ${generation(first)} = ${generation(next)})`;
+}
+
 /**
  * The content of this run is deleted. A copy holds the turns before its own as well, and a new conversation can have read an earlier copy. So the
  * copies of later runs on the task go too, as their handoffs do (run-copies.ts). The receipts go at once: nobody is given such a copy any more.
  */
 export async function forgetConversationCopies(tx: Db, companyId: string, runId: string): Promise<boolean> {
-  const [run] = await tx.select({ issueId: heartbeatRuns.nativeIssueId, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  if (!run) return false;
-  const concerned = and(eq(heartbeatRuns.companyId, companyId), mayHaveCopySql, or(eq(heartbeatRuns.id, runId),
-    run.issueId ? and(eq(heartbeatRuns.nativeIssueId, run.issueId), gte(heartbeatRuns.createdAt, run.createdAt)) : undefined));
+  const concerned = tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(other, and(eq(other.id, runId), eq(other.companyId, companyId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), mayHaveCopySql, or(eq(heartbeatRuns.id, runId),
+      and(eq(heartbeatRuns.nativeIssueId, other.nativeIssueId), canFollow(other, heartbeatRuns)))));
   await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key) select ${heartbeatRuns.companyId}, 'saved_response', ${keySql} from ${heartbeatRuns}
-    where ${concerned} and not exists (select 1 from ${storedObjectDeletions} queued where queued.company_id = ${companyId} and queued.object_key = ${keySql})`);
+    where ${inArray(heartbeatRuns.id, concerned)} and not exists (select 1 from ${storedObjectDeletions} queued where queued.company_id = ${companyId} and queued.object_key = ${keySql})`);
   const named = await tx.update(workspaceOperations)
     .set({ metadata: sql`(${workspaceOperations.metadata} - 'conversationObject') || '{"earlierConversation":"deleted"}'::jsonb` })
     .where(and(eq(workspaceOperations.companyId, companyId), sql`${workspaceOperations.metadata} ? 'conversationObject'`,
-      inArray(workspaceOperations.heartbeatRunId, tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(concerned))))
+      inArray(workspaceOperations.heartbeatRunId, concerned)))
     .returning({ id: workspaceOperations.id });
   return named.length > 0;
 }
 
+type Source = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId">;
+// contentDeletedAt is assigned BEFORE commit. A new session may read an old file while the
+// deletion is still invisible. Carry the oldest possible source across each file handoff.
+// A retry can copy a context into another run. Only the entry under the row's OWN id counts.
+const since = (run: Source) => sql`(select min(least(coalesce(own.started_at, own.created_at),
+    (own.context_snapshot->'paperclipConversationSource'->>(own.id::text))::timestamptz))
+  from ${heartbeatRuns} own where own.company_id = ${run.companyId} and own.native_issue_id = ${run.nativeIssueId}
+    and own.native_session_id = ${run.nativeSessionId})`;
+
+// Commit before placement. A repeated attempt can only move the bound back. This is not
+// evidence of workspace activity and retains neither the source's id nor any of its words.
+export async function noteConversationSource(db: Db, run: Source, recipient: string) {
+  if (!run.nativeIssueId || !run.nativeSessionId) throw new Error("conversation_source_missing");
+  const note = sql`(${heartbeatRuns.contextSnapshot}->'paperclipConversationSource'->>(${heartbeatRuns.id}::text))::timestamptz`;
+  const [written] = await db.update(heartbeatRuns).set({
+    contextSnapshot: sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), '{paperclipConversationSource}',
+      jsonb_build_object(${heartbeatRuns.id}::text, least(${note}, ${since(run)})))`,
+  }).where(and(eq(heartbeatRuns.id, recipient), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+    eq(heartbeatRuns.nativeIssueId, run.nativeIssueId), isNotNull(heartbeatRuns.nativeSessionId), eq(heartbeatRuns.status, "running")))
+    .returning({ recorded: sql<boolean>`${note} is not null` });
+  if (!written?.recorded) throw new Error("conversation_source_not_recorded");
+}
+
 /** Content that this conversation can hold was deleted while it lasted: that of one of its own turns, or of one whose copy it was given to read. */
-export async function conversationHoldsDeletedContent(db: Pick<Db, "select">, run: { companyId: string; nativeIssueId: string | null; nativeSessionId: string | null }): Promise<boolean> {
+export async function conversationHoldsDeletedContent(db: Pick<Db, "select">, run: Source): Promise<boolean> {
   if (!run.nativeIssueId || !run.nativeSessionId) return false;
-  const [deleted] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
-    sql`(${heartbeatRuns.resultJson}->>'contentDeletedAt')::timestamptz >= (select min(coalesce(own.started_at, own.created_at)) from ${heartbeatRuns} own
-      where own.company_id = ${run.companyId} and own.native_issue_id = ${run.nativeIssueId} and own.native_session_id = ${run.nativeSessionId})`)).limit(1);
+  const [deleted] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(other, and(eq(other.companyId, run.companyId), eq(other.id, run.id)))
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, run.nativeIssueId),
+      sql`${heartbeatRuns.resultJson} ? 'contentDeletedAt'`, canFollow(heartbeatRuns, other),
+      sql`(${heartbeatRuns.resultJson}->>'contentDeletedAt')::timestamptz >= ${since(run)}`)).limit(1);
   return deleted !== undefined;
 }
 
