@@ -766,6 +766,8 @@ export {
   rotateSecretSchema,
   secretBindingTargetSchema,
   updateSecretSchema,
+  updateAgentSecretBindingPolicySchema,
+  type UpdateAgentSecretBindingPolicy,
   type CreateSecretBinding,
   type CreateSecret,
   type CreateUserSecretDefinition,
