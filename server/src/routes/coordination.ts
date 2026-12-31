@@ -46,7 +46,9 @@ import {
   updateRequirement,
   upsertRequirement,
   upsertRoutineEventTrigger,
+  type FiledTask,
 } from "../services/coordination/index.js";
+import { logActivitiesBatch } from "../services/activity-log.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { agentPersonInCompany } from "./agent-person-authz.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
@@ -145,6 +147,15 @@ export function coordinationRoutes(
       entityId,
       details,
     });
+  }
+
+  /** Fork: a task filed under a responsibility while it was made gets the entry there that `POST /responsibilities/:id/links` writes. */
+  async function logFiledTasks(req: Request, companyId: string, filed: FiledTask[]) {
+    const { actorType, actorId, agentId, runId, agentApiKeyId } = getActorInfo(req);
+    await logActivitiesBatch(db, filed.map(({ responsibilityId, linkId, issueId }) => ({
+      companyId, actorType, actorId, agentId, runId, agentApiKeyId, action: "responsibility.linked", entityType: "responsibility", entityId: responsibilityId,
+      details: { linkId, targetType: "issue", targetId: issueId },
+    })));
   }
 
   // ---------------------------------------------------------------------------
@@ -327,14 +338,16 @@ export function coordinationRoutes(
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     const body = requestRecordReviewSchema.parse(req.body);
+    const filed: FiledTask[] = [];
     const items = await requestRecordReview(
       db,
       companyId,
       req.params.recordId as string,
       body,
       actor,
-      { heartbeat },
+      { heartbeat, filed },
     );
+    await logFiledTasks(req, companyId, filed);
     await logCoordActivity(
       req,
       companyId,
@@ -402,7 +415,9 @@ export function coordinationRoutes(
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     const body = createCoordinatedTasksSchema.parse(req.body);
-    const created = await createCoordinatedTasks(db, companyId, body, actor, { heartbeat });
+    const filed: FiledTask[] = [];
+    const created = await createCoordinatedTasks(db, companyId, body, actor, { heartbeat, filed });
+    await logFiledTasks(req, companyId, filed);
     await logCoordActivity(
       req,
       companyId,

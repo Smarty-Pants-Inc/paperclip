@@ -2737,6 +2737,9 @@ export function heartbeatService(
         return;
       }
       const context = parseObject(run.contextSnapshot);
+      // Task preparation rebuilds paperclipWake in place, before we know whether
+      // this run will reuse its saved native input. Missing and null are distinct.
+      const recordedMcpAppContext = parseObject(context.paperclipWake).mcpAppContext;
       const hasChatFailedRunRetryKey = Object.hasOwn(context, "chatFailedRunRetry");
       const providerTraceRequested =
         parseObject(context.debug).providerTrace === "raw";
@@ -3865,7 +3868,7 @@ export function heartbeatService(
         }
         executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
           run, agent,
-          task: { issueId, issueLaunchConfiguration: issueContext, context, responsibleUserId, acceptedPlanContinuationWake,
+          task: { issueId, issueLaunchConfiguration: issueContext, context, recordedMcpAppContext, responsibleUserId, acceptedPlanContinuationWake,
             acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
             adoptingLiveRunner,
             liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,

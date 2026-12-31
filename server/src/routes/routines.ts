@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from "express";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { triggerUpdateActivityAction } from "../services/routine-trigger-update-plan.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
@@ -55,6 +56,12 @@ export function routineRoutes(
   const documentAnnotationsSvc = documentAnnotationService(db);
   const access = accessService(db);
   const routineDocumentKey = "description";
+
+  /** Fork: which of the fields that were sent are different now, for the activity log (person-decided-since.ts). */
+  function changedKeys(sent: object, before: object | null | undefined, after: object | null | undefined) {
+    const [was, is] = [before ?? {}, after ?? {}] as Record<string, unknown>[];
+    return Object.keys(sent).filter((key) => (key in was! || key in is!) && !isDeepStrictEqual(was![key], is![key])).sort();
+  }
 
   function parseBooleanQuery(value: unknown) {
     return value === true || value === "true" || value === "1";
@@ -584,6 +591,11 @@ export function routineRoutes(
       details: {
         title: updated?.title ?? routine.title,
         ...(actsFor ? { onBehalfOfUserId: actsFor } : {}),
+        // Fork: read by person-decided-since.ts. The row keeps only its last state. The schedule is no field of it; the version is. A routine
+        // without an agent is paused, so its status can change along with the agent.
+        changedKeys: [...changedKeys({ ...req.body, status: req.body.status }, routine, updated),
+          ...(req.body.schedule !== undefined && updated && updated.latestRevisionId !== routine.latestRevisionId ? ["schedule"] : [])],
+        ...(req.body.status !== undefined ? { previousStatus: routine.status, status: updated?.status ?? routine.status } : {}),
         ...(req.body.responsibleUserId !== undefined ? {
           previousResponsibleUserId: updated?.previousResponsibleUserId,
           responsibleUserId: updated?.responsibleUserId,
@@ -781,7 +793,10 @@ export function routineRoutes(
       action: triggerUpdateActivityAction(req.body),
       entityType: "routine",
       entityId: routine.id,
-      details: { triggerId: trigger.id, kind: updated?.trigger.kind ?? trigger.kind },
+      details: { triggerId: trigger.id, kind: updated?.trigger.kind ?? trigger.kind,
+        // Fork: read by person-decided-since.ts. Whether it was turned on or off.
+        changedKeys: changedKeys(req.body, trigger, updated?.trigger),
+        ...(updated ? { enabled: updated.trigger.enabled, archived: updated.trigger.archived, setupPending: updated.trigger.setupPending } : {}) },
     });
     if (updated) {
       await recordRoutineRevisionCreated(req, {

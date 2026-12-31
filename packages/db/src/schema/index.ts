@@ -297,9 +297,16 @@ export {
   type PrimaryAgentLinkEndedReason,
   type PrimaryAgentLinkMadeByKind,
   type PrimaryAgentLinkPeerRefusal,
+  type PrimaryAgentLinkTrustedKey,
 } from "./primary_agent_links.js";
 export { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
 export { primaryAgentLinkMessages } from "./primary_agent_link_messages.js";
+export { activityPluginCallers } from "./activity_plugin_callers.js";
+export {
+  primaryAgentLinkActs,
+  type PrimaryAgentLinkActDirection,
+  type PrimaryAgentLinkActRowState,
+} from "./primary_agent_link_acts.js";
 
 export { chatVoiceReports } from "./chat_voice_reports.js";
 

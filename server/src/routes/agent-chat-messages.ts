@@ -9,6 +9,8 @@ import {
   sendPrimaryAgentLinkMessage,
 } from "../services/primary-agent-link-messages.js";
 import { assertCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
+import { readPrimaryAgentLinkAct, sendPrimaryAgentLinkAct } from "../services/primary-agent-link-acts.js";
+import { PrimaryAgentLinkSenderRefusal } from "../services/primary-agent-link-sender.js";
 
 export function agentChatMessageRoutes(db: Db) {
   const router = Router();
@@ -28,7 +30,7 @@ export function agentChatMessageRoutes(db: Db) {
 }
 
 /**
- * A primary agent's own links to the same person's primary agents in other companies, and its messages over them.
+ * A primary agent's own links to the same person's primary agents in other companies, and its messages and acts over them.
  * Only an agent on a live, task-bound run, for the run's one responsible person, whose primary agent it is now.
  */
 export function agentPrimaryAgentLinkMessageRoutes(db: Db) {
@@ -45,10 +47,10 @@ export function agentPrimaryAgentLinkMessageRoutes(db: Db) {
     };
   };
   const answer = (res: Response, error: unknown) => {
-    if (!(error instanceof PrimaryAgentLinkMessageRefusal)) throw error;
+    if (!(error instanceof PrimaryAgentLinkMessageRefusal) && !(error instanceof PrimaryAgentLinkSenderRefusal)) throw error;
     res.status(error.status).json({ error: error.message, code: error.code });
   };
-  // Both answers tell of the person's private thread: an agent's client keeps no file of them.
+  // These answers tell of the person's private thread: an agent's client keeps no file of them.
   router.get("/agents/me/primary-agent-links", async (req, res) => {
     markPrivateThreadAnswer(req, res, { originKind: PRIMARY_AGENT_LINK_ORIGIN_KIND });
     try {
@@ -62,6 +64,23 @@ export function agentPrimaryAgentLinkMessageRoutes(db: Db) {
     try {
       const { receipt, created } = await sendPrimaryAgentLinkMessage(db, actorOf(req), req.params.linkId as string, req.body);
       res.status(created ? 201 : 200).json(receipt);
+    } catch (error) {
+      answer(res, error);
+    }
+  });
+  router.post("/agents/me/primary-agent-links/:linkId/acts", async (req, res) => {
+    markPrivateThreadAnswer(req, res, { originKind: PRIMARY_AGENT_LINK_ORIGIN_KIND });
+    try {
+      const { receipt, created } = await sendPrimaryAgentLinkAct(db, actorOf(req), req.params.linkId as string, req.body);
+      res.status(created ? 201 : 200).json(receipt);
+    } catch (error) {
+      answer(res, error);
+    }
+  });
+  router.get("/agents/me/primary-agent-links/:linkId/acts/:actId", async (req, res) => {
+    markPrivateThreadAnswer(req, res, { originKind: PRIMARY_AGENT_LINK_ORIGIN_KIND });
+    try {
+      res.json(await readPrimaryAgentLinkAct(db, actorOf(req), req.params.linkId as string, req.params.actId as string));
     } catch (error) {
       answer(res, error);
     }

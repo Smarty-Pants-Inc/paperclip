@@ -2,9 +2,9 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
+import { documentAnnotationComments, documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -119,6 +119,46 @@ export const issueDocumentSelect = {
   createdAt: documents.createdAt,
   updatedAt: documents.updatedAt,
 };
+
+/**
+ * Fork: which agents wrote this document and since when, and when each person last changed it or put a note on it. Its versions and notes
+ * go with it, so the entry of its deletion keeps this (person-decided-since.ts). The lock holds back a note that arrives at this moment.
+ * The people are a list: as the name of a field, an id that ends like the name of a secret would have its time blanked in the log.
+ */
+async function whoHadBeenThere(tx: Db, document: { id: string; companyId: string; createdByAgentId: string | null; createdAt: Date }) {
+  await tx.select({ id: documents.id }).from(documents).where(and(eq(documents.id, document.id), eq(documents.companyId, document.companyId))).for("update");
+  const versions = await tx.select({
+    agentId: documentRevisions.createdByAgentId,
+    userId: documentRevisions.createdByUserId,
+    first: sql`min(${documentRevisions.createdAt})`.mapWith(documentRevisions.createdAt),
+    last: sql`max(${documentRevisions.createdAt})`.mapWith(documentRevisions.createdAt),
+  }).from(documentRevisions)
+    .where(and(eq(documentRevisions.companyId, document.companyId), eq(documentRevisions.documentId, document.id),
+      or(isNotNull(documentRevisions.createdByAgentId), isNotNull(documentRevisions.createdByUserId))))
+    .groupBy(documentRevisions.createdByAgentId, documentRevisions.createdByUserId);
+  const notes = await tx.select({
+    userId: documentAnnotationComments.authorUserId,
+    last: sql`max(greatest(${documentAnnotationComments.createdAt}, ${documentAnnotationComments.updatedAt}))`.mapWith(documentAnnotationComments.createdAt),
+  }).from(documentAnnotationComments)
+    .where(and(eq(documentAnnotationComments.companyId, document.companyId), eq(documentAnnotationComments.documentId, document.id),
+      isNotNull(documentAnnotationComments.authorUserId), isNull(documentAnnotationComments.authorAgentId)))
+    .groupBy(documentAnnotationComments.authorUserId);
+  const writtenByAgents: Record<string, string> = {};
+  const lastTouched = new Map<string, string>();
+  const wrote = (agentId: string, at: Date) => {
+    if (!writtenByAgents[agentId] || at.toISOString() < writtenByAgents[agentId]) writtenByAgents[agentId] = at.toISOString();
+  };
+  const touched = (userId: string, at: Date) => {
+    if (at.toISOString() > (lastTouched.get(userId) ?? "")) lastTouched.set(userId, at.toISOString());
+  };
+  if (document.createdByAgentId) wrote(document.createdByAgentId, document.createdAt);
+  for (const { agentId, userId, first, last } of versions) {
+    if (agentId) wrote(agentId, first);
+    else if (userId) touched(userId, last);
+  }
+  for (const { userId, last } of notes) if (userId) touched(userId, last);
+  return { writtenByAgents, lastTouchedByUsers: [...lastTouched].map(([userId, at]) => ({ userId, at })) };
+}
 
 export function documentService(db: Db) {
   const filterSystemDocuments = <T extends { key: string }>(rows: T[], includeSystem: boolean) =>
@@ -1058,12 +1098,14 @@ export function documentService(db: Db) {
         }
 
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
+        const history = await whoHadBeenThere(tx as unknown as Db, existing);
         await tx.delete(issueDocuments).where(eq(issueDocuments.documentId, existing.id));
         await notifyStatusCardIssueChange(tx, existing.companyId);
         await tx.delete(documents).where(eq(documents.id, existing.id));
 
         return {
           ...existing,
+          ...history,
           body: existing.latestBody,
           latestRevisionId: existing.latestRevisionId ?? null,
         };

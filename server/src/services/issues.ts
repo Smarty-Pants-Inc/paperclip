@@ -1,7 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
-import { withoutSenderCredential, type MessageCredential } from "./message-credential.js";
+import { markAfterChange, withoutSenderCredential, type MessageCredential } from "./message-credential.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -17431,6 +17431,8 @@ export function issueService(db: Db) {
     createAttachment: async (input: {
       issueId: string;
       issueCommentId?: string | null;
+      /** The kind of sign-in that adds the file (messageCredentialOf). */
+      senderCredential?: MessageCredential | null;
       issueLevel?: boolean;
       provider: string;
       objectKey: string;
@@ -17499,11 +17501,13 @@ export function issueService(db: Db) {
                 authorAgentId: issueComments.authorAgentId,
                 createdByRunId: issueComments.createdByRunId,
                 metadata: issueComments.metadata,
+                senderCredential: issueComments.senderCredential,
               })
               .from(issueComments)
               .where(
                 and(
                   eq(issueComments.id, input.issueCommentId),
+                  eq(issueComments.companyId, issue.companyId),
                   isNull(issueComments.deletedAt),
                 ),
               )
@@ -17592,6 +17596,13 @@ export function issueService(db: Db) {
             originatingRunId: registeredRunId,
           })
           .returning();
+        // A file is part of the message: from another kind of sign-in, the mark no longer says who sent all of it.
+        const mark = parentComment?.senderCredential ?? null;
+        const markNow = markAfterChange(mark, input.senderCredential);
+        if (parentComment && mark && markNow !== mark) {
+          await tx.update(issueComments).set({ senderCredential: markNow }).where(and(eq(issueComments.id, parentComment.id),
+            eq(issueComments.companyId, issue.companyId), eq(issueComments.senderCredential, mark)));
+        }
         const contentPath = `/api/attachments/${attachment.id}/content`;
         const [artifactWorkProduct] = registeredRunId
           ? await tx

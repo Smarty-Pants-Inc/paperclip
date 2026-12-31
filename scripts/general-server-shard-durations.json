@@ -2989,6 +2989,7 @@
     "server/src/__tests__/plugin-task-owner-speed.test.ts": 10466,
     "server/src/__tests__/primary-agent-account-links.fork.integration.test.ts": 64105,
     "server/src/__tests__/primary-agent-admin-set.fork.integration.test.ts": 14354,
+    "server/src/__tests__/primary-agent-link-acts.fork.integration.test.ts": 1640000,
     "server/src/__tests__/primary-agent-link-messages.fork.integration.test.ts": 134004,
     "server/src/__tests__/primary-agent-link-privacy.fork.integration.test.ts": 20153,
     "server/src/__tests__/primary-agent-link-readers.fork.integration.test.ts": 62585,

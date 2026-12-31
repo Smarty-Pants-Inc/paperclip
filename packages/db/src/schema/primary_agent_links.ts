@@ -7,6 +7,16 @@ import { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
 
 export type PrimaryAgentLinkEndedReason = "membership_ended" | "primary_agent_replaced";
 export type PrimaryAgentLinkMadeByKind = "admin" | "person";
+/** One key of the other company that a half trusts for acts: its id, its public key's thumbprint, and how it came to be trusted. */
+export type PrimaryAgentLinkTrustedKey = {
+  kid: string;
+  /** RFC 7638 SHA-256 thumbprint of the public key: a key id that later names another key is not trusted. */
+  thumbprint: string;
+  via: "make" | "reissue" | "first_pairing" | "succession";
+  /** For a succession: the trusted key whose signed statement named this one. */
+  vouchedBy: string | null;
+  at: string;
+};
 export type PrimaryAgentLinkPeerRefusal = "stopped" | "paused";
 
 /**
@@ -71,6 +81,18 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   /** The other half's refusals of this half's statements in a row; the second marks the half "needs re-issue". */
   assertionRefusalCount: integer("assertion_refusal_count").notNull().default(0),
   threadIssueId: uuid("thread_issue_id").references(() => issues.id, { onDelete: "set null" }),
+  /**
+   * The other company's link keys this half trusts for acts: those read at a re-issue, or once the other server confirmed
+   * the first `hello` of a make or a remake (or, when they could not be read, the key of the first statement verified
+   * after it), and those a statement signed by a key
+   * already trusted named by thumbprint. Null until the first trust decision is recorded. Elapsed time never adds one.
+   */
+  trustedKeys: jsonb("trusted_keys").$type<PrimaryAgentLinkTrustedKey[]>(),
+  trustRecordedAt: timestamp("trust_recorded_at", { withTimezone: true }),
+  /** Set when an act came signed with a key that has no trusted path: acts wait for an instance admin's re-issue. */
+  actsReissueNeededAt: timestamp("acts_reissue_needed_at", { withTimezone: true }),
+  /** The exchange kinds the other server listed in its last confirming answer to this half's `hello`. */
+  peerKinds: jsonb("peer_kinds").$type<string[]>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
@@ -114,6 +136,25 @@ export const primaryAgentLinkAuditEvents = pgTable("primary_agent_link_audit_eve
   claimedMessageId: uuid("claimed_message_id"),
   wakeRequestId: uuid("wake_request_id"),
   stopKind: text("stop_kind"),
+  /**
+   * For an act: its id on both servers; the operation's listed name, or `unlisted` for an operation that is not on this
+   * server's list; the status it settled with and its answer's size.
+   */
+  actId: uuid("act_id"),
+  operation: text("operation"),
+  httpStatus: integer("http_status"),
+  sizeBytes: integer("size_bytes"),
+  /** On the sending server: the run and the task that sent the act. */
+  runId: uuid("run_id"),
+  taskId: uuid("task_id"),
+  /** On the receiving server: who the act came from, built only from this half's own stored fields. */
+  originLabel: text("origin_label"),
+  /** For an act: the hash of its request, the attempt (`run` or `status`) and when it settled; kept for the audit's life. */
+  requestSha256: text("request_sha256"),
+  attempt: text("attempt"),
+  settledAt: timestamp("settled_at", { withTimezone: true }),
+  /** On the sending server: the person's chat message that started the run that sent the act. */
+  originCommentId: uuid("origin_comment_id"),
   /** The two generations the event was decided on: this half's and the other half's. */
   localGeneration: integer("local_generation"),
   peerGeneration: integer("peer_generation"),
@@ -164,14 +205,17 @@ export const primaryAgentLinkSigningKeys = pgTable("primary_agent_link_signing_k
 }));
 
 /**
- * Replay keys for accepted controls. The jti field holds kind, generation and an id digest. A newer
- * stop can cover older keys through their expiry, across restarts and server processes.
+ * Replay keys for accepted `hello`, `stop` and `act` statements. The jti field holds kind, generation and an id
+ * digest. A newer stop can cover older `hello` and `stop` keys through their expiry, across restarts and server
+ * processes. Acts are kept in their own group (`kind`).
  */
 export const primaryAgentLinkSeenStatements = pgTable("primary_agent_link_seen_statements", {
   id: uuid("id").primaryKey().defaultRandom(),
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   linkId: uuid("link_id").notNull().references(() => primaryAgentLinks.id, { onDelete: "cascade" }),
   jti: text("jti").notNull(),
+  /** `act` for an act's statement; null for `hello` and `stop`. Each group has its own cap per half. */
+  kind: text("kind"),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({

@@ -140,6 +140,9 @@ export function responsibilityAreaRoutes(db: Db) {
       : await svc.update(row, req.body);
     await logAreaMutation(req, row.companyId, "responsibility_area.updated", row.id, {
       fields: Object.keys(req.body),
+      // Fork: read by person-decided-since.ts. Which of those fields are different now, and whose area it was.
+      changedKeys: Object.keys(req.body).filter((key) => row[key as keyof typeof row] !== updated[key as keyof typeof updated]),
+      proposedByAgentId: row.proposedByAgentId,
       ...(req.body.status !== undefined ? { fromStatus: row.status, toStatus: updated.status } : {}),
       ...(req.body.title !== undefined ? { fromTitle: row.title, toTitle: updated.title } : {}),
     });
@@ -181,6 +184,7 @@ export function responsibilityAreaRoutes(db: Db) {
     }
     await logAreaMutation(req, row.companyId, "responsibility_area.deleted", row.id, {
       title: row.title,
+      proposedByAgentId: row.proposedByAgentId,
       ...(query.moveResponsibilitiesTo ? { movedResponsibilitiesTo: query.moveResponsibilitiesTo, moved: removed.moved } : {}),
       ...(confirmationId ? { confirmationInteractionId: confirmationId } : {}),
     });

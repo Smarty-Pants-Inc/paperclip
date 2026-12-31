@@ -1423,7 +1423,7 @@ export function builtInAgentService(db: Db) {
     return resumed as Agent;
   }
 
-  async function createOrResetRoutine(agent: Agent, definition: BuiltInAgentDefinition, existing: Routine | null, mode: "reconcile" | "reset") {
+  async function createOrResetRoutine(agent: Agent, definition: BuiltInAgentDefinition, existing: Routine | null, mode: "reconcile" | "reset", pressedBy?: AuthorizationActor) {
     const routine = definition.bundle!.routine;
     const actor = { agentId: null, userId: "built-in-bundles", requester: null };
     const nextRoutine = existing
@@ -1482,8 +1482,10 @@ export function builtInAgentService(db: Db) {
     }
     await logActivity(db, {
       companyId: agent.companyId,
-      actorType: "system",
-      actorId: "built-in-bundles",
+      // Fork: it names whoever pressed Reset, Reconcile or Set up (person-decided-since.ts). What the server reconciles by itself stays the system's.
+      ...(pressedBy?.type === "board" && pressedBy.userId ? { actorType: "user" as const, actorId: pressedBy.userId }
+        : pressedBy?.type === "agent" && pressedBy.agentId ? { actorType: "agent" as const, actorId: pressedBy.agentId, agentId: pressedBy.agentId, runId: pressedBy.runId ?? null }
+          : { actorType: "system" as const, actorId: "built-in-bundles" }),
       action: mode === "reset" ? "built_in_agent.routine_reset" : "built_in_agent.routine_reconciled",
       entityType: "routine",
       entityId: nextRoutine.id,
@@ -1496,7 +1498,7 @@ export function builtInAgentService(db: Db) {
     return nextRoutine;
   }
 
-  async function materializeRoutine(agent: Agent, definition: BuiltInAgentDefinition, mode: "reconcile" | "reset") {
+  async function materializeRoutine(agent: Agent, definition: BuiltInAgentDefinition, mode: "reconcile" | "reset", actor?: AuthorizationActor) {
     const bundle = definition.bundle!;
     const stock = routineDefaultsHash(bundle.routine, bundle.routine.triggers);
     const { binding, routine, triggers } = await getRoutineByBinding(agent.companyId, definition);
@@ -1522,7 +1524,7 @@ export function builtInAgentService(db: Db) {
       || currentState.stockStatus === "missing"
       || currentState.stockStatus === "stock_update_available";
     const nextRoutine = shouldWrite
-      ? await createOrResetRoutine(agent, definition, routine, mode)
+      ? await createOrResetRoutine(agent, definition, routine, mode, actor)
       : routine!;
     await upsertManagedResourceBinding({
       companyId: agent.companyId,
@@ -1622,6 +1624,8 @@ export function builtInAgentService(db: Db) {
     mode: "reconcile" | "reset",
     resources?: Array<"instructions" | "skill" | "routine">,
     actor?: AuthorizationActor,
+    /** Fork: whoever pressed it. Only the routine's entry goes by this one; who resets also decides about the instructions. */
+    pressedBy: AuthorizationActor | undefined = actor,
   ) {
     if (!definition.bundle) return [];
     const selected = new Set(resources ?? ["instructions", "skill", "routine"]);
@@ -1638,7 +1642,7 @@ export function builtInAgentService(db: Db) {
     const refreshedAfterSkill = await agentSvc.getById(agent.id) as Agent | null;
     if (!refreshedAfterSkill) throw notFound("Built-in agent not found");
     const routine = selected.has("routine")
-      ? await materializeRoutine(refreshedAfterSkill, definition, mode)
+      ? await materializeRoutine(refreshedAfterSkill, definition, mode, pressedBy)
       : byKind.get("routine")!;
     return [instruction, skill, routine];
   }
@@ -1738,9 +1742,12 @@ export function builtInAgentService(db: Db) {
     companyId: string,
     key: string,
     input: BuiltInAgentProvisionInput = {},
-    options: { isRaceRetry?: boolean; createdByUserId?: string | null; createdByAgentId?: string | null } = {},
+    options: { isRaceRetry?: boolean; createdByUserId?: string | null; createdByAgentId?: string | null; pressedBy?: AuthorizationActor } = {},
   ) {
     const definition = requireBuiltInAgentDefinition(key);
+    // Fork: for the routine's entry. Set up hands over only who asked for it.
+    const pressedBy: AuthorizationActor | undefined = options.pressedBy ?? (options.createdByAgentId ? { type: "agent", companyId, agentId: options.createdByAgentId }
+      : options.createdByUserId ? { type: "board", userId: options.createdByUserId } : undefined);
     await ensureCompany(companyId);
     const existing = await findSingleAgent(companyId, definition);
     const existingPendingApproval = existing?.status === "pending_approval";
@@ -1813,7 +1820,7 @@ export function builtInAgentService(db: Db) {
         return state(definition, updated as Agent);
       }
       await ensureBuiltInAgentDefaultGrants(updated as Agent, definition);
-      const resources = await reconcileBundleResources(updated as Agent, definition, "reconcile");
+      const resources = await reconcileBundleResources(updated as Agent, definition, "reconcile", undefined, undefined, pressedBy);
       return state(definition, await agentSvc.getById(existing.id) as Agent, resources);
     }
 
@@ -1849,7 +1856,7 @@ export function builtInAgentService(db: Db) {
       // and the partial unique index rejected ours. Re-run once; the winning
       // row now exists, so we take the update path instead of inserting again.
       if (!options.isRaceRetry && isBuiltInAgentMarkerConflict(error)) {
-        return ensure(companyId, key, input, { isRaceRetry: true, createdByUserId: options.createdByUserId, createdByAgentId: options.createdByAgentId });
+        return ensure(companyId, key, input, { isRaceRetry: true, createdByUserId: options.createdByUserId, createdByAgentId: options.createdByAgentId, pressedBy: options.pressedBy });
       }
       throw error;
     }
@@ -1869,7 +1876,7 @@ export function builtInAgentService(db: Db) {
     });
 
     await ensureBuiltInAgentDefaultGrants(created, definition);
-    const resources = await reconcileBundleResources(created, definition, "reconcile");
+    const resources = await reconcileBundleResources(created, definition, "reconcile", undefined, undefined, pressedBy);
     return state(definition, await agentSvc.getById(created.id) as Agent, resources);
   }
 
@@ -2065,6 +2072,12 @@ export function builtInAgentService(db: Db) {
       await routineSvc.updateTrigger(schedule.id, { enabled: false }, actor);
       await routineSvc.update(routine.id, { status: "paused" }, actor);
     }
+    // Fork: the entries that the routine's own page writes for the same change (person-decided-since.ts).
+    const status = enabled ? "active" : "paused";
+    const changed = (action: string, details: Record<string, unknown>) => logActivity(db, { companyId, actorType: actor.agentId ? "agent" : "user", actorId: actor.agentId ?? actor.userId ?? "board",
+      agentId: actor.agentId ?? null, runId: actor.runId ?? null, action, entityType: "routine", entityId: routine.id, details });
+    if (routine.status !== status) await changed("routine.updated", { title: routine.title, changedKeys: ["status"], previousStatus: routine.status, status });
+    if (schedule.enabled !== enabled) await changed("routine.trigger_updated", { triggerId: schedule.id, kind: schedule.kind, changedKeys: ["enabled"], enabled });
     return state(definition, await agentSvc.getById(agent.id) as Agent);
   }
 

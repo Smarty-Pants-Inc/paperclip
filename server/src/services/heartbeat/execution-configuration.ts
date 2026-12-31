@@ -107,6 +107,7 @@ export interface HeartbeatExecutionConfigurationInput {
     issueId: string | null;
     issueLaunchConfiguration?: PlainLaunchSources["issue"];
     context: Record<string, unknown>;
+    recordedMcpAppContext?: unknown;
     responsibleUserId: string | null;
     acceptedPlanContinuationWake: boolean;
     acceptedPlanWakeRoutingDecision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>> | null;
@@ -199,6 +200,16 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const time = createHeartbeatPreparationTiming(run.id);
   const { issueId, context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest } = input.task;
   const { selectedEnvironmentId, selectedEnvironmentForConfig, resolvedInstanceSettings, persistedNativeExecutionInput } = input.environment;
+  // A resumed native turn still sees its original input. Keep that opening's
+  // app note (including an absent field), not a later change to the view.
+  // Only the current view belongs in the cache for future turns.
+  function setWakeContext(connectorSkillInstructions: unknown, currentAppContext: unknown) {
+    const wake: Record<string, unknown> = { ...parseObject(context.paperclipWake), connectorSkillInstructions };
+    const note = persistedNativeExecutionInput ? input.task.recordedMcpAppContext : currentAppContext;
+    if (note === undefined) delete wake.mcpAppContext;
+    else wake.mcpAppContext = note;
+    context.paperclipWake = wake;
+  }
   const supersessions = Number(parseObject(run.resultJson?.configurationSupersession).attempt ?? 0);
   const configurationRows = !persistedNativeExecutionInput ? await readExecutionConfigurationRows(db, {
     companyId: agent.companyId, environmentId: selectedEnvironmentForConfig?.id ?? null, projectId: taskProjectContext?.id ?? null,
@@ -668,12 +679,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
         identityRedactor, identityReady: async () => undefined,
         aiValues: Promise.resolve(managedAiRuntime ? secretEnvironmentValues(cached.resolvedConfig.env, AI_AUTH_ENV_KEYS) : []),
       });
-      context.paperclipWake = {
-        ...wakeWithoutOpening(),
-        connectorSkillInstructions: cached.connectorSkillInstructions,
-        mcpAppContext: cached.mcpAppContext,
-        ...await githubReviewOpening(),
-      };
+      setWakeContext(cached.connectorSkillInstructions, cached.mcpAppContext);
+      context.paperclipWake = { ...wakeWithoutOpening(), ...await githubReviewOpening() };
       cached.runtimeConfig = await prepareConnectionInstructionDelivery({
         resolve: async () => cached.connectionInstructions,
         unavailable: cached.connectionInstructionOmissions,
@@ -1220,12 +1227,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const connectorDelivery = await time("configuration_connector_delivery", () => prepareConnectorSkillDelivery(connectorSkillConfig, agent.adapterType));
   // Always replace this runtime-only field; caller wake data cannot supply skills.
   // App context is server-owned too: a caller's wake data cannot supply it.
-  context.paperclipWake = {
-    ...wakeWithoutOpening(),
-    connectorSkillInstructions: connectorDelivery.instructions,
-    mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
-    ...await githubReviewOpening(),
-  };
+  const currentAppContext = preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null;
+  setWakeContext(connectorDelivery.instructions, currentAppContext);
+  context.paperclipWake = { ...wakeWithoutOpening(), ...await githubReviewOpening() };
   // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
   const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
   const canStoreWarmCache = Boolean(
@@ -1356,7 +1360,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         connectionInstructions,
         connectionInstructionOmissions: preparedInstructions.value.unavailable,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
-        mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
+        mcpAppContext: currentAppContext,
         skillSnapshotPatch: pendingSkillSnapshotPatch,
         resolvedSkillVersions,
         shadowedSkills: resolvedShadowedSkills,

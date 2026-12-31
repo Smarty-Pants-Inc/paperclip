@@ -76,6 +76,9 @@ export function PrimaryAgentLinks({ agent }: { agent: Agent }) {
                   </div>
                   <div className="text-sm text-muted-foreground" data-testid="primary-agent-link-state">
                     {primaryAgentLinkStateText(link)}
+                    {link.actsNeedReissue && (
+                      <span> · Model actions need an instance admin to re-issue this link.</span>
+                    )}
                   </div>
                   {/* What this primary agent is still running for the link appears here once messages exist. */}
                   {link.runningWork && link.runningWork.length > 0 ? (

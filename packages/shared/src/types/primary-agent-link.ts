@@ -51,7 +51,7 @@ export const PRIMARY_AGENT_LINK_PEER_REFUSALS = ["stopped", "paused"] as const;
 export type PrimaryAgentLinkPeerRefusal = (typeof PRIMARY_AGENT_LINK_PEER_REFUSALS)[number];
 
 /** What one server may send the other. `message` is registered by the messaging layer. */
-export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message", "account_link"] as const;
+export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message", "account_link", "act"] as const;
 export type PrimaryAgentLinkExchangeKind = (typeof PRIMARY_AGENT_LINK_EXCHANGE_KINDS)[number];
 
 export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
@@ -70,6 +70,9 @@ export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
   "company_setting_changed",
   "message_sent",
   "message_received",
+  "act_sent",
+  "act_received",
+  "acts_reissue_needed",
 ] as const;
 export type PrimaryAgentLinkAuditEventType = (typeof PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES)[number];
 
@@ -117,6 +120,7 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   // An agent's own routes (messages).
   notAPrimaryAgent: "not_a_primary_agent",
   notLinkPerson: "not_link_person",
+  responsiblePersonMismatch: "responsible_person_mismatch",
   runNotTaskBound: "run_not_task_bound",
   scopedCredential: "scoped_credential",
   sourcePrivate: "source_private",
@@ -228,6 +232,10 @@ export interface PrimaryAgentLink {
   pairConfirmed: boolean;
   reissueNeeded: boolean;
   reissueReason: string | null;
+  /** An act came signed with a key that has no trusted path: acts wait for a re-issue. Messages are not affected. */
+  actsNeedReissue: boolean;
+  /** The other company's keys this half trusts for acts, by id and how each came to be trusted. */
+  trustedKeys: Array<{ kid: string; via: string; at: string }> | null;
   threadIssueId: string | null;
   madeBy: string | null;
   /** How this half was made: an instance admin's admin route, or the signed-in person's own account link. */
@@ -265,6 +273,8 @@ export interface PrimaryAgentLinkForPerson {
   /** True only when the person's own Stop is set: they restart only what they stopped. */
   canRestart: boolean;
   canStop: boolean;
+  /** Acts on this link wait for an instance admin's re-issue; messages are not affected. */
+  actsNeedReissue: boolean;
   threadIssueId: string | null;
   peerConfirmedAt: string | null;
   /** When both halves last confirmed their generations. */
@@ -315,6 +325,22 @@ export interface PrimaryAgentLinkAuditEvent {
   stopKind: PrimaryAgentLinkStopKind | null;
   localGeneration: number | null;
   peerGeneration: number | null;
+  /** For an act: its id on both servers, its listed operation, the status it settled with and the answer's size. */
+  actId: string | null;
+  operation: string | null;
+  httpStatus: number | null;
+  sizeBytes: number | null;
+  /** On the sending server: the run and the task that sent the act. */
+  runId: string | null;
+  taskId: string | null;
+  /** On the receiving server: who the act came from, built from this half's own stored fields only. */
+  originLabel: string | null;
+  /** For an act: the hash of its request, the attempt and when it settled; kept for the audit's life. */
+  requestSha256: string | null;
+  attempt: string | null;
+  settledAt: string | null;
+  /** On the sending server: the person's chat message that started the run that sent the act. */
+  originCommentId: string | null;
   actorType: "user" | "agent" | "system";
   actorId: string;
   createdAt: string;
@@ -341,6 +367,15 @@ export interface PrimaryAgentLinkExchangeEnvelope {
   /** For `account_link`: the single-use token minted on the peer by the signed-in person. */
   claimId?: string;
   claimToken?: string;
+  /**
+   * For `act`: the act's id on both servers, the hash of its request, the attempt (`run` or `status`), and for
+   * `run` the operation and its arguments.
+   */
+  actId?: string;
+  requestSha256?: string;
+  attempt?: "run" | "status";
+  operation?: string;
+  arguments?: Record<string, string | number | boolean | null>;
 }
 
 /** The claims of a signed link statement. */
@@ -356,4 +391,11 @@ export interface PrimaryAgentLinkAssertionClaims {
   nbf: number;
   exp: number;
   jti: string;
+  /**
+   * Only from a half that an instance admin made and that is confirmed at that moment, and never in a `stop`:
+   * the keys the sending company publishes for links now (its active key and a planned next one), each by id and
+   * public-key thumbprint, signed by the key that signs this statement. A receiver that verified the statement with a
+   * key it already trusts for acts trusts these too: each next key is vouched for by the key before it.
+   */
+  link_keys?: Array<{ kid: string; thumbprint: string }>;
 }

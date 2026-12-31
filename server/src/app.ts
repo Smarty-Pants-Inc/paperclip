@@ -204,6 +204,10 @@ import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes, agentPrimaryAgentLinkMessageRoutes } from "./routes/agent-chat-messages.js";
 import { startPrimaryAgentLinkMessageWork } from "./services/primary-agent-link-messages.js";
+import {
+  configurePrimaryAgentLinkActDispatch, createPrimaryAgentLinkActDispatch, purgeExpiredPrimaryAgentLinkActReceipts,
+  startPrimaryAgentLinkActRecovery, schedulePrimaryAgentLinkActReceiptPurge,
+} from "./services/primary-agent-link-acts.js";
 import { activityRoutes } from "./routes/activity.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -558,6 +562,7 @@ export async function createApp(
     localPluginDir?: string;
     pluginMigrationDb?: Db;
     pluginWorkerManager?: PluginWorkerManager;
+    primaryAgentLinkSessionMode?: "reset" | "refuse";
     decisionServiceOptions: DecisionServiceOptions;
     betterAuthHandler?: express.RequestHandler;
     passwordAuthDisabled?: boolean;
@@ -892,6 +897,14 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
+  // An act over a primary agent link runs its one call through these same routes, as the acting primary agent.
+  configurePrimaryAgentLinkActDispatch(db, createPrimaryAgentLinkActDispatch(api, app.locals), opts.primaryAgentLinkSessionMode);
+  // A purge failure must never prevent recovery of unanswered acts.
+  const stopPrimaryAgentLinkActRecovery = startPrimaryAgentLinkActRecovery(db);
+  void purgeExpiredPrimaryAgentLinkActReceipts(db).catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act receipt purge failed");
+  });
+  const stopPrimaryAgentLinkActReceiptPurge = schedulePrimaryAgentLinkActReceiptPurge(db);
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
   // Apply the conversation gate before dispatching any /issues/:id route.
@@ -1730,6 +1743,8 @@ export async function createApp(
   let appServicesShutdown: Promise<void> | null = null;
   const shutdownAppServices = (): Promise<void> => {
     if (appServicesShutdown) return appServicesShutdown;
+    stopPrimaryAgentLinkActReceiptPurge();
+    const linkDrain = stopPrimaryAgentLinkActRecovery();
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
       stopPluginWorkerSync?.();
       await loader.stopActivationTimeoutRecovery();
@@ -1767,7 +1782,7 @@ export async function createApp(
         if (serverMetrics) stopServerMetrics(serverMetrics);
         await prewarmShutdown;
       });
-    });
+    }).finally(() => linkDrain);
     return appServicesShutdown;
   };
   app.locals.paperclipShutdown = shutdownAppServices;

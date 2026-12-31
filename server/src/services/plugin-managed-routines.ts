@@ -1,7 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityPluginCallers,
   agents,
+  heartbeatRuns,
   pluginManagedResources,
   plugins,
   projects,
@@ -17,9 +19,10 @@ import type {
   RoutineManagedByPlugin,
   RoutineStatus,
 } from "@paperclipai/shared";
-import { ROUTINE_STATUSES } from "@paperclipai/shared";
+import { isUuidLike, ROUTINE_STATUSES } from "@paperclipai/shared";
 import { notFound, unprocessable } from "../errors.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
+import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { routineService } from "./routines.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
@@ -333,23 +336,44 @@ export function pluginManagedRoutineService(
     };
   }
 
+  /**
+   * Fork: the plugin's entry, and apart from it the agent and the run whose tool call made it do so, if one did (person-decided-since.ts).
+   * The entry itself says nothing of them, since others read it. A stored key only claims its run, so a run that is not this agent's is left out.
+   */
+  async function logPluginEntry(entry: LogActivityInput) {
+    const { companyId } = entry;
+    const origin = currentPluginInteractionOrigin();
+    if (origin?.companyId !== companyId) return void await logActivity(db, entry);
+    const publications: ActivityPublication[] = [];
+    await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as Db;
+      const [run] = origin.runId && isUuidLike(origin.runId) ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, origin.agentId), eq(heartbeatRuns.id, origin.runId))) : [];
+      const activity = await logActivity(tx, entry, publications);
+      if (activity) await tx.insert(activityPluginCallers).values({ activityId: activity.id, companyId, agentId: origin.agentId, runId: run?.id ?? null });
+    });
+    publications.forEach(publishActivity);
+  }
+
+  /** Fork: returns the kinds of the triggers that it added. */
   async function ensureDefaultTriggers(
     routineId: string,
     declaration: PluginManagedRoutineDeclaration,
-  ) {
+  ): Promise<string[]> {
     const triggers = declaration.triggers ?? [];
-    if (triggers.length === 0) return;
+    if (triggers.length === 0) return [];
     const existingCount = await db
       .select({ id: routineTriggers.id })
       .from(routineTriggers)
       .where(eq(routineTriggers.routineId, routineId))
       .limit(1)
       .then((rows) => rows.length);
-    if (existingCount > 0) return;
+    if (existingCount > 0) return [];
 
     for (const trigger of triggers) {
       await routinesSvc.createTrigger(routineId, triggerInput(trigger), { agentId: null, userId: null, requester: null });
     }
+    return [...new Set(triggers.map(({ kind }) => kind))];
   }
 
   async function createManagedRoutine(
@@ -379,7 +403,7 @@ export function pluginManagedRoutineService(
     await upsertBinding(companyId, declaration, created.id);
     await ensureDefaultTriggers(created.id, declaration);
     const routine = await getRoutineWithManagedBy(companyId, declaration);
-    await logActivity(db, {
+    await logPluginEntry({
       companyId,
       actorType: "plugin",
       actorId: options.pluginId,
@@ -407,7 +431,24 @@ export function pluginManagedRoutineService(
     const current = await get(routineKey, companyId);
     if (current.routine) {
       await upsertBinding(companyId, declaration, current.routine.id);
-      await ensureDefaultTriggers(current.routine.id, declaration);
+      const added = await ensureDefaultTriggers(current.routine.id, declaration);
+      // Fork: putting back the triggers of a routine that has none left changes it, so it has an entry too.
+      if (added.length > 0) {
+        await logPluginEntry({
+          companyId,
+          actorType: "plugin",
+          actorId: options.pluginId,
+          action: "plugin.managed_routine.updated",
+          entityType: "routine",
+          entityId: current.routine.id,
+          details: {
+            sourcePluginKey: options.pluginKey,
+            managedResourceKey: declaration.routineKey,
+            status: current.routine.status,
+            changedKeys: added,
+          },
+        });
+      }
       return current;
     }
     return createManagedRoutine(companyId, declaration, overrides);
@@ -442,7 +483,7 @@ export function pluginManagedRoutineService(
     await upsertBinding(companyId, declaration, updated.id);
     await ensureDefaultTriggers(updated.id, declaration);
     const routine = await getRoutineWithManagedBy(companyId, declaration);
-    await logActivity(db, {
+    await logPluginEntry({
       companyId,
       actorType: "plugin",
       actorId: options.pluginId,
@@ -476,7 +517,7 @@ export function pluginManagedRoutineService(
     }
     const updated = await routinesSvc.update(current.routine.id, updatePatch, { agentId: null, userId: null });
     if (!updated) throw notFound("Managed routine not found");
-    await logActivity(db, {
+    await logPluginEntry({
       companyId,
       actorType: "plugin",
       actorId: options.pluginId,
@@ -487,6 +528,7 @@ export function pluginManagedRoutineService(
         sourcePluginKey: options.pluginKey,
         managedResourceKey: declaration.routineKey,
         status: updated.status,
+        changedKeys: updated.status === current.routine.status ? [] : ["status"],
       },
     });
     const routine = await getRoutineWithManagedBy(companyId, declaration);

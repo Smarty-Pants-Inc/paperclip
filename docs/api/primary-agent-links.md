@@ -4,7 +4,8 @@ summary: Links between one person's primary agents in two companies, on one serv
 ---
 
 A link is the standing permission for a person's primary agent in one company to
-message that same person's primary agent in another company. The two companies
+message that same person's primary agent in another company. A link made by an
+instance admin on both sides also permits [acts](#acts). The two companies
 can be on one server or on two. Each company keeps its own **half** of the link,
 and each half governs both directions at its own end.
 
@@ -61,12 +62,30 @@ passes only public facts: an address, a company id and a user id.
 - **What it does not prove:** which agent or run on the other server asked, or
   that the other server checked its own person, membership, setting or primary
   agent. A dishonest or compromised linked company can call as any of **its
-  mapped people**. That reaches the matching local primary agent with its
-  ordinary rights, but never people who are not mapped, and never a person's
-  approval. The receiving server applies its own checks to every call.
-- The https origin is the root of trust. Key ids are not pinned. A possible
-  hardening is to keep the key ids seen on a link and require a re-issue when a
-  key set shares none of them.
+  mapped people**. For a message, that reaches the matching local primary agent
+  as text. For an act, it runs the listed operations as that person's primary
+  agent here, with that agent's own rights and within that person's own
+  authority here (see [Acts](#acts)). It never reaches people who are not
+  mapped, it cannot answer a card or an approval (those are not on the act list
+  in this cut), and the receiving server applies its own checks to every call.
+- For `hello`, `stop` and messages, the https origin is the root of trust.
+  **An act verifies only with a key the half trusts:** each half records the
+  other company's link keys, each key id with its public key's thumbprint. After
+  a make or a remake it reads them once the other server has confirmed its first
+  `hello`; until then that `hello` is the only call, and an answer such as
+  `no_link` records nothing. A re-issue, an admin's own act of trust, reads them
+  at once. When they cannot be read, the first `hello`, `stop` or message the
+  half verifies records the key that signed it: that is the first pairing. After
+  that a half adds a key only when a statement signed by a key it already trusts
+  names it by thumbprint. An act never records trust, and elapsed time never adds
+  a key. An act that reaches a half with no key at all is refused
+  `409 stale_generation` once its signature has been checked, and the sender says
+  `hello` once before its next act. A half that waits for a re-issue answers
+  `401 acts_need_reissue` instead, also without a key.
+- **Nothing is pinned before the first confirmation:** whoever answers at the
+  recorded address then is trusted. Whoever controls the other server's name or
+  certificate later cannot act here with a key of their own; an instance admin
+  here re-issues the half to trust a new key set.
 - Someone who steals both the vault master key and the key database can sign as
   any company on that server. What limits the damage: the other servers' kill
   switches, an emergency rotation, and an admin's stop.
@@ -80,17 +99,19 @@ passes only public facts: an address, a company id and a user id.
 | `sub` | `primary-agent-link-user:{sender's user id}` |
 | `aud` | `{receiver origin}/api/primary-agent-link-exchange`, exactly |
 | `to_company`, `to_user` | the receiving company and person, which must match the receiver's half |
-| `kind` | `hello` or `stop`, equal to the body's `kind` |
+| `kind` | `hello`, `stop`, `message`, `account_link` or `act`, equal to the body's `kind` |
 | `body_sha256` | SHA-256 of the exact request body |
 | `iat`, `nbf`, `exp`, `jti` | `nbf` = `iat`, `exp` at most `iat` + 60 s, a fresh `jti` on every attempt |
+| `link_keys` | only on a `hello`, `message` or `act` from a half that is confirmed at that moment and that an instance admin made: the keys the sender publishes now for links (its active key and a planned next one), each `{ kid, thumbprint }` (RFC 7638), at most four. The signing key vouches for them |
 
 The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of at
-most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already seen.
-The replay store survives restarts and is shared by every server process. A half
-holds at most 20 keys (kind, generation and a digest of the statement id). They
-normally last about 91 seconds. A switch turned on again during a pass can send
-another `hello` at the same generation. An extra `hello` at capacity gets
-`429 statement_limit`.
+most 120 seconds. It refuses a `hello`, `stop` or `act` whose `jti` it has already
+seen. The replay store survives restarts and is shared by every server process. A
+half holds at most 20 `hello` and `stop` keys (kind, generation and a digest of the
+statement id). They normally last about 91 seconds. A switch turned on again during
+a pass can send another `hello` at the same generation. An extra `hello` at
+capacity gets `429 statement_limit`. Acts keep their own 20 current keys per half,
+counted apart, so a burst of acts never refuses a stop.
 
 A new stop advances the generation. It covers older keys and any hello at its
 own generation **before** the limit is applied, in the same transaction as the
@@ -124,10 +145,30 @@ at the same moment can both fetch, and dropping the cached sets resets it. A
 planned rotation publishes the next key 24 hours before it signs, so receivers see
 no gap. After an **emergency rotation**, a receiver can keep trusting the retired
 key from its cache for up to five minutes. An admin's stop of a half, or turning
-the kill switch on, drops the cached key sets at once. A key set past its five
+the kill switch on, drops the cached key sets at once in the server process that
+took the request; another process can keep its copy until its five minutes are
+over. A key set past its five
 minutes is not trusted until it is read again. While it cannot be read, calls are
 refused with `503 server_error`, the address is asked at most once every ten
 seconds, and no half is marked "needs re-issue".
+
+A statement from a confirmed half that an instance admin made lists the sender's
+active and next keys by thumbprint (`link_keys`), signed by the active key, so a
+receiver that trusts the active key also trusts the next one from the first such
+statement it verifies in those 24 hours. A `stop`, a person's `account_link` and
+every call from a half that is not confirmed never carry the list: not a first
+`hello`, nor one after a stop, a re-issue or a switch.
+When a planned rotation publishes its next key (`key-rotation` with `begin`,
+by an instance admin), every usable half of that company says `hello` at once,
+before the call answers, so even a quiet confirmed link learns the next key
+before it signs; acts then continue across the rotation with no admin. If a
+company changes its key while a link is stopped, model changes wait for one
+re-issue by an admin. Messages are not affected. A key with no such
+signed path (an emergency rotation, or a key id that later names another key)
+is not trusted for acts: the act is refused `401 acts_need_reissue`, the half
+shows "acts need a re-issue" (`actsNeedReissue`) to its person and to instance
+admins, with one audit row, and every act on it waits until an instance admin
+re-issues it. Messages are not affected.
 
 ## Stop history
 
@@ -182,6 +223,7 @@ board. Agents and assistant connections are refused with
 | POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/admin-stop` | `{}` | `200` link |
 | POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart` | `{}` | `200` link (clears only an admin's stop) |
 | POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/reissue` | `{ peer?: { server }, checkedAt? }` | `200` link |
+| POST | `/api/companies/{companyId}/primary-agent-links/key-rotation` | `{ step: "begin" \| "complete" \| "emergency" }` | `200 { step, keyId }`; `409 workload_identity_rotation_not_ready` for a `complete` within 24 hours of `begin` |
 
 A make for a half that exists changes nothing and returns it in any state. It
 remakes the half only after a recorded end (`membership_ended`,
@@ -289,7 +331,7 @@ that person, with a standard credential.
 | Method | Path | Answers |
 |--------|------|---------|
 | GET | `/oidc/companies/{companyId}/primary-agent-links/jwks.json` | the company's link key set; `404` while the guard is off |
-| POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation }` for `hello` and `stop` |
+| POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation, kinds }` for `hello` (`kinds`: what this server accepts), `200 { ok, state, generation }` for `stop`; for `act`, `200 { result: "settled", actId, operation, status, projection \| refusal, replayed }`, or `200 { result: "in_progress" \| "outcome_unknown" \| "not_found", actId }` |
 
 Exchange refusals (treat a code not named here by its status): `401 assertion_invalid`,
 `404 no_link`, `409 paused` while links or
@@ -306,6 +348,546 @@ sender's key set cannot be read: a set older than five minutes is not trusted un
 it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
 
+For acts: `401 assertion_invalid` or `acts_need_reissue`,
+`403 act_link_not_admin_made`, `404 no_link`,
+`409 stopped`, `paused`, `stale_generation`, `statement_replayed`,
+`idempotency_conflict` or `act_in_progress`, `413 body_too_large`,
+`422 envelope_invalid`, `429 statement_limit` or `act_rate_limited`. No company
+name is ever sent. The person's label for the other company comes only from the
+admin's make call.
+
+The sender reads every answer by one rule, over HTTP and in process alike: at
+most 16 KiB of a JSON object, within 15 seconds. A larger answer, an array, an
+empty body or anything that is not JSON reads as an empty answer; a late one as
+no answer. An older server answers an act with `422 envelope_invalid`; the
+sender reports that as "the other server cannot act yet" (`act_not_supported`)
+and claims nothing more.
+
+## Acts
+
+An act lets a person's primary agent here run one listed operation as the same
+person's primary agent in the other company, and read back a projection of the
+answer. The other server runs it through its own API routes, as its own primary
+agent for the person its half names, with every route guard, permission
+decision and activity row a run's call gets there. The call has no run, so it
+cannot send a message or an act on to a third company.
+
+Only a link whose halves an instance admin made carries acts. A link that the
+person made carries messages and stops, and an act over it gets
+`403 act_link_not_admin_made`. The sending server refuses it before anything is
+written or sent. The receiving server decides by its own half, whatever the
+sending server let through.
+
+### The routes
+
+All three routes require a live, task-bound run of the responsible person's
+current primary agent. **POST requires the run's own token.** A standard
+stored agent key for that person can name the run on either GET, but cannot
+send an act (`403 run_not_task_bound`).
+
+| Method | Path | Body | Answers |
+|--------|------|------|---------|
+| GET | `/api/agents/me/primary-agent-links` | | `200 { links }`: each link's `linkId`, the label the admin gave the other company, its state and the person's thread here |
+| POST | `/api/agents/me/primary-agent-links/{linkId}/acts` | `{ operation, arguments, idempotencyKey }` | `201` receipt for a new act, `200` for a repeat; `410 act_receipt_expired` for a repeat past seven days |
+| GET | `/api/agents/me/primary-agent-links/{linkId}/acts/{actId}` | | `200` the act's receipt here; `410 act_receipt_expired` past its seven days |
+
+An act is sent only on a half whose last confirmed `hello` answer listed `act`
+(`409 peer_cannot_act` otherwise). Both operations target only the mapped
+primary agent there. A running turn or any goal or goal action in that
+agent's session history blocks a model change, not a read.
+
+### The operations
+
+`agentId` may name only the receiving half's mapped primary agent. Omitting it means that agent. Each operation answers these fields and nothing else:
+
+| Operation | Arguments | Projection |
+|-----------|-----------|------------|
+| `agent.model.read` | `agentId?` | `agentId`, `model`, `status`, `configurationRevision`, `updatedAt` |
+| `agent.model.update` | `agentId?`, `model`, `expectedConfigurationRevision` | `agentId`, `model`, `previousModel`, `unchanged: { provider, harness, binding }`, `configurationRevision`, `revisionAt` |
+
+`unchanged` is computed on the receiving server from the agent's `adapterType`,
+`adapterConfig.provider`, `acpxAgent` and `runtimeConfig.aiConnection` before
+and after the change.
+
+Every model name in a projection, `previousModel` included, is redacted as the
+agent routes redact an agent's configuration when they answer it, and each
+server keeps only the listed fields (also inside `unchanged`) and redacts
+them both when storing the receipt and when answering from it. Any other target,
+including one outside the company, settles as `403 act_target_not_mapped` before
+the agent route runs. If the projection would exceed the 16 KiB exchange answer limit,
+the act settles as `422 act_projection_too_large`. A change reserves space
+for the full prior model before it runs; names are never truncated.
+
+The complete agent receipt also has a 16 KiB limit, measured as UTF-8 JSON
+on POST, GET and repeat POST. A result can fit the exchange but not the
+receipt. The sender then stores and returns the success with its own status,
+`result: null` and `projectionOmitted: true`. It applies the same rule on
+first access to an oversized receipt kept by an earlier sender. Neither
+audit changes and the act does not run again. The flag is absent when the
+result fits.
+
+A model change sends the model alone, on the same harness, provider and AI
+connection, with the configuration revision the caller read; the route's own
+revision check refuses a competing edit. The sender rejects a name that would
+be redacted or changed by validation, or that exceeds the 200-character model
+limit before trimming, and the receiver makes the same check. Any other argument is refused
+(`422 act_arguments_invalid`), and so is any other operation
+(`422 operation_not_allowed`), before anything runs.
+
+Not on the act list in this cut, and refused the same way (later rows add them,
+each with its projection and settlement):
+
+- a call that answers a card or gives an approval;
+- a call that lists the person's pending cards and approvals;
+- a lift of one of the four stops: Restart on his half, the company's
+  cross-company setting, the kill switch, the guard.
+
+Never, whatever the list becomes:
+
+- setting any stop, and the link's admin routes: make, list, audit, admin-stop,
+  admin-restart, re-issue, and the managed mark;
+- the direct making of a standing credential or the direct giving of consent:
+  an agent key, a board key, an assistant connection, a sign-in flow;
+- a call whose answer the runner's list marks sensitive;
+- deleting a task, a project, a company or an agent (deleting an agent deletes
+  its run records);
+- a link route, an upload or a stream.
+
+Both are refused with `422 operation_not_allowed` before anything runs.
+
+**A remote change never ends a turn.** A running turn blocks it
+(`409 act_target_running`); try again when the agent is idle. A run starting at
+the same time keeps its starting model. A goal or goal action blocks it too
+(`409 act_goal_history_present`), also when no session would be deleted.
+
+What becomes of the agent's saved task sessions is the same as by hand. When only
+the model of a Pi agent changes, and both model names carry their provider, the
+sessions stay and its conversations go on with the new model. On any other agent
+of the `paperclip_runner` adapter the change deletes them and clears the runtime
+session state, and setting the model back doesn't bring them back: the agent
+starts its conversations afresh. A receiver that disallows discarding any task
+session refuses such a change instead (`409 act_session_present`). On another
+adapter nothing is deleted.
+
+Run records, events, logs and provider traces stay intact.
+This does not change the local configuration route for a person.
+
+### What rights an act carries
+
+An act carries only what the other company's primary agent may already do on
+that server, acting for the person its half names, as that server's own checks
+decide. It adds no right of its own: the agent's own grants, then
+that person's own permissions in that company as a ceiling. A primary agent
+changes its own model as a self-change. While paused it accepts only that
+change, which wakes, resumes and re-budgets nothing. A read then settles as
+`409 receiver_agent_paused`, which is not the link's `paused`. A primary
+agent that is terminated, awaiting approval or
+still being set up takes no act (`409 receiver_agent_unavailable`).
+
+### Where an act may start
+
+Only from the run itself: the call carries the run's own token
+(`PAPERCLIP_API_KEY` in the run). A stored API key that names a live run is
+refused `403 run_not_task_bound`; it can still list the links and read a
+receipt.
+
+Only from a run whose server-recorded initiating delivery is a message the
+person wrote in their own chat with this primary agent, in this company, while
+signed in. The server saves with each chat message which kind of sign-in sent
+it. A message sent with a board key, by an assistant the person connected or by
+a support login does not count, and neither does a message from before that
+record existed. If another kind of sign-in edits a waiting message or adds a
+file to it, it stops counting. When somebody else acts under the person's name,
+every message that their chat holds by then stops counting: any write by a
+support login, a connected assistant's change in the chat or on a run of it, a
+file or a work product that such an assistant adds, changes or takes from the
+chat, a plugin's change of the chat's fields, and a card or approval decided
+with no more than the person's id (a voice call, a chat channel, a plugin), also
+when this agent's card stands on another task. A running turn then cannot act
+any more, its receipts can still be read, and what the person writes next
+counts. The same holds for acts when a full board key takes something back,
+changes something in the chat or decides something under the person's name,
+although such a key may answer their cards here. Once the person has deleted a
+message that the turn began with, the turn cannot act either; one they take back
+while the turn still waits simply drops out. Every other input delivered into
+that run must be the person's own message in the same chat, and a direct message
+by the server's own definition (no agent author, no run author, no outside chat
+channel), sent signed in. Refused `403 origin_not_person` for a task that is not
+that chat, or a run that a message sent another way, a routine, a monitor, a
+continuation, an assignment, a retry or another agent's comment started; `403
+origin_mixed` when the person's message was joined by input they did not write;
+`403 origin_unproven` when the start is not recorded or a record is missing. A
+steer the person sent into a run their message started counts as theirs; it
+never makes eligible a run something else started. Anything else steered into
+the turn refuses its acts from then on (`403 origin_mixed`): the primary agent
+finishes the turn and asks the person to write again.
+
+During a turn the agent can read other tasks, files and web pages and follow
+what stands there, whoever wrote it, and it can still act over the link in that
+turn. Text on a task under the person's name may come from another sign-in, and
+nothing shows that.
+
+**The person's newest word comes first.** Once they have written again in the
+chat, the turn cannot act (`409 person_wrote_again`): the primary agent finishes
+it, and their message comes next. The turn that message gets cannot act either,
+because it had waited (`403 origin_not_person`); what the person writes after
+that counts. Every message under their name counts,
+also one sent by an assistant or a key, and one of the same moment. Another
+agent's message does not, nor one they deleted. Their own message steered into
+the turn counts as read only once the agent has it. The sending server checks
+this before the link's lock and again under it, each time an act would be sent,
+also when it is sent again. Asking what became of an earlier act with its key
+stays possible. An act that has already been sent stays, and a call that the agent
+had already begun when the message reached it can still go out.
+
+**A Stop or a Pause of the turn ends its right to act** (`403 origin_not_person`),
+from the press on and whoever pressed it: a Stop of the run, a pause of the chat's
+task, a pause or a cancel of a task above it, and a pause of the agent. It counts
+also when the interrupt fails and the turn runs on, and after a quick Resume. No
+message that the turn had can start an act any more. A message that waited behind
+the turn is not touched, and what the person writes afterwards counts.
+
+**What the person does on something this agent asked them ends the turn's right
+to act** (`409 person_declined`), whether or not the agent has seen it yet. The
+refusal names the place, except for a task or a document that is gone. It is
+checked at the same two points and for the same acts as their newest message. It
+covers what the agent asked on any task and in any turn, as long as it was still
+open at the message or was asked later: a card, an approval, a decision, a task
+that it gave to review, that it made for them or that it handed to them, a
+document that it wrote, a piece of work or a file that it handed in, a routine, a
+responsibility or an area that it made or proposed, a change of their Dashboard
+that it made, a tool call or a secret that waits for a yes. For the turns of that
+message it also covers a permission prompt, whatever such a turn wrote on another
+task, in a comment, in the task's text or in a file, or as a note on somebody
+else's document, and a routine, a responsibility or an area of the person's own
+that such a turn changed, because an agent can ask there too.
+
+These end it:
+
+- a No: rejected, cancelled, closed without an answer, sent back or declined,
+  also when the agent has sent an approval in again, and also a declined
+  permission prompt, whatever it was for;
+- a yes with words or conditions: a note on an approval, items ticked on a list,
+  one item decided on a card that is still open, a choice on a decision, a
+  decided review of a task (an approval of it always has a note);
+- a close with words, also of a question, or a No given as the reason when they
+  archive, put off or hand on a card, an approval or a decision in the Inbox, or
+  leave it out of a decision queue;
+- a review of a record that they send back, or say isn't needed;
+- on a task or a document that asks them, also by a comment of the turn: cancelling
+  it, sending or handing it back, changing it, stopping a run of the task,
+  whichever agent's, a vote against the comment, or a note on the document. When a
+  turn of the message has noted on a task's document, settling that note or a
+  thumbs up on it ends it as well. What a plugin changes on such a task in the
+  person's name counts like their own change;
+- in the chat itself: a vote against a message, a note on a document there or a
+  change of it, and a piece of work that they send back, also one of their own;
+- whatever they do with a piece of work or a file that this agent handed in, or
+  that it changed by more than approving or sorting it, in the chat or on a task
+  and in any turn, except what leaves the turn standing below: they change its
+  text, title or address, send it back, mark it as closed, failed, archived or
+  anything else, or take away the piece or only its file;
+- a note on a document that this agent wrote, a change of it, or its deletion by
+  them. The first two count also when somebody else deletes the document
+  afterwards;
+- whatever they do with a routine that this agent made, in any turn, or that a
+  turn of the message changed or noted on, except what leaves the turn standing
+  below: they archive, pause, rename or change it, write a note on its text, put
+  back an earlier version, add, change, turn off or remove a schedule or another
+  trigger, replace the key of a webhook or put a webhook under test;
+- a reply in words in a note on a routine's text where this agent had written, in
+  any turn and whoever opened the note, and opening such a note again;
+- whatever they do with a responsibility or an area that this agent made or
+  proposed, in any turn, or that a turn of the message changed, with the same
+  exception: they dismiss, adjust, let go of or delete a responsibility, move it to
+  another area, take something out from under it, record a number or write a report
+  on it, or hand out a task under it; they rename, archive or delete an area. What
+  they accepted on a card of this agent's counts as made by it;
+- undoing on their Dashboard what this agent changed there, in any turn, with Undo
+  or by putting back an older version;
+- changing back what a turn of the message changed on a routine, a responsibility
+  or an area, whichever way it was changed, also by turning it on again, sorting it
+  or filing something under it. A task that the turn made under their
+  responsibility counts, and so do the task of a review that it asked for there and
+  what a plugin changed on its own routine because of a tool call of the turn.
+  After such a change, whatever they change on the same page ends the turn, unless
+  the log names both changes and they are about something else: when the turn has
+  renamed a routine, they can still turn its schedule on. Under a responsibility a
+  project counts as the same thing as any task or routine, because those can come
+  with their project. What the turn made itself they can turn on, sort and use,
+  also after the turn changed something else about it in a further step. This stops
+  one yes too many: when the turn made a routine and then paused it, and they turn
+  it on, the turn ends;
+- whatever they write there, under any sign-in: on the approval, on a task that
+  it is linked to, on the task of the card or the decision, on the task under
+  review, or under the turn's own comment. A deleted comment does not count, and
+  an edited one counts from its last change. On the task of a card, an approval or
+  a decision their words count wherever they put them: in its text, in a document
+  or a file, or in a piece of work, also one of their own, that they add, change,
+  send back or take away;
+- the deletion of a whole task where this agent had been, or to which an approval
+  of its was linked, whoever deleted it: an answer there still counts, and the
+  server can no longer tell whether there was one. Their words on a task from
+  which such an approval was unlinked still count too, in a comment or in its
+  text.
+
+These leave the turn standing, and so does what "What does not stop the turn" below
+names:
+
+- a plain yes to a confirmation or an approval that this turn asked for, or that
+  was asked before the message. Accepting a routine or an automation that was
+  offered, a bar, or changes of their Dashboard ends the turn;
+- an answer that this turn has received;
+- a question that they skipped or closed without a word, and a card, an approval
+  or a decision whose task they closed, cancelled or handed on without a word;
+- a review of a record or a decision that was over before the message, and any other
+  requirement of that record;
+- a piece of work that they approve without words, mark as merged, make the main
+  one, set the health of (also to unhealthy) or only read, also by opening the
+  preview of a Markdown file, and what they do in the chat with one of their own
+  that this agent has not changed, unless they send it back. On a task a change of
+  their own piece ends the turn where a turn of the message wrote, where a card, an
+  approval or a decision of this agent's stands, or when this agent made the task
+  for them or handed it to them;
+- a routine, a responsibility or an area that they keep, turn on, sort or only
+  read, unless they change back what a turn of the message changed there: a
+  proposal that they confirm as it is, a routine, a schedule or a webhook that they
+  turn on again, a responsibility's or an area's place in the list, a routine's
+  priority or folder, and anything that they save without a change. The same holds
+  when they file something under a responsibility or choose how its numbers are
+  shown, and always when they run a routine, ask how a responsibility stands or open
+  the conversation about its bar. Some things end the turn also without a change: a
+  trigger on records or reviews that they turn on again, a responsibility's numbers,
+  standards or permissions that they save as they were, and dismissing or letting go
+  of a responsibility, or archiving an area, a second time;
+- the deletion of a document by somebody else when they had said nothing there
+  since their message;
+- a task made for them that they close as done without a word, or only read or
+  sort, and a vote for a message;
+- a card or an approval that they only archive or put off in the Inbox, or leave
+  out of a decision queue, without a word;
+- a card that expired, or that the agent or the server withdrew;
+- what others say to the agent's requests, except to a card that the turn raised:
+  another member's no to it ends the turn, and other things they do with it can.
+  The turn goes on, for example, after another member's yes with a condition, and
+  after an instance admin's no to its approval. The turn acts on the person's own
+  message, so nobody else's yes is needed for it.
+
+If they want the change after all, they write again in the chat after the turn has
+ended, and that message counts. A message that a card held comes back for a turn of its own, which cannot
+act if they decided on the card in the meantime.
+
+**What does not stop the turn.** The person's No stops the turn when they give it
+in their chat, on a task, card or approval where the agent asked or wrote since
+their message, on a card, approval or task that an earlier turn gave them and that
+was still open, or on something of this agent's that the list above names. A task
+counts there also when it was below one that a decision would cancel with
+everything under it, at the time when the agent asked. What they write on a task
+that came under it later does not stop the turn. While that task is there, the
+decision cancels nothing.
+
+Their No does not stop the turn when they write it on a task where only an earlier
+turn wrote or handed in work, or on an approval under which only an earlier turn
+wrote. When they take back a change to their own routine, responsibility or area
+that this agent made in an earlier turn, the turn goes on; if a turn of the same
+message made the change, it ends. The instructions of a routine and the standards
+of a responsibility are stricter: whatever they change in such a text ends the turn
+when this agent had written in it in any turn. When an earlier turn had only left a
+note on a routine of theirs, the turn goes on also when they change or archive that
+routine or write a new note beside it. Making a new one in place of one that the
+turn archived or deleted does not count as taking it back, nor does a new place for
+the routines of a folder, or for the responsibilities of an area, that the turn
+deleted.
+
+Their No does not stop the turn either when they write in a note on a routine's
+text that they had settled themselves before the message, after this agent's last
+words there, or when they only react to such a note or settle it, unless a turn of
+the message had opened it again. The same holds when they answer a comment on a
+company skill, react to a message in an outside chat, or change or archive
+something else, such as a project, a goal, a record or a folder. A piece of work
+that was handed in before this version, or that a person promoted, is not always
+seen. What an older server logged without saying what changed stops the turn only
+when a document was deleted, or when a turn of the message had changed the same
+routine and had not made it. The person's Stop of a run ends the acts of that turn.
+It ends those of another turn only when the run worked on a task where whatever
+they do counts, as the list above says. It does not on any other task, for a run
+without a task, or on a task where only a card, an approval or a decision of this
+agent's stands or that it only gave to review. A Stop from a connected chat counts
+when the log names its task. If a plugin changes a task or the chat without naming
+the person, or changes the chat's blockers or documents, the agent can still act in
+that turn. A new message in the chat stops the turn in any case.
+
+If an app window in the chat left a note for this turn, the turn cannot act
+(`403 origin_mixed`). It can work again on a new turn once the app has cleared
+the note. The server checks the note recorded when the turn opened, not a later
+change. On restart or resume, every native run that reuses its saved input
+keeps that same record. A missing record is `403 origin_unproven`.
+An earlier app note, like
+quoted text or a title, may still be in the session's history.
+
+A question that the agent asks with its question tool does the same, whoever
+answers it. So does a goal in the chat's session, unless it was complete
+before the run started: a goal's words and every comment written while it is
+worked on go into the turn. A saved goal, snapshot or update needs a completion
+time before the first second of the run. If the driver reports that the goal
+check failed, the turn cannot act, even after a later successful check. A new
+turn can act once the check succeeds. An empty answer, no goal API or goals
+disabled by policy are not failures. An empty update or a cleared goal blocks
+the turn. So does an open goal action, or one created or updated during the run.
+After a change
+of the agent's own model or provider, in the turn or since the last one, the
+server has no record of an earlier goal, and the turn is refused too. The
+primary agent finishes the turn and asks the person in the chat instead, not
+with the question tool or a card, and to clear a goal that is still there.
+Only the person's next message starts a turn that may act. A permission
+prompt that they accept changes nothing. A message that waited behind another turn does not
+count when its own turn comes, and neither does an old message that a wake
+names again. A later wake the person did not start cannot act: the primary
+agent asks the person again.
+
+### One act, one outcome
+
+An act's identity is the link, its act id and the hash of its request. The act
+id comes from the link, the sending task and the `idempotencyKey`. Each server
+keeps one receipt per act, for seven days, with one state:
+
+- `in_progress`: accepted, not yet answered;
+- `settled`: answered once, with the status of the call there and its
+  projection, or a refusal's code and reason;
+- `outcome_unknown`: the sender got no usable answer (no answer within 15
+  seconds, a server error, a success without its result, an answer it could not
+  read), or the receiving server stopped while running it, or its route failed
+  with a server error during a change, which may have been saved by then. The
+  act may have run; it never runs again;
+- `not_executed` (sender only): the other server has no record of it and can no
+  longer accept the attempt, so it never ran there.
+
+A repeat with the same identity runs nothing new. A settled receipt answers here.
+An unknown outcome is settled by a **status query**: the same act id with
+`attempt: "status"`, which runs nothing and answers `settled` (with the first
+status and projection), `in_progress`, `outcome_unknown` or `not_found`. The
+sending server asks by itself, with backoff, for up to ten minutes after an
+unanswered attempt, and a repeat of the agent's call asks too. The time of the
+first query is stored with the unknown outcome, in the same write, so a server
+that starts again with the guard on resumes the queries independently of receipt
+purge. Turning the guard off suspends these queries. Turning it back on resumes
+them at their stored due times, without resending the act or extending the
+original ten minutes. Every server process looks for itself whether links are on
+again, so none depends on the one that turned them on. Other stops defer a due question by 15 seconds without
+advancing its backoff. If contact is allowed but the link is not confirmed,
+the sender tries one `hello` at that due time and checks the link again before
+asking. Once the ten minutes have passed only a repeat asks again.
+If it restarts while an unanswered send is still within the 60-second
+bound, it checks again after the bound and asks for status only. It does the
+same, without a restart, when an answer arrives while its database is away and
+cannot be saved.
+
+An attempt can arrive after a status query found nothing. So `not_found` makes
+the sender's receipt `not_executed` only when the query was signed at least 121
+seconds after the last attempt: the statement's 60 seconds, the 30-second clock
+allowance twice (the other clock may run behind) and the last whole second. Until
+then the outcome stays unknown and the queries go on. A later run the person's
+own message started may then send the act again with the same key. A miss that
+arrives after a later attempt was sent changes nothing. An attempt refused
+`statement_replayed` stays unknown as well: a copy of it was accepted there.
+
+The receiving server lets an act stay `in_progress` for at most 60 seconds (the
+15-second answer timeout plus a margin for a slow route and for clocks between
+processes). Past that, at the next repeat and when the server starts, the act
+becomes `outcome_unknown` there too and never runs again: a process stopped
+between the change and its settlement does not apply the change twice. A repeat
+then answers `outcome_unknown`, and the sender reads the agent (`agent.model.read`)
+to learn where it stands. A
+timeout is never taken as a failure. The sender repeats an unsettled act only
+within 24 hours (`409 act_repeat_expired` after that: read the agent instead).
+A receipt and its projection are kept for seven days; the act's identity and
+status (link, act id, request hash, state, HTTP status, times) stay in its audit
+row for the audit's life. Past the seven days the receipt is expired, whether or
+not it was purged yet: the agent's read of the act and a repeat of its call are
+refused `410 act_receipt_expired`, with the act's `state` and `status` from the
+audit row in `details` and never the projection, and the act never runs again.
+A status query or a repeat that reaches the receiving server past its seven
+days is answered from its audit row there, with `projectionExpired: true`
+and no projection or new execution. Both success and refusal return
+`result: "settled"`, the status and `replayed: true`; a refusal includes its
+code. An unknown outcome returns `result: "outcome_unknown"` with the act id
+and the same expiry flag.
+A success whose kept projection does not fit the 16 KiB answer (a receipt
+written by an earlier build) is answered with `result: "settled"`, its own
+status, `projectionOmitted: true` and no projection: the act ran, and it is
+never answered as a refusal. The sending server stores it that way and its
+receipt answers the same status with `projectionOmitted: true` and no model.
+Each server purges receipts past their seven days, with their projections, when
+it starts, every hour and at a half's next act; the audit rows stay. The same
+act id with another request is refused `409 idempotency_conflict` on either
+server. Receipts hold no request or answer body beyond the projection.
+
+Each end takes at most 60 acts per half per hour (`429 act_rate_limited`),
+counted apart from the statement ids above: the statement cap bounds a burst
+(at most 20 acts in about 91 seconds), the hourly cap bounds sustained use, and
+neither refuses a `hello` or a `stop`.
+
+### Stopping it
+
+Every stop of a link stops its acts from the next act on, on both sides:
+
+- **The one step that stops all of a person's access to one company:** the
+  person's own Stop of their link, signed in, on either server:
+  `POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/stop`.
+- An instance admin's stop of one half; the company's own setting, by its owner
+  or an instance admin (stops every link of that company); the server's kill
+  switch and the instance guard.
+
+The sender refuses a stopped or paused link at once (`409 link_stopped`,
+`link_paused`), and one whose server was taken off this server's list
+(`409 peer_server_not_approved`); the receiver refuses with `409 stopped` or `paused`.
+
+### Where the answer goes
+
+An act's answer goes only into the calling run's own record, as the answer to
+the agent's call. The server copies nothing of it into a task, a comment, a
+document or memory.
+
+### What is recorded
+
+Every act, reads included, leaves one row in the link audit on **each** server,
+written before it runs and completed when it settles, matched by its act id:
+the link, the direction, the local person and primary agent, the operation's
+name, the result, the status, the answer's size and both generations. The
+sending row also names the run, the task and the person's chat message that
+started the run. The receiving row names where the act came from, for example
+"Ada's Smarty on Acorn, over the link (a.example.test)", built only from that
+half's own stored fields when the row is written: the person's name there, the
+label the instance admin gave the other company (or, with no label, the other
+server's host and company id) and the other server's host. Nothing the other
+server says about itself is part of that name or kept anywhere: an envelope
+with a field the exchange does not list is refused (`422 envelope_invalid`)
+before anything is stored. Every activity row the call writes
+there carries the same name and the act id (`details.viaPrimaryAgentLink`), so
+the company's activity view shows it. Rows never hold a body, a query, a
+statement or a key.
+
+### What this still depends on
+
+That two logins are one person rests on the checked line an instance admin
+makes each half from; the servers do not check it. A wrong line maps one person
+onto another, and an act then carries the other's authority. The person sees
+each of their links and can stop it.
+
+### Act limits
+
+- `act_sent` and `act_received` together have a lifetime limit of 50,000
+  per half and 200,000 per company, including moved and ended halves. At
+  either limit the full server refuses a new act (`429 act_audit_limit`)
+  without inserting a statement, receipt or audit row. It still answers a
+  repeat of an act it already holds and a status query, and the sender may
+  send again an act it already recorded: none of these adds an audit row.
+  The limits do not apply to controls. At 8 KiB per insert the company limit
+  represents about 1.6 GB of act audit payloads, excluding database overhead.
+- One `acts_reissue_needed` entry marks the first act whose key cannot be
+  trusted. Repeated calls do not add another entry. Only a remake or re-issue
+  clears the mark; both count towards the control limits below.
+
 ## Storage limits
 
 - A company keeps up to 1,024 halves, at most 256 with any one other company
@@ -321,8 +903,8 @@ other company comes only from the admin's make call.
   unavailable to a planned rotation. Before adding a key, the server removes
   only keys retired for more than 24 hours, never an active, next or retiring
   key. With no slot, key creation fails (`link_key_limit`). A notice that
-  cannot be signed does not roll back the local change. There is no link-key
-  rotation endpoint here; the workload identity route uses a separate key set.
+  cannot be signed does not roll back the local change. The workload identity
+  route rotates a separate key set, never these keys.
 - Apply the control limit independently to the person's stops and restarts
   and to admin changes (make, remake, re-issue, stop and restart) plus
   recorded ends, not once per actor id.

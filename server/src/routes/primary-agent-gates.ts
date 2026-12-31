@@ -4,7 +4,7 @@ import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService, ownerPrimaryAccess, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
-import { beforeChatChange, credentialMayAnswer, messageCredentialOf } from "../services/message-credential.js";
+import { beforeChatChange, beforeKeyChange, credentialMayAnswer, messageCredentialOf } from "../services/message-credential.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { hasCompanyAccess } from "./authz.js";
 
@@ -176,6 +176,14 @@ export async function assertMayResolveApproval(
   await assertMayControlPrimaryAgent(db, req, { companyId: approval.companyId, agentId: approval.requestedByAgentId }, "agent:wake");
 }
 
+/**
+ * Fork: what a key can take back or decide under the person's name, wherever it stands: a comment, a waiting message, a card, an
+ * approval, a hire, a secret, a decision, a record's review, a whole task. Such a write can remove the person's newer word, or put a Yes in its place.
+ */
+const TAKES_BACK_OR_DECIDES = /^\/(issues\/[^/]+\/(comments\/[^/]+|queued-comments|interactions|(routine-suggestions|automation-proposals|bar-proposals|dashboard-changes)\/[^/]+|stalled-review-decision|approve|reject|respond)|approvals\/[^/]+\/(?!comments)[^/]+|decisions\/[^/]+|agents\/[^/]+\/approve|companies\/[^/]+\/(record-requirements\/[^/]+\/review-decision|secret-proposals\/[^/]+)|tool-gateway\/action-requests\/[^/]+)(\/|$)/i;
+const changesWithKey = (req: Request) => !["GET", "HEAD", "OPTIONS"].includes(req.method) && req.actor.type === "board"
+  && messageCredentialOf(req.actor) === "board_key";
+
 /** POSTs under /issues/:id that only read, and the reader's own read and inbox state. */
 const READ_OR_OWN_STATE_PATHS = /^\/(read|inbox-archive|file-resources\/availability|tree-control\/preview)\/?$/i;
 
@@ -216,14 +224,24 @@ export function primaryConversationWriteGate(db: Db) {
     await assertMayWriteConversation(db, req, issue, req.method === "POST" && /^\/comments\/?$/i.test(req.path));
     next();
   });
+  // Fork: a full board key speaks for the person here, but not for an act over a link (beforeKeyChange, message-credential.ts).
+  router.use(async (req, _res, next) => {
+    if (changesWithKey(req) && req.actor.userId && (req.method === "DELETE" || TAKES_BACK_OR_DECIDES.test(req.path))) {
+      await beforeKeyChange(db, req.actor.companyIds ?? [], { userId: req.actor.userId });
+    }
+    next();
+  });
   // Fork: after the gate, for every write there but a message that is sent (it carries its own sender's mark): when a sign-in
   // that may not answer for the person makes it, no message that is in the chat by then counts as the person's own any more.
   router.use("/issues/:id", async (req, _res, next) => {
     if (["GET", "HEAD", "OPTIONS"].includes(req.method) || READ_OR_OWN_STATE_PATHS.test(req.path)
       || (req.method === "POST" && /^\/comments\/?$/i.test(req.path))
-      || req.actor.type !== "board" || credentialMayAnswer(messageCredentialOf(req.actor))) return next();
+      || req.actor.type !== "board" || (credentialMayAnswer(messageCredentialOf(req.actor)) && !changesWithKey(req))) return next();
     const chat = await gatedIssueWithin(db, req.actor.companyIds ?? [], req.params.id as string);
-    if (chat?.conversationUserId && hasCompanyAccess(req, chat.companyId)) await beforeChatChange(db, req.actor, chat);
+    if (chat?.conversationUserId && hasCompanyAccess(req, chat.companyId)) {
+      if (changesWithKey(req)) await beforeKeyChange(db, [chat.companyId], { chatId: chat.id });
+      else await beforeChatChange(db, req.actor, chat);
+    }
     next();
   });
   // Fork: and for every write on a run of the chat. A Stop can take back what waits there, and the answer to a question that
@@ -231,13 +249,16 @@ export function primaryConversationWriteGate(db: Db) {
   router.use("/heartbeat-runs/:runId", async (req, _res, next) => {
     const runId = req.params.runId as string;
     if (["GET", "HEAD", "OPTIONS"].includes(req.method) || req.actor.type !== "board"
-      || credentialMayAnswer(messageCredentialOf(req.actor)) || !isUuidLike(runId)) return next();
+      || (credentialMayAnswer(messageCredentialOf(req.actor)) && !changesWithKey(req)) || !isUuidLike(runId)) return next();
     const [run] = await db.select({ companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
       contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'` }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId.toLowerCase()), inArray(heartbeatRuns.companyId, req.actor.companyIds ?? [])));
     const chat = run && hasCompanyAccess(req, run.companyId)
       ? await gatedIssueWithin(db, [run.companyId], run.nativeIssueId ?? run.issueId ?? run.contextIssueId ?? "") : null;
-    if (chat?.conversationUserId && chat.companyId === run!.companyId) await beforeChatChange(db, req.actor, chat);
+    if (chat?.conversationUserId && chat.companyId === run!.companyId) {
+      if (changesWithKey(req)) await beforeKeyChange(db, [chat.companyId], { chatId: chat.id });
+      else await beforeChatChange(db, req.actor, chat);
+    }
     next();
   });
   return router;

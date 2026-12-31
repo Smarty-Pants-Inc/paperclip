@@ -481,6 +481,9 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     if (otherFields.length > 0) {
       await logMutation(req, row.companyId, "responsibility.updated", row.id, {
         fields: otherFields,
+        // Fork: read by person-decided-since.ts. Which of those fields are different now, and whose proposal it was.
+        changedKeys: otherFields.filter((key) => row[key as keyof typeof row] !== updated[key as keyof typeof updated]),
+        proposedByAgentId: row.proposedByAgentId,
         ...(patch.status !== undefined ? { fromStatus: row.status, toStatus: updated.status } : {}),
         ...(patch.healthOverride !== undefined ? { healthOverride: updated.healthOverride } : {}),
         ...(patch.areaId !== undefined ? { fromAreaId: row.areaId, toAreaId: updated.areaId } : {}),
@@ -524,6 +527,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     await logMutation(req, row.companyId, "responsibility.deleted", row.id, {
       title: row.title,
       ownerUserId: row.ownerUserId,
+      proposedByAgentId: row.proposedByAgentId,
       ...(confirmationId ? { confirmationInteractionId: confirmationId } : {}),
     });
     res.json(removed);
@@ -621,6 +625,22 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       ? await inChange(req, res, { companyId: row.companyId, ownerUserIds: req.actor.type === "agent" && !actsFor ? [] : [...owners] },
           ({ svc: scoped }) => scoped.fileItems(row, targets, scope, { moveFromIds }))
       : { filed: [], unfiled: [] };
+    // Fork: these are saved already, and a database below can still refuse the request. So their entries come first (person-decided-since.ts).
+    for (const entry of result.filed.filter((item) => item.created)) {
+      await logMutation(req, row.companyId, "responsibility.linked", row.id, {
+        linkId: entry.link.id,
+        targetType: entry.target.kind,
+        targetId: entry.target.id,
+      });
+    }
+    for (const link of result.unfiled) {
+      await logMutation(req, row.companyId, "responsibility.unlinked", link.responsibilityId, {
+        linkId: link.id,
+        targetType: linkTargetType(link),
+        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId,
+        movedToResponsibilityId: row.id,
+      });
+    }
     const dbFiled: Array<{ link: unknown; created: boolean }> = [];
     if (dbItems.length > 0) {
       const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
@@ -641,21 +661,6 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
           created: attached.created,
         });
       }
-    }
-    for (const entry of result.filed.filter((item) => item.created)) {
-      await logMutation(req, row.companyId, "responsibility.linked", row.id, {
-        linkId: entry.link.id,
-        targetType: entry.target.kind,
-        targetId: entry.target.id,
-      });
-    }
-    for (const link of result.unfiled) {
-      await logMutation(req, row.companyId, "responsibility.unlinked", link.responsibilityId, {
-        linkId: link.id,
-        targetType: linkTargetType(link),
-        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId,
-        movedToResponsibilityId: row.id,
-      });
     }
     res.json({
       filed: [...result.filed.map((entry) => ({ link: entry.link, created: entry.created })), ...dbFiled],
@@ -680,6 +685,14 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       ? await inChange(req, res, { companyId: row.companyId, ownerUserIds: [row.ownerUserId] },
           ({ svc: scoped }) => scoped.unfileItems(row, targets))
       : [];
+    // Fork: these are saved already, and a database below can still refuse the request. So their entries come first (person-decided-since.ts).
+    for (const link of removed) {
+      await logMutation(req, row.companyId, "responsibility.unlinked", row.id, {
+        linkId: link.id,
+        targetType: linkTargetType(link),
+        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId,
+      });
+    }
     if (dbItems.length > 0) {
       const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
       for (const dbItem of dbItems) {
@@ -692,13 +705,6 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
           });
         }
       }
-    }
-    for (const link of removed) {
-      await logMutation(req, row.companyId, "responsibility.unlinked", row.id, {
-        linkId: link.id,
-        targetType: linkTargetType(link),
-        targetId: link.projectId ?? link.issueId ?? link.routineId ?? link.skillId,
-      });
     }
     res.json({ unfiled: removed });
   });

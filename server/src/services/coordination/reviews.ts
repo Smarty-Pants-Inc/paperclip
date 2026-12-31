@@ -47,6 +47,7 @@ import {
   wakeTasksUnblockedByRequirements,
 } from "./evaluation.js";
 import { bufferMatchingReviewEventTriggersInTx } from "./event-triggers.js";
+import type { FiledTask } from "./frontier.js";
 import { hydrateRecordRequirementDtosInTx } from "./requirements.js";
 
 export async function requestRecordReview(
@@ -57,6 +58,8 @@ export async function requestRecordReview(
   actor?: RecordServiceActor,
   deps?: {
     heartbeat?: IssueAssignmentWakeupDeps;
+    /** Fork: gets the review tasks that were filed under a responsibility, once that is saved. */
+    filed?: FiledTask[];
   },
 ): Promise<RecordRequirementDto[]> {
   const peerReviewIssuesToWake: Array<{
@@ -65,6 +68,7 @@ export async function requestRecordReview(
     assigneeAgentId: string;
     status: string;
   }> = [];
+  const filed: FiledTask[] = [];
 
   const dtos = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
@@ -385,16 +389,21 @@ export async function requestRecordReview(
                 }),
             ];
             if (req.ownerResponsibilityId) {
+              const responsibilityId = req.ownerResponsibilityId;
               linkInserts.push(
                 tx
                   .insert(responsibilityLinks)
                   .values({
                     companyId,
-                    responsibilityId: req.ownerResponsibilityId,
+                    responsibilityId,
                     issueId: createdReviewIssue.id,
                     createdAt: now,
                   })
-                  .onConflictDoNothing(),
+                  .onConflictDoNothing()
+                  .returning({ id: responsibilityLinks.id })
+                  .then(([link]) => {
+                    if (link) filed.push({ responsibilityId, linkId: link.id, issueId: createdReviewIssue.id });
+                  }),
               );
             }
             await Promise.all(linkInserts);
@@ -419,6 +428,8 @@ export async function requestRecordReview(
       actor,
     });
   });
+
+  deps?.filed?.push(...filed);
 
   if (peerReviewIssuesToWake.length > 0) {
     const heartbeat =
