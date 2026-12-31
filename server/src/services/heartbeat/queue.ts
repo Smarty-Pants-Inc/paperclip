@@ -101,6 +101,7 @@ import {
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isVerifiedDependencyInteractionResponse, queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import { reopenForAnswerInTransaction } from "../question-answer-reopens.fork.js";
+import { blockedAnswerReadiness, listUnresolvedBlockerSummaries } from "../waiting-answer-on-blocked-task.fork.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -193,7 +194,6 @@ import {
   instanceSettings as instanceSettingsTable,
   issueComments,
   issueRecoveryActions,
-  issueRelations,
   issues,
   nativeRunFinalizations,
   primaryAgentLinks,
@@ -956,37 +956,6 @@ export function shouldRequireIssueCommentForWake(
     wakeReason === "execution_approval_requested" ||
     wakeReason === "execution_changes_requested"
   );
-}
-
-async function listUnresolvedBlockerSummaries(
-  dbOrTx: Pick<Db, "select">,
-  companyId: string,
-  issueId: string,
-  unresolvedBlockerIssueIds: string[],
-) {
-  const ids = [...new Set(unresolvedBlockerIssueIds.filter(Boolean))];
-  if (ids.length === 0) return [];
-  return dbOrTx
-    .select({
-      id: issues.id,
-      identifier: issues.identifier,
-      title: issues.title,
-      status: issues.status,
-      priority: issues.priority,
-      assigneeAgentId: issues.assigneeAgentId,
-      assigneeUserId: issues.assigneeUserId,
-    })
-    .from(issueRelations)
-    .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-    .where(
-      and(
-        eq(issueRelations.companyId, companyId),
-        eq(issueRelations.type, "blocks"),
-        eq(issueRelations.relatedIssueId, issueId),
-        inArray(issues.id, ids),
-      ),
-    )
-    .orderBy(asc(issues.title));
 }
 
 export function shouldDeferFollowupWakeForSameIssue(input: {
@@ -3520,6 +3489,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const delivered = await deliveredQueuedCommentIds(db, { companyId: wake.companyId, issueId: issueKeyId,
           agentId: wake.agentId, commentIds: commentIds.filter(isUuidLike) });
         if (delivered.size === 0) continue;
+        // The source comment was delivered, not the answer to the question it prompted.
+        if (await blockedAnswerReadiness(db, { companyId: wake.companyId, issueId: issueKeyId,
+          agentId: wake.agentId, context: receipt.payload })) continue;
         const remaining = commentIds.filter(commentId => !delivered.has(commentId));
         const now = new Date();
         await db.update(agentWakeupRequests).set(remaining.length === 0
