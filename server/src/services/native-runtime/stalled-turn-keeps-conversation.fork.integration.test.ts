@@ -2278,6 +2278,10 @@ child.on('exit', code => process.exit(code ?? 0));
         for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
         expect(await t.read(run)).toMatchObject({ status: "cancelled", errorCode: "run_stalled", resultJson: { stallTurnStop: { settlement: { settled: false } } } });
         expect((await t.db.select().from(nativeRunFinalizations).where(t.ofCoordinator(run)))[0]).toMatchObject({ phase: "terminal_failure", leaseOwner: null });
+        // The run's history says once what the restart did with it, however often it looked.
+        const restarts = await t.db.select({ level: heartbeatRunEvents.level, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.companyId, t.companyId), eq(heartbeatRunEvents.runId, run), eq(heartbeatRunEvents.eventType, "native.recovery.transition")));
+        expect(restarts).toEqual([{ level: "warn", payload: expect.objectContaining({ restartKind: "hard", runnerDisposition: "blocked", reason: "stalled_stop_left_by_its_server" }) }]);
         const [hold] = await activeHolds(t);
         expect(hold).toMatchObject({ cause: "stalled_stop_unsettled", ownerType: "board", nextAction: expect.stringContaining("could not confirm that its Runner stopped") });
         expect(hold!.nextAction).not.toContain("continue");
