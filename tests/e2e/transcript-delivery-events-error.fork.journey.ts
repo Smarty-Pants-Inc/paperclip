@@ -66,9 +66,27 @@ test("non-transient events failure shows the inline error and Retry events recov
     const eventsRoute = `**/api/heartbeat-runs/${runId}/events?*`;
     const logRoute = `**/api/heartbeat-runs/${runId}/log?*`;
     // 500 is not in TRANSIENT_STATUSES (ui/src/api/errors.ts:45).
-    await page.route(eventsRoute, route => route.fulfill({ status: 500, json: { error: "Events history is unavailable" } }));
+    let answerEvents = () => {};
+    const held = new Promise<void>(resolve => { answerEvents = resolve; });
+    await page.route(eventsRoute, async route => {
+      await held;
+      await route.fulfill({ status: 500, json: { error: "Events history is unavailable" } });
+    });
     await emptyRunLog(page, logRoute);
+    // The viewer also re-reads the events without the button: 2 s after a failure, and on news from the
+    // live socket (it opens, or reports the run's status). Either one hides a dead button. So before the
+    // 500 arrives, open a socket that says nothing and pause the page clock.
+    let liveOpened = () => {};
+    const liveOpen = new Promise<void>(resolve => { liveOpened = resolve; });
+    // The page's first message shows that its socket is open.
+    await page.routeWebSocket(/\/events\/ws/, socket => socket.onMessage(() => liveOpened()));
+    await page.clock.install();
+    const eventsRequested = page.waitForRequest(eventsRoute);
     await page.reload();
+    await eventsRequested;
+    await liveOpen;
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 5_000);
+    answerEvents();
     const eventDetails = page.getByText(/^Events \(\d+\)$/).locator("..");
     await expect(page.getByText("Could not load events. Try again.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Retry events", exact: true })).toBeVisible();
