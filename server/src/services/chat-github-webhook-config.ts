@@ -148,19 +148,28 @@ function optionalId(value: unknown): string | null {
   return value === undefined || value === null ? null : decimalId(value);
 }
 
+/** GitHub lists deliveries with up to nine places after the point, zeros at the end left out. Date counts to the millisecond. */
 function timestamp(value: unknown): string {
   if (
     typeof value !== "string" ||
-    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value) ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value) ||
     !Number.isFinite(Date.parse(value))
   )
     invalidResponse();
   const normalized = value.replace(
-    /(?:\.(\d{1,3}))?Z$/,
-    (_, fraction: string | undefined) => `.${(fraction ?? "").padEnd(3, "0")}Z`,
+    /(?:\.(\d{1,9}))?Z$/,
+    (_, fraction: string | undefined) => `.${(fraction ?? "").slice(0, 3).padEnd(3, "0")}Z`,
   );
   if (new Date(value).toISOString() !== normalized) invalidResponse();
   return value;
+}
+
+/** Whether two of GitHub's times are the same in the places both have. One may be given with fewer places than the other. */
+export function sameGitHubTime(left: string, right: string): boolean {
+  const [leftSecond, leftFraction = ""] = left.slice(0, -1).split(".");
+  const [rightSecond, rightFraction = ""] = right.slice(0, -1).split(".");
+  const places = Math.min(leftFraction.length, rightFraction.length);
+  return leftSecond === rightSecond && leftFraction.slice(0, places) === rightFraction.slice(0, places);
 }
 
 function optionalTimestamp(value: unknown): string | null {

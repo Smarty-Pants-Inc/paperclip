@@ -20,6 +20,7 @@ export function registerTaskWatchdogWork(
   let enabled = false;
   return registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
     queue: DELIVERY_QUEUES.taskWatchdogs,
+    resetScan: () => cursors.clear(),
     reconstructionIntervalMs: 30_000,
     beforePass: async () => { enabled = await owner.enabled(); },
     decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as IssueRecoveryScope,

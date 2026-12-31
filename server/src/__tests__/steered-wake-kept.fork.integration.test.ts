@@ -19,6 +19,8 @@ import {
 import { createWakeQueue, type WakeQueueDeps } from "../modules/wake-queue/index.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { unansweredHandedInputs } from "../services/conversation-owed-input.js";
+import { personRetryOwedQuestionIds } from "../services/fresh-continuation-retry-fold.js";
+import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { buildPaperclipWakePayload, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -349,6 +351,15 @@ const support = await getEmbeddedPostgresTestSupport();
 
   // A promoted wake is consumed into the run started for it: count the run when there is one, else the live wake.
   const owners = (d: { live: number; runs: number }) => (d.runs > 0 ? d.runs : d.live);
+
+  it("leaves the acknowledged message to its restored wake when the worker dies before replying", async () => {
+    const f = await ended({ status: "failed" });
+    const owed = () => personRetryOwedQuestionIds(db, { ...f, sourceRunId: f.runId, unstopped: true });
+    expect(await owed()).toEqual([f.alphaId, f.kiwiId]);
+    expect(await releaseUncoveredSteeredWakes(db, f)).toContain(f.kiwiId);
+    expect(await f.deliveries()).toMatchObject({ live: 1, runs: 0 });
+    expect(await owed()).toEqual([f.alphaId]);
+  });
 
   it.each(["succeeded", "failed", "cancelled"] as const)("a %s run with the message acknowledged and no reply leaves exactly one delivery for it", async status => {
     const f = await ended({ status, reply: "none" });

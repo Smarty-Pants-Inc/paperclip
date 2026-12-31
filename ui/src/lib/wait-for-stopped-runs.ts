@@ -20,9 +20,9 @@ export class StopVerificationError extends Error {
   }
 }
 
-export function isRunStopConfirmed(run: StopRunEvidence) {
+export function isRunStopConfirmed(run: StopRunEvidence, replyOnly = false) {
   if (!STOPPED_STATUSES.has(run.status)) return false;
-  const adapterCancellation = run.resultJson?.executionCancellation;
+  const adapterCancellation = replyOnly && run.runtimeMode === "native" && run.status === "cancelled" ? null : run.resultJson?.executionCancellation;
   if (adapterCancellation && typeof adapterCancellation === "object"
     && "state" in adapterCancellation && adapterCancellation.state !== "acknowledged") return false;
   if (!("runtimeMode" in run) || run.runtimeMode !== "native" || run.status !== "cancelled") return true;
@@ -42,13 +42,14 @@ export async function waitForStoppedRuns(
     initialRuns?: Array<HeartbeatRun | null>;
     timeoutMs?: number;
     intervalMs?: number;
+    replyOnly?: boolean;
   } = {},
 ) {
   const getRun = options.getRun ?? heartbeatsApi.get;
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   const targets = [...new Set(runIds)];
   let remaining = targets.filter((id) =>
-    !options.initialRuns?.some((run) => run?.id === id && isRunStopConfirmed(run)),
+    !options.initialRuns?.some((run) => run?.id === id && isRunStopConfirmed(run, options.replyOnly)),
   );
   let transientFailure = false;
   while (remaining.length > 0) {
@@ -80,7 +81,7 @@ export async function waitForStoppedRuns(
         throw new StopVerificationError(VERIFICATION_ERROR, targets);
       }
       transientFailure = false;
-      remaining = remaining.filter((_id, index) => !isRunStopConfirmed(states[index]!));
+      remaining = remaining.filter((_id, index) => !isRunStopConfirmed(states[index]!, options.replyOnly));
     }
     if (remaining.length === 0) return;
     if (Date.now() >= deadline) {

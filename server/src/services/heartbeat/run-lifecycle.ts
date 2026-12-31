@@ -1,7 +1,9 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
+import { WORKSPACE_SAVE_EVENT_TYPE } from "../native-runtime/workspace-save-event.fork.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
+import { noteSteeredWakeRelease } from "../pending-steered-wake-release.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -31,7 +33,10 @@ import {
 import {
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
-import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
+import {
+  isHeartbeatRunRuntimeStatusActive,
+  isHeartbeatRunTerminalStatus,
+} from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -302,6 +307,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "lifecycle",
   "adapter.invoke",
   "error",
+  WORKSPACE_SAVE_EVENT_TYPE,
 ];
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
@@ -359,13 +365,7 @@ interface MaxTurnContinuationPolicy {
 
 const runResultHashSql = sql<string>`md5(coalesce(${heartbeatRuns.resultJson}::text, ''))`;
 
-export { isHeartbeatRunTerminalStatus };
-
-export function isHeartbeatRunRuntimeStatusActive(
-  status: string | null | undefined,
-): boolean {
-  return status === "queued" || status === "running";
-}
+export { isHeartbeatRunRuntimeStatusActive, isHeartbeatRunTerminalStatus };
 
 type HeartbeatRunRuntimeStatusRunLike = {
   id: string;
@@ -705,7 +705,15 @@ export async function persistHeartbeatRunProcessMetadata(
         processStartedAt,
       },
     });
-    return tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
+    // The identity as saved, not the whole row: no caller reads more.
+    return tx.select({
+      id: heartbeatRuns.id,
+      processPid: heartbeatRuns.processPid,
+      processGroupId: heartbeatRuns.processGroupId,
+      processHostHash: heartbeatRuns.processHostHash,
+      processStartedAt: heartbeatRuns.processStartedAt,
+      nextEventSeq: heartbeatRuns.nextEventSeq,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
   }));
 }
@@ -1156,7 +1164,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return recordHeartbeatRunRuntimeProgress(currentRun, update, issueId);
   }
 
-  async function writeRunStatus<T>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
+  async function writeRunStatus<T extends HeartbeatRun | null | undefined>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
     write: (tx: Db) => Promise<T>) {
     const companyId = previous?.companyId;
     // Register on the outer transaction before the terminal write. An unknown
@@ -1186,7 +1194,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous?.status === "running" && isHeartbeatRunTerminalStatus(status))
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
-      return write(tx);
+      const written = await write(tx);
+      if (written?.resultJson?.queuedSteeringAcknowledgements && isHeartbeatRunTerminalStatus(status)) {
+        await noteSteeredWakeRelease(tx, { companyId: written.companyId, runId: written.id });
+      }
+      return written;
     });
   }
 
@@ -2618,7 +2630,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .update(heartbeatRuns)
       .set({ ...patch, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, runId))
-      .returning()
+      .returning({ id: heartbeatRuns.id })
       .then((rows) => rows[0] ?? null);
   }
 

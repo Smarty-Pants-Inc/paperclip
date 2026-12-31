@@ -54,7 +54,8 @@ export type IssueWakeAdmissionOutcome<Run> =
   | { kind: "queued" | "coalesced" | "replayed"; run: Run }
   | { kind: "durable"; receipt: { runId: string | null } }
   | { kind: "deferred"; admitted?: boolean }
-  | { kind: "skipped" };
+  // Internal to the locked admission. The handoff still returns null, not a receipt.
+  | { kind: "skipped"; reason: string };
 
 export type IssueWakeAdmissionEffects<Run> = {
   saved?(): void;

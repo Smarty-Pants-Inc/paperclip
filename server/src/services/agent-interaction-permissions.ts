@@ -1,4 +1,5 @@
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { and, eq } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import {
@@ -37,6 +38,7 @@ export async function updateAgentInteractionPermissions(db: Db, actor: Authoriza
     const decision = await accessService(transactionDb).decide({ actor, action: "users:manage_permissions",
       resource: { type: "company", companyId } });
     if (!decision.allowed) throw forbidden(decision.explanation);
+    await lockAgentChange(tx, agentId);
     const [agent] = await tx.select().from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
     if (!agent) throw notFound("Agent not found");

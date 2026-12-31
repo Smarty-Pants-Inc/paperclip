@@ -17,7 +17,12 @@ try {
     const scope = i % 5 === 4 ? { issueId: id } : { issueIds: [id] };
     results.push(await sweep.listSuspects({ companyId, ...scope }, null, 100));
   }
-  console.log(JSON.stringify(results));
+  const batches = [];
+  for (let i = 0; i < 24; i++) {
+    const issueIds = i % 2 ? [done, design, open] : [open, design];
+    batches.push(await sweep.listSuspects({ companyId: i % 4 < 2 ? company : other, issueIds }, null, 100));
+  }
+  console.log(JSON.stringify({ results, batches }));
 } finally {
   await db.$client.end();
 }

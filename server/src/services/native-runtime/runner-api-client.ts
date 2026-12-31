@@ -43,6 +43,8 @@ export const readOnlyApiMethod = (method: string) => ["GET", "HEAD", "OPTIONS"].
 
 export interface RunnerApiCaptureWait {
   signal: AbortSignal;
+  responseBytes?: number;
+  minimumBytes?: number;
   checkAuthority?: () => Promise<void>;
 }
 
@@ -366,8 +368,15 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   let captured: Awaited<ReturnType<typeof captureRunnerApiResponse>> | undefined;
   let settleCapture: ((completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>) | undefined;
   const controller = new AbortController();
-  const reserveCapture = () => io.reserveResponseCapture?.(!mutation && response?.ok === true
-    ? { signal: controller.signal, checkAuthority: io.beforeDispatch } : undefined);
+  const reserveCapture = (bufferedBytes: number) => {
+    if (mutation || !response?.ok) return io.reserveResponseCapture?.(undefined);
+    // Count the wire length even when compression leaves the decoded size unknown.
+    const stated = Number(response.headers.get("content-length"));
+    const length = Number.isSafeInteger(stated) && stated >= 0 ? stated : 0;
+    const known = !response.headers.has("content-encoding") && length >= bufferedBytes;
+    return io.reserveResponseCapture?.({ signal: controller.signal, checkAuthority: io.beforeDispatch,
+      minimumBytes: Math.max(bufferedBytes, length), responseBytes: known ? length : undefined });
+  };
   // The transport's own error code (ECONNREFUSED, UND_ERR_SOCKET) tells a refused connection from a cut one.
   const failure = (error: unknown) => {
     const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
@@ -385,7 +394,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
   };
   const saveResponse = async (body: RunnerApiResponseBody, type: string) => {
     // Small binary responses also create assets and need storage admission.
-    settleCapture ??= await reserveCapture();
+    settleCapture ??= await reserveCapture(Buffer.isBuffer(body) ? body.length : body.byteSize);
     const artifact = await io.saveResponse(body, type, operation.method === "GET" ? undefined : { retain: true });
     // Fork: later pages of this read come from the file, unless the run began to act for someone else meanwhile.
     if (answerKey && answerKey === savedAnswerKey() && response?.status === 200 && !response.headers.has("content-range")) {
@@ -435,9 +444,9 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
       bytes = await readBoundedResponse(response, textLimit + 2);
     } else {
       captured = await captureRunnerApiResponse(response, inlineBytes, controller, RUNNER_API_TIMEOUT_MS, io.beforeDispatch, {
-        beforeSpill: async () => {
+        beforeSpill: async (bufferedBytes) => {
           await io.beforeDispatch?.();
-          settleCapture = await reserveCapture();
+          settleCapture = await reserveCapture(bufferedBytes);
         },
       });
       // Read only the requested window (+ one UTF-8 lookahead byte) into memory.

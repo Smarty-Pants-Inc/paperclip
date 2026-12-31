@@ -38,34 +38,37 @@ export function withDatabaseRequestFence<T>(fence: DatabaseRequestFence, action:
  * by its successor. Refuse new work and release only that transaction's backend. Keep it reserved until the
  * interrupt has returned: a late interrupt must never hit the next borrower of a pooled connection. */
 async function fenced<T>(tx: postgres.TransactionSql, fence: DatabaseRequestFence,
-  control: Control, work: () => T, readsAlone = false): Promise<Awaited<T>> {
+  control: Control, work: () => T): Promise<Awaited<T>> {
   const { signal } = fence;
   signal.throwIfAborted();
   // Bound a lock wait even if a full database cannot accept the interrupt. Keep any shorter lock timeout.
-  const [backend] = await tx`select pg_backend_pid() as pid, backend_start::text as started,
+  const [backend] = await tx`select pg_backend_pid() as pid, current_setting('paperclip.backend_start', true) as started,
     current_setting('transaction_read_only') = 'on' as read_only,
     case when current_setting('lock_timeout')::interval = interval '0'
-      or current_setting('lock_timeout')::interval > interval '30s' then set_config('lock_timeout', '30s', true) end
-    from pg_stat_activity where pid = pg_backend_pid()`;
-  if (!backend) throw new Error("request_transaction_backend_missing");
+      or current_setting('lock_timeout')::interval > interval '30s' then set_config('lock_timeout', '30s', true) end`;
+  // Fork: pg_stat_activity copies the state of every connection, so each asks it only once. The answer is kept in the
+  // backend's own session: it ends with the backend, and a rollback only means asking again. Never keep it here by pid.
+  // As seconds, to the microsecond: a date's text depends on the session's date style and zone, which can change since.
+  const started = backend.started || (await tx`select set_config('paperclip.backend_start', extract(epoch from backend_start)::text, false)
+    as started from pg_stat_activity where pid = pg_backend_pid()`)[0]?.started;
+  if (!started) throw new Error("request_transaction_backend_missing");
   signal.throwIfAborted();
   let interrupt: Promise<void> | undefined;
   const abort = () => {
     interrupt = current.exit(async () => {
       const sql = control();
       try {
-        // Keep the timestamp as text on the wire: a JS Date loses PostgreSQL's microseconds.
         await sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
-          and usename = current_user and pid = ${backend.pid} and backend_start = ${backend.started}::text::timestamptz`;
+          and usename = current_user and pid = ${backend.pid} and extract(epoch from backend_start)::text = ${started}`;
       } finally { await sql.end({ timeout: 1 }); }
     }).catch(() => process.emitWarning("Could not interrupt a fenced request transaction"));
   };
   signal.addEventListener("abort", abort, { once: true });
   try {
     // The authority row is first in the lock order (also used by Stop and takeover), held through COMMIT.
-    // Fork: a read that is its own transaction has nothing to commit, so it is checked but holds no lock: a slow one
-    // would keep the owner's own lease from being renewed.
-    if (readsAlone || !backend.read_only) await fence.checkOwner(tx, !readsAlone);
+    // Fork: a READ ONLY transaction has nothing to commit, so it is checked but holds no lock: a slow one would keep the
+    // owner's own lease from being renewed.
+    await fence.checkOwner(tx, !backend.read_only);
     signal.throwIfAborted();
     const result = await work();
     signal.throwIfAborted();
@@ -119,7 +122,7 @@ function standalone(pending: Pending, client: postgres.Sql, fence: DatabaseReque
   const run = (readsAlone: boolean) => client.begin(readsAlone ? "read only" : "", tx => fenced(tx, fence, control, () => {
     const query = statement(tx);
     return pending.isRaw === "values" ? query.values() : pending.isRaw ? query.raw() : query;
-  }, readsAlone));
+  }));
   pending.handler = () => {
     // Fork: the refused statement wrote nothing (the server refuses before the first write, and its transaction is
     // rolled back), so it runs once more, under the lock like any write.
