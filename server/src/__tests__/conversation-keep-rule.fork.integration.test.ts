@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentConfigRevisions, agents, agentTaskSessions, companies, createDb, heartbeatRuns, issues, runIdentityContexts } from "@paperclipai/db";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
+import { settingsChangeNotice } from "../services/heartbeat/settings-change-notice.fork.js";
 import { attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "../services/heartbeat/workspaces.js";
 import { stableHash } from "../services/tool-catalog-hash.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -86,7 +87,7 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
           sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, session.configuredModel, save === "failed" ? sessionConfigMetadataOwingNotice(metadata) : metadata),
           lastRunId: run!.id, lastError: null });
       }
-      return { ...session, kept: !session.resetTaskSession && session.taskResumeSessionId === sessionId };
+      return { ...session, settingsNotice: settingsChangeNotice(session.settingsLines), kept: !session.resetTaskSession && session.taskResumeSessionId === sessionId };
     };
     /** As a server from before the rule saved it. */
     const savedIdentity = async () => {

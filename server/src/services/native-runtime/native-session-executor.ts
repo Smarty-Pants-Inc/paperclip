@@ -16325,10 +16325,12 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         // A kept session opens with the compact continuation, not the task prompt: it carries this run's staged paths
         // too, as the remote path's opening does.
         const continuationPrompt = "continuationPrompt" in input.execution ? input.execution.continuationPrompt : null;
+        const resumedTaskPrompt = "resumedTaskPrompt" in input.execution ? input.execution.resumedTaskPrompt : null;
         const preparedExecution = parseNativeExecutionInput({
           ...input.execution,
           task: { ...input.execution.task, prompt: `${input.execution.task.prompt}\n\n${stagedPrompt}` },
           ...(continuationPrompt ? { continuationPrompt: `${continuationPrompt}\n\n${stagedPrompt}` } : {}),
+          ...(resumedTaskPrompt ? { resumedTaskPrompt: `${resumedTaskPrompt}\n\n${stagedPrompt}` } : {}),
         });
         preparedInput = {
           ...preparedInput,

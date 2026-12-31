@@ -30,7 +30,7 @@ import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON, PERSON_RESET_REASON } from "./conversation-keep-rule.fork.js";
-import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
+import { boundedLines, linesToSave, settingsChangeLines } from "./settings-change-notice.fork.js";
 import { savedSandboxChange } from "./sandbox-settings.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
@@ -676,8 +676,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     ...(keepRule.savedReasoningLevel !== undefined && keepRule.savedReasoningLevel !== sessionConfigMetadata.conversationIdentity?.reasoningLevel
       ? [`your reasoning level is now ${JSON.stringify(sessionConfigMetadata.conversationIdentity?.reasoningLevel ?? "default")}`] : [])]) : [];
   if (settingsLines.length > 0) {
-    sessionConfigMetadata.settingsNoticeCarried = settingsLines;
-    if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;
+    sessionConfigMetadata.settingsNoticeCarried = linesToSave(settingsLines);
+    if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = linesToSave(settingsLines);
   }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
@@ -728,7 +728,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, personResetReason, taskSessionForRun,
-    settingsKept, settingsChanged: settingsKept && settingsDiffer, settingsNotice: settingsChangeNotice(settingsLines),
+    settingsKept, settingsChanged: settingsKept && settingsDiffer, settingsLines,
     skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, credentialIdentityResetReason, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams,
     // Fork: after a change of workspace settings the folder is chosen as for a new conversation. The saved session's own
     // folder would otherwise answer for the changed setting; the native check then compares the two folders.

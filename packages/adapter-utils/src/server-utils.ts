@@ -2380,8 +2380,6 @@ export function renderPaperclipWakePrompt(
 ): string {
   const instructions = asString(parseObject(value).connectorSkillInstructions, "").trim();
   return joinPromptSections([
-    // Fork: server-rendered once, when a kept conversation's settings changed.
-    asString(parseObject(value).settingsChangeNotice, "").trim(),
     // Fork: server-rendered while the agent hasn't read yet that its saved folder was missing.
     asString(parseObject(value).savedFolderNotice, "").trim(),
     // Fork: server-rendered once, after a refused turn: the calls it had finished.

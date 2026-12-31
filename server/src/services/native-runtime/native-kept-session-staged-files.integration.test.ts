@@ -40,7 +40,8 @@ describe("a kept native session's compact opening and the task's staged files", 
   }, 60_000);
   afterAll(async () => { await temporary?.cleanup(); });
 
-  it("names the task's staged file in the compact opening of a monitor-due wake", async () => {
+  it.each(["compact", "whole, with changed settings"])("names the task's staged file in the opening of a monitor-due wake (%s)", async form => {
+    const compact = form === "compact", NOTICE = "This is a Paperclip system notice, not a message from a person.";
     const issueId = randomUUID(), runId = randomUUID(), previousRunId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Check the bridge", description: "Compare with the screenshot.",
       status: "in_progress", workMode: "standard", assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId });
@@ -64,17 +65,18 @@ describe("a kept native session's compact opening and the task's staged files", 
     const task = { id: issueId, identifier: issue!.identifier, title: issue!.title, description: issue!.description, workMode: "standard" };
     const execution = buildNativeExecutionInput({
       companyId, runId, agentId, issue: task, taskPrompt: "Check the bridge against the screenshot.", resumedSession: true,
-      previousTurn: { runId: previousRunId, task }, wakePayload: wake,
+      previousTurn: compact ? { runId: previousRunId, task } : null, wakePayload: compact ? wake : { ...wake, settingsChangeNotice: NOTICE },
       workspace: { id: runId, cwd: await mkdtemp(path.join(tmpdir(), "kept-staged-files-")), repoUrl: null, repoRef: null, branchName: null },
       normalizedSessionId: native.normalizedSessionId, provider: "codex",
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
       runtimeContext: nativeRuntimeContextFixture(),
     });
-    expect(execution.continuationPrompt, "the kept session opens compact").toEqual(expect.any(String));
+    if (compact) expect(execution.continuationPrompt, "the kept session opens compact").toEqual(expect.any(String));
+    else expect(execution.continuationPrompt).toBeUndefined();
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
 
-    let submitted: { input: { continuationPrompt?: string | null; task: { prompt: string } } } | null = null;
+    let submitted: { input: { continuationPrompt?: string | null; resumedTaskPrompt?: string; task: { prompt: string } } } | null = null;
     provider.execute.mockReset().mockImplementation(async (args: never) => {
       submitted = args;
       throw new Error("fixture_stop_at_provider");
@@ -89,7 +91,11 @@ describe("a kept native session's compact opening and the task's staged files", 
     const opening = submitted!.input;
     // The bootstrap names the staged file; so must the compact opening the kept session actually receives.
     expect(opening.task.prompt).toContain("bridge.png");
-    expect(opening.continuationPrompt).toContain("bridge.png");
-    expect(opening.continuationPrompt).toContain("staged for this run");
+    const resumed = compact ? opening.continuationPrompt : opening.resumedTaskPrompt;
+    expect(resumed).toContain("bridge.png");
+    expect(resumed).toContain("staged for this run");
+    // Fork: what changed in the settings is told to the conversation that goes on, never to a new one in its place.
+    expect(resumed!.startsWith(NOTICE)).toBe(!compact);
+    expect(opening.task.prompt).not.toContain(NOTICE);
   }, 60_000);
 });

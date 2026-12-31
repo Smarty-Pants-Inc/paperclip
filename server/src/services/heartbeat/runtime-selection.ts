@@ -120,6 +120,7 @@ import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinua
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
 import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 import { taskNotice } from "./task-notice.js";
+import { settingsNoticeFor } from "./settings-change-notice.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
@@ -251,8 +252,8 @@ export interface HeartbeatRuntimeSelectionInput {
     instructionsReplayed?: boolean;
     /** Fork: the keep rule kept the saved session, whatever its settings (conversation-keep-rule.fork.ts). */
     settingsKept?: boolean;
-    /** Fork: the one line that tells the kept conversation what changed, when something did. */
-    settingsNotice?: string | null;
+    /** Fork: what changed for the kept conversation, when something did (settings-change-notice.fork.ts). */
+    settingsLines?: readonly string[];
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
     connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
     /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
@@ -1487,7 +1488,6 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const allowPiSettingsChange = input.session.settingsKept === true && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       allowPiSettingsRecovery = allowPiSettingsChange ? true : undefined;
-      const settingsChangeNotice = allowPiSettingsChange ? input.session.settingsNotice : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
       allowPiInstructionRecovery = allowPiInstructionChange ? true : undefined;
       // The same authority for a session saved while this run's availability notice was in its connection instructions.
@@ -1553,6 +1553,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
       // Deliver the changed instructions once, in this turn: the session's saved
       // fingerprint takes the new instructions when this run settles.
+      const settingsChangeNotice = allowPiSettingsChange && nativeResumeCheckpoint && input.session.settingsLines?.length
+        ? await settingsNoticeFor(db, { companyId: agent.companyId, runId: run.id, sessionId: taskResumeSessionId!,
+          threadId: nativeResumeCheckpoint.providerSessionId }, input.session.settingsLines, nativeRuntimeContext.connectionInstructions) : null;
       if ((settingsChangeNotice || instructionsUpdateNotice) && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
         // Fork: the settings line has a field of its own. The compact turn carries it; an instructions edit still takes

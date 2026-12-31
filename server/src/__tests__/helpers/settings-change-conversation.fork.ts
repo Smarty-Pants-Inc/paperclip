@@ -70,8 +70,11 @@ export function settingsChangeFixture() {
       context?: number | null;
       /** The calls each turn makes before it ends. This provider starts from its last save, before the refused turn: it knows
        * only from the turn's own message that a call has finished, and makes every other one. */
-      calls?: string[]; made: string[] } = { closes: 0, made: [] };
+      calls?: string[]; made: string[];
+      /** The program is up on its conversation, and the provider refuses the turn: it is told nothing. */
+      refusesTurn?: boolean } = { closes: 0, made: [] };
     let execution!: Execution;
+    let threads = 0;
     const factory: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = (current, context) => {
       execution = current;
       const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
@@ -80,16 +83,20 @@ export function settingsChangeFixture() {
           { env: { ...context?.runnerEnvironment?.() }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
         const program: Program = { child, closed: false, launch: structuredClone(current) };
         programs.push(program);
+        // As the real ones: another conversation has another id, whatever number Paperclip gives the session.
+        if (opened === "opened") threads++;
+        const thread = threads > 1 ? `provider-thread-${threads}` : "provider-thread";
         let how: Turn["how"] = opened;
         let turn = Promise.withResolvers<string>();
         let turnId = "";
-        let fresh = opened === "opened";
+        let fresh = opened === "opened", resumed = !fresh;
         let refusal: string | null = null, asked = "";
         return {
           identity: () => identity,
           capabilities: async () => capabilities,
           attachRun: async input => { identity = input.identity; },
           startTurn: async input => {
+            if (gate.refusesTurn) throw new Error("the provider refused the turn");
             const answer = once(child, "message");
             child.send(envKey);
             const [message] = await answer as [{ value: string | null }];
@@ -107,8 +114,9 @@ export function settingsChangeFixture() {
               schema: "paperclip.prp.event.v1", sourceKind: "runner", sourceInstanceId: run!.runner!,
               sourceEventId: `${run!.runner}:${identity.runId}:${sourceSeq}`, sourceSeq, runId: identity.runId,
               normalizedSessionId: identity.sessionId, turnId: id, schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
-            if (fresh) yield event(1, "session.started", { providerSessionId: "provider-thread" });
-            fresh = false;
+            if (fresh) yield event(1, "session.started", { providerSessionId: thread });
+            else if (resumed && gate.accepts) yield event(1, "session.resumed", { providerSessionId: thread });
+            fresh = resumed = false;
             yield event(2, gate.accepts ? "turn.accepted" : "turn.started", {});
             await gate.duringTurn?.();
             let seq = 3;
@@ -162,7 +170,7 @@ export function settingsChangeFixture() {
               completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
                 criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
           },
-          snapshot: async () => ({ backendKind: "mock", sessionId: "provider-thread", identity, providerSessionId: "provider-thread",
+          snapshot: async () => ({ backendKind: "mock", sessionId: thread, identity, providerSessionId: thread,
             cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }),
           close: async () => {
             if (program.closed) return;
@@ -365,5 +373,6 @@ export const toldAbout = (ran: Ran) => {
   const opening = JSON.parse(ran.turn!.message);
   // A full opening says it in its text, a compact turn among its events.
   const text = opening.task ? opening.task.prompt : JSON.parse(opening.events).settingsChangeNotice ?? "";
-  return /Changed since your last turn, and in effect now: ([^\n]*)\.(?:\n|$)/.exec(text)?.[1] ?? null;
+  const told = /not a message from a person\. ((?:Changed since your last turn, and in effect now: |App note ")[^\n]*)\.(?:\n|$)/.exec(text)?.[1];
+  return told?.replace("Changed since your last turn, and in effect now: ", "") ?? null;
 };

@@ -311,6 +311,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     .filter((section) => section.length > 0)
     .join("\n\n");
   let taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
+  // Fork: what changed in the settings is told only to the conversation that goes on. The task prompt also opens a new one, in the
+  // same run, when the saved one cannot be opened.
+  const settingsNotice = String(parseObject(wakePayload).settingsChangeNotice ?? "").trim();
   let resumedTaskPrompt: string | undefined;
   let resumedContinuation: ExecutionContinuationEnvelope | null = null;
   const githubReaderResume = input.resumedSession && input.previousTurn && !input.conversationMode &&
@@ -349,7 +352,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, { ...promptOptions,
       boundContinuationForRunnerTurn: { ...promptOptions.boundContinuationForRunnerTurn, keptConversation: true } }));
   }
-  const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
+  const completionSources = !settingsNotice && !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];
   const piConversation = input.provider === "pi_rpc" && input.conversationMode === true && input.issue.conversationAgentId === input.agentId;
@@ -368,7 +371,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       initialCommunicationGuidance: [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n"),
     } : {}),
     ...(continuationPrompt !== undefined ? { continuationPrompt } : {}),
-    ...(resumedTaskPrompt ? { resumedTaskPrompt } : {}),
+    ...(settingsNotice || resumedTaskPrompt ? { resumedTaskPrompt: [settingsNotice, resumedTaskPrompt ?? taskPrompt].filter(Boolean).join("\n\n") } : {}),
     executionMode,
     planningContext: input.planningContext ?? null,
     binding: {

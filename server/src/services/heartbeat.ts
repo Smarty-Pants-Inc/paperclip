@@ -4912,7 +4912,7 @@ export function heartbeatService(
               skillVersionsReplayed: preparedSession.skillVersionsReplayed,
               instructionsReplayed: preparedSession.instructionsReplayed,
               settingsKept: preparedSession.settingsKept,
-              settingsNotice: preparedSession.settingsNotice,
+              settingsLines: preparedSession.settingsLines,
               connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,
               authorizeSavedContext: preparedSession.authorizeSavedContext,
               isFailedChatRunRetry,
