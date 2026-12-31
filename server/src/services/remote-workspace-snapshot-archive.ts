@@ -62,8 +62,9 @@ export async function workspaceArchive(input: {
   /** Optional inclusive bounds on the v1 size, including the header and manifest. */
   minExpandedBytes?: number;
   maxExpandedBytes?: number;
-  /** Capture only: write how many objects each repository has here, for a delta of this archive. Failing to does not fail the capture. */
+  /** Capture only: write how many objects each repository has here, for a delta of this archive, and how long that took. Failing to does not fail the capture. */
   countsPath?: string;
+  countsMs?: number;
   /**
    * Rebuild only, in the box: write the delta of the whole archive in `archivePath`, without each file that the base has
    * with the same bytes at the same path. The folder is not read again. The server names the base and the digest of its
@@ -1047,12 +1048,9 @@ export async function workspaceArchive(input: {
       const content = await hashFile(input.archivePath);
       if (input.countsPath) {
         // Nothing after this needs the budget, and the whole archive never waits longer than this for its delta.
-        deadline = Math.min(deadline ?? Infinity, Date.now() + 30_000);
-        await (async () => {
-          const counts: GitObjects[] = [];
-          for (const relative of repositories) counts.push(await gitObjectNames(path.join(tree, relative), relative));
-          await fs.writeFile(input.countsPath!, JSON.stringify(counts), { flag: "wx", mode: 0o600 });
-        })().catch(() => undefined);
+        const began = Date.now(), counts: GitObjects[] = []; deadline = Math.min(deadline ?? Infinity, began + (input.countsMs ?? 30_000));
+        const counted = await (async () => { for (const relative of repositories) counts.push(await gitObjectNames(path.join(tree, relative), relative)); })().then(() => true, () => false);
+        await fs.writeFile(input.countsPath, JSON.stringify({ ms: Date.now() - began, git: counted ? counts : null }), { flag: "wx", mode: 0o600 }).catch(() => undefined);
       }
       completed = true;
       return { schema: compress ? compressedSchema : schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length };
@@ -1243,7 +1241,7 @@ export async function workspaceArchive(input: {
         const list = JSON.parse(text) as { schema?: unknown; snapshotId?: unknown; manifestDigest?: unknown; files: [string, number, string][] };
         if (list.schema !== baseListSchema || list.snapshotId !== base.snapshotId || list.manifestDigest !== base.manifestDigest) return null;
         const inBase = new Map(list.files.map(([name, size, sha256]) => [name, `${size} ${sha256}`]));
-        const notes = Buffer.from(JSON.stringify({ base: { snapshotId: base.snapshotId, manifestDigest: base.manifestDigest }, git: JSON.parse(await fs.readFile(countsPath, "utf8")) }));
+        const notes = Buffer.from(JSON.stringify({ base: { snapshotId: base.snapshotId, manifestDigest: base.manifestDigest }, git: (JSON.parse(await fs.readFile(countsPath, "utf8")) as { git: GitObjects[] | null }).git ?? fail("git_not_counted") }));
         if (notes.length > maxNotesBytes) return null;
         const sources = whole.files.map(entry => ({ from: inBase.get(entry.path) === `${entry.size} ${entry.sha256}` ? null : whole, entry }));
         return { ...await writeSources(input.outputPath, whole, sources, notes, Infinity, () => error => { throw error; }), sources };
@@ -1293,6 +1291,23 @@ export async function workspaceArchive(input: {
         // Both lists have the expected digest, so they are the same, and the two parts were just checked against it, file by file. Now the other side.
         const whole = await openArchive(input.wholePath, "r", input.expectedManifestDigest!).catch(blame("whole"));
         try { for (const entry of whole.files) await whole.readBody(entry).catch(blame("whole")); } finally { await whole.archive.close(); }
+        // The last check of a start: each repository has the objects that the box counted. Git sees only the objects here, never the folder's own settings.
+        const scratch = await fs.mkdtemp(`${input.wholePath}-git-`);
+        try {
+          for (const [index, expected] of delta.notes!.git.entries()) {
+            const inside = expected.path ? `${expected.path}/.git/` : ".git/", repo = path.join(scratch, String(index)), own = sources.filter(({ entry }) => entry.path.startsWith(inside));
+            const objects = own.filter(({ entry }) => entry.path.startsWith(`${inside}objects/`) && !/\/info\/(?:http-)?alternates$/u.test(entry.path)), config = own.find(({ entry }) => entry.path === `${inside}config`);
+            if (!await roomFor(scratch, objects.reduce((sum, { entry }) => sum + entry.size!, 0))) fail("no_room_to_expand");
+            const settings: Buffer[] = []; if (config) await config.from!.readBody(config.entry, async part => { settings.push(Buffer.from(part)); });
+            await git(scratch, ["init", "--quiet", "--bare", "--template=", `--object-format=${/^\s*objectformat\s*=\s*"?sha256"?\s*$/imu.test(Buffer.concat(settings).toString()) ? "sha256" : "sha1"}`, repo]);
+            for (const { from, entry } of objects) {
+              const target = path.join(repo, entry.path.slice(inside.length)); await fs.mkdir(path.dirname(target), { recursive: true });
+              const output = await fs.open(target, "wx", 0o600); try { await from!.readBody(entry, part => output.writeFile(part)); } finally { await output.close(); }
+            }
+            const found = await gitObjectNames(repo, expected.path).catch((error: Error) => { if (error.message.endsWith("invalid_git_repository")) return null; throw error; });
+            if (found?.count !== expected.count || found.digest !== expected.digest) throw new Error("remote_workspace_snapshot_git_invalid");
+          }
+        } finally { await fs.rm(scratch, { recursive: true, force: true }); }
       }
       return { schema: deltaSchema, manifestDigest: input.expectedManifestDigest!, ...content, entries: delta.manifest.entries.length };
     } finally { await base?.archive.close(); await delta.archive.close(); }
@@ -1656,5 +1671,5 @@ export function packedNodeProgram(source: string): string {
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digestOrMax, modeOrMin] = process.argv.slice(2), budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,countsPath:process.env.PAPERCLIP_WORKSPACE_GIT_COUNTS,compressFiles:Number(digestOrMax)>0,maxExpandedBytes:Number(digestOrMax),minExpandedBytes:Number(modeOrMin)} : kind === 'delta' ? {kind:'rebuild',archivePath:first,outputPath:second,expectedManifestDigest:digestOrMax,delta:JSON.parse(modeOrMin)} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digestOrMax,consumeArchive:modeOrMin === 'consume',countGitObjects:true,timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : kind === 'delta' ? detail : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digestOrMax, modeOrMin] = process.argv.slice(2), budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,countsPath:process.env.PAPERCLIP_WORKSPACE_GIT_COUNTS,countsMs:Number(process.env.PAPERCLIP_WORKSPACE_GIT_COUNTS_MS)||undefined,compressFiles:Number(digestOrMax)>0,maxExpandedBytes:Number(digestOrMax),minExpandedBytes:Number(modeOrMin)} : kind === 'delta' ? {kind:'rebuild',archivePath:first,outputPath:second,expectedManifestDigest:digestOrMax,delta:JSON.parse(modeOrMin)} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digestOrMax,consumeArchive:modeOrMin === 'consume',countGitObjects:true,timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : kind === 'delta' ? detail : error.message);process.exitCode=1;});\n`;
 }

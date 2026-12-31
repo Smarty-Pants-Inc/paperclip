@@ -14,7 +14,7 @@ const exec = promisify(execFile);
 type Captured = Awaited<ReturnType<typeof workspaceArchive>>;
 export type SaveOptions = {
   /** The agent is root in its box: what its box hands over instead of the archive that the shipped capture made. */
-  handsOver?: (archivePath: string) => Promise<Captured>;
+  handsOver?: (archivePath: string, stdout: string) => Promise<Captured>;
   /** A recovery saves for the run, which ended without a save. */
   recovers?: true;
   /** Told of each step of a save in the box, at the moment it is reached. The box waits for the answer. */
@@ -56,7 +56,7 @@ export function box(remoteCwd: string, lease: EnvironmentLease, { handsOver, onS
       if (!layout) return { ...receipt, stdout, stderr, exitCode: 0 };
       const published = path.join(args[4]!, layout), archivePath = path.join(published, "workspace.pcws");
       await fs.rm(archivePath);
-      const captured = await handsOver(archivePath);
+      const captured = await handsOver(archivePath, stdout);
       await fs.writeFile(path.join(published, "receipt.json"), JSON.stringify(captured));
       return { ...receipt, stdout: JSON.stringify({ ...JSON.parse(stdout), ...captured }), stderr, exitCode: 0 };
     } catch (error) {

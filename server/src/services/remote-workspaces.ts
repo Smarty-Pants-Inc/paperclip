@@ -1,4 +1,4 @@
-import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside } from "./remote-workspace-delta-save.fork.js";
+import { chooseDeltaBase, deltaRule, findDeltaBase, hasBase, hasShrunk, keepBeforeShrink, layDeltaBeside, TRIAL_LIMIT_MS, TRIAL_OPEN, trialResult, type Trial } from "./remote-workspace-delta-save.fork.js";
 import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
@@ -39,7 +39,7 @@ import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
-  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, removeRemoteRepositoryStaging, remoteWorkspaceRepositoryPath,
+  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, DELTA_LIMIT_MS, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, removeRemoteRepositoryStaging, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
@@ -1273,7 +1273,8 @@ export async function saveRemoteWorkspace(input: {
   const asking = { ...folder, db: input.db, storage, runId: input.runId, epoch: expected.epoch };
   // A recovery's capture, a stopped writer and a machine of one's own save whole, as before.
   const mayLeaveOut = rule && !rule.sizesOnly && target.transport === "sandbox" && !input.recoveryCapture && !input.stoppedWriter ? rule : null;
-  const offered = mayLeaveOut && expected.snapshotId ? await findDeltaBase(asking, mayLeaveOut, expected.snapshotId) : null;
+  const trial: Trial | null = mayLeaveOut?.mode === "beside" ? { leftMs: TRIAL_LIMIT_MS } : null;
+  const offered = mayLeaveOut && expected.snapshotId ? await findDeltaBase(asking, mayLeaveOut, expected.snapshotId, trial) : null;
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
@@ -1400,16 +1401,16 @@ export async function saveRemoteWorkspace(input: {
         ...(elect ? { initialSeed: input.initialSeed } : {}) },
     }).returning();
     // Chosen and named here, under the workspace's lock: nothing can delete the base from now on, and no newer whole save can come between.
-    const base = mayLeaveOut && offered?.base && current.snapshotId === expected.snapshotId
-      && await chooseDeltaBase(tx, folder, mayLeaveOut, expected.snapshotId!, offered.base) ? offered.base : null;
+    const due = Boolean(mayLeaveOut && offered?.named && (offered.base || trial) && current.snapshotId === expected.snapshotId
+      && await chooseDeltaBase(tx, folder, mayLeaveOut, expected.snapshotId!, offered.named)), base = due ? offered!.base : null;
     if (base && mayLeaveOut?.mode === "on") await beginWorkspaceSnapshot(tx as unknown as Db, { ...folder, operationId: created!.id, runId: input.runId,
       parentSnapshotId: current.snapshotId, generation, epoch: current.epoch, baseSnapshotId: base.id });
-    return { kind: "registered" as const, operation: created!, base };
+    return { kind: "registered" as const, operation: created!, base, due };
   }).catch(error => { liveSaveInvocationIds.delete(invocationId); throw error; });
   if (reserved.kind === "unchanged") { liveSaveInvocationIds.delete(invocationId); return reserved.saved; }
   const { operation } = reserved;
   type Captured = Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>>;
-  let captured = null as (Captured & { whole?: () => Promise<Captured>; beside?: () => Promise<Captured> }) | null;
+  let captured = null as (Captured & { whole?: () => Promise<Captured>; beside?: () => Promise<Captured>; deltaMs?: number; noDelta?: string }) | null;
   let publicationScratch: string | undefined;
   let failure: { code: string; cause?: string } | undefined;
   const timing: RemoteWorkspaceSaveTiming & { startedAt: number } = Object.assign(input.timing ?? {}, { startedAt: saveStarted });
@@ -1473,7 +1474,7 @@ export async function saveRemoteWorkspace(input: {
       compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
         && await runBeganTurn(input.db, input.workspace.companyId, input.runId) };
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ ...capture,
-      ...(mayLeaveOut ? { delta: { saveId: snapshot.id, base: base && { snapshotId: base.id, manifestDigest: base.manifestDigest }, beside: mayLeaveOut.mode === "beside" } } : {}),
+      ...(mayLeaveOut ? { delta: { saveId: snapshot.id, base: base && { snapshotId: base.id, manifestDigest: base.manifestDigest }, beside: trial !== null, limitMs: trial ? Math.max(0, Math.floor(trial.leftMs)) : DELTA_LIMIT_MS } } : {}),
       ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     const uploadAndRead = async () => {
       await input.assertOwned();
@@ -1518,6 +1519,9 @@ export async function saveRemoteWorkspace(input: {
       await input.stoppedWriter.assertQuiet();
       await input.assertOwned();
     }
+    // The save's own row says from its first moment what became of its trial, so that none can be missing in the count.
+    if (trial) trial.leftMs -= captured?.deltaMs ?? 0;
+    const tried = trial && "due" in reserved && reserved.due && !unchanged && (offered?.without ?? captured?.noDelta ?? (captured?.beside ? TRIAL_OPEN : captured?.usedReadOnlyFallback ? "sandbox" : null));
     const at = new Date();
     await input.db.transaction(async tx => {
       await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
@@ -1557,7 +1561,7 @@ export async function saveRemoteWorkspace(input: {
           sql`coalesce(${executionWorkspaceSnapshots.metadata}->'uploads', '[]'::jsonb) = '[]'::jsonb`
         )).returning({ id: executionWorkspaceSnapshots.id })
         : await tx.update(executionWorkspaceSnapshots).set({ status: "committed", updatedAt: at,
-          ...(rule ? { metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ folder: size })}::jsonb` } : {}) }).where(and(
+          ...(rule ? { metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ folder: size, ...(tried ? { besideResult: trialResult(trial, offered!.named!, tried) } : {}) })}::jsonb` } : {}) }).where(and(
           eq(executionWorkspaceSnapshots.id, saved.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
           eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id), eq(executionWorkspaceSnapshots.status, "uploaded"),
           eq(executionWorkspaceSnapshots.objectKey, saved.objectKey))).returning({ id: executionWorkspaceSnapshots.id });
@@ -1614,7 +1618,7 @@ export async function saveRemoteWorkspace(input: {
         captured.usedReadOnlyFallback ? "sandbox_disk_full" : "sandbox_low_space",
       );
     }
-    if (captured?.beside && base && !unchanged) await layDeltaBeside({ ...folder, db: input.db, storage, saveId: saved.id, base, parentId: snapshot.parentSnapshotId!, fetch: captured.beside });
+    if (trial && tried === TRIAL_OPEN && captured?.beside && base) await layDeltaBeside({ ...folder, db: input.db, storage, saveId: saved.id, base, parentId: snapshot.parentSnapshotId!, trial, fetch: captured.beside });
     return { snapshotId: saved.id, generation: saved.generation, sha256: saved.sha256, savedAt: at.toISOString(),
       ...(unchanged ? { unchanged: true as const } : {}) };
   } catch (error) {
