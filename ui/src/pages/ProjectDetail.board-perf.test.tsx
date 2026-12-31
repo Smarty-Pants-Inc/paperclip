@@ -49,7 +49,11 @@ vi.mock("@/api/issues", () => ({
   issuesApi: {
     listAll: api.listAllIssues,
     list: api.listIssues,
-    listCompact: api.listCompactIssues,
+    // The Tasks tab reads one page first and, in a larger project, every task after it.
+    listCompact: async (companyId: string, filters: { projectId?: string; offset?: number; limit?: number }, options?: unknown) => filters.projectId === undefined || filters.offset === undefined
+      ? api.listCompactIssues(companyId, filters, options)
+      : (await api.listAllIssues(companyId, filters, options)).slice(filters.offset ?? 0, (filters.offset ?? 0) + (filters.limit ?? Infinity)),
+    listAllCompact: api.listAllIssues,
     listLabels: api.listLabels,
   },
 }));
@@ -288,10 +292,11 @@ describe("ProjectDetail board and repository query performance", () => {
     await flush();
 
     expect(container.querySelector("[data-board]")).not.toBeNull();
+    // Tasks with the same time go by id, descending, as the server orders them.
     expect([...container.querySelectorAll("[data-board-card]")].map((el) => el.textContent)).toEqual([
-      "Task 0",
-      "Task 1",
       "Task 2",
+      "Task 1",
+      "Task 0",
     ]);
     expect(displayStatusCalls()).toHaveLength(0);
 
@@ -329,7 +334,7 @@ describe("ProjectDetail board and repository query performance", () => {
     });
     await flush();
 
-    // While listAll is still pending, no displayStatus burst should fire.
+    // While the first page is still pending, no displayStatus burst should fire.
     expect(api.listCompactIssues).not.toHaveBeenCalled();
 
     await act(async () => {
@@ -343,7 +348,7 @@ describe("ProjectDetail board and repository query performance", () => {
 
   it("falls back to per-column board queries when a project has 500 or more loaded tasks", async () => {
     const fiveHundredIssues = Array.from({ length: 500 }, (_, i) => makeIssue(i));
-    api.listAllIssues.mockResolvedValueOnce(fiveHundredIssues);
+    api.listAllIssues.mockResolvedValue(fiveHundredIssues);
     localStorage.setItem(
       `paperclip:project-issues-view:${COMPANY_ID}`,
       JSON.stringify({ viewMode: "board" }),

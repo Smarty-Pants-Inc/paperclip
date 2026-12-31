@@ -304,7 +304,8 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
   return (
     <div onClickCapture={onClickCapture}>
       <IssuesList
-        searchWithinLoadedIssues={everyTask !== undefined && searchWithinLoadedIssues}
+        // Before the first page nothing says that the project is large, so a saved board must not read its columns yet.
+        searchWithinLoadedIssues={searchWithinLoadedIssues && (everyTask !== undefined || !hasRows)}
         onSearchChange={onSearchChange}
         issues={issues}
         wholeCollection={wholeCollection}
