@@ -339,15 +339,18 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
   type Saved = keyof typeof SAVED;
 
   /** The task's own route, as the board and as an agent use it. */
-  async function setStatus(f: Fixture, status: string, by: "board" | "agent" = "board") {
+  async function sendStatus(f: Fixture, status: string, by: "board" | "agent" = "board") {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => { req.actor = { type: "agent", agentId: f.agentId, companyId: f.companyId, runId: f.busyRunId, source: "agent_jwt" }; next(); });
     app.use("/api", issueRoutes(f.db, h.createStorageService().storage, {}));
     app.use(errorHandler);
-    const set = await request(by === "board" ? f.board : app).patch(`/api/issues/${f.issueId}`).send(status === "blocked"
+    return request(by === "board" ? f.board : app).patch(`/api/issues/${f.issueId}`).send(status === "blocked"
       ? { status, unblockDescriptor: { owner: by === "board" ? "board" : { agentId: f.agentId },
         action: "Decide whether this review is still wanted." } } : { status });
+  }
+  async function setStatus(f: Fixture, status: string, by: "board" | "agent" = "board") {
+    const set = await sendStatus(f, status, by);
     expect([set.status, set.body.status], set.text).toEqual([200, status]);
   }
   /** An earlier release set Blocked itself, and wrote with its hold which change of the status was its own. */
@@ -369,7 +372,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
   const statusOf = async (f: Fixture) => { const { status, statusVersion } = await f.task(); return { status, statusVersion }; };
 
   it.each(FORMS.flatMap(form => [...(Object.keys(SAVED) as Saved[]).map(input => ({ form, by: "board" as const, input })),
-    ...(["comment", "review"] as const).map(input => ({ form, by: "agent" as const, input }))]))(
+    { form, by: "agent" as const, input: "review" as const }]))(
     "keeps a block that the $by sets while the old Runner is still stopping, and starts nothing until it is lifted ($form, saved: $input)", async ({ form, by, input }) => {
     const f = await supersededInLine({ form, ...SAVED[input] });
     await setStatus(f, "blocked", by);
@@ -394,6 +397,18 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect(await saved(f)).toEqual([]);
     if (input === "comment") expect(await carrying(f)).toHaveLength(1);
     else expect(order.filter(id => id === f.newestId)).toHaveLength(1);
+  }, 60_000);
+
+  // The comment is still to reach the agent, and a block would end what brings it. A run that works on something else may not do that.
+  it.each(FORMS)("refuses the agent's block while a person's comment waits for the old Runner to stop, and then delivers the comment once (%s)", async form => {
+    const f = await supersededInLine({ form, ...SAVED.comment });
+    const before = await statusOf(f);
+    const refused = await sendStatus(f, "blocked", "agent");
+    expect([refused.status, refused.body.details?.code], refused.text).toEqual([409, "person_message_waits"]);
+    expect(await statusOf(f)).toEqual(before);
+    await stopIsProven(f);
+    expect(await carrying(f)).toHaveLength(1);
+    expect(await deliveredComments(f)).toEqual(f.commentIds);
   }, 60_000);
 
   it.each([{ form: FORMS[0], input: "comment" }, { form: FORMS[1], input: "comment" }, { form: FORMS[1], input: "review" }] as const)(
