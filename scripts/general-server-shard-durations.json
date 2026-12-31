@@ -2832,7 +2832,7 @@
     "server/src/__tests__/inbox-mine-routes.fork.test.ts": 10108,
     "server/src/__tests__/inbox-mine-routes.test.ts": 17877,
     "server/src/__tests__/instance-database-backups-routes.test.ts": 8950,
-    "server/src/__tests__/instance-scan-takeover.fork.integration.test.ts": 118649,
+    "server/src/__tests__/instance-scan-takeover.fork.integration.test.ts": 324000,
     "server/src/__tests__/instance-server-metrics-routes.test.ts": 19290,
     "server/src/__tests__/instance-settings-routes.test.ts": 7098,
     "server/src/__tests__/invite-accept-existing-member.test.ts": 6973,
