@@ -395,16 +395,27 @@ type Answer = { status: number; body: any };
     ];
     const half = async () => (await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.peerServer, birch)))[0];
     // A statement in Birch's name, unsigned: enough to see whether this server would look for its keys.
-    const calledByBirch = async () => {
+    const calledByBirch = async (kind = "hello", body = JSON.stringify({ kind: "hello", generation: 1 })) => {
       const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-      const now = Math.floor(Date.now() / 1000), body = JSON.stringify({ kind: "hello", generation: 1 });
+      const now = Math.floor(Date.now() / 1000);
       const statement = [part({ typ: "paperclip-primary-agent-link+jwt", alg: "ES256", kid: "k" }), part({
         iss: `${birch}/oidc/companies/${birchCompany}/primary-agent-links`, sub: "primary-agent-link-user:lena-there",
-        aud: `${one.base}/api/primary-agent-link-exchange`, to_company: ids.acorn, to_user: ids.lena, kind: "hello",
+        aud: `${one.base}/api/primary-agent-link-exchange`, to_company: ids.acorn, to_user: ids.lena, kind,
         body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti: randomUUID() }), "AA"].join(".");
       const res = await fetch(`${one.base}/api/primary-agent-link-exchange`, { method: "POST",
         headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": statement }, body });
-      return [res.status, (await res.json() as { code?: string }).code];
+      const answer = await res.json() as { code?: string };
+      expect(res.headers.get("server-timing"), "the exchange answers without it").toBeNull();
+      answers.push([res.status, answer]);
+      return [res.status, answer.code];
+    };
+    const answers: unknown[] = [];
+    /** The answers to a hello, and to an account exchange without JSON, without a code and with a made-up one. */
+    const allAnswers = async () => {
+      answers.length = 0;
+      await calledByBirch();
+      for (const body of ["no JSON", JSON.stringify({ kind: "account_link", generation: 0 }), JSON.stringify({ kind: "account_link", generation: 0, claimToken: "made-up" })]) await calledByBirch("account_link", body);
+      return structuredClone(answers);
     };
     const callsOut = () => vi.mocked(guardedRemoteHttpFetch).mock.calls.filter(([url]) => String(url).startsWith(`${birch}/`)).length;
     for (const list of [undefined, "", "https://birch.example", "http://birch.example.invalid", "https://birch.example.invalid.evil.example"]) {
@@ -412,8 +423,11 @@ type Answer = { status: number; body: any };
       expect((await tries()).map((res) => [res.status, res.body?.code]), String(list)).toEqual(Array(3).fill([422, "peer_server_not_approved"]));
       expect([await half(), await calledByBirch(), callsOut()], String(list)).toEqual([undefined, [404, "no_link"], 0]);
     }
+    const withoutList = await allAnswers();
+    expect((await fetch(`${one.base}/api/health`)).headers.get("server-timing"), "every other address has it").toContain("dur=");
     vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://cedar.example.invalid, https://BIRCH.example.invalid/");
     try {
+      expect(await allAnswers(), "the same answers with a list").toEqual(withoutList);
       expect((await tries()).map((res) => res.body?.code)).not.toContain("peer_server_not_approved");
       const made = await half();
       expect(made?.peerCompanyId).toBe(birchCompany);
@@ -425,6 +439,10 @@ type Answer = { status: number; body: any };
       vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://cedar.example.invalid");
       const before = callsOut();
       expect([await calledByBirch(), await mine("stop"), await mine("restart"), await mine("stop")]).toEqual([[404, "no_link"], 200, 200, 200]);
+      // The account exchange reads the list too.
+      const code = "the right code", claim = (await one.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.peerServer, birch)))[0]!;
+      await one.db.update(primaryAgentAccountLinks).set({ claimTokenHash: createHash("sha256").update(code).digest("hex") }).where(eq(primaryAgentAccountLinks.id, claim.id));
+      expect(await calledByBirch("account_link", JSON.stringify({ kind: "account_link", generation: 0, claimToken: code }))).toEqual([403, "claim_invalid"]);
       expect(callsOut() - before).toBe(0);
     } finally {
       await one.db.delete(primaryAgentLinks).where(eq(primaryAgentLinks.peerServer, birch));

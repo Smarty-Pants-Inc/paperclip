@@ -116,6 +116,22 @@ export function reserveSystemRecoveryAttempt(state: SystemRecoveryState, now = D
     attempts: state.attempts + 1, retriesUsed: state.retriesUsed + (state.attempts > 0 ? 1 : 0), nextAttemptAt: null };
 }
 
+/** Fork: a provider outage spent this save. Its files are still in their sandbox, but nothing asks for them again by itself. */
+export function spentProviderSave(state: SystemRecoveryState | null | undefined) {
+  return state?.state === "exhausted" && !state.freshAttemptRunId && state.failure?.retryClass === "retry_transient"
+    && (state.failure.code === "export_interrupted" || state.failure.code === "provider_unavailable");
+}
+
+/** Fork: the save a person's message starts anew. A wait the provider asked for counts into one recovery window from now, and a
+ * longer one is not waited for (null). The last failure stays, so a window that ends without a try still reads as spent. */
+export function renewSpentSave(spent: SystemRecoveryState, now = Date.now()): SystemRecoveryState | null {
+  const wait = spent.providerCooldownAt !== null && spent.providerCooldownAt > now ? spent.providerCooldownAt : null;
+  if (wait !== null && wait >= now + SYSTEM_RECOVERY_WINDOW_MS) return null;
+  return { ...createSystemRecovery(spent.sourceRunId), revision: spent.revision + 1, failure: spent.failure,
+    preservationOperationIds: spent.preservationOperationIds, providerCooldownAt: spent.providerCooldownAt,
+    nextAttemptAt: wait, deadlineAt: wait === null ? null : now + SYSTEM_RECOVERY_WINDOW_MS };
+}
+
 /** The caller persists this timestamp. A restart must not recalculate jitter. */
 export function failSystemRecovery(
   state: SystemRecoveryState, failure: SystemRecoveryFailure,
@@ -127,7 +143,10 @@ export function failSystemRecovery(
   const retryNumber = state.retriesUsed + 1;
   const entropy = createHash("sha256").update(`${state.generationId}:${retryNumber}`).digest().readUInt32BE(0) / 0xffffffff;
   const delay = infrastructureRetryDelayMs(retryNumber, entropy);
-  const nextAttemptAt = options.immediate ? now : Math.max(now + delay, options.retryAfterAt ?? 0);
+  // Fork: a time the provider named is the time of the next try. If it names one again at that try, the growing delay is
+  // the least wait, so a provider that keeps naming the next seconds does not use up the few tries at once.
+  const nextAttemptAt = options.immediate ? now
+    : Math.max(options.retryAfterAt !== undefined && state.providerCooldownAt === null ? now : now + delay, options.retryAfterAt ?? 0);
   const retryable = ["retry_transient", "recheck_evidence"].includes(failure.retryClass);
   const retry = retryable && retryNumber <= SYSTEM_RECOVERY_MAX_RETRIES && nextAttemptAt < deadlineAt;
   const sourceVerification = workspaceSourceVerificationFailureSchema.safeParse(failure.sourceVerification);
@@ -263,6 +282,10 @@ function unrecoverableSavedFilesReason(failure: RecoveryFailure) {
 }
 
 export function unrecoverableSavedFilesNotice(failure: RecoveryFailure) {
+  // Fork: a spent provider save. A message, not only Retry, continues without its files.
+  if (failure.retryClass === "retry_transient")
+    return `${UNRECOVERED_FILES_NOTICE_PREFIX} the sandbox that holds them did not hand them over. `
+      + "The agent continues without them, from the last work that was saved. Its completed actions stay recorded and are not repeated.";
   return `${UNRECOVERED_FILES_NOTICE_PREFIX} ${unrecoverableSavedFilesReason(failure)}. `
     + "Retry continued this task in a new workspace from its recorded work: comments, documents, attachments and pushed commits. "
     + "Files that run did not save or push are not included. Its completed actions stay recorded and are not repeated.";

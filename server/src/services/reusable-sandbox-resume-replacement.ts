@@ -44,11 +44,8 @@ export type ReusableSandboxReplacementPlan = "retire" | "keep";
  * resolve it, so it is retried like a 5xx.
  */
 export function sandboxStateTransitionFailure(error: unknown): boolean {
-  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
-    const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
-    if (/state change in progress|\bis still [a-z_]+ at its start deadline\b|\bis still settling cancelled work\b/i.test(message)) return true;
-  }
-  return false;
+  // In-run retries and the next run's provider wait must recognize the same transitions.
+  return sandboxProviderFailureLabel(error).label === "sandbox_state_transition";
 }
 
 export const RESUME_RETRY_FIRST_DELAY_MS = 250;

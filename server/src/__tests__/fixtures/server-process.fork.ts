@@ -9,8 +9,11 @@ import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coor
 import { deploymentNotifications } from "../../services/deployment-notifications.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { registerNativeCancellationDelivery } from "../../services/native-runtime/native-cancellation-delivery.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
+import { registerBoardQueuedCommentSteering } from "../../modules/wake-queue/index.js";
+import { shareWork } from "../helpers/shared-work.fork.js";
 
 type Reply = { reply: number; value?: unknown; error?: { code: number; message: string } };
 const answers = new Map<number, (reply: Reply) => void>();
@@ -33,6 +36,9 @@ await deploymentNotifications(db, createDeliveryWorkCoordinator({ owner: db, can
   { directDatabaseUrl: process.env.DATABASE_URL! }).ready();
 registerAssignedMcpGateway(db, createToolGatewayService(db));
 const heartbeat = heartbeatService(db, { pluginWorkerManager });
+// Beside its work it carries out a Stop that another server wrote down for a run of its own.
+if (process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true") await shareWork(db, process.env.DATABASE_URL!, heartbeat, undefined, work => Promise.all([
+  registerNativeCancellationDelivery(db, work, { personStopRunCancellation: heartbeat }).ready, registerBoardQueuedCommentSteering(db, work).ready]));
 
 process.on("message", (message: Reply | { ask: number; wake: Parameters<typeof heartbeat.wakeup> }) => {
   if ("reply" in message) {

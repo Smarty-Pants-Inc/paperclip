@@ -156,8 +156,10 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
  * Runner cannot receive them until the sandbox runs again. Only that Runner can act on them, and only
  * under proof: adoption proves the process alive and of the same generation, then withdraws the
  * undelivered suspend before reattaching (withdrawUndeliveredTerminalCommands); a gone Runner is
- * relaunched only after the exited-idle proof, then suspended and saved. Anything else in the
- * journal, or any other shape of these commands, is returned unchanged. */
+ * relaunched only after the exited-idle proof, then suspended and saved. That relaunch, and one that
+ * was cut off before it, each queue a barrier of their own behind what is owed: a runner.drain named
+ * command_resume_probe_. It only reopens the conversation and begins no turn, so it is not a second close.
+ * Anything else in the journal, or any other shape of these commands, is returned unchanged. */
 export function withoutOwedRunnerClose(control: Record<string, unknown>): Record<string, unknown> {
   if (!Array.isArray(control.commands)) return control;
   const commands = control.commands.map(record);
@@ -170,7 +172,7 @@ export function withoutOwedRunnerClose(control: Record<string, unknown>): Record
   }
   const owed = commands.slice(start);
   if (owed.length === 0 || start === 0) return control;
-  if (owed.filter(command => command.type === "runner.drain").length > 1
+  if (owed.filter(command => command.type === "runner.drain" && !String(command.commandId).startsWith("command_resume_probe_")).length > 1
     || owed.filter(command => command.type === "runner.suspend").length > 1) return control;
   const before = Number(commands[start - 1]!.controllerSeq);
   const lastCompletedTurnStart = Math.max(-1, ...commands
