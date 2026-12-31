@@ -175,6 +175,18 @@ export class NativeSessionDiagnostics {
     return this.selfClosed;
   }
 
+  private takenOverRunner: (() => Promise<boolean>) | undefined;
+
+  /** Fork: this server took the session's Runner over from another one. `provenEnded` looks whether that process is gone. */
+  runnerTakenOver(provenEnded: () => Promise<boolean>): void {
+    this.takenOverRunner = provenEnded;
+  }
+
+  /** Fork: looks now whether a Runner that was taken over is gone. If that is proven, its transport counts as closed by itself. */
+  async lookForTakenOverRunner(): Promise<void> {
+    if (!this.selfClosed && await this.takenOverRunner?.() === true) this.selfClosed = true;
+  }
+
   private transportClose(reason: string): TransportCloseDiagnostic {
     const context = closeContext.getStore();
     const closeOrigin = context?.channel === this && context.reason === reason ? context.origin : runnerCloseOrigins.get(reason);
