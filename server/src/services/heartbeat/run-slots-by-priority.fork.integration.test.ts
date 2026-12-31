@@ -326,7 +326,7 @@ describe("a free place goes to the most important waiting task", () => {
 
   it("keeps the longest wait's place even with several finished-work readers", async () => {
     vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
-    const s = server(2), oldest = await waits("low"), first = await reading("high");
+    const s = server(2), oldest = await waits("high"), first = await reading("high");
     await reading("high");
     await s.drain();
     expect(s.started).toEqual([first.runId, oldest.runId]);
@@ -441,6 +441,22 @@ describe("a free place goes to the most important waiting task", () => {
       }
       expect([s.started.indexOf(low.runId), s.started.indexOf(nextLow.runId)]).toEqual([9, 19]);
     }, 180_000);
+
+  it("gives the tenth place to a high task that has waited for hours, and to no low one while a high one waits", async () => {
+    vi.stubEnv("PAPERCLIP_RUN_SLOTS_BY_PRIORITY", "2");
+    const [first] = await works(1), s = server(1), hours = (n: number) => ({ run: { createdAt: new Date(Date.now() - n * 3_600_000) } });
+    const low = await waits("low", hours(20)), medium = await waits("medium", hours(19)), young = await waits("high", hours(5));
+    const old = await waits("high", hours(7)), older = await waits("high", hours(8));
+    let last = first!.id;
+    for (let n = 0; n < 10; n++) {
+      if (n % 2 === 0) await waits("critical");
+      await s.ends(last);
+      await s.drain();
+      last = s.started.at(-1)!;
+    }
+    // Every second place. Without a high one that has waited for hours: the longest wait, the low one only when no high one is left.
+    expect([1, 3, 5, 7, 9].map(n => s.started[n])).toEqual([older, old, medium, young, low].map(run => run.runId));
+  }, 120_000);
 
   type Run = { agentId: string; issueId: string; runId: string };
   /** A request that hangs on a run: `own`, the run was made for it; else it joined the run while that waited. */
@@ -1133,7 +1149,7 @@ describe("a free place goes to the most important waiting task", () => {
 
   it("keeps a person's place and the oldest tenth ahead of returning checks", async () => {
     const s = server(11);
-    const oldest = await waits("low"), high = await waits("high");
+    const oldest = await waits("medium"), high = await waits("high", { run: { createdAt: new Date() } });
     const returns = [];
     for (let n = 0; n < 9; n++) {
       const next = await waits("low");

@@ -92,6 +92,8 @@ export const checkEndedSql = (context: SQLWrapper) =>
   sql<boolean>`coalesce(${context}->'monitorCheckEnded' = 'true'::jsonb, false)`;
 
 /** Whoever others report to, or a role that decides for others. Their people wait for their word. */
+/** From when on a waiting high task has the turn that otherwise goes to the longest wait of all. */
+const LONG_WAIT_HOURS = 6;
 const leadsSql = sql<boolean>`(${agents.role} in ('ceo', 'cto', 'cmo', 'cfo', 'pm', 'security') or exists (select 1 from ${agents} report
   where report.company_id = ${agents.companyId} and report.reports_to = ${agents.id} and report.status <> 'terminated'))`;
 
@@ -121,6 +123,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     checkEnded: checkEndedSql(r.contextSnapshot),
     leads: leadsSql,
     holdsMany: holdsManySql(r.companyId, i.id),
+    waitedLong: sql<boolean>`${r.createdAt} < now() - ${`${LONG_WAIT_HOURS} hours`}::interval`,
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
@@ -164,10 +167,18 @@ export function lineUpForSlots(waiting: RunWaitingForSlot[], agentIds: ReadonlyS
 }
 type SlotLine = ReturnType<typeof lineUpForSlots>;
 
-/** Takes the next run out of the line. Every `share`th place given goes to the longest wait, whoever took the others. */
+/** Whose turn it is at every `share`th place, whoever took the others: the longest wait. But a high task that has waited for
+ * hours goes before a medium one that has waited longer, and a low one takes no place while a high one waits. */
+function longestWaitOf(line: SlotLine) {
+  const highWaits = line.some(run => run.priority === "high");
+  const turn = (run: SlotLine[number]) => run.priority === "high" && run.waitedLong ? 0 : run.priority === "low" && highWaits ? 2 : 1;
+  return line.reduce((first, run) => (turn(run) - turn(first) || run.age - first.age) < 0 ? run : first);
+}
+
+/** Takes the next run out of the line. */
 export function takeNextForSlot(line: SlotLine, memory: RunSlotMemory, share: number) {
   const longestWait = memory.given.size >= share - 1;
-  const next = longestWait ? line.reduce((oldest, run) => run.age < oldest.age ? run : oldest) : line[0]!;
+  const next = longestWait ? longestWaitOf(line) : line[0]!;
   line.splice(line.indexOf(next), 1);
   return { ...next, longestWait };
 }
