@@ -13,12 +13,15 @@ type MonitorDetails = {
   nextCheckAt?: MonitorDate | null;
   attemptCount?: number | null;
   serviceName?: string | null;
+  notes?: string | null;
+  lastTriggeredAt?: MonitorDate | null;
   status?: "scheduled" | "triggered" | "cleared" | null;
 };
 
 type MonitorPolicy = {
   nextCheckAt?: MonitorDate | null;
   serviceName?: string | null;
+  notes?: string | null;
 };
 
 type ScheduledRetry = {
@@ -50,6 +53,9 @@ export interface DerivedMonitorState {
   nextCheckAt: MonitorDate | null;
   attemptCount: number;
   serviceName: string | null;
+  /** What the agent will check, in the first sentence of its own note, and when it last checked. */
+  note?: string;
+  lastCheckedAt?: MonitorDate | null;
 }
 
 export interface MonitorDateTimeFormatOptions {
@@ -183,6 +189,16 @@ export function formatMonitorAbsoluteFull(
   return `${datePart}, ${timePart}`;
 }
 
+/** Up to the first sentence end the browser finds. It takes the full stop of a title or an initial ("Dr. Lee") for one. */
+function firstSentence(text: string | null | undefined): string | undefined {
+  let first = "";
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(text?.trim() ?? "")) {
+    first += segment;
+    if (!/(?<![\p{L}\p{N}])(?:Mr|Mrs|Ms|Dr|Prof|St|vs|\p{Lu})\.\s+$/u.test(first)) break;
+  }
+  return first.trim() || undefined;
+}
+
 export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = new Date()): DerivedMonitorState {
   if (issue.status === "done" || issue.status === "cancelled") {
     return { state: "none", source: "none", nextCheckAt: null, attemptCount: 0, serviceName: null };
@@ -208,32 +224,23 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
     (retryIsScheduled ? scheduledRetry?.scheduledRetryAttempt : null) ??
     0;
   const serviceName = runtimeMonitor?.serviceName ?? policyMonitor?.serviceName ?? null;
+  // The server writes the note of a provider's quota wait for itself. That isn't a check the agent booked.
+  const booked = serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
+  const details = {
+    source, nextCheckAt, attemptCount, serviceName,
+    note: booked ? firstSentence(policyMonitor?.notes ?? runtimeMonitor?.notes) : undefined,
+    lastCheckedAt: booked ? runtimeMonitor?.lastTriggeredAt : undefined,
+  } as const;
 
-  if (runtimeMonitor?.status === "cleared") {
-    return { state: "cleared", source, nextCheckAt, attemptCount, serviceName };
-  }
-
+  if (runtimeMonitor?.status === "cleared") return { state: "cleared", ...details };
   if (!hasMonitor && !retryIsScheduled) {
     return { state: "none", source, nextCheckAt: null, attemptCount: 0, serviceName: null };
   }
-  if (!nextCheckAt) {
-    return { state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled", source, nextCheckAt, attemptCount, serviceName };
-  }
 
-  const deltaMs = toTimestamp(nextCheckAt) - toTimestamp(now);
-  if (deltaMs <= -DUE_NOW_GRACE_MS) {
-    return { state: "overdue", source, nextCheckAt, attemptCount, serviceName };
-  }
-  if (deltaMs <= 0) {
-    return { state: "due-now", source, nextCheckAt, attemptCount, serviceName };
-  }
-  return {
-    state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled",
-    source,
-    nextCheckAt,
-    attemptCount,
-    serviceName,
-  };
+  const deltaMs = nextCheckAt ? toTimestamp(nextCheckAt) - toTimestamp(now) : null;
+  if (deltaMs !== null && deltaMs <= -DUE_NOW_GRACE_MS) return { state: "overdue", ...details };
+  if (deltaMs !== null && deltaMs <= 0) return { state: "due-now", ...details };
+  return { state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled", ...details };
 }
 
 function countdownCadence(nextCheckAt: MonitorDate): number {
