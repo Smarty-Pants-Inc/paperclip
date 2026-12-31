@@ -24,10 +24,12 @@ import { AGENT_DETAIL_STALE_TIME_MS, agentDetailQueryKey, fetchAgentDetailWithAl
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { MobileContextualNav, type MobileContextualNavGroup } from "./MobileContextualNav";
 import { SidebarNavItem } from "./SidebarNavItem";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { contextualSidebarStyles } from "./contextual-sidebar-styles";
 import {
   AGENT_DETAIL_NAVIGATION,
   agentDetailHref,
+  agentDetailViewLabel,
   type AgentLocalDetailView,
 } from "@/pages/agent-detail-navigation";
 
@@ -48,6 +50,9 @@ const localIcons = {
   costs: ReceiptText,
   budgets: Gauge,
 } satisfies Record<AgentLocalDetailView, typeof Sparkles>;
+
+/** Pages reached only by a link from the overview. With the menus short that overview has no links, so they stand here. */
+const linkOnlyViews: AgentLocalDetailView[] = ["skills", "tools", "channels", "api-keys", "revisions"];
 
 interface AgentContextualNavigationProps {
   agentRef: string;
@@ -93,6 +98,7 @@ function useAgentContextualNavigation({
     resolvedCompanyId,
   );
   const resolvedName = agentName ?? resolvedAgent?.name ?? "Agent";
+  const { short } = useShortMenus();
 
   const groups = useMemo<MobileContextualNavGroup[]>(() => {
     const result: MobileContextualNavGroup[] = [];
@@ -108,9 +114,12 @@ function useAgentContextualNavigation({
           })),
         });
       }
+      const items = short && section.label === "Agent"
+        ? [...section.items, ...linkOnlyViews.map((value) => ({ value, label: agentDetailViewLabel(value) }))]
+        : section.items;
       result.push({
         key: section.label,
-        items: section.items.map((item) => ({
+        items: items.map((item) => ({
           key: item.value,
           to: agentDetailHref(agentRef, item.value),
           label: labels?.[item.value] ?? item.label,
@@ -119,7 +128,7 @@ function useAgentContextualNavigation({
       });
     }
     return result;
-  }, [agentRef, labels, pluginTabs]);
+  }, [agentRef, labels, pluginTabs, short]);
 
   return { resolvedName, groups };
 }
