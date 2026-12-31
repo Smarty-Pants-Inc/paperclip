@@ -3,7 +3,7 @@
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { agents, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -17,6 +17,9 @@ import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
+
+// The rescue leaves the conversation of the turn five minutes to be saved before it stops the box. Here nothing can be saved meanwhile.
+vi.mock("../warm-close-owed.js", async original => ({ ...await original<typeof import("../warm-close-owed.js")>(), WARM_CLOSE_HOLD_MS: 20_000 }));
 
 describeEmbeddedPostgres("a message while the answered turn's files are being rescued", () => {
   const fixture = nativeRestartFixture();
