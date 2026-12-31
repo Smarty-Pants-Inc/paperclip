@@ -4278,6 +4278,20 @@
       "when": 1798675200022,
       "tag": "0652_response_reservation_transactions",
       "breakpoints": true
+    },
+    {
+      "idx": 656,
+      "version": "7",
+      "when": 1798675200026,
+      "tag": "0656_agent_secret_binding_policy",
+      "breakpoints": true
+    },
+    {
+      "idx": 657,
+      "version": "7",
+      "when": 1798675200027,
+      "tag": "0657_onepassword_read_check",
+      "breakpoints": true
     }
   ]
 }
