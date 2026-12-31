@@ -12,7 +12,7 @@ import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { immutableRemoteWorkspaceRecoveryAttachment } from "./workspace-recovery-receipt.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { assertExecutionWorkspaceRecordAccess } from "./task-workspace-access.js";
-import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
+import { getWorkspaceSnapshot, isUnresolvableDelta, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { logger } from "../middleware/logger.js";
@@ -132,6 +132,11 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
         await rm(archivePath);
         await writeFile(path.join(staging, "provenance.json"), provenance, { flag: "wx", mode: 0o600 });
         await rename(staging, destination);
+      } catch (error) {
+        // A copy whose save can't be put together is left out like any other that can't be verified. The run's own save is not optional.
+        if (!isUnresolvableDelta(error)) throw error;
+        skipUnverifiedRecoverySource(input, source.id, error.message);
+        continue;
       } finally { await removeTaskDirectoryTree(staging); }
     }
     attachedVersions.add(version);

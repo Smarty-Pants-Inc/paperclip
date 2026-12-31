@@ -15,6 +15,7 @@ import { HttpError, notFound, unprocessable } from "../errors.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { OpenSavedWorkspaceArchive, SavedWorkspaceArchive } from "./saved-workspace-archive.js";
+import { BASE_INVALID, isUnresolvableDelta } from "./remote-workspace-snapshot-storage.js";
 import { readRemoteWorkspaceWriterHold } from "./remote-workspace-writer-hold.js";
 
 const execFileAsync = promisify(execFile);
@@ -275,6 +276,8 @@ const archiveFail = (code: string): never => { throw new ArchiveReadFailure(code
 const damagedArchiveFile = (error: unknown) => error instanceof Error
   && ["remote_workspace_archive_file_hash_mismatch", "remote_workspace_archive_file_size_exceeded"].includes(error.message);
 const readArchiveFile = <T>(work: Promise<T>) => work.catch((error: unknown) => {
+  // The save's own files stay readable when its base is lost. A file that only the base has does not.
+  if (error instanceof Error && error.message === BASE_INVALID) throw fileFailure("workspace_unavailable");
   throw damagedArchiveFile(error) ? fileFailure("file_changed") : error;
 });
 
@@ -500,6 +503,8 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
           saved = await options.loadSavedWorkspace({ companyId: input.companyId, workspaceId: input.workspaceId, snapshotId: authority.snapshotId,
             ...(input.signal ? { signal: input.signal } : {}) });
         } catch (error) {
+          // Changed needs the entire saved tree, even when the list and some individual files still open.
+          if (isUnresolvableDelta(error)) throw fileFailure("workspace_unavailable");
           if (error instanceof HttpError && error.status === 422) throw fileFailure("changed_unavailable");
           throw error;
         }
