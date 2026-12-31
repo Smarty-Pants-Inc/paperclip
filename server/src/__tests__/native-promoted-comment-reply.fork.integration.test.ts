@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   approvals, assets, companies, issueApprovals, issueAttachments, issueRecoveryActions, issueRelations, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
@@ -1274,6 +1274,39 @@ describe.skipIf(!support.supported)("the answer to a waiting or saved message sh
       expect(outcomes).toEqual([["Done.\n\nWhich format?", "final_agent_message"], ["Shall I send it?", "semantic_result_summary"],
         ["none"], ["Two files.\n\nShall I zip them?", "final_agent_message"]]);
     }, 60_000);
+
+  // The agent also posts a comment of its own in that run. It stands for the closing text only as far as it holds it.
+  it.each(Object.entries(inTheWay).flatMap(([what, { decision, hold }]) => ["live", "recovery", "recovery after the comment was saved"]
+    .map(path => ({ what, decision, hold, path }))))(
+    "shows what the agent's own comment in the run does not hold when $what is in the way ($path)", async ({ decision, hold, path }) => {
+      const outcomes = [];
+      for (const [own, how] of [["I read the report.", "comment"], ["Done.", "comment"], ["Report:\nDone.\n\nWhich format?", "comment"],
+        ["First part:\nDone.\n\nWhich format?\nStill checking.", "progress"]] as const) {
+        const issueId = await task();
+        beforeReport = async () => {};
+        await hold(issueId);
+        const newer = beforeReport;
+        let ownId = "";
+        beforeReport = async runId => {
+          if (how === "progress") await reportProgress(issueId, runId, own);
+          else await issueService(db).addComment(issueId, own, { agentId, runId });
+          [{ id: ownId }] = await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.createdByRunId, runId)) as [{ id: string }];
+          await newer(runId);
+        };
+        final = "Done.";
+        summary = "Which format?";
+        const run = await wake(issueId, await write(issueId));
+        await quiet();
+        // The server stopped right after the decision, or after it had saved the comment and before it recorded that.
+        if (path === "recovery") await db.delete(issueComments).where(and(eq(issueComments.createdByRunId, run!.id), ne(issueComments.id, ownId)));
+        if (path !== "live") await recoverPresentation(issueId, run!.id);
+        const { replies, ...rest } = await outcome(run!.id);
+        expect(rest).toEqual({ status: "succeeded", phase: "committed", decision });
+        expect(replies[0]).toBe(own);
+        outcomes.push(replies.slice(1));
+      }
+      expect(outcomes).toEqual([["Done.\n\nWhich format?"], ["Which format?"], [], ["Done.\n\nWhich format?"]]);
+    }, 90_000);
 
   it.each((["done", "needs_review"] as const).flatMap(end => [false, true].map(held => ({ end, held }))))(
     "shows only the closing message of a run that ends $end, as before (an approval is open: $held)", async ({ end, held }) => {

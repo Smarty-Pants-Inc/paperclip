@@ -505,18 +505,22 @@ async function missingParts(db: Db, binding: Binding, replies: RunComments[], pa
   return missing;
 }
 
-/** What the server adds to the task for this reply, or null. It never cuts inside a text: the final and the summary are
- * each left out as a whole, or shown as written. Compare as written, after the same storage transforms, and never bind
- * unmasked prose into SQL. */
-export async function unpostedBoardReply(db: Db, binding: Binding, { parts, source, carried }:
-  { parts: string[]; source: { sourceCommentId: string }; carried?: boolean }) {
-  const comments = await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-    afterMessage: sql<boolean>`${issueComments.createdAt} > (select created_at from issue_comments where id = ${source.sourceCommentId})` })
+/** What this run has posted on the task itself. */
+const ownComments = (db: Db, binding: Binding, commentId?: string) =>
+  db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+    afterMessage: commentId ? sql<boolean>`${issueComments.createdAt} > (select created_at from issue_comments where id = ${commentId})` : sql<boolean>`true` })
     .from(issueComments).where(and(
       eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, binding.issueId),
       eq(issueComments.createdByRunId, binding.runId), eq(issueComments.authorType, "agent"),
       eq(issueComments.authorAgentId, binding.agentId), isNull(issueComments.deletedAt),
     ));
+
+/** What the server adds to the task for this reply, or null. It never cuts inside a text: the final and the summary are
+ * each left out as a whole, or shown as written. Compare as written, after the same storage transforms, and never bind
+ * unmasked prose into SQL. */
+export async function unpostedBoardReply(db: Db, binding: Binding, { parts, source, carried }:
+  { parts: string[]; source: { sourceCommentId: string }; carried?: boolean }) {
+  const comments = await ownComments(db, binding, source.sourceCommentId);
   // The agent posted this same text itself: that comment is the reply, as for addComment.
   const whole = boardReplyForComparison(await storedAgentCommentBody(db, binding.companyId, parts.join("\n\n")));
   if (comments.some(comment => boardReplyForComparison(comment.body) === whole)) return null;
@@ -763,25 +767,31 @@ async function earlierReplies(db: Db, binding: Binding, commentId: string): Prom
 /** The response of a finished run, on the live path and in recovery. A Board answer without a comment of this run is not
  * always a missing one: the decision "board_response_waiting" posted all that was missing (unpostedBoardReply). When an
  * earlier card, an approval or a newer message was in the way, the decision posted nothing. Then the same rule holds
- * here: the final and the summary, each left out only when an earlier run that got the same message shows it as a whole.
+ * here: the final and the summary, each left out only when a reply on the task shows it as a whole. That is a comment of
+ * this run, or of an earlier run that got the same message. Any other comment of this run does not stand for the answer.
  * With nothing left the run adds nothing, like any other yielded wait. */
 export async function resolveRunResponse(db: Db, binding: Binding, reasonCode: unknown,
   input: Parameters<typeof resolveHeartbeatRunResponse>[0]): Promise<ReturnType<typeof resolveHeartbeatRunResponse>> {
   const resolved = resolveHeartbeatRunResponse(input);
-  if (!input.boardResponseTurnFinished || resolved.decision.commentAction !== "create" || !resolved.sourceText) return resolved;
-  const nothing = () => resolveHeartbeatRunResponse({ ...input, boardResponseTurnFinished: false });
+  if (!input.boardResponseTurnFinished) return resolved;
+  const nothing = () => resolved.decision.commentAction === "create"
+    ? resolveHeartbeatRunResponse({ ...input, boardResponseTurnFinished: false }) : resolved;
   if (reasonCode === "board_response_waiting") return nothing();
-  // Without a final message the resolver takes the summary alone.
-  const closing = resolveHeartbeatRunResponse({ ...input, finalAgentMessage: null });
-  const parts = resolved.decision.chosenSource === "final_agent_message" && closing.decision.chosenSource === "semantic_result_summary" &&
-    closing.sourceText ? closingParts(resolved.sourceText, closing.sourceText) : [resolved.sourceText];
+  // The closing text as if this run had posted nothing. Without a final message the resolver takes the summary alone.
+  const alone = { ...input, existingComment: null, runComments: null };
+  const answer = resolveHeartbeatRunResponse(alone), closing = resolveHeartbeatRunResponse({ ...alone, finalAgentMessage: null });
+  if (answer.decision.commentAction !== "create" || !answer.sourceText) return resolved;
+  const parts = answer.decision.chosenSource === "final_agent_message" && closing.decision.chosenSource === "semantic_result_summary" &&
+    closing.sourceText ? closingParts(answer.sourceText, closing.sourceText) : [answer.sourceText];
   const origin = await readNativeBoardResponseWaitOrigin(db, binding);
-  const missing = origin
-    ? await missingParts(db, binding, await earlierReplies(db, binding, origin.sourceCommentId), parts) : parts;
+  const missing = await missingParts(db, binding, [
+    { comments: await ownComments(db, binding), resultJson: input.resultJson ?? null },
+    ...(origin ? await earlierReplies(db, binding, origin.sourceCommentId) : []),
+  ], parts);
   if (!missing.length) return nothing();
   const sourceText = missing.join("\n\n");
   // The decision names the final message only when the comment holds it.
-  return { ...(missing[0] === parts[0] ? resolved : closing), sourceText, text: redactNativeReplyText(sourceText) };
+  return { ...(missing[0] === parts[0] ? answer : closing), sourceText, text: redactNativeReplyText(sourceText) };
 }
 
 /** Presentation only: a delivered message grants no wait, continuation or recovery authority. */
