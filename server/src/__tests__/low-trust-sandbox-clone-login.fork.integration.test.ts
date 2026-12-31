@@ -960,6 +960,19 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     expect(github.live.size).toBe(0);
   }, 120_000);
 
+  it("leaves no sandbox behind when the worker's own run fails in its clone", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { run, heartbeat, commands, directory } = await sandboxedWorker(seeded, { reuseLease: true });
+    github.answer.broken = PRIVATE;
+    expect(await run()).toMatchObject({ status: "failed", error: expect.stringContaining("git=network") });
+    const [box] = [...new Set((await commands()).map(({ box }) => box))];
+    expect(await readdir(path.join(directory, "boxes"))).toEqual([path.basename(box!)]);
+    await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    expect(await readdir(path.join(directory, "boxes"))).toEqual([]);
+    expect(github.live.size).toBe(0);
+  }, 120_000);
+
   it("keeps the sandbox with the task's session and only one more while the clone of a further repository fails, and goes on from that session", async () => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);

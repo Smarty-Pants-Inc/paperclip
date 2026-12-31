@@ -2220,7 +2220,8 @@ function createSandboxEnvironmentDriver(
       const passedOver: ClonePredecessor[] = [];
       const clonePredecessorsOf = (reused: Pick<EnvironmentLease, "metadata"> | null | undefined) => {
         const refs = [...passedOver, ...(reused ? clonePredecessors(reused) : [])];
-        return refs.length ? refs : undefined;
+        // An empty list still says that this sandbox was made for a clone (see releaseRunLeases).
+        return refs.length || input.unusedSandboxOnly ? refs : undefined;
       };
       const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
         if (candidates.length === 0) return [];
@@ -5965,6 +5966,12 @@ export function environmentRuntimeService(
                   providerResourceDisposition === "destroy" ? "expired" : status,
                 );
           if (!lease) continue;
+          // Fork: a sandbox made for a clone that failed holds nothing, and no later run takes it. Without this it would stay
+          // for as long as the task waits for a person, and each further try would add one.
+          if (unstartedFailedPreparation && lease.status === "failed" && Array.isArray(lease.metadata?.lowTrustClonePredecessors)
+            && await onlyPreparationsRan(db, lease)) {
+            await retireReplacedReusableSandboxLease({ db, lease, companyId: lease.companyId, heartbeatRunId, turnsSaved: true });
+          }
 
           released.push({
             environment,

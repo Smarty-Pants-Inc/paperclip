@@ -141,8 +141,8 @@ turn in the new sandbox and that work is saved; this can be a later run's save. 
 save during the move does not authorize removal. Before each removal the
 controller asks again whether a turn, or a conversation before the newest one,
 is in no save. A sandbox in which runs got no further than their clone has
-nothing to go back to: the next run that passes it over hands it to the cleanup
-at once, so clones that keep failing leave only the last one. Cleanup
+nothing to go back to. It goes to the cleanup when the run fails, or, after a
+person stopped that run, when a later run passes it over. Cleanup
 respects file holds and waits if the old run or another lease uses the sandbox
 again. A sandbox that cannot go this way goes with its task. So does one whose
 session never does a turn in the new sandbox because a new session began at the

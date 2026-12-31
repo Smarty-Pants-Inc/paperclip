@@ -21,8 +21,8 @@ export async function sandboxWasUsed(db: Db, lease: Pick<EnvironmentLease, "comp
 }
 
 /** Whether every run that held this sandbox ended before it published a workspace or started anything there. Only a folder that
- * the next start makes again is in it, so a run that passes it over gives it to the clean-up at once. Otherwise each failed
- * clone would leave one more sandbox for as long as the clones fail. */
+ * the next start makes again is in it, so it goes to the clean-up at once: at the end of the run that failed in its clone, or,
+ * when that run was stopped, once a later run passes it over. Otherwise each try would leave one more sandbox. */
 export async function onlyPreparationsRan(db: Db, { companyId, provider, providerLeaseId }: Sandbox): Promise<boolean> {
   if (!provider || !providerLeaseId) return false;
   const rows = await db.select({ runId: heartbeatRuns.id, status: heartbeatRuns.status,
