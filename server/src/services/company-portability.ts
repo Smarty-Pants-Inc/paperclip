@@ -874,7 +874,8 @@ function asBoolean(value: unknown): boolean | null {
 
 type PortableAgentPermissionGrant = CompanyPortabilityAgentManifestEntry["permissionGrants"][number];
 
-const VALID_PERMISSION_KEYS = new Set<PermissionKey>(PERMISSION_KEYS);
+// Instance-wide delegation is never portable to another company or agent.
+const VALID_PERMISSION_KEYS = new Set<PermissionKey>(PERMISSION_KEYS.filter(key => key !== "run_slots:manage"));
 
 function normalizePortablePermissionGrants(value: unknown): PortableAgentPermissionGrant[] {
   if (!Array.isArray(value)) return [];
@@ -5410,6 +5411,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const kept: PortableAgentPermissionGrant[] = [];
       for (const grant of manifestAgent.permissionGrants ?? []) {
         if (agent.role === "ceo" && grant.permissionKey === "agents:create" && ceoHiringDenial(manifestAgent.permissions)) continue;
+        if (grant.permissionKey === "run_slots:manage") {
+          warnings.push("Dropped run_slots:manage: only an instance admin can delegate run slots to a named agent.");
+          continue;
+        }
         if (grant.permissionKey === INBOX_READ_PERMISSION) {
           warnings.push(`Dropped the inbox:read grant for agent ${manifestAgent.slug ?? "(unnamed)"}: ${INBOX_READ_DROPPED_WARNING}`);
           await logActivity(db, {
