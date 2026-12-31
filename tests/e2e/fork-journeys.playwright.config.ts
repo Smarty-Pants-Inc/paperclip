@@ -9,7 +9,7 @@ import base from "./playwright.config";
 // runs alone on one worker, because its specs change instance-wide state.
 const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts", "organization-menu-other-servers.fork.journey.ts", "smarts-switch.fork.journey.ts"];
 // Need signed-in people and a server setting: each is run only by a config of its own.
-const OWN_CONFIG = ["short-menus-*.fork.journey.ts", "short-sidebar.fork.journey.ts", "agent-one-page.fork.journey.ts"];
+const OWN_CONFIG = ["short-menus-*.fork.journey.ts", "short-sidebar.fork.journey.ts", "agent-one-page.fork.journey.ts", "float-*.fork.journey.ts"];
 const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
   || Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
 const chromium = base.projects?.[0] ?? {};

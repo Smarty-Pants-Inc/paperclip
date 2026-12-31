@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { ExperimentalSettingCard } from "@/components/ExperimentalSettingCard";
 import { LegacyUiSetting } from "@/components/LegacyUiSetting";
+import { isFloat } from "@/float/float";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { describeError } from "@/api/errors";
 
@@ -329,7 +330,7 @@ export function InstanceExperimentalSettings() {
   // The two older versions of the app; the short menus have neither.
   const personalSettings = shortMenus ? null : (
     <>
-      <LegacyUiSetting />
+      {!isFloat() && <LegacyUiSetting />}
       <ClassicWorkspaceSetting />
     </>
   );
