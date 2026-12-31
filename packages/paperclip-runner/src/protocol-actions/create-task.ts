@@ -34,7 +34,7 @@ export const assignmentWakeSchema = {
     status: { const: "not_started" },
     reason: {
       enum: ["assignee_paused", "budget_blocked"],
-      description: "assignee_paused: the agent is paused. budget_blocked: a budget stop on the agent, the task's project or the company. Waiting for the agent or resuming it does not lift a budget stop.",
+      description: "assignee_paused: the agent was paused at the first attempt. budget_blocked: a budget limit or a project or company pause blocked that attempt. Check current status and budget before acting.",
     },
   },
   required: ["status", "reason"],
