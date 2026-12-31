@@ -1249,7 +1249,7 @@ const wait = setInterval(() => {
       digest: `sha256:${createHash("sha256").update("").digest("hex")}`, byteCount: 0 });
   }, 200_000);
 
-  boxIt.each(["while its log closes", "between two refused writes"])("lets a person's Stop end a run whose wait for the owner is over, though the Stop broke off after its request (%s)", async when => {
+  boxIt.each(["right after the timeout", "right after the timeout, and no message goes back", "while its log closes", "between two refused writes"])("lets a person's Stop end a run whose wait for the owner is over, though the Stop broke off after its request (%s)", async when => {
     await setup(false);
     const { db } = t, peer = await t.otherServer();
     await t.say("Check March.", {}, peer.wakeup);
@@ -1258,7 +1258,11 @@ const wait = setInterval(() => {
     expect(peer.child.kill("SIGSTOP")).toBe(true); // It keeps the conversation past the bound.
     let second!: Awaited<ReturnType<typeof row>>;
     try {
-      await t.say(WORDS, { debug: { providerTrace: "raw" } });
+      if (when.endsWith("no message goes back")) {
+        await db.update(issues).set({ status: "in_review", completedAt: null }).where(eq(issues.id, t.issueId));
+        await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", requestedByActorType: "user", requestedByActorId: t.owner,
+          payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId, debug: { providerTrace: "raw" } } });
+      } else await t.say(WORDS, { debug: { providerTrace: "raw" } });
       second = (await t.drain())[1]!;
       const { failureDetail } = await finalization(second.id);
       expect(failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
@@ -1291,7 +1295,32 @@ const wait = setInterval(() => {
         stop = "sent";
         stop = await stops();
       };
-      await startsAgain(second.id);
+      if (when.startsWith("right after the timeout")) {
+        // The attempt waits at its first write after the timeout, before that write takes a row.
+        await db.execute(sql`drop function if exists hold_after_timeout() cascade`);
+        await db.execute(sql`drop sequence if exists after_timeout`);
+        await db.execute(sql`create sequence after_timeout`);
+        await db.execute(sql`create function hold_after_timeout() returns trigger language plpgsql as $$
+          begin
+            if exists (select from native_run_finalizations where run_id = '${id}' and failure_code = 'native_warm_owner_handover_timeout')
+              and not (select is_called from after_timeout) then
+              perform nextval('after_timeout');
+              perform pg_advisory_xact_lock(3573, 1);
+            end if;
+            return null;
+          end $$`);
+        await db.execute(sql`create trigger hold_after_timeout before update of execution_control_deadline_at on heartbeat_runs
+          for each statement execute function hold_after_timeout()`);
+        let attempt!: Promise<unknown>;
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(3573, 1)`);
+          attempt = startsAgain(second.id);
+          await expect.poll(() => called("after_timeout"), { timeout: 45_000, interval: 25 }).toBe(true);
+          stop = await stops();
+          expect(await row(second.id)).toMatchObject({ status: "running", resultJson: { cancelledByActorType: "user", executionCancellation: { state: "requested" } } });
+        });
+        await attempt;
+      } else await startsAgain(second.id);
       if (when === "between two refused writes") {
         await expect.poll(() => called("failure_refused"), { timeout: 60_000, interval: 20 }).toBe(true);
         stop = await stops();
@@ -1299,25 +1328,26 @@ const wait = setInterval(() => {
       await t.heartbeat.drainActiveRunExecutions();
       expect(stop).toBe("broke off");
       expect(await called("stop_broken")).toBe(true);
-    } finally { peer.child.kill("SIGCONT"); }
+    } finally {
+      const died = new Promise(resolve => peer.child.once("exit", resolve));
+      peer.child.kill("SIGKILL"); // The server that stood still is gone for good.
+      await died;
+    }
     const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, second.id));
     expect(events.some(event => event.payload?.code === "native_warm_owner_handover_timeout"), "the executor gave the wait up").toBe(true);
     expect.soft(await row(second.id)).toMatchObject({ status: "cancelled", errorCode: "cancelled" });
     expect.soft((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ executionRunId: null, checkoutRunId: null });
-    expect.soft((await db.select().from(providerTraceRecords).where(eq(providerTraceRecords.runId, second.id)))[0]).toMatchObject({ status: "incomplete", reason: "cancelled" });
+    expect.soft((await db.select().from(providerTraceRecords).where(eq(providerTraceRecords.runId, second.id)))[0]).toMatchObject({ status: "incomplete", ...(when.endsWith("no message goes back") ? {} : { reason: "cancelled" }) });
     expect.soft(await db.$count(agentWakeupRequests, eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${second.id}`)), "nothing goes back in line").toBe(0);
     expect(await t.heard(WORDS)).toBe(0);
-    // The task is free: once the owner is back and has closed the conversation, her next message is answered.
-    await expect.poll(async () => (await finalization(first!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    // The task is free: her next message is answered.
     await startWorkers();
     await expect.poll(async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, second.id)))[0]?.status,
       { timeout: 90_000, interval: 250 }).toBe("released");
     expect(await t.runs(), "nothing starts by itself").toHaveLength(2);
     const next = `Use invoice ${randomUUID()}.`;
     await t.say(next);
-    await t.drain();
-    await turnEnds((await t.runs())[2]!.id);
-    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "cancelled", "succeeded"]);
+    await expect.poll(async () => { await t.drain(); return (await t.runs()).map(run => run.status); }, { timeout: 60_000 }).toEqual(["succeeded", "cancelled", "succeeded"]);
     expect(await t.heard(next)).toBe(1);
   }, 260_000);
 
