@@ -78,6 +78,8 @@ export type RoutineEditDialogProps = {
   webhooks?: readonly RoutineTrigger[];
   /** Opens the webhook dialog; `null` starts a new webhook. Omit while creating a routine. */
   onOpenWebhook?: (trigger: RoutineTrigger | null) => void;
+  /** False leaves out the "Add webhook" button. Saved webhooks still open, change and go as before. */
+  canAddWebhook?: boolean;
   onRemoveWebhook?: (trigger: RoutineTrigger) => void;
   /** Webhooks removed while this form is open, offered back with Undo. */
   removedWebhooks?: readonly RoutineTrigger[];
@@ -117,6 +119,7 @@ export function RoutineEditDialog({
   onCreateSecret,
   webhooks = [],
   onOpenWebhook,
+  canAddWebhook = true,
   onRemoveWebhook,
   removedWebhooks = [],
   onRestoreWebhook,
@@ -307,7 +310,7 @@ export function RoutineEditDialog({
             )}
           </div>
 
-          {onOpenWebhook ? (
+          {onOpenWebhook && (canAddWebhook || webhooks.length > 0 || removedWebhooks.length > 0) ? (
             <div className="flex flex-col gap-2">
               <Label>Webhooks</Label>
               {removedWebhooks.map((trigger) => (
@@ -352,10 +355,12 @@ export function RoutineEditDialog({
                   })}
                 </ul>
               ) : null}
-              <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => onOpenWebhook(null)}>
-                <Plus className="h-3.5 w-3.5" />
-                Add webhook
-              </Button>
+              {canAddWebhook ? (
+                <Button type="button" variant="outline" size="sm" className="w-fit" onClick={() => onOpenWebhook(null)}>
+                  <Plus className="h-3.5 w-3.5" />
+                  Add webhook
+                </Button>
+              ) : null}
             </div>
           ) : null}
 

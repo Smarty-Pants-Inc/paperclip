@@ -45,6 +45,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useToastActions } from "@/context/ToastContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { hideAddWebhook } from "@/lib/short-menus-memory";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 import { configurationWarningMessages } from "@/lib/configuration-warnings";
@@ -693,6 +694,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           onCreateSecret={options.createSecret}
           webhooks={webhooks}
           onOpenWebhook={(trigger) => webhook.show(trigger)}
+          canAddWebhook={!hideAddWebhook}
           onRemoveWebhook={(trigger) => removeWebhook.mutate(trigger)}
           removedWebhooks={removedWebhooks}
           onRestoreWebhook={(trigger) => restoreWebhook.mutate(trigger)}
