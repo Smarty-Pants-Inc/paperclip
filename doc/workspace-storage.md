@@ -701,6 +701,7 @@ other value stops the start of the server. Only the server's own environment set
 | `_REPOSITORIES` | comma-separated `owner/name`, or `*`. Every repository of the folder has to be listed. An empty list means no folder |
 | `_MAX_SAVES` | so many deltas on one base, 1 to 100, default 10 |
 | `_MAX_HOURS` | how old a base may be, 1 to 47, default 24. A replaced whole save can be cleared from the store 48 hours after it was replaced, so a base is never that old |
+| `_COMPARE` | `on` (the default) or `off`: whether a server with `beside` compares the pairs it makes |
 
 Turn it on only when every server, controller and cleanup worker runs a build that reads
 such saves. After the first one, don't go back to a build that doesn't.
@@ -760,6 +761,38 @@ for it. It has no row. `metadata.beside` on the whole save's row says where it i
 base, and both sums. Its objects lie under `<company>/workspace-snapshots-beside/`, which
 no code that opens a save accepts, and no cleanup looks at. Let the bucket expire that
 prefix. Nothing keeps the base of such a delta.
+
+**The server that made a pair compares it by itself,** once both are in the store. A process
+of its own reads the whole save, the delta and the base back from the store, not from the
+server's own copies. It puts the delta together with its base without writing the result, and
+checks the list and every file's bytes on both sides. It changes neither save.
+
+- One pair at a time on each server. No save, no end of a turn and no cleanup waits for it.
+- At most five pairs wait. Of one more, any of the six is left out, by lot.
+- It needs room in the server's temporary folder for the three objects and the larger one
+  of the whole save and the base once more, and leaves 5% of the disk free, 256 MiB at least.
+- It ends with its server, and after an hour at the latest. A pair that was waiting or being
+  compared when the server ended has no result, and nobody takes it up again.
+
+The result is `metadata.beside.compared` on the whole save's row, with the time, the
+seconds, the number of entries in the list and the three sizes:
+
+| `result` | meaning | `reason` |
+|---|---|---|
+| `equal` | the same folder, file by file | |
+| `different` | not the same, also as an error in the server log | `sum`, or the damaged part: `delta`, `base`, `whole` |
+| `not_compared` | it says nothing about the pair and never counts as equal | `base_gone`, `delta_gone`, `whole_gone`, `no_room`, `process_ended`, `process_not_started`, `failed` |
+| `left_out` | by lot, because too many waited | |
+
+One question counts them all. `not yet` for a pair that is older than a few hours means that
+its server ended first:
+
+```sql
+select coalesce(metadata->'beside'->'compared'->>'result', 'not yet') as result,
+  metadata->'beside'->'compared'->>'reason' as reason, count(*), min(created_at), max(created_at)
+from execution_workspace_snapshots where company_id = '<company-uuid>' and metadata ? 'beside'
+group by 1, 2 order by 1, 2;
+```
 
 **The way back:** turn the setting off. The next save of each folder is whole, also when
 nothing has changed. The deltas from before still open. Before you go back to a build that
