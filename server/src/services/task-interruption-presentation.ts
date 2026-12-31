@@ -4,6 +4,7 @@ import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/nativ
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
+import { checkpointWait } from "./native-runtime/checkpoint-notices.fork.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
@@ -444,6 +445,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     state: "resolved", nextRetryAt: null, canRetry: false, userAction: null,
     sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status };
   if (["done", "cancelled"].includes(issue.status)) return base;
+  if (run.errorCode === checkpointWait && run.error &&
+      (run.status === "scheduled_retry" || run.status === "queued" || run.status === "cancelled")) {
+    const stopped = run.status === "cancelled";
+    return { ...base, state: stopped ? "waiting_for_user" : "working", responsibility: stopped ? "user" : "system",
+      nextRetryAt: stopped ? null : run.scheduledRetryAt?.toISOString() ?? null, canRetry: stopped,
+      retryWait: { reason: run.errorCode, message: run.error } };
+  }
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };
