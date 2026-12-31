@@ -104,6 +104,7 @@ import { withRecoveryContext } from "../../../services/recovery/status-only-cont
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
@@ -386,6 +387,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              // The assignment goes first. If no assignment run was requested, the usual backoff makes the return due.
+              or(sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is null`, sql`${agentWakeupRequests.requestedAt} < now() - interval '30 seconds'`,
+                and(eq(agentWakeupRequests.agentId, run.agentId), run.finishedAt ? sql`${agentWakeupRequests.requestedAt} < ${run.finishedAt.toISOString()}::timestamptz` : undefined)),
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,

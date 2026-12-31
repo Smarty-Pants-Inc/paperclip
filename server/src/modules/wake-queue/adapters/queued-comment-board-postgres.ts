@@ -5,6 +5,7 @@ import { conversationDeliveryBlock, currentConversationCommentCondition, isConve
 import { issueTreeControlService } from "../../../services/issue-tree-control.js";
 import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, wakeCarriesExplicitSteer, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
+import { HANDED_ON_FOR } from "../../../lib/queued-comment-context.js";
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { loadConfig } from "../../../config.js";
 import { HttpError } from "../../../errors.js";
@@ -39,6 +40,7 @@ import {
   firstTurnClaimedCommentIds,
   readFirstTurnQueuedInputReceipt,
   firstTurnQueuedCommentIds,
+  queuedMessageFiles,
   firstTurnWakeColumns,
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
@@ -383,11 +385,14 @@ function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot
 }
 
 /** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
- * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, and a finished task's report. */
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), a message from before the person's /new, a finished task's report,
+ * or a waiting message whose files the turn can't take. One whose files it can take counts as a text does. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
-  const rows = await executor.select({ id: c.id, at: c.createdAt, user: c.authorUserId, run: w.runId,
+  const all = await executor.select({ id: c.id, at: c.createdAt, user: c.authorUserId, run: w.runId,
+    filed: sql<boolean>`${w.status} = 'deferred_issue_execution' and exists (select 1 from ${issueAttachments}
+      where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})`,
     changed: sql<boolean>`${c.updatedAt} <> ${c.createdAt} or ${c.chatDeliveryIntent} is not null
       or ${w.payload} ?| array['_paperclipDispatchSlot', 'queuedCommentInterrupt']`,
     ordinary: sql<boolean>`${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text and ${c.authorType} = 'user'
@@ -398,8 +403,9 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
     sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
       or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
-        and not ${w.payload} ? 'chatCompletionDeliveryIds' and (${c.id} is null or ${currentConversationCommentCondition()}) and not exists (select 1 from ${issueAttachments}
-        where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})))`)).orderBy(c.createdAt, c.id);
+        and not ${w.payload} ? 'chatCompletionDeliveryIds' and (${c.id} is null or ${currentConversationCommentCondition()})))`)).orderBy(c.createdAt, c.id);
+  const waiting = await waitingFileCommentIds(executor, issue, activeRun.id, all.flatMap(row => row.filed && row.id ? [row.id] : []));
+  const rows = all.filter(row => !row.filed || !waiting.has(row.id!));
   // Several receipts of the opening can belong to this run (a delivery tried again merges into it). One that still waits would steer the opening in twice.
   const [opening] = rows;
   if (rows.some(row => row.changed)) return rows.some(row => row.held) ? Infinity : created;
@@ -407,32 +413,38 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
     rows.every(row => row.ordinary && row.user === opening.user && (row.run === activeRun.id || row.id !== opening.id)) ? opening.at.getTime() : created;
 }
 
-// Same binding as steerableCopy's last check. Read just the attachment registry once for
-// the whole snapshot or head search, never one lookup per wake. Don't parse Markdown.
-async function fileCommentIds(executor: IssueQueueDb, issue: Pick<IssueRow, "companyId" | "id">, ids: string[]) {
-  if (!ids.length) return new Set<string>();
-  const files = await executor.select({ id: issueAttachments.issueCommentId }).from(issueAttachments).where(and(
-    eq(issueAttachments.companyId, issue.companyId), eq(issueAttachments.issueId, issue.id),
-    inArray(issueAttachments.issueCommentId, ids),
-  ));
-  return new Set(files.map(file => file.id));
+// The messages whose files the live turn can't take, by steerableCopy's own check. Read the attachment registry
+// once for the whole snapshot or head search, never one lookup per wake. Don't parse Markdown.
+async function waitingFileCommentIds(executor: IssueQueueDb, issue: Pick<IssueRow, "companyId" | "id">, runId: string, ids: string[]) {
+  const files = await queuedMessageFiles(executor, { companyId: issue.companyId, runId, commentIds: ids });
+  return new Set(ids.filter(id => files.get(id) === null));
 }
 
 /**
  * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
  * including texts behind an earlier deliberate hold.
- * A person's Steer is still offered except during a multi-input opening.
+ * A person's Steer is still offered except during a multi-input opening, and for a message whose files this turn can't take, also on a task.
  */
 export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
   queue: Pick<IssueQueuedCommentQueue, "entries" | "steeringDisposition">) {
   // Parked input left out of the run's opening keeps its steer, so it is not held.
   if (!wake || parseObject(wake.payload).preDispatchInputOnly === true) return;
+  if (wake.payload?.[HANDED_ON_FOR] != null) {
+    queue.steeringDisposition = "unsupported";
+    return;
+  }
   // A queue mutation's issue context (the four queue fields a route passes) has no chat binding: read it.
   const conversationAgentId = issue.conversationAgentId !== undefined ? issue.conversationAgentId
     : await executor.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
-  if (!conversationAgentId) return;
+  if (!conversationAgentId) {
+    // On a task only a message's files decide. Never read the run's large snapshot for them: the page polls this.
+    if (queue.steeringDisposition !== "available") return;
+    const files = await waitingFileCommentIds(executor, issue, activeRunId, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
+    for (const entry of queue.entries) if (files.has(entry.comment.id)) entry.automaticHold = "behind_held";
+    return;
+  }
   const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
     createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
@@ -442,10 +454,12 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   const separate = waitsForCarriedOpening(run, wake);
   if (separate) queue.steeringDisposition = "unsupported";
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
-  const files = await fileCommentIds(executor, issue, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
+  // While the turn is starting, or can't be steered at all, no Steer is offered that would have to be taken away.
+  const steers = queue.steeringDisposition === "available";
+  const files = await waitingFileCommentIds(executor, issue, run.id, queue.entries.filter(entry => !entry.source).map(entry => entry.comment.id));
   for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
     if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")
-      && (files.has(entry.comment.id) || new Date(entry.comment.createdAt).getTime() < boundary)) entry.automaticHold = "next_run";
+      && (files.has(entry.comment.id) || new Date(entry.comment.createdAt).getTime() < boundary)) entry.automaticHold = steers && files.has(entry.comment.id) ? "behind_held" : "next_run";
   }
 }
 
@@ -517,12 +531,12 @@ export async function findAutomaticSteeringHead(
   // a person's messages, so it waits for the next turn with the answer.
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
   let chatBoundary: number | undefined;
-  const files = issue.conversationAgentId
-    ? await fileCommentIds(executor, issue, wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))
-    : null;
+  const files = await waitingFileCommentIds(executor, issue, activeRun.id, wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
+    // A picture given back after a reassignment waits for its writer's own turn.
+    if (wake.payload?.[HANDED_ON_FOR] != null) continue;
     if (steerAnswers && isInteractionWake(wake)) {
       const id = queuedInteractionId(wake.payload);
       if (id && !claimed.has(id) && !skip?.has(id)) {
@@ -564,7 +578,7 @@ export async function findAutomaticSteeringHead(
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
     for (const comment of ordered) {
       // Skip only this message, after checking the wake's reset, pause and interrupt barriers.
-      if (files?.has(comment.id) || heldForOwnRun.has(comment.id)) continue;
+      if (files.has(comment.id) || heldForOwnRun.has(comment.id)) continue;
       if (answerWaits && comment.authorAgentId) continue;
       if (!isAutomaticSteeringComment(comment, issue.assigneeAgentId)) continue;
       if (parkedCurrent && !parkedCurrent.has(comment.id)) continue;
@@ -585,8 +599,8 @@ export async function findAutomaticSteeringHead(
  * delivery applies (conversationDeliveryBlock: a paused agent, a broken reporting chain, a reached daily limit), a paused
  * chat, and, from the queue's selection (findAutomaticSteeringHead), the carried several-message opening
  * (waitsForCarriedOpening), the first reply the run owes (chatSteeringBoundary), a queued /new and a pending Interrupt;
- * then the live session's steering capability, as the queue read probes it. A Send with files is never steered
- * (steering carries text only), and a transient refusal at the send (no active turn yet, a registry read) leaves the
+ * then the live session's steering capability, as the queue read probes it. A Send whose files the
+ * live turn can't take, or a transient refusal at the send (no active turn yet, a registry read), leaves the
  * message queued: neither is part of this answer.
  */
 export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRow, "id" | "companyId">): Promise<boolean> {

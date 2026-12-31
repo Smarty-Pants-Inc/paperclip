@@ -324,6 +324,26 @@ if (process.argv[2] === "--report-server") {
         : change === "edit" ? [words[5], words[1], words[2]] : [words[0], words[2]]);
     }, 120_000);
 
+    it("a picture and then a text join the running reply in order, once each", async () => {
+      const finish = hold(0);
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+      const upload = await request(app).post(`/api/companies/${companyId}/issues/${issueId}/attachments`)
+        .attach("file", png, { filename: "garden.png", contentType: "image/png" }).expect(201);
+      const picture = await request(app).post(`${chat}/comments`).send({ body: "look at this", clientRequestId: randomUUID(),
+        attachmentIds: [upload.body.id] }).expect(201);
+      const text = await send("Check the leaves.");
+      await look();
+      expect(live.inbox.map(message => message.id)).toEqual([picture.body.id, text]);
+      expect(live.inbox[0]!.text).toContain("look at this");
+      expect(live.inbox[0]!.text).toContain("download_artifact");
+      expect(live.inbox[0]!.text).toContain(`artifactId: ${upload.body.assetId},`);
+      expect(live.inbox[1]!.text).toContain("Check the leaves.");
+      finish(); await settled();
+      expect(turns).toHaveLength(1);
+      expect(live.inbox).toHaveLength(2);
+    }, 120_000);
+
     it("a later text joins the running reply although one was put aside with Queue, and the board says so", async () => {
       const finish = hold(0);
       await start(); await send("Prepare the garden."); const live = await turn(0);
