@@ -540,7 +540,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
       await tx.update(issueRecoveryActions).set({ cause: STALLED_CONVERSATION_KEPT, updatedAt: now,
         evidence: { ...hold.evidence, stalledConversation: { heldAt: now.toISOString(), ...(keptCheckpoint ? { person: person!.id, keptCheckpoint } : {}) } },
         nextAction: `${stoppedTurn(stop)} ` + (keptCheckpoint
-          ? `Its conversation is saved. A message from ${person!.name} continues it. A message from anyone else starts a new conversation in its place, and this one can't be continued after that.`
+          ? `Its conversation is saved. ${whoContinues(person!.name)}`
           : "Its conversation has no saved point. The next message starts a new conversation."),
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
       if (!hold.evidence.stalledConversation) logStalledStop(run, stop, keptCheckpoint ? "held_with_saved_point" : "held_without_saved_point");
@@ -570,6 +570,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
   });
 }
 
+const whoContinues = (name: string) => `A message from ${name} continues it. A message from anyone else starts a new conversation in its place, and this one can't be continued after that.`;
 export const stallNoticeKey = (runId: string) => `stalled-turn-notice:${runId}`;
 /** The thread's notice and a held task's own text begin with the same words: the page leaves out of the one what the other is showing. */
 const stoppedAfter = (stop: StallTurnStop) => { const limit = Math.max(1, Math.round(stop.limitMs / 60_000));
@@ -846,7 +847,7 @@ export function stalledTurnDecision(decision: NativeStatusDecision, stop: StallT
       // The run is over: its own lock on the task must not make the next run wait behind it as one more saved wake.
       { kind: "release_checkout" }, ...ownCleanup(decision)] };
   const action = `${stoppedTurn(stop)} ${hold}, so no further run starts by itself. The conversation is saved. `
-    + (person ? `A message from ${person.name} continues it.` : "Send a message to go on.");
+    + (person ? whoContinues(person.name) : "Send a message to go on.");
   return { ...decision, statusAction: "blocked", toStatus: "blocked", reasonCode: STALLED_CONVERSATION_KEPT,
     unblockDescriptor: { owner: "board", action }, effects: [{ kind: "bind_blocker", owner: "board", action }, { kind: "release_checkout" }, ...ownCleanup(decision)] };
 }

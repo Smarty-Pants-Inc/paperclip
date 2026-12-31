@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -8,13 +8,14 @@ import { and, asc, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { activityLog, agentWakeupRequests, agents, approvals, authUsers, channels, companies, companyMemberships, completionContracts, controllerInstances, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
-  instanceSettings, issueApprovals, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, principalPermissionGrants, statusDecisions, workspaceOperations } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agentWakeupRequests, agents, approvals, authUsers, channels, companies, companyMemberships, completionContracts, controllerInstances, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
+  instanceSettings, instanceUserRoles, issueApprovals, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, principalPermissionGrants, statusDecisions, workspaceOperations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { actorMiddleware } from "../../middleware/auth.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -26,7 +27,10 @@ import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
 import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../../lib/agent-permissions.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { heartbeatService } from "../heartbeat.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { withPluginInteractionOrigin } from "../plugin-interaction-context.js";
+import { createReassignmentStop } from "../heartbeat/runtime-execution.js";
+import { createPluginEventBus } from "../plugin-event-bus.js";
 import { buildHostServices } from "../plugin-host-services.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { readProcessStartedAt } from "../hot-restart.js";
@@ -41,6 +45,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { deliverExecutionStatuses } from "../execution-status-delivery.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { settleStalledHold } from "../stalled-turn.fork.js";
+import { requestInterruptedNativeTurnRetry } from "../heartbeat/restart-interrupted-turn.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 
 /** What an agent could do to a held task instead of its person. */
@@ -66,7 +71,7 @@ describeEmbeddedPostgres("a stalled turn keeps its conversation (fork)", () => {
     // Its own company: the workers of a later test then find nothing of this one to go on with.
     await db.insert(companies).values({ id: companyId, name: "Test", issuePrefix: `S${companyId.slice(0, 7).toUpperCase()}`,
       requireBoardApprovalForNewAgents: false });
-    const agentId = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
+    const agentId = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID(), operator = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
     const calls = join(root, "calls"), hold_ = join(root, "hold"), held = join(root, "held"), say_ = join(root, "say"),
       returned = join(root, "returned"), falls = join(root, "falls"), state = join(root, "provider.json");
@@ -163,6 +168,9 @@ child.on('exit', code => process.exit(code ?? 0));
       await db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active",
         membershipRole: id === avery ? "owner" : "member" });
     }
+    // Who runs the server turns the switch, and has nothing to do with the company.
+    await db.insert(authUsers).values({ id: operator, name: "Operator", email: `operator-${operator.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(instanceUserRoles).values({ userId: operator, role: "instance_admin" });
     await db.update(companies).set({ defaultResponsibleUserId: avery }).where(eq(companies.id, companyId));
     const model = provider === "pi_rpc" ? "example/model" : "test-model";
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
@@ -238,23 +246,22 @@ child.on('exit', code => process.exit(code ?? 0));
     // The board's own routes, as the signed-in person who sends the request.
     const app = express();
     app.use(express.json());
-    app.use((req, _res, next) => {
-      req.actor = (req.header("x-agent") ? { type: "agent", source: "agent_key", agentId: req.header("x-agent"), runId: req.header("x-run"), companyId }
-        : { type: "board", source: "session", userId: String(req.header("x-person")), companyIds: [companyId],
-          isInstanceAdmin: req.path.startsWith("/api/instance/") }) as never;
-      next();
-    });
-    app.use("/api", headlessChannelsSchemasRoutes(db, { heartbeat })); // First, as in the product (app.ts): it answers the short form of the issue routes.
+    // Only the browser's session is made up. Who that person is, what an agent's key allows and what each may do, the product finds out itself.
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async req => {
+      const id = req.header("x-person");
+      return id ? { session: { id: `session-${id}`, userId: id }, user: { id, name: "Person", email: `${id}@example.test` } } : null;
+    } }));
+    app.use("/api", headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated", heartbeat })); // First, as in the product (app.ts): it answers the short form of the issue routes.
     app.use("/api", agentRoutes(db));
     app.use("/api", instanceSettingsRoutes(db));
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
-    app.use("/api", headlessQueuesEventsRoutes(db, { heartbeat }));
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated", heartbeat }));
     app.use(errorHandler);
     const stop = (runId: string, userId: string) => request(app).post(`/api/heartbeat-runs/${runId}/cancel`).set("x-person", userId).send({})
       .then(response => response);
     const move = (userId: string, status: string) => request(app).patch(`/api/issues/${issueId}`).set("x-person", userId).send({ status })
       .then(response => response);
-    const setting = (patch: Record<string, boolean>) => request(app).patch("/api/instance/settings/experimental").set("x-person", avery).send(patch)
+    const setting = (patch: Record<string, boolean>) => request(app).patch("/api/instance/settings/experimental").set("x-person", operator).send(patch)
       .then(response => response);
     // The stop is off by default. The settings are the server's, and one test may not leave them to the next.
     expect((await setting({ enableStalledRunStop: options.switchedOn !== false })).status).toBe(200);
@@ -315,6 +322,12 @@ child.on('exit', code => process.exit(code ?? 0));
         ({ companyId, principalType: "agent" as const, principalId: id, permissionKey, scope: newStandardAgentGrantScope(permissionKey, id) })));
       return id;
     }
+    /** An agent's own key, and the run it works in. */
+    const signedIn = async (id: string, runId: string) => {
+      const key = `pcp_${randomUUID()}`;
+      await db.insert(agentApiKeys).values({ agentId: id, companyId, name: "test", keyHash: createHash("sha256").update(key).digest("hex"), responsibleUserId: avery });
+      return { authorization: `Bearer ${key}`, "x-paperclip-run-id": runId };
+    };
     /** What an agent asks the server for itself: a comment that is to start the work again, a new status, or, as the task's own agent, its checkout. */
     const asAgent = (ask: "resume" | "status" | "checkout", expectedStatuses = ["blocked"]) => onPage(async () => {
       const id = ask === "checkout" ? agentId : await colleague(), url = `/api/issues/${issueId}`;
@@ -322,7 +335,7 @@ child.on('exit', code => process.exit(code ?? 0));
       const sent = ask === "resume" ? request(app).post(`${url}/comments`).send({ body: "Please go on.", resume: true })
         : ask === "status" ? request(app).patch(url).send({ status: "todo" })
         : request(app).post(`${url}/checkout`).send({ agentId: id, expectedStatuses });
-      const response = await sent.set({ "x-agent": id, "x-run": own!.id });
+      const response = await sent.set(await signedIn(id, own!.id));
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, own!.id)));
       return response;
     });
@@ -336,7 +349,7 @@ child.on('exit', code => process.exit(code ?? 0));
       try {
         if (way === "uses its reassign tool") {
           const { statusVersion } = await issue();
-          return await new PaperclipRunnerToolAuthority(db, { companyId, agentId: id, issueId: mine!.id, runId: run!.id, enqueueWakeup: heartbeat.wakeup, stopTaskForReassignment: async () => undefined } as never)
+          return await new PaperclipRunnerToolAuthority(db, { companyId, agentId: id, issueId: mine!.id, runId: run!.id, enqueueWakeup: heartbeat.wakeup, stopTaskForReassignment: createReassignmentStop(db, { getRun: heartbeat.getRun, cancelRunInternal: heartbeat.cancelRun } as never) } as never)
             .execute({ tool: "reassign_task", callId: "handover", arguments: { taskId: issueId, assigneeActorId: other, expectedAssigneeActorId: agentId, expectedStatusVersion: statusVersion,
               reason: "I take it on.", idempotencyKey: "handover" } } as never)
             .then(() => ({ status: 200, error: "" }), (error: { status?: number; message: string }) => ({ status: error.status ?? 500, error: error.message }));
@@ -352,7 +365,7 @@ child.on('exit', code => process.exit(code ?? 0));
           : way === "sets it to do with a label" ? request(app).patch(url).send({ status: "todo", labels: { area: "north" } })
           : way === "lets go of its own" ? request(app).post(`${url}/release`).send({})
           : request(app).patch(url).send({ assigneeAgentId: other });
-        const response = await sent.set({ "x-agent": id, "x-run": run!.id });
+        const response = await sent.set(await signedIn(id, run!.id));
         return { status: response.status, error: String(response.body?.error ?? "") };
       } finally {
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run!.id)));
@@ -360,7 +373,7 @@ child.on('exit', code => process.exit(code ?? 0));
       }
     });
     /** What a plugin's worker may ask of this server. */
-    const plugin = () => buildHostServices(db, "test-plugin", "test-plugin", { forPlugin: () => ({ emit: () => undefined, subscribe: () => undefined, clear: () => undefined }) } as never);
+    const plugin = () => buildHostServices(db, "test-plugin", "test-plugin", createPluginEventBus());
     /** Another agent that can work on the task. */
     async function builder() {
       const id = randomUUID();
@@ -591,7 +604,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const { status, unblockDescriptor } = await t.issue();
     expect({ status, owner: unblockDescriptor?.owner }).toEqual({ status: "blocked", owner: "board" });
     expect(unblockDescriptor!.action).toContain(reason);
-    expect(unblockDescriptor!.action).toContain("The conversation is saved. A message from Avery continues it.");
+    expect(unblockDescriptor!.action).toContain("The conversation is saved. A message from Avery continues it. A message from anyone else starts a new conversation in its place, and this one can't be continued after that.");
   }
   const running = { status: "running", resultJson: expect.not.objectContaining({ stallTurnStop: expect.anything() }) };
 
@@ -853,6 +866,31 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(unblockDescriptor!.action).toContain("The work has now stalled 4 times");
     await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
   }, 180_000);
+
+  scenario("a restart's own Retry of a run between the stalls hands the count of stalls on", async () => {
+    const t = await task();
+    const stalled = await t.openTurn();
+    await t.falling(true);
+    await t.quiet(stalled, 31);
+    await t.workers();
+    await Promise.all(t.working);
+    for (let i = 0; i < 12 && (await t.runs()).at(-1)!.status !== "failed"; i++) { await t.workers(); await t.drain(); }
+    const lost = (await t.runs()).at(-1)!;
+    expect(lost).toMatchObject({ status: "failed", contextSnapshot: { executionRetryAccounting: { stallContinuations: 1 } } });
+    // Written, not lived: the run that the stall owed was lost with a remote Runner that is proven gone, before it had a turn.
+    await t.db.update(heartbeatRuns).set({ error: "runner_remote_process_identity_unavailable", errorCode: "adapter_failed" }).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, lost.id)));
+    // So the record of a crash on this server's own disk isn't there, and nothing but the Retry starts the task again.
+    await t.db.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled", resolvedAt: new Date() }).where(and(eq(issueRecoveryActions.companyId, t.companyId), eq(issueRecoveryActions.sourceIssueId, t.issueId)));
+    await appendHeartbeatRunEvent(t.db, { companyId: t.companyId, runId: lost.id, agentId: t.agentId, eventType: "native.remote_runner_recovery_failed", stream: "system", level: "warn",
+      payload: { remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", providerTurnIssued: false } } });
+    await t.falling(false);
+    const retry = await requestInterruptedNativeTurnRetry(t.db, lost.id);
+    expect(retry).toMatchObject({ requested: true });
+    await t.hold();
+    t.working.push((async () => { for (let i = 0; i < 12 && (await t.runs()).at(-1)!.id === lost.id; i++) { await t.workers(); void t.drain(); } })());
+    const next = await t.opened("the Retry's turn is open");
+    expect(await t.read(next)).toMatchObject({ contextSnapshot: { previousRunId: lost.id, taskRetryRequestId: (retry as { requestId: string }).requestId, executionRetryAccounting: { stallContinuations: 1 } } });
+  }, 120_000);
 
   scenario("the instance's switch works while the server runs: off, a stalled run is left alone; on again, it is stopped", async () => {
     const t = await task();
@@ -1317,7 +1355,7 @@ child.on('exit', code => process.exit(code ?? 0));
   });
 
   // Again the page is the measure: its own change to To do. The next run is for the person whose conversation it is, whoever sets it going.
-  for (const road of ["the page", "the reopen route"] as const) for (const [kind, by, of] of [["a cancelled stall", "Avery", "Avery"], ["a cancelled stall", "Blake", "Avery"],
+  for (const road of ["the page", "the reopen route", "the page's short form"] as const) for (const [kind, by, of] of [["a cancelled stall", "Avery", "Avery"], ["a cancelled stall", "Blake", "Avery"],
     ["a cancelled stall", "Avery", "Blake"], ["two stalls in a row", "Avery", "Avery"], ["two stalls in a row", "Blake", "Avery"]] as const)
     scenario(`${by} sets Avery's task to To do by ${road}, held after ${kind} of ${of}'s turn: its own agent goes on in the same conversation, for ${of}`, async () => {
       const t = await task(), url = `/api/issues/${t.issueId}`;
@@ -1326,7 +1364,8 @@ child.on('exit', code => process.exit(code ?? 0));
       else await expectHeldBy(t, (await stalledOnce(t)).second, "The run before it stalled too");
       const before = (await t.runs()).length;
       await t.onPage(async () => {
-        const response = await (road === "the page" ? request(t.app).patch(url).send({ status: "todo" }) : request(t.app).post(`${url}/reopen`).send({})).set("x-person", by === "Avery" ? t.avery : t.blake);
+        const response = await (road === "the reopen route" ? request(t.app).post(`${url}/reopen`).send({})
+          : request(t.app).patch(url).send({ status: "todo", ...(road === "the page" ? {} : { labels: { area: "north" } }) })).set("x-person", by === "Avery" ? t.avery : t.blake);
         expect(response.status, JSON.stringify(response.body)).toBe(200);
       });
       expect(await activeHolds(t)).toEqual([]);
@@ -1912,7 +1951,7 @@ child.on('exit', code => process.exit(code ?? 0));
       await Promise.all(t.working);
       for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
       expect(await saidSince(t)).toEqual([...words, ["system", GOES_ON], ["system", `${STOPPED} The run before it stalled too, so no further run starts by itself. `
-        + "The conversation is saved. A message from Avery continues it."]]);
+        + "The conversation is saved. A message from Avery continues it. A message from anyone else starts a new conversation in its place, and this one can't be continued after that."]]);
       expect(await t.runs()).toHaveLength(3);
       // A person's own Stop looks as before.
       const last = await t.openTurn(t.avery, "Only May, please.", [...options]);
@@ -2514,6 +2553,19 @@ child.on('exit', code => process.exit(code ?? 0));
     expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
     expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
     expect(await t.newSessionLine(next)).toBe(true);
+  });
+
+  scenario("the run that goes on by itself after a stall acts for whoever its turn last acted for, as every automatic run does", async () => {
+    const t = await task();
+    const run = await t.openTurn();
+    await t.comment(t.blake, "And May.");
+    await waitForCondition("Blake's message is steered into the turn", async () => (await t.read(run)).responsibleUserId === t.blake, 20_000);
+    await t.quiet(run, 31);
+    await t.hold();
+    t.working.push(t.workers());
+    const next = await t.opened("the next run's turn is open");
+    await expectSameConversation(t, next);
+    expect((await t.read(next)).responsibleUserId).toBe(t.blake);
   });
 
   scenario("a message from someone else that was steered into the stalled turn does not make the conversation theirs", async () => {

@@ -229,7 +229,7 @@ import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { stalledConversationKeptFor } from "../native-runtime/kept-restart-source.fork.js";
-import { hasRunAfterStalledRun, heldAfterSecondStall, settleStalledHold, STALLED_CONVERSATION_KEPT, stalledTurnContinuationSource } from "../stalled-turn.fork.js";
+import { chainCountsAfter, hasRunAfterStalledRun, heldAfterSecondStall, settleStalledHold, STALLED_CONVERSATION_KEPT, stalledTurnContinuationSource } from "../stalled-turn.fork.js";
 import { savedMessageAwaitsEnvironment, startupStopHasLateWork } from "../native-runtime/startup-stop-release.fork.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { nativeRunOnlyWaitedForPredecessor, waitedRunActedForWriter } from "../native-local-process-stop.js";
@@ -5217,6 +5217,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         Object.assign(enrichedContextSnapshot, freshAfterUnfinishedRun(enrichedContextSnapshot)); // Fork: nobody asked for it.
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
+      // Fork: a Retry that nobody pressed goes on in the same chain, and a chain with a stall in it ends without a person.
+      if (retry.initiatedBy) Object.assign(enrichedContextSnapshot, await chainCountsAfter(db, receipt.companyId, retry.sourceRunId));
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
     }
 
