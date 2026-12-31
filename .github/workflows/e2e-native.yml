@@ -262,7 +262,7 @@ jobs:
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           pnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps
           pnpm --filter @paperclipai/paperclip-runner run build:rust
           D=server/src/services/native-runtime; T=server/src/__tests__; end=$((SECONDS + 2400)); round=0
