@@ -12,7 +12,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
-import { afterEach, beforeEach, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
 import { enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
@@ -26,6 +26,7 @@ import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { keptPredecessorStop } from "../environment-run-orchestrator.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { stopWarmSandboxesPastWindow } from "../warm-sandbox-expiry.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -42,7 +43,10 @@ const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
-  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, usualWait = { ...keptPredecessorStop };
+  const idleRetryMs = warmIdleCloseRetryTiming.retryMs, usualWait = { ...keptPredecessorStop }, copyWait = { ...onlyCopyWait };
+  // While the newest answer is only in a sandbox, a start waits for it for minutes. Here for seconds.
+  Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+  afterAll(() => { Object.assign(onlyCopyWait, copyWait); });
   let t: Task;
   // The server runs teardown hooks in order. Close the warm owner while its database is still open.
   afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; Object.assign(keptPredecessorStop, usualWait); await t?.close(); });
