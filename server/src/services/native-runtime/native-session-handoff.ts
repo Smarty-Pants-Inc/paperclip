@@ -10,7 +10,6 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { takenBackByStop } from "../person-stop-result.js";
-import { describeForgottenTurns } from "./forgotten-turns.fork.js";
 import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
@@ -266,9 +265,7 @@ export async function buildNativeSessionHandoff(input: {
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
   const why = await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF : undefined; // Fork
-  const forgotten = input.responsibleUserId === undefined ? null // Fork
-    : await describeForgottenTurns(db, { companyId, issueId, agentId, before: input.before, after: boundary?.createdAt, responsibleUserId: input.responsibleUserId });
-  const done = [conversation, forgotten ? maskProviderCredentials(forgotten, mask, redactNativeReplyText) : undefined].filter(Boolean).join("\n");
+  const done = conversation ?? undefined; // Fork
   return renderNativeSessionHandoff({ why, done, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),
