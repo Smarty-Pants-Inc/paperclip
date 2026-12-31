@@ -420,19 +420,16 @@ if (process.argv[2] === "--report-server") {
       expect((await settled()).slice(1)).toEqual([words.slice(0, 4), [""]]);
     }, 120_000);
 
-    it("two receipts of the opening for the same reply count as one", async () => {
+    it("a text sent after one reply has ended and before the next one exists goes in with the others", async () => {
       const finish = await ending(), next = hold(1);
-      await send(words[0]!); const saved = new Date(); finish();
-      const live = await turn(1);
-      // A delivery that was tried again while the reply was starting leaves a second receipt, merged into the same run.
-      const [{ id: _, ...receipt }] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
-        eq(agentWakeupRequests.runId, live.run))) as [typeof agentWakeupRequests.$inferSelect];
-      await db.insert(agentWakeupRequests).values({ ...receipt, status: "coalesced" });
-      await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
-        body: words[1]!, clientRequestId: randomUUID(), createdAt: saved, updatedAt: saved });
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      await deliverConversationComments(db, issue!, owner!.heartbeat.wakeup);
-      await send(words[2]!); await look(); next();
+      for (const word of words.slice(0, 2)) await send(word);
+      finish();
+      await waitForCondition("the first reply's end", async () => (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, turns[0]!.run)))[0]?.status === "succeeded", 30_000);
+      await send(words[2]!);
+      // The server starts the oldest one for her last text and files it a second time for the same reply.
+      await turn(1);
+      await look(); next();
       expect((await settled()).slice(1)).toEqual([words.slice(0, 3)]);
     }, 120_000);
 
