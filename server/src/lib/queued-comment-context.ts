@@ -8,6 +8,9 @@ export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
 /** Fork: marks a request that came along with its task from a former holder: whose words it carries. They get a turn of their own, on that
  * person's access: no other start takes them in, and they join none. */
 export const HANDED_ON_FOR = "handedOnFor";
+/** Fork: why such a request ended without a turn although its words still count. No agent holds the task: the next one that gets it receives them. */
+export const KEPT_FOR_NEXT_HOLDER = "The task was handed on before this start began. What a person had written waits for the next agent.";
+export const NOT_ON_THEIR_ACCESS = "The new holder can't work on this person's access: they are no longer a member, or a key of theirs is missing. Their words stay on the task.";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)

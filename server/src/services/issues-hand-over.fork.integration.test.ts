@@ -89,6 +89,10 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     const turns = async () => (await begun()).map(run => [names.get(run.agentId), ...words(run)]);
     /** The same for the new holder alone, with the person on whose access each turn works. */
     const access = async () => (await begun()).filter(run => run.agentId === colleague).map(run => [run.responsibleUserId, ...words(run)]);
+    /** What people had said that stands in the history a turn was given. The latest of it counts as the turn's order. */
+    const history = (run: typeof heartbeatRuns.$inferSelect) => ((run.contextSnapshot?.executionContinuation as { messages?: Array<{ id: string }> } | undefined)?.messages ?? []).map(message => message.id).filter(id => said.has(id));
+    /** The turns of one agent that have begun: on whose access each works, and what people had said in its history. */
+    const told = async (agent = colleague) => (await begun()).filter(run => run.agentId === agent).map(run => [run.responsibleUserId, ...history(run)]);
     /** On whose access the hand-over's own start worked, each time it began. */
     const started = async () => (await begun()).filter(run => run.agentId === colleague && ["issue_assigned", "issue_handed_off"].includes(String(run.contextSnapshot?.wakeReason))).map(run => run.responsibleUserId);
     /** What the server's own workers do all the time. */
@@ -118,7 +122,7 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await db.update(agents).set({ status: "terminated" }).where(eq(agents.companyId, company));
       await beat.drainActiveRunExecutions();
     });
-    return { db, beat, company, task, clerk, colleague, second, lead, busy, runs, wakes, said, begun, turns, access, started, work, settles, waiting, say, write, page, occupy, free };
+    return { db, beat, company, task, clerk, colleague, second, lead, busy, runs, wakes, said, begun, turns, access, history, told, started, work, settles, waiting, say, write, page, occupy, free };
   }
   type Scene = Awaited<ReturnType<typeof scene>>;
 
@@ -224,6 +228,8 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await settled(s);
       expect([await s.access(), await s.started()]).toEqual([[[MARA]], [MARA]]);
       expect(await status(s)).not.toBe("blocked");
+      // Also not in a turn that the server asks for afterwards, which works for Mara too.
+      expect((await s.runs()).filter(run => run.agentId === s.colleague).flatMap(s.history)).toEqual([]);
       expect(await s.db.select({ deletedAt: issueComments.deletedAt }).from(issueComments).where(eq(issueComments.id, hers))).toEqual([{ deletedAt: null }]);
     }, 90_000);
 
@@ -235,6 +241,14 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       await settled(s);
       expect([await s.access(), await s.started()]).toEqual([[[MARA]], [MARA]]);
       expect(await status(s)).not.toBe("blocked");
+      // Handed on again while she is still away, her words aren't the next one's order either.
+      await s.free(s.second);
+      await s.page({ assigneeAgentId: s.second, status: "in_progress" });
+      await settled(s);
+      expect(await s.told(s.second)).toEqual([[MARA]]);
+      const [next] = (await s.begun()).filter(run => run.agentId === s.second);
+      expect(next!.contextSnapshot?.executionContinuation, "his order").toBeTruthy();
+      expect(JSON.stringify(next!.contextSnapshot!.executionContinuation)).not.toContain("Please add May.");
     }, 90_000);
 
     it("the colleague's first turn falls: it had begun for Mara, and Cleo is heard once, on her own access", async () => {
@@ -307,6 +321,60 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     await settled(s);
     expect((await s.turns()).filter(([agent]) => agent === "clerk")).toEqual([]);
   }, 90_000);
+
+  describe("Cleo is no longer a member when the task is handed on, so her words start nothing", () => {
+    const member = (s: Scene, status: string) => s.db.update(companyMemberships).set({ status }).where(eq(companyMemberships.principalId, CLEO));
+    it("the next holder hears her if she is a member again", async () => {
+      const s = await scene(), hers = await s.write("Please add May.", CLEO);
+      await member(s, "removed");
+      await s.page({ assigneeAgentId: s.colleague });
+      await settled(s);
+      expect(await s.access()).toEqual([[MARA]]);
+      await member(s, "active");
+      await s.free(s.second);
+      await s.page({ assigneeAgentId: s.second });
+      await settled(s);
+      expect((await s.begun()).filter(run => run.agentId === s.second).map(run => [run.responsibleUserId, run.contextSnapshot?.wakeCommentIds ?? []])).toEqual([[MARA, []], [CLEO, [hers]]]);
+    }, 120_000);
+
+    it("her answer and her message stay out of the turn that hears Mara later", async () => {
+      const s = await scene(), card = await answers(s, "ask_user_questions", CLEO), hers = await s.say("And June.", CLEO);
+      await expect.poll(async () => JSON.stringify(await s.wakes()).includes(hers), { timeout: 15_000 }).toBe(true);
+      await member(s, "removed");
+      await s.page({ assigneeAgentId: s.colleague });
+      await settled(s);
+      const maras = await s.say("Please check the sum.");
+      await expect.poll(async () => { await s.work(); return (await s.access()).filter(turn => turn.includes(maras)); }, { timeout: 30_000, interval: 200 }).toEqual([[MARA, maras]]);
+      await settled(s);
+      const given = (await s.runs()).filter(run => run.agentId === s.colleague).map(run => JSON.stringify(run.contextSnapshot?.executionContinuation ?? {}));
+      expect([given.some(text => text.includes(maras)), given.some(text => text.includes(hers) || text.includes(card))]).toEqual([true, false]);
+    }, 90_000);
+
+    it("a turn on her own access has her earlier words, once she is a member again, and the next holder doesn't hear them again", async () => {
+      const s = await scene(), hers = await s.write("Please add May.", CLEO);
+      await member(s, "removed");
+      await s.page({ assigneeAgentId: s.colleague });
+      await settled(s);
+      await member(s, "active");
+      const more = await s.say("How far are you?", CLEO);
+      await expect.poll(async () => { await s.work(); return (await s.told()).filter(([person]) => person === CLEO); }, { timeout: 30_000, interval: 200 }).toEqual([[CLEO, hers, more]]);
+      await settled(s);
+    }, 90_000);
+
+    it("a turn for Mara about a card that came from those words is given its history, without them", async () => {
+      const s = await scene(), hers = await s.write("Please add May.", CLEO), card = randomUUID();
+      await member(s, "removed");
+      await s.page({ assigneeAgentId: s.colleague });
+      await settled(s);
+      const [run] = (await s.begun()).filter(({ agentId }) => agentId === s.colleague);
+      await s.db.insert(issueThreadInteractions).values({ id: card, companyId: s.company, issueId: s.task, createdByAgentId: s.colleague, kind: "request_confirmation", status: "accepted",
+        sourceCommentId: hers, payload: { version: 1, prompt: "Send it?" }, result: { version: 1, outcome: "accepted" }, resolvedAt: new Date(), resolvedByUserId: MARA });
+      const history = await buildExecutionContinuation({ db: s.db, companyId: s.company, issueId: s.task, agentId: s.colleague, runId: run!.id,
+        context: { issueId: s.task, interactionId: card }, summary: null, exposeLowTrustRaw: false });
+      expect([run!.responsibleUserId, history.trigger.interactionId, history.originCommentIds]).toEqual([MARA, card, []]);
+      expect(JSON.stringify(history)).not.toContain("Please add May.");
+    }, 90_000);
+  });
 
   it("Ben's word with the hand-over goes with its start, on his access. Cleo's stay on hers", async () => {
     const s = await scene(), hers = await s.write("Please add May.", CLEO);

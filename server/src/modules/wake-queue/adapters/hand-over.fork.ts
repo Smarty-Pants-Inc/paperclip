@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests as wakes, agents, companyMemberships, heartbeatRuns, issueComments, issues, projects, type Db } from "@paperclipai/db";
 import { and, asc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { DEFERRED_WAKE_CONTEXT_KEY, HANDED_ON_FOR, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notStopHeldAnswer } from "../../../lib/person-stop-answer-hold.js";
 import { wakeOfNoUnknownAnswer } from "../../../services/answer-delivery-states.fork.js";
 import { answerCustody, wakeHoldsUnsettledAnswer } from "../../../services/question-response-delivery.js";
@@ -19,9 +19,7 @@ import { secretService } from "../../../services/secrets.js";
 import { parseObject } from "../domain/values.js";
 
 const HANDED_OVER = "The task was handed on before this start began. What a person had written waits for the new holder.";
-/** No agent holds the task: the next one that gets it receives what a person had put into this request. */
-export const KEPT_FOR_NEXT_HOLDER = "The task was handed on before this start began. What a person had written waits for the next agent.";
-export const NOT_ON_THEIR_ACCESS = "The new holder can't work on this person's access: they are no longer a member, or a key of theirs is missing. Their words stay on the task.";
+export { KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS } from "../../../lib/queued-comment-context.js";
 
 /** A person's own words, given answer or question. A card that still waits for its answer stays where it is, and what an
  * approved tool or a new connection gave back stays with the agent that had asked for it. */
@@ -98,7 +96,8 @@ export async function handOverWaitingStarts(tx: Db, input: Assignment, only?: { 
       only && "wakeId" in only ? and(eq(wakes.id, only.wakeId), eq(wakes.status, "deferred_issue_execution"), isNull(wakes.runId)) :
       only ? or(and(eq(wakes.runId, only.cancelledRunId), eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt)),
         and(eq(wakes.agentId, fromAgentId!), eq(wakes.status, "deferred_issue_execution"), isNull(wakes.runId))) :
-      or(eq(wakes.error, KEPT_FOR_NEXT_HOLDER), and(sql`${wakes.error} is distinct from ${HANDED_OVER}`, toAgentId ? ne(wakes.agentId, toAgentId) : undefined, or(
+      // The next holder may need no key of hers, or she is a member again.
+      or(inArray(wakes.error, [KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS]), and(sql`${wakes.error} is distinct from ${HANDED_OVER}`, toAgentId ? ne(wakes.agentId, toAgentId) : undefined, or(
         and(or(eq(wakes.status, "deferred_issue_execution"), and(byPerson, eq(wakes.status, "queued"))), isNull(wakes.runId)),
         and(isNotNull(heartbeatRuns.id), isNull(heartbeatRuns.startedAt), fromAgentId ? or(byPerson, eq(wakes.agentId, fromAgentId)) : byPerson, or(
           inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),

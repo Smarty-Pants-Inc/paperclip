@@ -29,7 +29,7 @@ import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop } from "./run-cancellation.js";
 import { runOfTaskSql } from "./recovery/task-runs.fork.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
-import { historyExclusions, type HistoryExclusions } from "./native-runtime/crash-start-waiting.fork.js";
+import { historyExclusions, refusedForThisTurn, type HistoryExclusions } from "./native-runtime/crash-start-waiting.fork.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -477,7 +477,7 @@ export async function buildExecutionContinuation(input: {
         ? [triggerInteraction.sourceCommentId]
         : []),
     ]),
-  ];
+  ].filter(id => !left.refused?.has(id)); // Fork: left out on purpose, and for good. A turn that comes from such words in some other way still starts.
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
@@ -1124,10 +1124,10 @@ export async function buildExecutionContinuation(input: {
   let visibleInteractions = interactions;
   if (interactions.length) {
     const waiting = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
-      eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorType, "user"),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
-      input.context.leavesWaitingMessages === true ? undefined : sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`));
+      or(and(eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+        input.context.leavesWaitingMessages === true ? undefined : sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is not null`), refusedForThisTurn(input.runId))));
     // Recovery leaves ordinary waiting cards behind. A transferred answer waits even on a normal assignment turn.
     const waitingCards = new Set(waiting.map(wake => queuedInteractionId(wake.payload)));
     const transferred = new Set(waiting.filter(wake => wake.payload?.[HANDED_ON_FOR] && !isPersonStopHeldAnswer(wake.payload))
