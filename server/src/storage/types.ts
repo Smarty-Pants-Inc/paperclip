@@ -90,6 +90,7 @@ export interface PresignedUrlResult {
 
 export interface StorageProvider {
   id: StorageProviderId;
+  readonly objectStoreId?: string;
   readonly immutableObjectNamespace?: string;
   putObject(input: PutObjectInput): Promise<void | PutObjectReceipt>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
@@ -135,6 +136,7 @@ export interface PutFileResult {
 
 export interface StorageService {
   provider: StorageProviderId;
+  readonly objectStoreId?: string;
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;

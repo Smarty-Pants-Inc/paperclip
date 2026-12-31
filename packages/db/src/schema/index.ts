@@ -155,6 +155,7 @@ export { documentAnnotationAnchorSnapshots } from "./document_annotation_anchor_
 export { heartbeatRuns, workspaceRestoreFailureCodesSql } from "./heartbeat_runs.js";
 export { personStopReceipts } from "./person_stop_receipts.js";
 export { heartbeatRunEvents, workPreviewEventTypesSql } from "./heartbeat_run_events.js";
+export { heartbeatRunEventCopies, heartbeatRunEventShortenings } from "./heartbeat_run_event_copies.js";
 export { providerTraceRecords } from "./provider_trace_records.js";
 export { completionContracts } from "./completion_contracts.js";
 export { nativeRunResults } from "./native_run_results.js";
