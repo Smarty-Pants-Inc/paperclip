@@ -258,7 +258,8 @@ export async function startSandboxServer() {
       const response = await fetch(origin + "/api" + path, { method, headers: { ...who, "content-type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body) });
       const text = await response.text();
-      if (!response.ok) throw new Error(`${method} ${path} answered ${response.status}: ${text.slice(0, 300)}`);
+      // An invitation's path is the invitation itself, so it stays out of the log.
+      if (!response.ok) throw new Error(`${method} ${path.replace(/^\/invites\/[^/]+/, "/invites/…")} answered ${response.status}: ${text.slice(0, 300)}`);
       return JSON.parse(text) as T;
     }
     const accept = (url: string, person: Person) => api("POST", "/invites/" + new URL(url, origin).pathname.split("/").at(-1) + "/accept", { requestType: "human" }, person);

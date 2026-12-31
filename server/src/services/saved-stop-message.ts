@@ -220,7 +220,7 @@ async function changedSinceHandBack(tx: Db, task: Task, agentId: string, message
   // A person's newer message, which that run did not carry, still waits for this agent. It starts by its own rules, whether it was
   // written before or after the change, so it is the authority to start the older one first: a newer message never overtakes it.
   return !await newerMessageWaits(tx, task, agentId, sql`(${issueComments.createdAt}, ${issueComments.id}) > (select sent.created_at, sent.id
-    from ${issueComments} sent where sent.id = ${message})`, queuedCommentIdsFromRunContext(last.context));
+    from ${issueComments} sent where sent.company_id = ${task.companyId} and sent.id = ${message})`, queuedCommentIdsFromRunContext(last.context));
 }
 
 /** Whether a person's message that still waits for this agent, other than these, was written after a moment. */
