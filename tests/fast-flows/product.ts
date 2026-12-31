@@ -239,8 +239,8 @@ async function start(state: string, how: { fresh?: boolean; log: string }) {
     const early = exited;
     child.stop();
     const code = await child.done;
-    // 143: asked to end by a signal, it has stopped everything and its database, and says so
-    if (early || ![0, 143].includes(code)) throw Error(`server exit ${code}${early ? ' before stop' : ''}; see ${how.log}`);
+    // 0 is said only by a server that has ended everything in order, its database too
+    if (early || code !== 0) throw Error(`server exit ${code}${early ? ' before stop' : ''}; see ${how.log}`);
     if (how.fresh && !fs.existsSync(path.join(database, 'PG_VERSION'))) throw Error(`database was not kept; see ${how.log}`);
   };
   for (let k = 0; k < 6000 && !exited; k++) {

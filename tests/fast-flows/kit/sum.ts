@@ -20,6 +20,7 @@ export function sum(file: string, dir: string, run: string): number {
     try {
       const d: Delivery = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
       if (d.run !== run) { say(`is of another run, ${d.run}`); continue; }
+      if (!Array.isArray(d.shares) || !d.shares.every(Number.isInteger)) throw Error(`its shares are ${JSON.stringify(d.shares)}`);
       for (const n of d.shares) {
         if (!plan.shares[n - 1]) say(`share ${n} is not in the plan`);
         if (from.has(n)) say(`share ${n} came already, in ${from.get(n)}`);

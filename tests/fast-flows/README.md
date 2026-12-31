@@ -13,8 +13,13 @@ A flow does what a person does in the app, in a real browser against the real se
 
 ## Run
 
-Linux, Python 3.9 or newer and Node as in `.nvmrc`. Once: build the app's pages (`pnpm --filter @paperclipai/ui build`, into
-`server/ui-dist`), then here `npm ci --ignore-scripts` and `npx e2e-web install chromium`.
+Linux, Python 3.9 or newer and Node as in `.nvmrc`. Once, and after each change of the page: build the app's pages to where the
+server looks first.
+
+```sh
+NODE_ENV=production node ui/node_modules/vite/bin/vite.js build ui --outDir ../server/ui-dist --emptyOutDir   # in the repository
+npm ci --ignore-scripts && npx e2e-web install chromium                                                       # here, once
+```
 
 ```sh
 node run.ts here                             # every flow, on this machine
@@ -28,14 +33,12 @@ node run.ts make /tmp/state && node run.ts serve /tmp/state          # in one te
 node run.ts try /tmp/state /tmp/out --only 'task: comment' --times 5 # in another
 ```
 
-`serve` uses the state up: when it ends, its database goes, so make a new one the next time.
-
 In CI (`.github/workflows/fast-flows.yml`) one machine plans and starts the server once, and each of the others takes a share. Every
 machine makes the companies of its own flows, runs a few flows to warm up, and then the time is taken.
 
 ```sh
 node run.ts make /tmp/state --machines 150                      # prints RUN and the run's number
-node run.ts share /tmp/state /tmp/out --run ID --share 7        # on a copy of its own: the run uses the state up
+node run.ts share /tmp/state /tmp/out --run ID --share 7
 node run.ts sum /tmp/state/plan.json /tmp/out --run ID          # the verdict
 ```
 

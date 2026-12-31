@@ -36,8 +36,8 @@ import {
 //   3. Overlaps `import("../../server/src/index.js")` with Postgres bootstrap
 //      and starts `server/src/index.ts` directly via `startServer()`.
 
-// One server can make a database that others start from: KEEP moves the cluster there when the server has stopped, FROM
-// starts on such a cluster (and uses it up) instead of `initdb`. Migrations it already has are not applied again.
+// One server can make a database that others start from: KEEP copies the cluster there when the server has stopped, FROM
+// starts on a copy of such a cluster instead of `initdb`. Migrations it already has are not applied again.
 const DATABASE_KEEP = process.env.PAPERCLIP_E2E_DATABASE_KEEP;
 const DATABASE_FROM = process.env.PAPERCLIP_E2E_DATABASE_FROM;
 
@@ -157,7 +157,10 @@ async function startFastDisposablePostgres(
   // Allocate port and kick off `initdb` BEFORE returning so the `initdb` child
   // process runs in parallel on another core while the caller concurrently
   // transpiles `server/src/index.ts` via `tsx`.
-  const firstDataDir = DATABASE_FROM ?? fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-e2e-pg-"));
+  if (DATABASE_FROM && !fs.existsSync(path.join(DATABASE_FROM, "PG_VERSION"))) throw new Error(`There is no database in ${DATABASE_FROM}`);
+  // Everything this server deletes later is in a folder that it has made itself.
+  const firstDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-e2e-pg-"));
+  if (DATABASE_FROM) fs.cpSync(DATABASE_FROM, firstDataDir, { recursive: true });
   const firstPort = await getAvailablePort();
 
   const attemptStart = async (
@@ -211,7 +214,7 @@ async function startFastDisposablePostgres(
           } finally {
             // A database that others start from has to end cleanly, with everything written; if it doesn't, it isn't kept.
             if (DATABASE_KEEP) await instance.stopGracefully();
-            else await instance.stop().catch(() => {});
+            else await instance.stop();
             if (DATABASE_KEEP) await fs.promises.cp(dataDir, DATABASE_KEEP, { recursive: true });
             await fs.promises.rm(dataDir, { recursive: true, force: true });
           }
@@ -358,7 +361,8 @@ async function tuneDisposableCluster(connectionString: string): Promise<void> {
 }
 
 const usesExternalPostgres = Boolean(process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL?.trim());
-const useWarmTemplate = !usesExternalPostgres && hasWarmEmbeddedPostgresTemplate();
+if (usesExternalPostgres && (DATABASE_KEEP || DATABASE_FROM)) throw new Error("A database can be kept, or started from, only without PAPERCLIP_TEST_POSTGRES_ADMIN_URL");
+const useWarmTemplate = !usesExternalPostgres && !DATABASE_KEEP && !DATABASE_FROM && hasWarmEmbeddedPostgresTemplate();
 
 if (usesExternalPostgres) {
   const shutdownExternal = async (signal: "SIGINT" | "SIGTERM") => {
@@ -375,6 +379,11 @@ if (usesExternalPostgres) {
   process.once("SIGINT", () => void shutdownExternal("SIGINT"));
   process.once("SIGTERM", () => void shutdownExternal("SIGTERM"));
 } else {
+  // Whoever has asked this process to end reads from its exit code whether everything has ended in order: 0 only then. A fault on
+  // the way is in the log, and leaves the signal's code (143).
+  let serverEnded = false;
+  let inOrder = false;
+  process.on("exit", () => { if (inOrder) process.exitCode = 0; });
   beforeTestPostgresShutdown({
     stop: async (signal) => {
       if (shuttingDown) return;
@@ -382,10 +391,12 @@ if (usesExternalPostgres) {
       stopUiBuild();
       await shutdownServer?.(signal === "SIGINT" ? "SIGINT" : "SIGTERM");
       if (db) await closeRegisteredClients(db.connectionString).catch(() => {});
+      serverEnded = true;
     },
     interrupt() {},
     afterStop: async () => {
       await db?.cleanup();
+      inOrder = serverEnded;
     },
   });
 }

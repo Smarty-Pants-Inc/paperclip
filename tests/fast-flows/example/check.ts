@@ -85,6 +85,7 @@ if (only.test('sum')) {
   const cases: [string, (at: string) => void, RegExp][] = [
     ['a share is missing', (at) => fs.rmSync(path.join(at, 'share-2.result.json')), /share 2 is missing/],
     ['a share came twice', (at) => fs.copyFileSync(file(p, 1), path.join(at, 'again.result.json')), /share 1 came already/],
+    ['a share came twice, once as a word', (at) => fs.writeFileSync(path.join(at, 'again.result.json'), JSON.stringify({ ...first, shares: ['1'] })), /its shares are/],
     ['a share of an older run', (at) => fs.copyFileSync(file(old, 2), path.join(at, 'share-2.result.json')), /of another run/],
     ['a file cut short', (at) => fs.writeFileSync(path.join(at, 'share-1.result.json'), JSON.stringify(first).slice(0, 200)), /cannot be read/],
     ...([['a flow is missing', (d) => d.results.pop(), /flow missing/], ['a flow came twice', (d) => d.results.push(d.results[0]), /or twice/], ['a red flow under a green exit', (d) => { d.results[0].ok = false; }, /flow red/],
