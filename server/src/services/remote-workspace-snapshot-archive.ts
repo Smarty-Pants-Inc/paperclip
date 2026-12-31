@@ -550,7 +550,9 @@ export async function workspaceArchive(input: {
     // A repository that was fetched only in part and no longer names its source misses objects too, but it lost none. Git marks
     // the packs of such a fetch and knows from them what was never fetched. Asked again with a source that exists only for this
     // command, it reports what is missing beyond that: an object this repository really lost.
-    if (await missesObjects() && await missesObjects("-c", "remote.paperclip-save.promisor=true")) fail("git_object_missing");
+    const misses = await missesObjects();
+    if (misses && await missesObjects("-c", "remote.paperclip-save.promisor=true")) fail("git_object_missing");
+    return misses;
   };
   // Raise this version, here and in remote-workspace-git-check.ts, whenever verifyGitObjects checks something else or
   // the digests below cover something else. It is part of every digest, so an earlier record then matches nothing.
@@ -645,11 +647,10 @@ export async function workspaceArchive(input: {
   // What passed belongs to the bytes that Git read, and Git and the archive read the copy by themselves, side by side. The
   // archive must hold what was read before the checks (assertCheckedCopies), and nothing may have changed that content by
   // their end. Otherwise nothing is saved. A record needs more: that nobody wrote to the copy in between, not even the same
-  // bytes. Git itself does. To check a sparse index it writes the folder lists that the index leaves out, and it gives a
-  // new time to objects that it would have written again. Such a repository is saved without a record, and the next save
-  // checks it again. The files that Git added are not saved: the copies are listed before their checks begin.
+  // bytes. Git itself does, although it only checks: it gives a new time to the folder lists of a sparse index, which it
+  // makes again. Such a repository is saved without a record, and the next save checks it again.
   const checkedCopies = new Map<string, GitFiles>();
-  const isUntouchedCopy = async (repo: string, checked: GitFiles) => {
+  const copyAfterChecks = async (repo: string, checked: GitFiles) => {
     const { files } = await readGitFiles(repo);
     let untouched = files.size === checked.size;
     for (const [name, { sha256, identity }] of checked) {
@@ -658,7 +659,7 @@ export async function workspaceArchive(input: {
       // Git gives the shared part of a split index a new time whenever it reads it. No record names a repository with one.
       if (now?.identity !== identity && !name.startsWith("sharedindex.")) untouched = false;
     }
-    return untouched;
+    return { untouched, added: files.size > checked.size };
   };
   const assertCheckedCopies = (tree: string, archived: Entry[]) => {
     const saved = new Map(archived.filter(entry => /(?:^|\/)\.git\//u.test(entry.path)).map(entry => [entry.path, entry.sha256]));
@@ -686,10 +687,8 @@ export async function workspaceArchive(input: {
     const contents = await gitContents(repo, format);
     const unchanged = contents.state !== null && checkedGit.has(contents.state);
     gitCheckRuns.repositories++;
-    if (!unchanged) {
-      gitCheckRuns.histories++;
-      await verifyGitConnectivity(repo);
-    }
+    if (!unchanged) gitCheckRuns.histories++;
+    const missed = unchanged ? false : await verifyGitConnectivity(repo);
     const objects = await gitStatePath(repo, "objects");
     const listing = async (directory: string) => fs.readdir(directory)
       .catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return [] as string[]; throw error; });
@@ -719,7 +718,13 @@ export async function workspaceArchive(input: {
     }
     checkedCopies.set(repo, contents.files);
     // Known content was named by the reading above and not by Git, so there is nothing to compare it with here.
-    if (!unchanged && !await isUntouchedCopy(repo, contents.files)) return;
+    if (!unchanged) {
+      const { untouched, added } = await copyAfterChecks(repo, contents.files);
+      // Git reported something missing, and then it was there. It may be one of the files that Git added, which the archive
+      // doesn't have.
+      if (missed && added) fail("git_object_missing");
+      if (!untouched) return;
+    }
     for (const { digest, size } of checkedPacks) gitPacks.set(digest, size);
     if (contents.state !== null) gitStates.add(contents.state);
   };
@@ -1035,11 +1040,16 @@ export async function workspaceArchive(input: {
           await git(restoredRepo, ["cat-file", "-e", `${object}^{${type}}`]);
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
-        if (!singlePass && await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
+        if (!singlePass) {
+          // To read a sparse index as a whole, Git makes the lists of its folders and writes those that aren't there. Its checks
+          // would do that too, but the archive must have them, and one that got lost comes back this way. The path matches nothing.
+          await git(restoredRepo, ["ls-files", "--", ".git"]).catch(() => undefined);
+          if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
+        }
       }
       reading = undefined;
       const originals = new Map(before.map(entry => [entry.path, entry])), copied = await walk(tree, false, true);
-      // From here on Git may write to the copies (isUntouchedCopy).
+      // From here on the checks read the copies, and Git may write to them (copyAfterChecks).
       for (const relative of singlePass ? [] : repositories) checkBeside(path.join(root, relative), () => verifyGitObjects(path.join(tree, relative)));
       const entries = [...before, ...copied.filter(entry => !originals.has(entry.path))]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);

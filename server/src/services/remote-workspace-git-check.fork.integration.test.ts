@@ -425,7 +425,7 @@ require("node:module").syncBuiltinESMExports();
     const first = await nextRun(), plain = path.join(first.root, "plain"), forms = ["sparse", "sparse with a staged file", "sparse and packed", "split"];
     await fs.mkdir(plain); await repository(plain);
     const answers = async (root: string) => Promise.all([["status", "--porcelain=v2"], ["ls-files", "--stage"], ["ls-files", "--stage", "--sparse"],
-      ["config", "--get-regexp", "sparse"], ["show-ref", "--dereference"], ["count-objects", "-v"]].map(command => git(root, ...command).catch((error: { code: number }) => `exit ${error.code}`)));
+      ["config", "--get-regexp", "sparse"], ["show-ref", "--dereference"], ["log", "--stat", "--format=%H"]].map(command => git(root, ...command).catch((error: { code: number }) => `exit ${error.code}`)));
     const before: Record<string, string[]> = {};
     for (const form of forms) {
       const root = path.join(first.root, form);
@@ -453,6 +453,27 @@ require("node:module").syncBuiltinESMExports();
       expect((await record(next.snapshotId)).states).toEqual(known.states);
     }
     for (const form of forms) await git(path.join(second.root, form), "fsck", "--full");
+  }, 120_000);
+
+  it("save the folder list that Git makes again from a sparse index, and refuse one that nobody can make", async () => {
+    const root = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
+    await fs.mkdir(root); await repository(root);
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    for (const file of ["kept/a", "left/b"]) { await fs.mkdir(path.join(root, path.dirname(file))); await fs.writeFile(path.join(root, file), file); }
+    await git(root, "add", "."); await git(root, "commit", "--quiet", "-m", "Folders");
+    await git(root, "sparse-checkout", "set", "--cone", "--sparse-index", "kept");
+    // The save program alone, as after a crash: the server's own look at the folder before a save has Git make the list, too.
+    const lose = async (folder: string) => { const object = await git(root, "rev-parse", `HEAD:${folder}`); await fs.rm(loosePath(root, object)); return object; };
+    const archive = path.join(directory, `${randomUUID()}.pcws`), restored = path.join(directory, randomUUID()), kept = await lose("kept");
+    const { manifestDigest } = JSON.parse((await exec(process.execPath, [helper, "capture", root, archive])).stdout) as { manifestDigest: string };
+    await expect(git(root, "cat-file", "-e", kept)).rejects.toThrow();
+    await exec(process.execPath, [helper, "restore", archive, restored, manifestDigest]);
+    expect(await git(restored, "cat-file", "-t", kept)).toBe("tree");
+    expect(await git(restored, "show", "--stat", "--format=%s")).toContain("kept/a");
+
+    // The index only says that the other folder is left out. What is in it, only the lost list said.
+    await lose("left");
+    await expect(exec(process.execPath, [helper, "capture", root, `${archive}.left`])).rejects.toMatchObject({ stderr: expect.stringMatching(/^remote_workspace_archive_git_[a-z_]+: repo=\.$/u) });
   }, 120_000);
 
   it("name the damaged repository, although the capture was reading another one when they failed", async () => {
