@@ -156,7 +156,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     // A session's Runner state: a replaced session starts in a new directory and stays there.
     const stateDirectories = new Map<string, string>();
-    const gates: { beforeClaim?: (runId: string) => Promise<void> } = {};
+    const gates: { beforeSelection?: (runId: string) => Promise<void>; beforeClaim?: (runId: string) => Promise<void> } = {};
     async function driver(execution: NativeExecutionInput, replacement = false) {
       const { runId } = execution.binding, sessionId = execution.session.normalizedSessionId!;
       if (replacement) stateDirectories.set(sessionId, join(root, `replacement-${runId}`));
@@ -182,7 +182,13 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+    // The run is claimed and has not chosen its runtime: a Stop here gives its messages back to their sender.
+    const beforeNativeRuntimeSelection = async (runId: string) => {
+      const gate = gates.beforeSelection;
+      delete gates.beforeSelection;
+      await gate?.(runId);
+    };
+    const heartbeat = heartbeatService(db, { beforeNativeRuntimeSelection, nativeSessionBackendFactory: execution => {
       // Called once the runtime chose the native path for the run (its receipt is saved), before its session opens.
       const gate = gates.beforeClaim;
       delete gates.beforeClaim;
@@ -283,6 +289,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const ids = (turn: Turn) => turn.messages.map(message => message.id);
     /** The server that recorded this run's opening knew no more than what the opening carried whole. */
     const asOlderServer = (runId: string) => db.update(heartbeatRuns).set({
+      contextSnapshot: sql`${heartbeatRuns.contextSnapshot} #- '{executionContinuation,resumeDelta,owedMessageIds}' #- '{executionContinuation,resumeDelta,historyAccounted}'`,
       runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeOpeningHistory'` }).where(eq(heartbeatRuns.id, runId));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer, readAsTold,
       refuseNextResume: () => writeFile(refuseResume, ""), crashNextResume: () => writeFile(crashOnResume, ""),
@@ -774,6 +781,72 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(delta.map(message => message.id)).toEqual([refused.id, next.comment.id]);
     const third = await t.send("And July.");
     expect(t.ids(third.turn)).toEqual([third.comment.id]);
+  }, 300_000);
+
+  /** These messages wake the agent, and their sender presses Stop before their run has a turn. Each gets a note from then on. */
+  async function takeBack(t: Awaited<ReturnType<typeof task>>, ids: string[]) {
+    const before = (await t.turns()).length;
+    t.gates.beforeSelection = async runId => { expect(await t.stop(runId)).toBe(200); };
+    await t.wake(ids.at(-1)!, t.avery, { wakeCommentIds: ids });
+    await t.drain();
+    const run = (await t.runs()).at(-1)!;
+    expect(json(json(run.resultJson).personStop).returned, "what the Stop gave back").toEqual(ids);
+    expect(await t.turns(), "no turn carried them").toHaveLength(before);
+  }
+  const TAKEN_BACK = "[Its sender stopped this ";
+
+  // The Stop changes what the server says of the message, not the message itself. The long opening has no room for it.
+  // Neither does an older server's receipt tell that an opening left it out.
+  realProcessIt.each(["under this server", "after the server was updated", "before the server was updated"] as const)("tells a conversation once that a message it knows was taken back, when long openings left that out (a Stop %s)", async when => {
+    const t = await task();
+    const may = await t.say("Check May.");
+    const first = await t.send("Please check April.");
+    expect(first.turn.text).toContain(may.body);
+    if (!when.startsWith("under")) await t.asOlderServer(first.run.id);
+    await takeBack(t, [may.id]);
+    for (let index = 0; index < 8; index += 1) await t.say(`Note ${index}: ${"n".repeat(15_500)}`, t.helper);
+    await t.db.update(issues).set({ description: "April to July." }).where(eq(issues.id, t.issueId));
+    const june = await t.send("Check June.");
+    expect(june.turn).toMatchObject({ compact: false, thread: first.turn.thread });
+    expect(june.turn.text, "the long opening left it out").not.toContain(may.id);
+    if (when.startsWith("before")) {
+      await t.asOlderServer(june.run.id);
+      const again = await t.send("And the rest of June.");
+      expect(again.turn).toMatchObject({ compact: false, thread: first.turn.thread });
+      expect(again.turn.text, "the next one too").not.toContain(may.id);
+    }
+    const july = await t.send("Check July.");
+    expect(july.turn).toMatchObject({ compact: true, thread: first.turn.thread });
+    expect(july.turn.messages.filter(({ id }) => id === may.id)).toEqual([expect.objectContaining({ body: expect.stringMatching(/^\[Its sender stopped this after .*\] Check May\.$/) })]);
+    const august = await t.send("Check August.");
+    expect(t.ids(august.turn)).toEqual([august.comment.id]);
+  }, 300_000);
+
+  // Taken back before the agent ever read them. The call that reads what was left out returns every message as it was
+  // written, without the note.
+  realProcessIt.each([[0], [3, 26]] as const)("names no call that reads a message which was taken back, and sends its note in the next turn (%i, %s)", async (...places) => {
+    const t = await task({ history: 6 });
+    const all: Array<typeof issueComments.$inferSelect> = [], back = new Set<string>();
+    for (let index = 0; index < 106; index += 1) {
+      all.push(await t.say(`Note ${index}: ${"n".repeat(6_000)} END OF NOTE ${index}.`));
+      if (places.some(place => place === index)) back.add(all[index]!.id);
+    }
+    await takeBack(t, [...back]);
+    const first = await t.send("Please check all the others.");
+    expect(inLongOpening(first.turn).filter(({ id }) => back.has(id)), "the first opening left them out").toEqual([]);
+    const told = await t.readAsTold(first.turn), count = Number(/(\d+) of the older messages omitted here/.exec(first.turn.text)?.[1]);
+    expect(told.length, "the calls reach behind them").toBeGreaterThan(places.at(-1)!);
+    expect(told.map(({ id }) => id), "each of the others, in order").toEqual(all.filter(({ id }) => !back.has(id)).slice(0, told.length).map(({ id }) => id));
+    // The last page can go on a little.
+    expect(told.length - count, "beyond the number in the note").toBeLessThan(20);
+    expect(count).toBeGreaterThan(0);
+    const second = await t.send("Anything missing?");
+    expect(second.turn).toMatchObject({ compact: true, thread: first.turn.thread });
+    expect(second.turn.messages.filter(({ id }) => back.has(id)).map(({ body }) => body.slice(0, TAKEN_BACK.length))).toEqual([...back].map(() => TAKEN_BACK));
+    process.stderr.write(`[taken back at ${places.join(", ")}] the calls read ${told.length}; the next turn: ${second.turn.messages.filter(message => !message.bodyTruncated).length} whole of ${second.turn.messages.length}\n`);
+    const waiting = new Set(second.turn.messages.filter(message => message.bodyTruncated).map(({ id }) => id));
+    const third = await t.send("And now?");
+    expect(t.ids(third.turn), "only what was shortened").toEqual([...all.filter(({ id }) => waiting.has(id)), third.comment].map(({ id }) => id));
   }, 300_000);
 
   realProcessIt("counts no delivery to a compaction between two wakes, and stays short after it", async () => {

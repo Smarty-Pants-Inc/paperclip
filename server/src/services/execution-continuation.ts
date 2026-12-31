@@ -834,8 +834,10 @@ export async function buildExecutionContinuation(input: {
   }
   if (resumeDelta && readMessages) {
     // Fork: which of these the session was never told of, whatever an opening of this run does with them. After an older
-    // server's receipt the delta also holds old messages nothing proves: only those that came since then are owed.
-    const arrived = (message: ExecutionContinuationEnvelope["messages"][number]) => deliveredById.get(message.id)?.updatedAt !== message.updatedAt;
+    // server's receipt the delta also holds old messages nothing proves: only those that came since then are owed, and those
+    // a Stop took back: their note came later than their revision, and an older server's opening can have left them out.
+    const arrived = (message: ExecutionContinuationEnvelope["messages"][number]) =>
+      deliveredById.get(message.id)?.updatedAt !== message.updatedAt || takenBack.has(message.id);
     const accounted = (((receiptWitness && readEnvelope === priorEnvelope) || foundByReceipt) && historyAccounted)
       || resumeDelta.messages.every(message => arrived(message) || originCommentIds.includes(message.id));
     const earlierOwed = object(readEnvelope?.resumeDelta).owedMessageIds;

@@ -79,6 +79,8 @@ export function keepCancellationPressSql(incoming: SQL) {
 const TAKEN_BACK = "[Its sender stopped this ";
 const TAKEN_BACK_UNREAD = `${TAKEN_BACK}before it was read. Don't do it unless they ask for it again, and tell them once that it wasn't done.] `;
 const TAKEN_BACK_READ = `${TAKEN_BACK}after an earlier turn had read it. It's no longer a request unless they ask for it again.] `;
+/** Fork: whether a message as the agent is told it begins with one of these notes. */
+export const saysTakenBack = (body: string) => body.startsWith(TAKEN_BACK);
 /** Fork: the current request when a person took back the only one there was. */
 export const NO_REQUEST_LEFT = "No other message asks for anything. Unless the task itself does, ask the sender of the message that was stopped what they want.";
 
