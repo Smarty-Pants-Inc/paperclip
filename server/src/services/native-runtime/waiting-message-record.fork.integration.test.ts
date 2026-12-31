@@ -31,7 +31,7 @@ type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 /** Why the message's run does not go on in the saved conversation. "the same": it does. */
 type Settings = "an own secret" | "the account rule" | "a rule that applies since" | "the same";
 type Change = "unchanged" | "reset" | "replaced" | "written by another run";
-const FIRST = "Check April too.", WAITING = "Check the next month too.", THOUGHT = "The plum ledger looks wrong.";
+const DRAFT = "The blueberry draft is provisional.", REPLY = "The review is complete.", FIRST = "Check April too.", WAITING = "Check the next month too.", THOUGHT = "The plum ledger looks wrong.";
 
 /** Something that one side waits for and the other lets happen. */
 function event() {
@@ -97,6 +97,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     t.provider.reopenRecordedFolder = true;
     await t.writeMonthOnNextTurn();
     await t.thinkOnNextTurn(THOUGHT);
+    if (!ownTurnBefore) await t.answerOnNextTurn(DRAFT, REPLY);
     let own: typeof agentTaskSessions.$inferSelect | undefined;
     if (ownTurnBefore) {
       await post(writer, "comments", { body: "Check January first." });
@@ -251,6 +252,11 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     expect(prompt.text).toContain(WAITING);
     expect(prompt.text, "what stands on the task goes along").toContain(FIRST);
     expect(prompt.text, "what only the model had does not").not.toContain(THOUGHT);
+    const posted = (await t.db.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.companyId, t.companyId),
+      eq(issueComments.issueId, t.issueId), eq(issueComments.createdByRunId, w.first.id)))).map(row => row.body);
+    expect(posted, "of the first turn's two answers the task has the last").toEqual([REPLY]);
+    if (settings !== "the same") expect(prompt.text, "what stands on the task goes along").toContain(REPLY);
+    expect(prompt.text, "what was never posted does not reach another person's conversation").not.toContain(DRAFT);
     const notices = (await t.db.select().from(issueComments).where(and(eq(issueComments.companyId, t.companyId), eq(issueComments.issueId, t.issueId),
       sql`${issueComments.metadata}->>'sourceRunId' = ${answer.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`))).map(row => row.body);
     if (settings === "the same") {

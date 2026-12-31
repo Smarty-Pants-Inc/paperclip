@@ -178,6 +178,12 @@ const say = frame => {
     appendFileSync(shared + "/answers", "answer\\n");
   }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+  if (frame.method === "turn/started" && existsSync(shared + "/finals")) {
+    const finals = JSON.parse(readFileSync(shared + "/finals", "utf8"));
+    renameSync(shared + "/finals", shared + "/finals-said");
+    finals.forEach((text, n) => { for (const [method, now] of [["item/started", ""], ["item/completed", text]])
+      process.stdout.write(JSON.stringify({ method, params: { threadId: thread, turnId: frame.params.turn.id, item: { id: "final-" + n, type: "agentMessage", phase: "final_answer", text: now } } }) + "\\n"); });
+  }
   if (frame.method === "turn/started" && existsSync(shared + "/think")) {
     const thought = readFileSync(shared + "/think", "utf8"), item = { id: "thought", type: "reasoning", summary: [], content: [] };
     renameSync(shared + "/think", shared + "/thought");
@@ -969,6 +975,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await writeFile(join(shared, "pause-next-opening"), "");
       return { reached: () => existsSync(join(shared, "opening-paused")), letGo: () => rm(join(shared, "opening-paused"), { force: true }) };
     },
+    /** The model's next turn gives these final answers, one after the other. The server posts the last one on the task, the others nowhere. */
+    answerOnNextTurn: (...finals: string[]) => writeFile(join(shared, "finals"), JSON.stringify(finals)),
     /** The model's next turn has this thought. It is in the model's own conversation and in the run's events, never on the task. */
     thinkOnNextTurn: (thought: string) => writeFile(join(shared, "think"), thought),
     /** Pi's own process ends in the middle of its turn. The Runner stays. */
