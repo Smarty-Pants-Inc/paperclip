@@ -1749,7 +1749,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             sql`(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,savedInputFreshContinuation}' is null
               or coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%')`,
             // A comment held for its reader's rest never absorbs other input, which would then wait for that rest too.
-            isNull(rewakeHoldUntilSql),
+            sql`(${rewakeHoldUntilSql}) is null`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
             // A passive handback cannot absorb a newly authorized request:

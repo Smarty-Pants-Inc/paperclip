@@ -213,7 +213,7 @@ async function runReleaseDrain(
     }
     // A comment held for its reader's rest is older than any later close or handover of the task, so those decide, whoever
     // made them and whoever edits the task afterwards.
-    const heldUntil = rewakeHeldUntil(candidate.payload);
+    const heldUntil = rewakeHeldUntil(candidate);
     if (heldUntil !== null) {
       const readerOwnsTask = candidate.agentId === issue.assigneeAgentId;
       if (!readerOwnsTask || issue.status === "done" || issue.status === "cancelled") {

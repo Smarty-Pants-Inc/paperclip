@@ -58,6 +58,7 @@ import { wakeDispatchOrder } from "../dispatch-order.js";
 import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "../../../services/held-answer-reads.js";
 import { answerCustody, wakeHoldsUnsettledAnswer } from "../../../services/question-response-delivery.js";
 import { isPersonStopHeldAnswer, PERSON_STOP_ANSWER_HOLD } from "../../../lib/person-stop-answer-hold.js";
+import { isRewakeHeldSql } from "../../../lib/rewake-hold.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, readChatWaitingCommentIds, type ChatDispatchIssue } from "./chat-dispatch-group.js";
 
 type IssueQueueDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -148,6 +149,8 @@ async function findQueuedCommentWake(
           "queued",
         ]),
         sql`(coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', '') <> ${PERSON_STOP_ANSWER_HOLD} or ${wakeHoldsUnsettledAnswer})`,
+        // An agent's comment that waits for its reader's rest is not in the person's queue, and never hides their own message.
+        sql`not (${isRewakeHeldSql})`,
       ),
     )
     .orderBy(...wakeDispatchOrder);
@@ -503,7 +506,7 @@ export async function findAutomaticSteeringHead(
     eq(agentWakeupRequests.companyId, issue.companyId),
     eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`, sql`not (${isRewakeHeldSql})`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
   // A chat's saved card answer closes the live turn at its next idle and runs as the next turn. Another agent's message is not steered into the turn that is to close: the reply publisher attributes only
@@ -611,7 +614,8 @@ export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRo
   if (await chatSteeringBoundary(executor, current, run) > Date.now()) return false;
   const wakes = await executor.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, current.companyId), eq(agentWakeupRequests.agentId, current.assigneeAgentId),
-    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${current.id}`));
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${current.id}`,
+    sql`not (${isRewakeHeldSql})`));
   if (wakes.some(wake => wake.payload?.queuedCommentInterrupt)) return false;
   const queuedIds = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
   if (queuedIds.length) {
@@ -666,7 +670,7 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
     eq(agentWakeupRequests.companyId, scope.companyId),
     eq(agentWakeupRequests.agentId, current.issue.conversationAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${scope.issueId}::text)`,
+    sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${scope.issueId}::text)`, sql`not (${isRewakeHeldSql})`,
   )).orderBy(...wakeDispatchOrder);
   for (const wake of wakes) {
     if (queuedInteractionId(wake.payload)) return closeHeldNativeTurn(current.runId);
