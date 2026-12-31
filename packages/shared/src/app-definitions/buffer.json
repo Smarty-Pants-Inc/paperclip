@@ -18,6 +18,9 @@
     "https://api.buffer.com/*",
     "https://buffer.com/*"
   ],
+  "fileUploadHosts": [
+    "uploads.buffer.com"
+  ],
   "docsUrl": "https://developers.buffer.com/guides/integrations/mcp.html",
   "redirectConstraints": "https-or-loopback-http",
   "reviewedTools": {
@@ -46,7 +49,8 @@
       "update_post_template",
       "create_tag",
       "update_tag",
-      "upload_asset"
+      "upload_asset",
+      "upload_client_file"
     ],
     "destructive": [
       "delete_post",

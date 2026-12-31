@@ -33,6 +33,7 @@ import {
   isModernMcpProtocolVersion,
   knownMcpProtocolVersion,
   knownMcpServerCapabilities,
+  mcpServerAcceptsFileUploads,
   mcpServerDeclaresExtension,
   rememberMcpServerCapabilities,
   MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
@@ -217,10 +218,12 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     let sessionHeaders = headers;
     const ownAddress = workspaceEndpoint === undefined && !isGoogleWorkspaceConnectionConfig(connection.config);
     const sendRemote = (init: RequestInit) => withMcpConnectionFailure(() => requestRemoteHttpEndpoint(new URL(endpoint), init, { ownAddress }));
-    const sendToolsList = (requestHeaders: Record<string, string>, cursor?: string) => {
+    const sendToolsList = async (requestHeaders: Record<string, string>, cursor?: string) => {
       sessionHeaders = requestHeaders;
+      // A server lists its file actions only to a client that can send files, and hears of it only if it takes them.
+      const declareFileUploads = await mcpServerAcceptsFileUploads({ send: sendRemote, headers: requestHeaders, requestId: `${listRequestId}-files`, eraKey });
       return sendRemote(mcpHttpRequestInit(requestHeaders, { id: listRequestId, method: "tools/list", params: cursor ? { cursor } : {} }, {
-        declareClientCredentials: usesClientCredentials(connection),
+        declareClientCredentials: usesClientCredentials(connection), declareFileUploads,
       }));
     };
     const connectionConfig = asRecord(connection.config);

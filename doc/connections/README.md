@@ -19,7 +19,8 @@ MCP extensions: [MCP Apps](./MCP-APPS.md) (interactive views in the task chat),
 by the board and delivered to agents), [MCP Tasks](./MCP-TASKS.md) (long
 provider calls that survive timeouts, restarts, and deploys),
 [MCP elicitation](./MCP-ELICITATION.md) (an app's question to the person,
-answered in the task chat), and [Machine sign-in](./MCP-CLIENT-CREDENTIALS.md)
+answered in the task chat), [MCP file uploads](./MCP-FILE-UPLOADS.md) (an agent
+hands a file to an app and never sees the upload address), and [Machine sign-in](./MCP-CLIENT-CREDENTIALS.md)
 (OAuth client credentials for organization connections where no person signs
 in).
 
