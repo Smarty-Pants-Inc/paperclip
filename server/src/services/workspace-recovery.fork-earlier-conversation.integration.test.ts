@@ -4,11 +4,14 @@ import { mkdir, readdir, readFile, realpath, rm, stat, symlink, truncate, writeF
 import { dirname, join, resolve } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts, workspaceOperations } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, runIdentityContexts,
+  storedObjectDeletions, toolApplications, toolConnections, toolInvocations, workspaceOperations } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { getStorageService } from "../storage/index.js";
 import { persistNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { createConnectionContentDeletion } from "./tool-access/connections/content-deletion.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
+import { createStoredObjectDeletion, requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { db, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
@@ -18,6 +21,7 @@ import { recordPersonScopedRead, stampReadTrackedRun } from "./managed-ai-sessio
 import { fellBeforeTurn } from "./native-runtime/last-saved-turn.fork.js";
 import { createNativeSessionHandoffLoader } from "./native-runtime/native-session-handoff.js";
 import { readVerifiedWorkspaceFile } from "./native-runtime/native-runner-file-handoff.js";
+import { getRunLogStore } from "./run-log-store.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { recoverRetainedWorkspace } from "./workspace-recovery.js";
 
@@ -50,6 +54,9 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const end = "end slice " + values.at(-1);
     return first + middle + row("~".repeat(2 * 1024 * 1024 - Buffer.byteLength(first + middle + row(end) + tail)) + end) + tail;
   }
+
+  const markEarlierTurns = (companyId: string) => db.update(heartbeatRuns).set({ resultJson: { [RUN_CONTENT_DELETED_MARKER]: new Date().toISOString() } })
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "succeeded")));
 
   async function cut(fault = "", earlier = 0) {
     const f = await seed(), { runId, companyId, issueId } = f;
@@ -95,6 +102,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
       resolveCapabilities: async () => classifyEnvironmentCapabilities({ verifiedMethods: [], declared: null, narrowing: null }),
       execute: ({ command, args, cwd, env, stdin, timeoutMs }) => target.runner!.execute({ command, args, cwd, env, stdin, timeoutMs }),
     }] });
+    if (fault === "deleted") await markEarlierTurns(companyId);
     await recoverRetainedWorkspace({ ...f.input, environmentRuntime });
     // Restore the registry before the normal fresh handoff, which itself refuses unreadable masks.
     if (fault === "registry") await db.update(heartbeatRuns).set({ contextSnapshot: original }).where(eq(heartbeatRuns.id, runId));
@@ -521,6 +529,128 @@ describe("a fresh conversation after retained workspace recovery", () => {
     await next.cleanup();
     await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
   }, 30_000);
+
+  // Follow the actual write: checking only the new name could mistake an old, undeleted copy for a missing one.
+  async function storedCut(earlier = 0) {
+    const storage = getStorageService(), writes = vi.spyOn(storage, "putFile");
+    try {
+      const f = await cut("", earlier);
+      expect(f.outcome).toBe("saved");
+      const key = writes.mock.calls.find(([input]) => input.objectKey?.includes("/conversations/"))?.[0].objectKey;
+      if (!key) throw new Error("No conversation copy was written");
+      const copyIsThere = async () => (await storage.headObject(f.companyId, key)).exists;
+      expect(await copyIsThere()).toBe(true);
+      return { ...f, key, copyIsThere };
+    } finally { writes.mockRestore(); }
+  }
+
+  async function deleteContentOf(companyId: string, runId: string) {
+    const [application] = await db.insert(toolApplications).values({ companyId, name: `Docs ${randomUUID()}`, type: "mcp_http" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Docs", uid: randomUUID(), transport: "mcp_remote", status: "active" }).returning();
+    await db.insert(toolInvocations).values({ companyId, connectionId: connection!.id, runId, toolName: "read_doc", status: "succeeded", createdAt: new Date(Date.now() - 1000) });
+    await db.update(heartbeatRuns).set({ stdoutExcerpt: "what it read" }).where(eq(heartbeatRuns.id, runId));
+    const deletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore }), signal = new AbortController().signal;
+    await deletion.request(connection!, { actorType: "user", actorId: "board" });
+    for (let n = 0; n < 40 && await deletion.nextDeadline() !== null; n++) await deletion.processPending(signal);
+    expect(await deletion.nextDeadline(), "the deletion is over").toBeNull();
+    expect((await run(runId)).resultJson?.[RUN_CONTENT_DELETED_MARKER]).toBeTruthy();
+  }
+
+  async function expectDeleted(f: Source) {
+    const next = await fresh(f);
+    expect(next.prompt).not.toContain(notice);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "deleted" }, fileEvent]]);
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  }
+
+  it.each(["the interrupted turn", "an earlier turn of the conversation"])("deletes the copy with the content of %s", async whose => {
+    const f = await storedCut(2), other = await storedCut();
+    const [earlier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.nativeIssueId, f.issueId),
+      eq(heartbeatRuns.status, "succeeded"))).orderBy(heartbeatRuns.createdAt);
+    await deleteContentOf(f.companyId, whose === "the interrupted turn" ? f.runId : earlier!.id);
+    expect(await f.copyIsThere()).toBe(false);
+    expect(await other.copyIsThere(), "another task's stays").toBe(true);
+    const [saved] = await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, f.runId),
+      eq(workspaceOperations.phase, "workspace_finalize")));
+    expect(saved?.metadata?.earlierConversation).toBe("deleted");
+    expect(saved?.metadata).not.toHaveProperty("conversationObject");
+    await expectDeleted(f);
+    const next = await fresh(other);
+    expect(next.prompt).toContain(next.file);
+    await next.cleanup();
+  }, 60_000);
+
+  it("deletes a copy that no receipt names, because the files were never saved", async () => {
+    const f = await storedCut();
+    await db.update(workspaceOperations).set({ metadata: {} }).where(eq(workspaceOperations.heartbeatRunId, f.runId));
+    await deleteContentOf(f.companyId, f.runId);
+    expect(await f.copyIsThere()).toBe(false);
+    expect(f.key).toBe(`${f.companyId}/workspace-recovery/conversations/${f.runId}`);
+  }, 60_000);
+
+  it.each(["before", "while"])("keeps no copy when an earlier turn's content is deleted %s it is stored", async when => {
+    const storage = getStorageService(), put = storage.putFile.bind(storage);
+    const spy = vi.spyOn(storage, "putFile").mockImplementation(async input => {
+      const stored = await put(input);
+      if (when === "while" && input.objectKey?.includes("/conversations/")) await markEarlierTurns(input.companyId);
+      return stored;
+    });
+    try {
+      const f = await cut(when === "before" ? "deleted" : "", 2);
+      expect(f.outcome).toBe("deleted");
+      const key = `${f.companyId}/workspace-recovery/conversations/${f.runId}`;
+      expect(spy.mock.calls.some(([input]) => input.objectKey?.includes("/conversations/"))).toBe(when === "while");
+      expect((await storage.headObject(f.companyId, key)).exists).toBe(when === "while");
+      const deletion = createConnectionContentDeletion(db, { runLogStore: getRunLogStore });
+      await deletion.processPending(new AbortController().signal);
+      expect((await storage.headObject(f.companyId, key)).exists).toBe(false);
+      await expectDeleted(f);
+    } finally { spy.mockRestore(); }
+  }, 60_000);
+
+  it("leaves the copy where run logs stay, and lets it go with them", async () => {
+    const f = await storedCut(), signal = new AbortController().signal;
+    await db.transaction(tx => requestCompanyStoredObjectDeletion(tx as unknown as typeof db, f.companyId));
+    const queue = (keepTraces: boolean) => createStoredObjectDeletion(db, { runLogStore: getRunLogStore, storage: getStorageService, keepTraces });
+    await queue(true).drain(signal);
+    expect(await f.copyIsThere(), "deletion is switched off").toBe(true);
+    expect(await db.select().from(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, f.companyId), eq(storedObjectDeletions.kind, "saved_response")))).toHaveLength(1);
+    await queue(false).drain(signal);
+    expect(await f.copyIsThere()).toBe(false);
+  }, 60_000);
+
+  it("withholds the current answered save when an earlier turn's content was deleted", async () => {
+    const f = await answered(), source = await run(f.runId), earlier = randomUUID();
+    const startedAt = new Date(+source.createdAt - 1000);
+    await db.insert(heartbeatRuns).values({ id: earlier, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      nativeIssueId: f.issueId, nativeSessionId: source.nativeSessionId, runtimeMode: "native", driverKind: "pi_rpc",
+      status: "succeeded", responsibleUserId: "board", createdAt: startedAt, startedAt, finishedAt: source.createdAt });
+    await deleteContentOf(f.companyId, earlier);
+    expect((await run(f.runId)).resultJson?.[RUN_CONTENT_DELETED_MARKER]).toBeUndefined();
+    expect(await db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.runId, f.runId))).toEqual([{ status: "current" }]);
+    await expectDeleted(f);
+  }, 60_000);
+
+  it("checks for deletion again after fetching a cut copy", async () => {
+    const f = await storedCut(1), store = getStorageService(), get = store.getObject.bind(store);
+    const spy = vi.spyOn(store, "getObject").mockImplementation(async (...args) => {
+      const response = await get(...args);
+      if (args[1] === f.key) await markEarlierTurns(f.companyId);
+      return response;
+    });
+    try { await expectDeleted(f); } finally { spy.mockRestore(); }
+  });
+
+  it("refuses a cut copy whose receipt names another scope", async () => {
+    const f = await storedCut();
+    await db.update(workspaceOperations).set({ metadata: sql`jsonb_set(${workspaceOperations.metadata}, '{conversationObject,scope}', to_jsonb(${hash("another scope")}::text))` })
+      .where(eq(workspaceOperations.heartbeatRunId, f.runId));
+    const next = await fresh(f);
+    expect(next.prompt).not.toContain(notice);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "unreadable" }, fileEvent]]);
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  });
 
   it.each([{ person: "other" }, { author: "other" }])("does not deliver for a different person or wake author: %j", async options => {
     const f = await cut();

@@ -15,6 +15,7 @@ import { providerInputRedactor } from "../provider-input-redaction.js";
 import { redactRegisteredSecretValues, redactionForms, registeredSecretEdges } from "../run-secret-redaction.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
+import { conversationCopyKey, conversationHoldsDeletedContent, dropConversationCopy } from "./conversation-copies.fork.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 import { CONVERSATION_BYTE_LIMIT as LIMIT, CONVERSATION_FILE_LIMIT, SESSION_HEAD_LIMIT as HEAD,
@@ -25,9 +26,10 @@ const BUDGET = 4_000;
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 type Run = typeof heartbeatRuns.$inferSelect;
 type Scope = Pick<Run, "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "id" | "responsibleUserId">;
-const objectKey = (run: Scope) => `${run.companyId}/workspace-recovery/conversations/${digest(JSON.stringify([
+// Deletion needs only the run to find the copy. Its receipt still binds it to the original task, session and reader.
+const scopeOf = (run: Scope) => digest(JSON.stringify([
   run.companyId, run.nativeIssueId, run.agentId, run.id, run.nativeSessionId, run.responsibleUserId,
-]))}`;
+]));
 const standard = (companyId: string, executionPolicy: unknown) =>
   resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy } }).kind === "standard";
 
@@ -187,8 +189,8 @@ try {
   }
 } catch (e) { process.stdout.write(e.code === 'ENOENT' ? 'missing' : 'unreadable') }`;
 
-type Outcome = "saved" | "missing" | "large" | "unreadable" | "mismatch" | "unproven" | "timeout" | "ineligible";
-type ConversationObject = { sha256: string; byteSize: number; truncated?: boolean; torn?: boolean };
+type Outcome = "saved" | "missing" | "large" | "unreadable" | "mismatch" | "unproven" | "timeout" | "ineligible" | "deleted";
+type ConversationObject = { sha256: string; byteSize: number; scope: string; truncated?: boolean; torn?: boolean };
 type Receipt = { earlierConversation: Outcome; conversationObject?: ConversationObject };
 
 /** Never put the transcript in the shared snapshot: the next reader isn't known yet. Only the
@@ -196,8 +198,8 @@ type Receipt = { earlierConversation: Outcome; conversationObject?: Conversation
 export async function keepEarlierConversation(db: Db, run: Run, runner: CommandManagedRuntimeRunner, cwd: string, proved: boolean): Promise<Receipt> {
   const { companyId, id: runId, nativeSessionId: session, runnerInstanceId: instance, nativeIssueId: issueId } = run;
   if (!session || !issueId || !instance || !run.responsibleUserId || run.runtimeMode !== "native" || run.driverKind !== "pi_rpc"
-    || run.resultJson?.[RUN_CONTENT_DELETED_MARKER] || run.resultJson?.[RUN_ANSWER_COPIES_DELETED_MARKER]
     || !["failed", "interrupted", "timed_out"].includes(run.status)) return { earlierConversation: "ineligible" };
+  if (run.resultJson?.[RUN_CONTENT_DELETED_MARKER] || run.resultJson?.[RUN_ANSWER_COPIES_DELETED_MARKER]) return { earlierConversation: "deleted" };
   const signal = AbortSignal.timeout(BUDGET), until = Date.now() + BUDGET;
   const bounded: CommandManagedRuntimeRunner = { execute: async command => {
     signal.throwIfAborted();
@@ -207,6 +209,7 @@ export async function keepEarlierConversation(db: Db, run: Run, runner: CommandM
     const { lastTurnEvent } = await import("./last-saved-turn.fork.js");
     const [cut] = await db.select({ turn: lastTurnEvent }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     if (cut?.turn !== "turn.started" || !standard(companyId, run.contextSnapshot?.executionPolicy)) return { earlierConversation: "ineligible" };
+    if (await conversationHoldsDeletedContent(db, run)) return { earlierConversation: "deleted" };
     const providerSessionId = conversationId(run, run.runnerProfileJson?.sessionCheckpoint as Checkpoint | undefined);
     if (!providerSessionId) return { earlierConversation: "mismatch" };
     // The ordinary lineage check can kill and reap. Outside the existing mandatory gate only
@@ -230,9 +233,13 @@ export async function keepEarlierConversation(db: Db, run: Run, runner: CommandM
     await pause();
     const body = Buffer.from(JSON.stringify(createLocalEncryptedCipher("write").encrypt(safe.bytes.toString("utf8"))));
     await pause();
-    const { byteSize, sha256 } = await getStorageService().putFile({ companyId, objectKey: objectKey(run), namespace: "workspace-recovery",
+    const { byteSize, sha256 } = await getStorageService().putFile({ companyId, objectKey: conversationCopyKey(run), namespace: "workspace-recovery",
       contentType: "application/octet-stream", originalFilename: null, body, signal });
-    return { earlierConversation: "saved", conversationObject: { byteSize, sha256,
+    if (await conversationHoldsDeletedContent(db, run)) {
+      await dropConversationCopy(db, run);
+      return { earlierConversation: "deleted" };
+    }
+    return { earlierConversation: "saved", conversationObject: { byteSize, sha256, scope: scopeOf(run),
       ...(safe.truncated ? { truncated: true } : {}), ...(safe.torn ? { torn: true } : {}) } };
   };
   return Promise.race([capture().catch((): Receipt => ({ earlierConversation: signal.aborted || Date.now() >= until ? "timeout" : "unreadable" })),
@@ -249,7 +256,7 @@ type Handoff = {
   responsibleUserId?: string | null; recipient: ConversationRecipient; values: string[];
 };
 
-type Reason = "too_slow" | "too_big" | "no_save" | "other_person" | "helper" | "reset" | "ineligible" | "unreadable";
+type Reason = "too_slow" | "too_big" | "no_save" | "other_person" | "helper" | "reset" | "deleted" | "ineligible" | "unreadable";
 const skip = (reason: Reason) => ({ reason });
 
 // Count only the fresh reader. Never log a receipt, a path, or the error from a read or write.
@@ -292,7 +299,8 @@ async function priorTurn(db: Db, input: Handoff) {
     deleted, generation: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'` })
     .from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.id, starts[at]!.id), eq(heartbeatRuns.nativeIssueId, issueId)));
   if (!prior || prior.createdAt >= input.before) return skip("no_save");
-  if (prior.deleted || input.after && prior.createdAt <= input.after
+  if (prior.deleted) return skip("deleted");
+  if (input.after && prior.createdAt <= input.after
     || input.generation !== null && prior.generation !== String(input.generation)) return skip("reset");
   if (!prior.responsibleUserId || prior.responsibleUserId !== input.responsibleUserId) return skip("other_person");
   if (!prior.nativeSessionId || prior.runtimeMode !== "native" || prior.driver !== "pi_rpc" || !standard(companyId, prior.policy)) return skip("ineligible");
@@ -317,12 +325,13 @@ async function readCut(db: Db, prior: Scope, signal: AbortSignal) {
   if (!outcome || outcome === "missing") return skip("no_save");
   if (outcome === "timeout") return skip("too_slow");
   if (outcome === "large") return skip("too_big");
+  if (outcome === "deleted") return skip("deleted");
   if (outcome !== "saved") return skip("unreadable");
   const ref = saved?.metadata?.conversationObject as ConversationObject | undefined;
-  if (!ref || !Number.isSafeInteger(ref.byteSize)) return skip("unreadable");
+  if (!ref || ref.scope !== scopeOf(prior) || !Number.isSafeInteger(ref.byteSize)) return skip("unreadable");
   if (ref.byteSize > 2 * LIMIT) return skip("too_big");
   const { readBoundedStorageObject } = await import("./native-runner-file-handoff.js");
-  const body = await readBoundedStorageObject({ storage: getStorageService(), companyId, objectKey: objectKey(prior),
+  const body = await readBoundedStorageObject({ storage: getStorageService(), companyId, objectKey: conversationCopyKey(prior),
     expectedByteSize: ref.byteSize, expectedSha256: ref.sha256, signal });
   const bytes = createLocalEncryptedCipher("read").decryptBytes(JSON.parse(body.toString("utf8")));
   return { bytes, truncated: ref.truncated === true, torn: ref.torn === true };
@@ -353,7 +362,9 @@ async function readAnswered(db: Db, input: Handoff, prior: Prior, signal: AbortS
   return typeof safe === "string" ? skip(safe === "large" ? "too_big" : "unreadable") : safe;
 }
 
-async function refusal(db: Db, input: Handoff, person: string) {
+async function refusal(db: Db, input: Handoff, prior: Scope) {
+  const person = prior.responsibleUserId;
+  if (!person) return skip("other_person");
   const { companyId, issueId, agentId, recipient: { runId, context } } = input;
   const { memberIssueReadSqlCondition } = await import("../authorization.js");
   const [task] = await db.select({ boundary: issues.conversationBoundaryCommentId, generation: issues.conversationSessionGeneration,
@@ -369,15 +380,15 @@ async function refusal(db: Db, input: Handoff, person: string) {
   // Include messages that joined while this sandbox opened, as well as those in the prepared wake.
   const wakeCommentIds = [context, current.snapshot ?? {}].flatMap(wake =>
     [...queuedCommentIdsFromRunContext(wake), wake.wakeCommentId, wake.commentId]);
-  return await actsForTheSamePerson(db, { companyId, runId, context: { wakeCommentIds }, requireCommentsOn: issueId }, person)
-    ? null : skip("other_person");
+  if (!await actsForTheSamePerson(db, { companyId, runId, context: { wakeCommentIds }, requireCommentsOn: issueId }, person)) return skip("other_person");
+  // Both sources can contain earlier turns. Check before reading and again after fetching and masking.
+  return await conversationHoldsDeletedContent(db, prior) ? skip("deleted") : null;
 }
 
 async function readEarlier(db: Db, input: Handoff, signal: AbortSignal, until: number) {
   const prior = await priorTurn(db, input);
   if ("reason" in prior) return prior;
-  if (!prior.responsibleUserId) return skip("other_person");
-  const denied = await refusal(db, input, prior.responsibleUserId);
+  const denied = await refusal(db, input, prior);
   if (denied) return denied;
   signal.throwIfAborted();
   const answered = prior.status === "succeeded";
@@ -394,9 +405,9 @@ async function readEarlier(db: Db, input: Handoff, signal: AbortSignal, until: n
   if (!answered) {
     const latest = await priorTurn(db, input);
     if ("reason" in latest) return latest;
-    if (latest.id !== prior.id || latest.status !== prior.status) return skip("ineligible");
+    if (latest.id !== prior.id || latest.status !== prior.status || latest.nativeSessionId !== prior.nativeSessionId) return skip("ineligible");
   }
-  const changed = await refusal(db, input, prior.responsibleUserId);
+  const changed = await refusal(db, input, prior);
   if (changed) return changed;
   return { name: `${prior.id}.jsonl`, ...copy, answered };
 }
