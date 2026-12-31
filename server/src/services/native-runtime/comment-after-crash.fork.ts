@@ -7,6 +7,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, runIdentityContexts, type Db } from "@paperclipai/db";
 import { COMMENT_AGAIN_KEY, CRASH_START_WAIT, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { fellOpeningConversation } from "./fallen-start.fork.js";
 import { crashSourceStillSaved, firstPiCrashSession, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
@@ -70,6 +71,8 @@ export async function saveCommentsAgain(tx: Db, run: Run, issueId: string, holdI
   await tx.update(agentWakeupRequests).set({ updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}', ${JSON.stringify({ ...wait, message: BEHIND_TEXT })}::jsonb)` })
     .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${CRASH_START_WAIT}`));
+  // Nobody else names the new requests to the worker that starts them. When nothing else goes on, it does not look for them by itself.
+  await notifyDeferredWakesForIssue(tx, { companyId, issueId });
 }
 
 const againOf = sql`${issueRecoveryActions.evidence}#>'{freshContinuation,commentAgain}'`;

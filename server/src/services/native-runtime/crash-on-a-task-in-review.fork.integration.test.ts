@@ -7,6 +7,8 @@ import { expect } from "vitest";
 import { activityLog } from "@paperclipai/db";
 import { ANSWER, askedPersons, CRASHED, crashScene, crashStage, eachInARunOfTheirOwn, heardOnce, inReviewBothHeard, inReviewHeardOnce, inReviewRefused, inReviewSecondCrash, inReviewSecondPersonAfterwards, OTHER_WORDS, stayedInReview, times, WORDS, type Scene } from "../../__tests__/helpers/after-a-pi-crash.fork.js";
 import { describeEmbeddedPostgres } from "../../__tests__/helpers/native-restart.js";
+import { commentComesBack } from "../../lib/queued-comment-context.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { FRESH_CONTINUATIONS_PER_HOUR } from "../fresh-continuation-fallback.js";
 
 const LIMIT = 900_000, minutes = (count: number) => new Date(Date.now() + count * 60_000);
@@ -180,11 +182,40 @@ describeEmbeddedPostgres("a comment on a task in review whose run fell at the op
     const s = await review();
     await s.wentOnByItself(FRESH_CONTINUATIONS_PER_HOUR);
     const comment = await s.crashes(() => byPerson ? s.says(WORDS) : s.colleagueSays(WORDS));
-    if (!byPerson) await s.says(OTHER_WORDS, s.second);
+    const theirs = byPerson ? null : await s.says(OTHER_WORDS, s.second);
     await s.goesOn(12);
     if (byPerson) return void await heardOnce(s, comment, "latestRequest");
     expect((await s.nextRuns()).length, await s.story()).toBe(0);
     expect((await s.holds()).map(hold => (hold.evidence.freshContinuationCheck as { kind?: string } | undefined)?.kind), await s.story()).toContain("backoff");
+    // As before: the person who waits is answered, and that turn has the agent's comment in the task's history.
+    await s.goesOn(80);
+    const [other, ...more] = await s.nextRuns(), [turn] = await s.newTurns(), story = await s.story();
+    expect([other?.status, other?.responsibleUserId, more.length], story).toEqual(["succeeded", s.second.id, 0]);
+    expect([await s.heard(theirs!, OTHER_WORDS), times(turn!.text, WORDS) > 0], story).toEqual([1, true]);
+  }, LIMIT);
+
+  boxIt.each([["an agent's", false], ["a person's", true]] as const)("on a server where nothing else goes on, its run begins by itself as soon as the comment is saved again: %s", async (_, byPerson) => {
+    const s = await review();
+    const comment = await s.crashes(() => byPerson ? s.says(WORDS) : s.colleagueSays(WORDS));
+    // The server's own workers, as they run in it. From here on nobody looks for waiting requests, only they do.
+    const work = createDeliveryWorkCoordinator({ owner: s.db, canRun: () => true, onError: error => { throw error; } });
+    const workers = [s.heartbeat.registerDeferredReceiptWork(work, () => true), s.heartbeat.registerRunDispatchWork(work, () => true)];
+    try {
+      await Promise.all(workers.map(worker => worker.ready));
+      s.startsGo();
+      const savedAgain = async () => (await s.wakes()).some(wake => commentComesBack(wake.payload));
+      for (let look = 0; look < 40 && !await savedAgain(); look++) {
+        await s.later(0.5);
+        for (const step of [s.steps.leases, s.steps.files, s.steps.settles]) if (!await savedAgain()) await step();
+      }
+      await expect.poll(async () => (await s.nextRuns()).length, { timeout: 15_000 }).toBe(1).catch(async error => { throw new Error(`${error.message} ${await s.story()}`); });
+    } finally {
+      await Promise.all(workers.map(worker => worker.stop()));
+      await work.stop();
+    }
+    await s.goesOn(1);
+    await heardOnce(s, comment, byPerson ? "latestRequest" : "agentsComment");
+    await stayedInReview(s);
   }, LIMIT);
 
   boxIt("is heard while a question to a person stays open", async () => {
