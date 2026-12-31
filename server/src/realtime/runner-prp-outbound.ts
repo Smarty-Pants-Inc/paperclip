@@ -543,6 +543,8 @@ export function connectRunnerPrpIngress(input: {
   const loop = (async () => {
     let attempt = 0;
     let consecutiveRefreshes = 0;
+    // Fork: whether this wait has already renewed an address that answered 404.
+    let renewedAfterNotFound = false;
     let refusals = 0;
     let recoveryDeadline = startupDeadline;
     let waitMs = input.startupDeadlineMs ?? DEFAULT_STARTUP_DEADLINE_MS;
@@ -606,6 +608,7 @@ export function connectRunnerPrpIngress(input: {
         attempt = 0;
         refusals = 0;
         consecutiveRefreshes = 0;
+        renewedAfterNotFound = false;
         leaseFailureCode = null;
         stopLiveness = opened.wire.monitorLiveness({
           intervalMs: input.livenessIntervalMs ?? DEFAULT_LIVENESS_INTERVAL_MS,
@@ -641,8 +644,12 @@ export function connectRunnerPrpIngress(input: {
           && Number.isInteger(rawStatusCode) && rawStatusCode > 0 ? rawStatusCode : null;
         if (statusCode !== null) lastHttpStatus = statusCode;
         const authRejected = statusCode === 401 || statusCode === 403;
+        // Fork: a provider's edge can answer 404 for a credential that was replaced, and the same for a port that is
+        // closed. One renewal tells them apart; after it, a 404 waits for the next dial like any other failure.
+        const credentialMayBeReplaced = statusCode === 404 && endpoint.kind === "authenticated_websocket" && !renewedAfterNotFound;
         const shouldRefresh =
           authRejected ||
+          credentialMayBeReplaced ||
           (endpoint.kind === "ssh_loopback_websocket" &&
             (endpoint.needsRefresh?.() === true || isSshTunnelConnectionLoss(error)));
         if (shouldRefresh && Date.now() < recoveryDeadline) {
@@ -658,7 +665,8 @@ export function connectRunnerPrpIngress(input: {
             if (Date.now() < recoveryDeadline) {
               endpoint = refreshedEndpoint;
               consecutiveRefreshes += 1;
-              if (authRejected || consecutiveRefreshes === 1) {
+              if (credentialMayBeReplaced) renewedAfterNotFound = true;
+              if (authRejected || credentialMayBeReplaced || consecutiveRefreshes === 1) {
                 continue;
               }
             }
