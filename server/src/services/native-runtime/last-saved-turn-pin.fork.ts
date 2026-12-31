@@ -5,7 +5,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 
 export const LAST_SAVED_TURN_KEY = "lastSavedTurn";
 export type LastSavedTurnPin = { schema: "paperclip.last-saved-turn.v1"; savedRunId: string; missingRunIds: string[];
-  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted";
+  /** The newest turn that is lost. */ lostRunId: string; /** How many answers the conversation does without. */ answers: number; sandbox: "destroyed" | "unreachable" | "restarted" | "reaped";
   /** Those of missingRunIds that were made after the saved run but ran before it. The conversation knows them: they are only passed over. */ rememberedRunIds?: string[];
   /** The start before this one went back to the same turn and fell while it opened the conversation. The save of that start holds it untouched. */ retry?: { failedRunId: string };
   /** Somebody ended the newest turn, and this server stopped its sandbox (ended-turn-unsaved.fork.ts). `tools`: one had run to its end in it. */ ended?: { person: boolean; tools: boolean; /** Nobody ended it: it failed. */ failed?: boolean } };
@@ -36,6 +36,10 @@ export async function wentBackUnheard(db: Pick<Db, "select">, run: Run): Promise
   const [row] = await db.select({ heardNothing }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId)));
   return row?.heardNothing === true;
 }
+
+/** This run doesn't use what its sandbox holds of the conversation: that is moved aside, and the save is opened in its place. After a restart, or after this server has
+ * proved that the turn's own Runner and tools have ended on the same boot ("reaped"), it was cut off in the middle of a turn. */
+export const opensSameSandboxSave = (pin: LastSavedTurnPin | null) => pin?.sandbox === "restarted" || pin?.sandbox === "reaped";
 
 const ONLY_AFTER_UNFINISHED_RUN = "freshOnlyAfterUnfinishedRun";
 
@@ -69,13 +73,14 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, run: Run): Pro
   const pin = await readLastSavedTurnPin(db, run);
   if (!pin) return null;
   if (pin.ended) return `${pin.ended.failed ? "Your last turn failed" : `${pin.ended.person ? "A person ended your last turn" : "Your last turn was ended"} before it was finished`}, and you don't remember it. What was said in it is in the messages of this turn. `
-    + (pin.ended.tools ? "You had already used tools in it, and what they did is not undone. " : "") + (pin.ended.failed && pin.sandbox !== "restarted" ? "Its files can be missing from your folder or be half done" : "Its files are in your folder and may be half done")
+    + (pin.ended.tools ? "You had already used tools in it, and what they did is not undone. " : "") + (pin.ended.failed && !opensSameSandboxSave(pin) ? "Its files can be missing from your folder or be half done" : "Its files are in your folder and may be half done")
     + ", and so may be any work outside it. Look at both before you go on.";
-  if (pin.sandbox === "restarted") {
+  if (opensSameSandboxSave(pin)) {
     const before = !pin.answers ? "" : pin.answers === 1 ? " You don't remember the answer before it either."
       : ` You don't remember the ${pin.answers} answers before it either.`;
-    return `Your last turn was cut off when the sandbox stopped, and you don't remember it.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
-      + "The files of the turn that was cut off are in your folder and may be half done, and it may already have acted elsewhere: comments, pull requests, messages. Check both before you do any of it again.";
+    return `Your last turn was cut off${pin.sandbox === "reaped" ? "" : " when the sandbox stopped"}, and you don't remember it.${before} What was said in ${pin.answers ? "them" : "it"} is in the messages of this turn. `
+      + "The files of the turn that was cut off are in your folder and may be half done, and it may already have acted elsewhere: comments, pull requests, messages. Check both before you do any of it again."
+      + (pin.sandbox === "reaped" ? " A program that you left running in the background may still be at work: look for it before you start it again." : "");
   }
   const one = pin.answers === 1, turns = one ? "your last turn" : `your last ${pin.answers} turns`;
   const why = pin.sandbox === "destroyed" ? `the sandbox was lost before ${one ? "it" : "they"} could be saved with it`
@@ -92,7 +97,7 @@ export async function lastSavedTurnNotice(db: Pick<Db, "select">, run: Run): Pro
 export function lastSavedTurnPersonNotice({ answers, sandbox, ended }: Pick<LastSavedTurnPin, "answers" | "sandbox" | "ended">, answeredAt: Date | null = null): string {
   if (ended?.failed) return "The last turn failed, and it couldn’t be saved. Your agent goes on from your last saved turn.";
   if (ended) return "This turn was ended before it was finished, and it couldn’t be saved. Your agent goes on from your last saved turn.";
-  if (sandbox === "restarted") return "The agent’s computer stopped in the middle of the last answer. Your agent goes on, but doesn’t remember what it did there"
+  if (sandbox === "restarted" || sandbox === "reaped") return `${sandbox === "reaped" ? "The last answer was cut off." : "The agent’s computer stopped in the middle of the last answer."} Your agent goes on, but doesn’t remember what it did there`
     + `${!answers ? "" : answers === 1 ? ", or the answer before that" : `, or the ${answers} answers before that`}. The files are still in place, but some may be half done.`;
   const one = answers === 1, which = !one ? `its last ${answers} answers above` : answeredAt ? `its answer from ${answeredAt.toISOString()}` : "its last answer above";
   return `Your agent goes on without ${which}: ${one ? "it" : "they"} couldn’t be saved.`;
