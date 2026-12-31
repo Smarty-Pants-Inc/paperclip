@@ -6,7 +6,7 @@ name: Fast flows
 
 on:
   push:
-    branches: [future-line]
+    branches: ["ci/pictures/**"]
   pull_request:
     paths: ["tests/fast-flows/**", ".github/workflows/fast-flows.yml"]
 
