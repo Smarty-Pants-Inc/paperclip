@@ -175,6 +175,45 @@ async function goToTasks(page: Page, phone: boolean) {
   await expect(page.locator('[data-query-view="error"]')).toHaveCount(0);
 }
 
+async function quickReturn(page: Page, chatPath: string, deletedId: string, phone: boolean) {
+  const url = page.url();
+  const timeOrigin = await page.evaluate(() => performance.timeOrigin);
+  await goToTasks(page, phone);
+
+  const chatRead = (r: Response) => new URL(r.url()).pathname === chatPath;
+  const reads: Response[] = [];
+  const record = (r: Response) => {
+    if (r.request().method() === "GET" && chatRead(r)) reads.push(r);
+  };
+  page.on("response", record);
+  await page.goBack();
+  await page.waitForURL(url);
+  const clock = await page.evaluate(() => ({ origin: performance.timeOrigin, ms: Math.round(performance.now()) }));
+  console.log("return ms since load", clock.ms);
+  expect(clock.origin, "no reload").toBe(timeOrigin);
+  expect(clock.ms, "return inside the early answer's lifetime").toBeLessThan(30_000);
+  await expect(page.getByText("No messages yet.", { exact: true }).first()).toBeVisible();
+  page.off("response", record);
+  expect(reads.length, "fresh chat read on Back").toBeGreaterThan(0);
+  expect(reads[0].status()).toBe(200);
+  expect(await reads[0].json()).toBeNull();
+  expect(await page.evaluate(() => performance.now())).toBeLessThan(30_000);
+
+  const body = "First message in the replacement chat";
+  const [created, comment] = await Promise.all([
+    page.waitForResponse(r => r.request().method() === "POST" && chatRead(r)),
+    page.waitForResponse(r => r.request().method() === "POST" && /^\/api\/issues\/[^/]+\/comments$/.test(new URL(r.url()).pathname)),
+    send(page, body),
+  ]);
+  expect(created.ok()).toBe(true);
+  const { id } = await created.json();
+  expect(id).not.toBe(deletedId);
+  expect(new URL(comment.url()).pathname).toBe(`/api/issues/${id}/comments`);
+  expect(comment.status()).toBe(201);
+  await expect(page.getByText(body, { exact: true }).first()).toBeVisible();
+  console.log("sent to new issue", { reads: reads.length, created: created.status(), comment: comment.status() });
+}
+
 test.setTimeout(60_000);
 // Sign-in and invite traffic must not enter traces.
 test.use({
@@ -277,6 +316,8 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
         const id = await open("A chat that will be deleted");
         expect((await owner.delete(`${origin}/api/issues/${id}`, { headers })).ok()).toBe(true);
         await checkRefusal(page, id, chatPath, "Issue not found");
+        await test.step("Tasks then Back without reloading opens a writable empty chat", () =>
+          quickReturn(page, chatPath, id, phone));
       });
       await test.step("owner removes the member while a chat is open", async () => {
         const id = await open("A chat the member will lose");
