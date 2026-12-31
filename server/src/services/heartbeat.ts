@@ -57,6 +57,7 @@ import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness, retiredOpeningReset, savedConversationUntouched, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { keptOnceInAnotherFolder } from "./native-runtime/pre-turn-session.js";
 import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
@@ -4084,10 +4085,11 @@ export function heartbeatService(
       if (await leaveUnsavedConversation(db, run, context)) preparedSession = await prepareSession();
       else if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
+        const folder = preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd ?? null : null;
         const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
+          : await keptOnceInAnotherFolder(db, run.companyId, pin, folder) ? "folder"
           // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
-          : await retiredOpeningReset(db, run, acquired, pin, pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId,
-            preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
+          : await retiredOpeningReset(db, run, acquired, pin, pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId, folder);
         if (reset) {
           delete context.preTurnRetrySession;
           Object.assign(context, freshAfterUnfinishedRun(context)); // Nobody asked for it: the turn is only not saved.
