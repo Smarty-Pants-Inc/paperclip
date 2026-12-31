@@ -1340,7 +1340,7 @@ export function createPostgresRunDispatchAdapter(
       status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null,
       payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: savedContext,
         executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
-          message: "Waiting for execution recovery. Your message is saved." } }, commentIds), updatedAt: now,
+          message: "The message is saved and waiting. It has no answer yet." } }, commentIds), updatedAt: now,
     }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
       eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, receiptRunId),
       inArray(agentWakeupRequests.status, origin ? ["cancelled", "skipped"] : ["queued", "claimed"])))

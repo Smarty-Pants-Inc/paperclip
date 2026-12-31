@@ -69,7 +69,7 @@ export async function saveRefusedPersonMessages(tx: Db, run: HeartbeatRun, issue
       payload: withQueuedCommentIdsInWakePayload({ ...payload,
         _paperclipWakeContext: withQueuedCommentIdsInRunContext(context, [commentId]),
         executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery",
-          message: "Waiting for execution recovery. Your message is saved." } }, [commentId]),
+          message: "The message is saved and waiting. It has no answer yet." } }, [commentId]),
     }).where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, run.companyId),
       eq(agentWakeupRequests.runId, run.id)));
   }
