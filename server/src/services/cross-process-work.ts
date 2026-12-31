@@ -12,7 +12,7 @@ import {
 } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import { ephemeralServerEnabled } from "./ephemeral-server-mode.js";
-import { readRunControllerReadiness, subscribeRunControllerReadiness } from "./run-start-handover.js";
+import { RUN_START_HANDOVER_RENEW_MS, readRunControllerReadiness, subscribeRunControllerReadiness } from "./run-start-handover.js";
 
 export const crossProcessWorkEnabled = () =>
   process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" && !ephemeralServerEnabled();
@@ -51,7 +51,7 @@ export function sendCrossProcessWorkBatch(db: Db, topic: string, items: readonly
  * (serving pages only, starting, being emptied) goes on sending in the commit.
  */
 function hintsAfterCommit(db: Db, client: ReturnType<typeof createDb>["$client"]) {
-  let failedAt = 0, peers: string[] = [];
+  let failedAt = 0, peers: string[] = [], stopped = false;
   const outbox = sendDatabaseWorkHintsAfterCommit(db, {
     active: () => readRunControllerReadiness().self !== null,
     send: payloads => client`select pg_notify(${DATABASE_WORK_CHANNEL}, payload)
@@ -69,19 +69,22 @@ function hintsAfterCommit(db: Db, client: ReturnType<typeof createDb>["$client"]
     if (gone.length > 0) void readAnewIfFallen(gone);
   };
   async function readAnewIfFallen(bootIds: string[]) {
+    // When the database stands still, every lease runs out and every server sees all others gone. Those that live renew it.
+    await new Promise(resolve => setTimeout(resolve, RUN_START_HANDOVER_RENEW_MS + 1_000).unref());
+    if (stopped) return;
     try {
       // A server that leaves in order gives its lease back. One that fell only lets it run out.
       const fallen = await client<{ boot_id: string }[]>`select boot_id from controller_instances
-        where boot_id = any(${bootIds}) and (dispatch_lease_expires_at is not null or fenced_at is not null)`;
+        where boot_id = any(${bootIds}) and (fenced_at is not null or dispatch_lease_expires_at <= clock_timestamp())`;
       if (fallen.length === 0) return;
       logger.info({ bootIds: fallen.map(row => row.boot_id) }, "another server fell; reading this server's queues anew for hints it could no longer send");
     } catch (err) { logger.warn({ err, bootIds }, "could not see how another server ended; reading this server's queues anew"); }
-    reconcileDatabaseWorkNotifications(db);
+    reconcileDatabaseWorkNotifications(db, { everything: true });
   }
   look();
   const unsubscribe = subscribeRunControllerReadiness(look);
   logger.info("hints to other servers go out after their commit");
-  return { stop: async () => { unsubscribe(); await outbox.stop(); } };
+  return { stop: async () => { stopped = true; unsubscribe(); await outbox.stop(); } };
 }
 
 export async function startCrossProcessWork(db: Db, directDatabaseUrl: string, processMayOwnRuns = () => true) {

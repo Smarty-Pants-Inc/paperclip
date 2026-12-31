@@ -512,13 +512,15 @@ function receivedHints(value: unknown): ReadonlySet<string> | undefined {
   if (!Array.isArray(value) || value.length === 0 || !value.every(hint => typeof hint === "string")) return undefined;
   return new Set(value);
 }
-/** Reconnect can lose hints. Reconstruct existing durable queues once; no poll. */
-export function reconcileDatabaseWorkNotifications(owner: object): void {
+/** Reconnect can lose hints. Reconstruct existing durable queues once; no poll. `everything`: a reconnect hint lets a queue
+ * look only for rows that changed. A hint can also be about another row (a finished task frees the one that waits for it), so
+ * after a server took unsent hints with it, each queue is read whole. */
+export function reconcileDatabaseWorkNotifications(owner: object, { everything = false } = {}): void {
   const scope = contexts.get(owner)?.scope;
   if (scope) for (const topic of scope.listeners.keys()) {
     if (!accepts(scope, topic)) continue;
     if (workSignalDebug.enabled) workSignalDebug.event(topic, "notification_reconnect");
-    const hint = scope.reconnectHints?.get(topic);
+    const hint = everything ? undefined : scope.reconnectHints?.get(topic);
     publish(scope, topic, "settled", hint === undefined ? undefined : new Set([hint]));
   }
 }
