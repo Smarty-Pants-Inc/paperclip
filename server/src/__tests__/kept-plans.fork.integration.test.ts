@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, preparedStatementStats, type Db } from "@paperclipai/db";
 import { chatRunSourceMessageIds } from "../services/chat-channels/run-origin.js";
 import { classifyCandidateAction, verifyCandidateRecoveryActions } from "../services/execution-blocker-candidates.js";
+import { unresolvedExecutionDispositions } from "../services/execution-recovery-resolution.js";
 import { restoreHoldReleasedForCurrentOwnerPredicate } from "../services/execution-blocker.js";
 import { readNativeResponsePresentationCandidates } from "../services/native-runtime/native-response-presentation-query.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
@@ -50,6 +51,13 @@ describe.skipIf(!support.supported)("plans PostgreSQL keeps", () => {
   it("the page of native progress", async () => {
     const { statement, values } = nativeProgressPageStatement(db, { since: new Date(0), scope: { companyId, issueId }, cursor: null, pageSize: 200 });
     expect(await keeps(() => statement.execute(values), "safe_native_progress_latest_event")).toEqual({ kept: 5, own: 5 });
+  }, 60_000);
+
+  it("shares a plan between the next disposition check and the work batch", async () => {
+    let n = 0;
+    const counts = await keeps(() => unresolvedExecutionDispositions(db, n++ % 2 ? 1 : 25, new Date()),
+      "paperclip:prepare-pin:recovery.dispositions");
+    expect(counts).toEqual({ kept: 5, own: 5 });
   }, 60_000);
 
   it("the latest run of one GitHub request", async () => {
