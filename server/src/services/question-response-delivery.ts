@@ -37,8 +37,7 @@ import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
-import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
+import { nameDeferredWakeAtCommit } from "./deferred-execution-notifications.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -594,17 +593,16 @@ async function hold(tx: Store, target: Target, pressedAt: string, returned?: str
   }
 }
 
-/** Fork: an answer that is let go starts its agent by itself: whoever lets it go signals that in the same transaction. The agent's queue
- * begins only runs that are there already, so the answer's own saved wake is named too. A signal permits nothing: a Stop's hold,
- * a live run or a paused agent keeps the wake. A paused task would cancel it, so there the Resume's own signal starts it. */
+/** Fork: an answer that is let go starts its agent by itself: whoever lets it go names the answer's own saved wake in the same transaction,
+ * and every server, this one too, hears it with the COMMIT and never after a rollback. A signal permits nothing: a Stop's hold, a live run
+ * or a paused agent keeps the wake. A paused task would cancel it, so there the Resume's own signal starts it. */
 async function signalLetGo(tx: Store, rows: DeliveryRow[]) {
   for (const row of rows) {
-    const [wake] = await tx.select({ id: agentWakeupRequests.id, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests)
+    const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .where(and(projection(row), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)))
       .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
     if (!wake || await issueTreeControlService(tx as Db).getActivePauseHoldGate(row.companyId, row.issueId)) continue;
-    await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: wake.id, immediate: true });
-    await notifyQueuedRunDispatch(tx, { companyId: row.companyId, agentId: wake.agentId });
+    nameDeferredWakeAtCommit(tx, { companyId: row.companyId, requestId: wake.id });
   }
 }
 

@@ -10,7 +10,7 @@ import {
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issueQuestionResponseDeliveries as deliveries, issues,
   issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
-import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { questionSetToAskUserQuestionsPayload, type AskUserQuestionsInteraction } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse, PaperclipQuestionSet } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -2369,16 +2369,19 @@ describe("an answer that the server lets go", () => {
     ({ database, db } = outer);
   });
 
+  /** A failed pass shows by its name: the error's own text can quote what it read. */
+  const onError = (error: unknown, queue: string) => console.error(`${queue}: ${error instanceof Error ? error.name : typeof error}`);
+
   /** Who starts what waits: this process, or another server on the same database while this one only takes requests. As index.ts sets both up. */
   async function serverAtWork(where: "this server" | "another server") {
     if (where === "this server") {
-      const heartbeat = heartbeatService(db), work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => console.error(error) });
+      const heartbeat = heartbeatService(db), work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
       ends.push(async () => { await work.stop(); await heartbeat.drainActiveRunExecutions(); });
       await Promise.all([heartbeat.registerRunDispatchWork(work, () => true), heartbeat.registerDeferredReceiptWork(work, () => true)].map(pass => pass.ready));
       return;
     }
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
-    const work = createDeliveryWorkCoordinator({ owner: db, enabled: false, crossProcessQueues: true, canRun: () => false, onError: error => console.error(error) });
+    const work = createDeliveryWorkCoordinator({ owner: db, enabled: false, crossProcessQueues: true, canRun: () => false, onError });
     ends.push(() => work.stop(), registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.queuedRunDispatch, { roles: ["controller"] }),
       await startCrossProcessWork(db, database.connectionString, () => false));
     const other = fork(join(import.meta.dirname, "fixtures/working-server.fork.ts"), { execArgv: ["--import", import.meta.resolve("tsx")],
@@ -2395,6 +2398,7 @@ describe("an answer that the server lets go", () => {
   async function inTurn(word: string, comesBack: "handed back" | "run ends", endedBy: "pause" | "stop" | "pause that goes on" = "pause") {
     const companyId = id(), issueId = id(), agentId = id(), userId = id(), runId = id(), turnId = id(), sourceInstanceId = id();
     const earlier = new Date(Date.now() - 30_000), scope = { companyId, issueId }, handedBack = comesBack === "handed back";
+    const ownTask = and(eq(issues.companyId, companyId), eq(issues.id, issueId)), ownRun = and(eq(runs.companyId, companyId), eq(runs.id, runId));
     await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: earlier, updatedAt: earlier });
     await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
@@ -2418,7 +2422,7 @@ describe("an answer that the server lets go", () => {
     const [run] = await db.insert(runs).values({ ...scope, agentId, id: runId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
       startedAt: new Date(), responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
     await db.insert(nativeRunFinalizations).values({ ...scope, runId, phase: "running", attempt: 1, controllerBootId: currentControllerBootId(), controllerGeneration: 1 });
-    const [task] = await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId)).returning();
+    const [task] = await db.update(issues).set({ executionRunId: runId }).where(ownTask).returning();
     let seq = 0;
     const append = async (eventType: string, payload: Record<string, unknown>, itemId?: string) => {
       const prpEvent = { turnId, itemId, payload };
@@ -2437,26 +2441,28 @@ describe("an answer that the server lets go", () => {
     await db.insert(issueTreeHoldMembers).values({ holdId: hold.id, ...scope, issueTitle: "Question", issueStatus: "in_progress", activeRunId: runId, skipped: false });
     await db.update(runs).set({ resultJson: { ...(handedBack ? { nativeSteeringCommands: [press] } : {}),
       ...(endedBy === "stop" ? { personStop: { userId, requestedAt } } : handedBack && !goesOn ? { pauseTurnStop: { requestedAt } }
-        : { personStop: { userId, requestedAt }, treeHoldTurnStop: { holdId: hold.id, stoppedAt: requestedAt } }) } }).where(eq(runs.id, runId));
+        : { personStop: { userId, requestedAt }, treeHoldTurnStop: { holdId: hold.id, stoppedAt: requestedAt } }) } }).where(ownRun);
     const taken = () => createQueuedCommentSteeringAdapter(db, handedBack ? { command: press } : { noSessionRead: true }).withLockedTarget(input,
       locked => locked.acceptAcknowledgement({ identity: null, turnId, remainingIds: beside }));
-    const runEnds = (tx: Db = db) => tx.transaction(async tx => {
-      const [ended] = await tx.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, runId)).returning();
-      await tx.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
-      await tx.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    const runEnds = (tx: Db = db, _messages: string[] = []) => tx.transaction(async tx => {
+      const [ended] = await tx.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(ownRun).returning();
+      await tx.update(nativeRunFinalizations).set({ phase: "committed" })
+        .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
+      await tx.update(issues).set({ executionRunId: null }).where(ownTask);
       await answerCustody.release(tx, ended!);
     });
-    const providerHandsBack = async (tx: Db = db) =>
-      settleProviderReturnedStopInput(tx, (await tx.select().from(runs).where(eq(runs.id, runId)))[0]!, [card.id]);
+    const providerHandsBack = async (tx: Db = db, messages: string[] = []) =>
+      settleProviderReturnedStopInput(tx, (await tx.select().from(runs).where(ownRun))[0]!, [card.id, ...messages]);
     if (handedBack) await runEnds();
     await taken();
-    const delivery = async (tx: Db = db) => (await tx.select().from(deliveries).where(eq(deliveries.interactionId, card.id)))[0]!;
-    const ownWake = async () => (await db.select().from(wakes).where(eq(wakes.id, wake.id)))[0]!;
+    const delivery = async (tx: Db = db) => (await tx.select().from(deliveries)
+      .where(and(eq(deliveries.companyId, companyId), eq(deliveries.interactionId, card.id))))[0]!;
+    const ownWake = async () => (await db.select().from(wakes).where(and(eq(wakes.companyId, companyId), eq(wakes.id, wake.id))))[0]!;
     expect(await delivery()).toMatchObject({ status: "reserved", heldAt: null, targetRunId: runId });
     expect(await ownWake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
     /** The task's runs that began after this one. */
     const begun = () => db.select().from(runs).where(and(eq(runs.companyId, companyId), sql`${runs.startedAt} is not null`, sql`${runs.id} <> ${runId}`));
-    const answerBegan = (timeout = 10_000) => expect.poll(async () => (await begun()).some(run => run.contextSnapshot?.interactionId === card.id), { timeout }).toBe(true);
+    const answerBegan = (timeout = 10_000) => expect.poll(async () => (await begun()).filter(run => run.contextSnapshot?.interactionId === card.id).length, { timeout }).toBe(1);
     const nothingBegins = async () => {
       for (const until = Date.now() + 10_000; Date.now() < until; await new Promise(resolve => setTimeout(resolve, 250))) expect(await begun()).toEqual([]);
     };
@@ -2478,27 +2484,40 @@ describe("an answer that the server lets go", () => {
   }, 180_000);
 
   it.each([
-    { word: "ELDER", comesBack: "run ends", where: "this server" },
-    { word: "FENNEL", comesBack: "run ends", where: "another server" },
-    { word: "FILBERT", comesBack: "handed back", where: "another server" },
-  ] as const)("signals nothing and starts nothing when its transaction is rolled back ($comesBack, $where)", async ({ word, comesBack, where }) => {
+    { word: "ELDER", comesBack: "run ends", where: "this server", undone: "by the server" },
+    { word: "FENNEL", comesBack: "run ends", where: "another server", undone: "by the server" },
+    { word: "FILBERT", comesBack: "handed back", where: "another server", undone: "by the server" },
+    { word: "MACADAMIA", comesBack: "handed back", where: "this server", undone: "by the server" },
+    { word: "MEDLAR", comesBack: "handed back", where: "this server", undone: "by PostgreSQL at the COMMIT" },
+    { word: "NUTMEG", comesBack: "handed back", where: "this server", undone: "by the server, a message with it" },
+  ] as const)("signals nothing and starts nothing when its transaction is rolled back ($comesBack, $where, $undone)", async ({ word, comesBack, where, undone }) => {
     await serverAtWork(where);
     const heard: string[] = [], listener = createDb(database.connectionString, { maxConnections: 1 });
-    ends.push(() => listener.$client.end({ timeout: 5 }));
+    ends.push(() => listener.$client.end({ timeout: 5 }),
+      subscribeDatabaseWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, (_event, hints) => { heard.push(...hints ?? []); }));
     await listener.$client.listen(DATABASE_WORK_CHANNEL, payload => { heard.push(payload); });
     const f = await inTurn(word, comesBack), named = () => heard.filter(payload => payload.includes(f.wakeId));
-    await expect(db.transaction(async tx => {
-      await f.comeBack(tx as unknown as Db);
-      expect(await f.delivery(tx as unknown as Db)).toMatchObject({ status: "fallback_queued" });
-      throw new Error("The server took it back");
-    })).rejects.toThrow("The server took it back");
+    const messages = undone === "by the server, a message with it" ? (await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId,
+      body: "And one more thing" }).returning()).map(message => message.id) : [];
+    if (undone === "by PostgreSQL at the COMMIT") {
+      await db.execute(sql.raw(`create function refuse_commit() returns trigger language plpgsql as $$ begin raise exception 'refused at the commit'; end $$;
+        create constraint trigger refuse_commit after update on issue_question_response_deliveries deferrable initially deferred for each row execute function refuse_commit()`));
+      await expect(f.comeBack()).rejects.toMatchObject({ message: expect.stringContaining("refused at the commit") });
+      await db.execute(sql.raw("drop function refuse_commit() cascade"));
+    } else {
+      await expect(db.transaction(async tx => {
+        await f.comeBack(tx as unknown as Db, messages);
+        expect(await f.delivery(tx as unknown as Db)).toMatchObject({ status: "fallback_queued" });
+        throw new Error("The server took it back");
+      })).rejects.toThrow("The server took it back");
+    }
     await f.nothingBegins();
     expect(await f.delivery()).toMatchObject({ status: "reserved" });
     expect(named()).toEqual([]);
     // The same step, kept this time. A server that has just looked at this wake looks again after 30 seconds at most.
-    await f.comeBack();
+    await f.comeBack(db, messages);
     await f.answerBegan(45_000);
-    if (where === "another server") expect(named()).not.toEqual([]);
+    expect(named()).not.toEqual([]);
   }, 180_000);
 
   it.each([
