@@ -3593,7 +3593,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             or(eq(heartbeatRuns.executionStage, "preparing"), isNull(heartbeatRuns.executionStage)))
           : undefined, bootOwned)).for("update");
       if (!candidate) return;
-      if (owned) await notifyQueuedRunDispatch(tx, { companyId: owned.companyId, runId });
+      // A released claim is queued again without a start. Wake its dispatch now
+      // instead of leaving it for the queued-run liveness scan, whether or not
+      // another process owns the claim.
+      await notifyQueuedRunDispatch(tx, { companyId: candidate.companyId, runId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       const snapshot = parseObject(candidate.contextSnapshot);
       const rawBoundIssueId =
@@ -4969,6 +4972,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   const claimBackoffs = new Map<string, { agentId: string; issueId: string | null; attempts: number; until: number;
     taskStamp: string | null }>();
+  // A failed claim leaves the run queued. Wake dispatch once for that run; if
+  // the redrive also fails, the existing redrive schedule owns the next try
+  // instead of the failure notifying itself in a loop.
+  const redrivenClaimFailures = new Map<string, string>();
 
   function claimBackedOff(runId: string, now: Date, taskStamp: string | null) {
     const backoff = claimBackoffs.get(runId);
@@ -5005,6 +5012,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const queued = new Set(queuedRuns.map(run => run.id));
     for (const [runId, backoff] of claimBackoffs) {
       if (backoff.agentId === agentId && !queued.has(runId)) claimBackoffs.delete(runId);
+    }
+    for (const [runId, failedAgentId] of redrivenClaimFailures) {
+      if (failedAgentId === agentId && !queued.has(runId)) redrivenClaimFailures.delete(runId);
     }
   }
 
@@ -5412,6 +5422,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           );
           noteDeclinedAgedClaim(candidate, err.message);
           backOffClaim(candidate, dispatcher.personRun(candidate), await resolveBackoffTaskStamp(candidate, taskStamp));
+          if (!redrivenClaimFailures.has(queuedRun.id)) {
+            redrivenClaimFailures.set(queuedRun.id, queuedRun.agentId);
+            await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: queuedRun.companyId, runId: queuedRun.id }));
+          }
           continue;
         }
         if (!claimed) {
@@ -5446,6 +5460,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         dispatcher.claimed(candidate);
         declinedAgedClaimAt.delete(candidate.id);
         claimBackoffs.delete(candidate.id);
+        redrivenClaimFailures.delete(candidate.id);
         // Start each run as soon as it is claimed. The claim committed a legacy
         // controller lease that only the run's own execution renews; waiting
         // for the rest of a slow batch to be claimed let that lease lapse.
