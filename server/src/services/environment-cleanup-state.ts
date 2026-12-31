@@ -131,7 +131,8 @@ export function pendingStopCheckSql() {
     and ${m}->>'pendingCleanupRetryCapWarned' = 'false' and (
       exists (select 1 from heartbeat_runs waiting where waiting.company_id = environment_leases.company_id
         and waiting.status in ('queued', 'scheduled_retry') and (waiting.retry_of_run_id = environment_leases.heartbeat_run_id
-          or waiting.issue_id = environment_leases.issue_id or waiting.context_snapshot->>'issueId' = environment_leases.issue_id::text))
+          or coalesce(waiting.issue_id, waiting.native_issue_id) = environment_leases.issue_id
+          or (waiting.issue_id is null and waiting.native_issue_id is null and waiting.context_snapshot->>'issueId' = environment_leases.issue_id::text)))
       or exists (select 1 from agent_wakeup_requests message where message.company_id = environment_leases.company_id
         and message.status = 'deferred_issue_execution' and message.requested_by_actor_type = 'user'
         and message.payload->>'issueId' = environment_leases.issue_id::text))
