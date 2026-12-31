@@ -22,7 +22,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { cutOffTurn, itsSandboxesStandStill } from "./cut-off-turn.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
-import { heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { conversationsGoBack, heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { refusedRunnerHasExited, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { readKeptPiCrash } from "./native-terminal-hold.js";
