@@ -9,7 +9,6 @@ import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { issueService } from "../../services/issues.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
-import { resetProcessRunAdmissionForTests } from "../../services/heartbeat/run-admission.js";
 import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 import { shareWork } from "./shared-work.fork.js";
 
@@ -23,9 +22,8 @@ export async function taskWritesDatabase(name: string) {
   return { db, url: temporary.connectionString, close: async () => { await db.$client.end({ timeout: 5 }); await temporary.cleanup(); } };
 }
 
-/** Opens the queue: from now on runs begin. A server that shares its work with others needs its background work for that. Returns what ends it. */
+/** From now on this server starts what has a place. One that shares its work with others needs its background work for that. Returns what ends it. */
 export async function openQueue(database: Awaited<ReturnType<typeof taskWritesDatabase>>, heartbeat: ReturnType<typeof heartbeatService>) {
-  resetProcessRunAdmissionForTests();
   return process.env.PAPERCLIP_CROSS_PROCESS_WORK === "true" ? shareWork(database.db, database.url, heartbeat) : async () => {};
 }
 

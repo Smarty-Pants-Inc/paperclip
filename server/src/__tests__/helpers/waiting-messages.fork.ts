@@ -3,16 +3,27 @@ import { and, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { agents, heartbeatRuns, issues } from "@paperclipai/db";
 import { heartbeatService } from "../../services/heartbeat.js";
-import { closeProcessRunAdmission } from "../../services/heartbeat/run-admission.js";
 import { openQueue, twoTasks, type taskWritesDatabase } from "./task-writes.fork.js";
 
 /**
- * Two tasks of one agent. A run of it is at work on task Y; nothing runs on task X. The queue is closed: a run that a message starts waits for its
- * place until `heard` opens the queue. X's runs are programs that end at once, and a message counts as heard when a run that carries it has ended well.
+ * Two tasks of one agent. A run of it is at work on task Y; nothing runs on task X. Both agents may run one at a time, and a run on a third task has
+ * that place: a run that a message starts waits until `opens` gives them more places, as `heard` does. X's runs are programs that end at once, and a message counts as heard when a run that carries it has ended well.
  */
 export async function waitingMessages(database: Awaited<ReturnType<typeof taskWritesDatabase>>) {
-  closeProcessRunAdmission();
   const { db } = database, t = await twoTasks(db), heartbeat = heartbeatService(db);
+  const places = (maxConcurrentRuns: number) => db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns } } }).where(eq(agents.companyId, t.companyId));
+  await places(1);
+  for (const agentId of [t.worker, t.colleague]) {
+    const [elsewhere] = await db.insert(issues).values({ companyId: t.companyId, title: "Elsewhere", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: t.person }).returning();
+    const busy = await t.run(elsewhere!.id, { agentId, runtimeMode: "native", nativeIssueId: elsewhere!.id });
+    await t.enter(elsewhere!.id, { checkoutRunId: busy, executionRunId: busy });
+  }
+  /** Opens the queue: the agents get more places. Returns what closes it again. */
+  const opens = async (more = 5) => {
+    await places(more);
+    const end = await openQueue(database, heartbeat);
+    return async () => { await end(); await places(1); };
+  };
   const post = async (server: Parameters<typeof request>[0], body: string) => {
     const answer = await request(server).post(`/api/issues/${t.x}/comments`).send({ body });
     expect(answer.status, JSON.stringify(answer.body)).toBe(201);
@@ -67,21 +78,21 @@ export async function waitingMessages(database: Awaited<ReturnType<typeof taskWr
   /** Y's run and its task are over, and the queue opens. Whether a run then hears these words. */
   const heard = async (commentId: string, ms = 25_000) => {
     await yIsOver();
-    const close = await openQueue(database, heartbeat);
-    try { return await listens(commentId, ms); } finally { await close(); closeProcessRunAdmission(); }
+    const close = await opens();
+    try { return await listens(commentId, ms); } finally { await close(); }
   };
   /** Instead of the row: a run on this task that the server itself starts, a program of `ms`, and that ends by itself. The queue is open from now on. */
   const realRunOn = async (issueId: string, ms: number) => {
     await end(t.yRun);
     await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, t.y));
     await db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", `setTimeout(() => {}, ${ms})`], cwd: process.cwd() } }).where(eq(agents.id, t.worker));
-    const close = await openQueue(database, heartbeat);
+    const close = await opens();
     await heartbeat.wakeup(t.worker, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
     const atWork = async () => (await t.runsOf(issueId)).find(run => run.id !== t.yRun && run.status === "running");
     await expect.poll(async () => Boolean(await atWork()), { timeout: 20_000, interval: 50 }).toBe(true);
     const id = (await atWork())!.id;
-    return { id, close: async () => { await heartbeat.drainActiveRunExecutions(); await close(); closeProcessRunAdmission(); },
+    return { id, close: async () => { await heartbeat.drainActiveRunExecutions(); await close(); },
       over: () => expect.poll(async () => (await t.runsOf(issueId)).find(run => run.id === id)!.status, { timeout: 30_000, interval: 100 }).toBe("succeeded") };
   };
-  return { ...t, db, heartbeat, personWrites, agentWrites, carrying, sets, runsWith, hearers, end, heard, listens, dropFollowUps, realRunOn, yIsOver };
+  return { ...t, db, heartbeat, personWrites, agentWrites, carrying, sets, runsWith, hearers, end, heard, listens, dropFollowUps, realRunOn, yIsOver, opens };
 }

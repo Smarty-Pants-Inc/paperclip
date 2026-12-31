@@ -9,11 +9,10 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, channels, chatConversations, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
-  principalPermissionGrants } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, channels, chatConversations, chatMessageLinks, companyMemberships, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
+  principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
-import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { agentmailMessageSchema } from "../services/agentmail-api.js";
 import { emailChannelService } from "../services/email-channels.js";
 import { dispatchManagedChannelPool } from "../services/headless-managed-pool.js";
@@ -21,7 +20,7 @@ import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { createReassignmentStop } from "../services/heartbeat/runtime-execution.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
-import { checkedWith, openQueue, taskWritesDatabase } from "./helpers/task-writes.fork.js";
+import { checkedWith, taskWritesDatabase } from "./helpers/task-writes.fork.js";
 import { waitingMessages } from "./helpers/waiting-messages.fork.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -30,7 +29,6 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
   let database: Awaited<ReturnType<typeof taskWritesDatabase>>, t: Awaited<ReturnType<typeof waitingMessages>>;
   beforeAll(async () => { database = await taskWritesDatabase("close-and-waiting-messages-"); }, 120_000);
   afterAll(async () => {
-    resetProcessRunAdmissionForTests();
     await t?.heartbeat.drainActiveRunExecutions();
     // The route goes on after its answer: it tidies up behind a closed task. The database may only go when that is over.
     await vi.waitFor(async () => {
@@ -202,8 +200,8 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
         const hers = await t.personWrites(), carrier = await carrierOf(hers);
         await setRun(carrier.id, { status: "failed", startedAt: new Date(), finishedAt: new Date(), errorCode: "adapter_failed", error: "Gone in the middle" });
         await t.db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, carrier.wakeupRequestId!));
-        const close = await openQueue(database, t.heartbeat);
-        try { await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId }); } finally { await close(); closeProcessRunAdmission(); }
+        const close = await t.opens();
+        try { await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId }); } finally { await close(); }
         expect((await asItIs()).recoveries).toEqual([expect.stringMatching(/ active$/)]);
         await isRefused(() => byY({ status: "done" }));
         await goesThrough(await change(t.asPerson(), { status: "done" }));
@@ -242,10 +240,10 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       const [begins] = (await t.runsOf(t.x)).filter(run => run.status === "queued");
       await isRefused(() => byY({ status }));
       await t.yIsOver();
-      const close = await openQueue(database, t.heartbeat);
+      const close = await t.opens();
       try {
         await expect.poll(async () => { await t.heartbeat.resumeQueuedRuns(); return (await t.runsOf(t.x)).find(run => run.id === begins!.id)!.status; }, { timeout: 25_000, interval: 100 }).toBe("succeeded");
-      } finally { await close(); closeProcessRunAdmission(); }
+      } finally { await close(); }
     }, 60_000);
 
     it("she has put a question mark on a remark in one of the task's documents", async () => {
@@ -354,7 +352,7 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       await t.end(t.yRun);
       await t.db.update(issues).set({ status: "done", checkoutRunId: null, executionRunId: null }).where(eq(issues.id, t.y));
       await t.db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", "setTimeout(() => {}, 6000)"], cwd: process.cwd() } }).where(eq(agents.id, t.worker));
-      const close = await openQueue(database, t.heartbeat);
+      const close = await t.opens();
       try {
         const { id } = (await t.heartbeat.wakeup(t.worker, { source: "on_demand", triggerDetail: "manual", reason: "manual" }))!;
         const now = async () => (await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!.status;
@@ -365,7 +363,7 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
         expect(answer.body.error, "it has no task of its own to go on with").not.toMatch(/your own task/i);
         await expect.poll(now, { timeout: 30_000, interval: 100 }).toBe("succeeded");
         expect(await t.listens(hers, 60_000)).toBe(true);
-      } finally { await t.heartbeat.drainActiveRunExecutions(); await close(); closeProcessRunAdmission(); }
+      } finally { await t.heartbeat.drainActiveRunExecutions(); await close(); }
     }, 120_000);
   });
 
@@ -409,7 +407,7 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
         const answer = await request(t.as(own.id, t.worker, through)).patch(`/api/issues/${t.x}`).send({ status: "cancelled" });
         expect(hers, "she has written after the request had taken the task").not.toBe("");
         expect({ status: answer.status, code: answer.body.details?.code }, JSON.stringify(answer.body).slice(0, 300)).toEqual({ status: 409, code: "person_message_waits" });
-        expect((await t.entered()).executionRunId, "the task is still its run's").toBe(own.id);
+        expect(await t.entered(), "the task is its run's, as before the request").toEqual({ checkoutRunId: null, executionRunId: own.id });
         await own.over();
         expect(await t.listens(hers, 30_000)).toBe(true);
         expect(await t.hearers(hers)).toEqual([t.worker]);
@@ -470,18 +468,36 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       expect(await t.heard(hers)).toBe(true);
     }, 60_000);
 
-  // Nobody waits yet, so the close goes through. Her request has read the task as open before that, and saves her message after it.
-  it("a run sets the task to done just before her message is saved: the task is opened again, and she is heard", async () => {
+  // Nobody waits yet, so the close goes through. Her request has read the task as open before that, and saves her message after it. If the clean-up behind the
+  // finished task has closed its workspace by then, the run that starts opens it again, as after another task's comment.
+  it.each(["", ", and the clean-up has closed its workspace"])("a run sets the task to done just before her message is saved%s: the task is opened again, and she is heard", async cleanedUp => {
+    const scope = { companyId: t.companyId, projectId: randomUUID() }, workspace = randomUUID(), cwd = cleanedUp ? mkdtempSync(join(tmpdir(), "close-and-waiting-workspace-")) : "";
+    if (cleanedUp) {
+      const [primary] = await t.db.insert(projects).values({ id: scope.projectId, companyId: t.companyId, name: "Travel costs", status: "in_progress" }).returning()
+        .then(() => t.db.insert(projectWorkspaces).values({ ...scope, name: "Primary", sourceType: "local_path", cwd, isPrimary: true }).returning());
+      await t.db.insert(executionWorkspaces).values({ id: workspace, ...scope, projectWorkspaceId: primary!.id, sourceIssueId: t.x, mode: "isolated_workspace", strategyType: "project_primary",
+        name: "task-x", status: "active", providerType: "local_fs", cwd });
+      await set({ projectId: scope.projectId, projectWorkspaceId: primary!.id, executionWorkspaceId: workspace, executionWorkspacePreference: "reuse_existing" });
+    }
+    const files = async () => (await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace))).map(({ status, closedAt }) => [status, closedAt !== null]);
     let closed: { status: number } | undefined;
     const save = t.db.transaction.bind(t.db), through = Object.assign(Object.create(t.db) as typeof t.db, { transaction: async (...args: Parameters<typeof save>) => {
-      if (!closed) { closed = { status: 0 }; closed = await byY({ status: "done" }); }
+      if (!closed) {
+        closed = { status: 0 };
+        closed = await byY({ status: "done" });
+        if (cleanedUp) await t.db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date(), cleanupReason: "issue_terminal", cleanupEligibleAt: new Date() }).where(eq(executionWorkspaces.id, workspace));
+      }
       return save(...args);
     } });
-    const said = await request(t.asPerson(t.person, through as typeof t.db)).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." });
-    expect([said.status, closed?.status], JSON.stringify(said.body)).toEqual([201, 200]);
-    await expect.poll(async () => (await t.carrying(said.body.id)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
-    await isRefused(() => byY({ status: "done" }));
-    expect(await t.heard(said.body.id)).toBe(true);
+    try {
+      const said = await request(t.asPerson(t.person, through as typeof t.db)).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." });
+      expect([said.status, closed?.status], JSON.stringify(said.body)).toEqual([201, 200]);
+      await expect.poll(async () => (await t.carrying(said.body.id)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
+      expect(await files()).toEqual(cleanedUp ? [["archived", true]] : []);
+      await isRefused(() => byY({ status: "done" }));
+      expect(await t.heard(said.body.id)).toBe(true);
+      expect(await files()).toEqual(cleanedUp ? [["active", false]] : []);
+    } finally { if (cwd) rmSync(cwd, { recursive: true, force: true }); }
   }, 60_000);
 
   // The same moment, a little later: her message is saved on the open task, and then a person closes it. That is the last word.
@@ -693,12 +709,13 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     }, 60_000);
   });
 
-  // A deleted task takes her words with it.
+  // A deleted task would take her words with it. An agent can't delete a task with anything on it, whether or not somebody waits.
   describe("and to delete the task", () => {
     const deletes = (server: Parameters<typeof request>[0]) => request(server).delete(`/api/issues/${t.x}`);
     it.each(["a message", "an answer"] as const)("is refused while %s waits, and she is heard afterwards", async what => {
       const hers = await (what === "a message" ? t.personWrites() : sheAnswers());
-      await isRefused(() => deletes(t.as(t.yRun)));
+      const answer = await deletes(t.as(t.yRun));
+      expect([answer.status, answer.body.details?.code], JSON.stringify(answer.body)).toEqual([403, "task_record_kept"]);
       expect(await t.heard(hers)).toBe(true);
     }, 60_000);
     it("goes through when nobody waits, and for a person while a message waits", async () => {
@@ -760,8 +777,7 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       expect(await t.hearers(hers), "once, by the agent that has the task").toEqual([t.worker]);
     }, 60_000);
     it("is refused also while the agent has no free place for her run", async () => {
-      await t.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, t.worker));
-      const close = await openQueue(database, t.heartbeat);
+      const close = await t.opens(2); // One for the run elsewhere, one for the run on task Y.
       try {
         const hers = await t.personWrites();
         await isRefused(() => request(t.as(t.yRun)).patch(`/api/issues/${t.x}`).send(to["another agent"]()));
@@ -769,7 +785,7 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
         await t.db.update(issues).set({ status: "done", completedAt: new Date(), checkoutRunId: null, executionRunId: null }).where(eq(issues.id, t.y));
         expect(await t.listens(hers, 25_000)).toBe(true);
         expect(await t.hearers(hers)).toEqual([t.worker]);
-      } finally { await close(); closeProcessRunAdmission(); }
+      } finally { await close(); }
     }, 60_000);
     it("is refused for a lead, and the task's own run isn't stopped", async () => {
       const server = await lead(), own = await t.run(t.x);

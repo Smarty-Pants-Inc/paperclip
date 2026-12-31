@@ -15332,13 +15332,10 @@ export function issueService(db: Db) {
       return cleared;
     },
 
-    remove: (id: string, actorAgentId?: string | null, actorRunId?: string | null) =>
+    remove: (id: string, actorAgentId?: string | null) =>
       db.transaction(async (tx) => {
-        const [task] = await tx.select({ companyId: issues.companyId, parentId: issues.parentId, executionWorkspaceId: issues.executionWorkspaceId,
-          id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId, executionRunId: issues.executionRunId,
-        }).from(issues).where(eq(issues.id, id)).for("update");
-        // Fork: the task is locked here. A person's waiting message would go with it, as with a cancelled task.
-        if (task && actorAgentId) await assertNoPersonMessageWaits(tx as unknown as Db, task, { status: "cancelled" }, actorRunId ?? null);
+        const [task] = await tx.select({ id: issues.id, companyId: issues.companyId, parentId: issues.parentId,
+          executionWorkspaceId: issues.executionWorkspaceId }).from(issues).where(eq(issues.id, id)).for("update");
         if (task) await assertAgentInteraction(tx, { companyId: task.companyId, actorAgentId,
           operation: "edit", issueId: id, lock: true });
         if (task && actorAgentId) await assertAgentDeletesNoTaskRecord(tx, { id: task.id, companyId: task.companyId });
@@ -15957,8 +15954,8 @@ export function issueService(db: Db) {
               ownership: {
                 ...adopted,
                 adoptedFromRunId: null as string | null,
-                // Fork: this very call has taken the free task for the run. A run that the queue had entered there before keeps the task.
-                taken: adopted.checkoutRunId === actorRunId && candidate.executionRunId == null,
+                // Fork: what this very call has taken for the run: the free task, or only the checkout of a task that the queue had entered the run in before.
+                taken: adopted.checkoutRunId !== actorRunId ? null : candidate.executionRunId == null ? "task" as const : "checkout" as const,
               },
               latest: null,
             };
@@ -16787,8 +16784,6 @@ export function issueService(db: Db) {
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
           conversationAgentId: issues.conversationAgentId,
-          status: issues.status,
-          completedAt: issues.completedAt,
         })
         .from(issues)
         .where(eq(issues.id, issueId));
@@ -16801,8 +16796,6 @@ export function issueService(db: Db) {
           projectId: string | null;
           executionPolicy: unknown;
           conversationAgentId: string | null;
-          status: string;
-          completedAt: Date | null;
         }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
@@ -17576,8 +17569,12 @@ export function issueService(db: Db) {
       }
 
       const saved = redactIssueComment(comment, currentUserRedactionOptions.enabled);
-      // Fork: this write holds the task's lock, so the close came before the message.
-      if (actor.userId && issue.status === "done") savedOnDoneTask.set(saved, { completedAt: issue.completedAt });
+      // Fork: this write holds the task's lock, so a close that it finds came before the message.
+      if (actor.userId) {
+        const [closed] = await dbOrTx.select({ completedAt: issues.completedAt }).from(issues)
+          .where(and(eq(issues.id, issueId), eq(issues.companyId, issue.companyId), eq(issues.status, "done")));
+        if (closed) savedOnDoneTask.set(saved, closed);
+      }
       return saved;
     },
 
