@@ -6,7 +6,7 @@ import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-wo
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { hasConfirmedSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
 import { completedWorkspaceRecoveryCondition } from "./workspace-recovery-receipt.js";
-import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA, SETTLED_WORKSPACE_RESTORE_HOLD_KEY } from "./workspace-restore-recovery-state.js";
+import { LEFT_FOR_TAKEN_PORT_KEY, LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA, SETTLED_WORKSPACE_RESTORE_HOLD_KEY } from "./workspace-restore-recovery-state.js";
 
 type Source = { companyId: string; issueId: string; runId: string; actionId: string };
 
@@ -82,6 +82,8 @@ export async function settleRecoveredWorkspaceRestoreHolds(db: Db, input: Source
     const original = marker.originalLeasePolicy
       ?? (isRecord(lease.metadata?.reusableSandboxLease) ? "reuse_by_environment" : undefined);
     if (original !== "reuse_by_environment" || !lease.provider || !lease.providerLeaseId) continue;
+    // Fork: the task met a taken port there twice, and the sandbox is proven to hold nothing that is not saved.
+    if (lease.metadata?.[LEFT_FOR_TAKEN_PORT_KEY] != null) continue;
     // The stop that the hold required is confirmed and nothing is reopening it.
     if (!hasConfirmedSandboxStopAndRetain(lease)) continue;
     // These files were saved by this recovery, from this exact allocation.
