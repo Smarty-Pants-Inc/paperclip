@@ -12417,6 +12417,29 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
       const postCommitActivityPublications: ActivityPublication[] = [];
+      const resolvedEntry = (
+        issue: { id: string; companyId: string; identifier: string | null },
+        action: NonNullable<Awaited<ReturnType<typeof recoveryActionsSvc.resolveActiveForIssue>>>,
+      ): Parameters<typeof logActivity>[1] => ({
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.recovery_action_resolved",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          identifier: issue.identifier,
+          recoveryActionId: action.id,
+          recoveryActionStatus: action.status,
+          outcome: action.outcome,
+          sourceIssueStatus: sourceIssueStatus ?? null,
+          resolutionNote: action.resolutionNote,
+          ...(workspaceBaseRef ? { workspaceBaseRef } : {}),
+        },
+      });
       const postCommitIssueActions: IssuePostCommitAction[] = [];
       const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
@@ -12950,6 +12973,8 @@ export function issueRoutes(
           tx,
         );
         if (!recoveryAction) throw notFound("Active recovery action not found");
+        // Fork: the assigned-work sweep learns from this entry that somebody left the task blocked, so it is saved with the decision.
+        if (outcome === "blocked") await logActivity(tx as unknown as Db, resolvedEntry(issue, recoveryAction), postCommitActivityPublications);
 
         // A board user's Try again on a task that another hold still keeps is that person's Retry:
         // reserve its receipt here, with the resolve, so it is never answered as done and then dropped.
@@ -13010,26 +13035,7 @@ export function issueRoutes(
         });
       }
 
-      await logActivity(db, {
-        companyId: result.issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.recovery_action_resolved",
-        entityType: "issue",
-        entityId: result.issue.id,
-        details: {
-          identifier: result.issue.identifier,
-          recoveryActionId: result.recoveryAction.id,
-          recoveryActionStatus: result.recoveryAction.status,
-          outcome: result.recoveryAction.outcome,
-          sourceIssueStatus: sourceIssueStatus ?? null,
-          resolutionNote: result.recoveryAction.resolutionNote,
-          ...(workspaceBaseRef ? { workspaceBaseRef } : {}),
-        },
-      });
+      if (outcome !== "blocked") await logActivity(db, resolvedEntry(result.issue, result.recoveryAction));
 
       if (result.chatRetry) {
         // The intent is committed with recovery resolution. A lost immediate
