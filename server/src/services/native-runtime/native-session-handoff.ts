@@ -1,3 +1,4 @@
+import { logger } from "../../middleware/logger.js";
 import { redactNativeReplyText } from "../../redaction.js";
 import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
 import { and, asc, desc, eq, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
@@ -10,6 +11,7 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { takenBackByStop } from "../person-stop-result.js";
+import { describeForgottenTurns, FORGOTTEN_TURNS_UNREADABLE } from "./forgotten-turns.fork.js";
 import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
@@ -252,7 +254,13 @@ export async function buildNativeSessionHandoff(input: {
   recent.slice(LIMIT, LIMIT + EARLIER_LIMIT).forEach(row => addComment(row, "message", earlier));
   const conversation = recipient ? await earlierConversationNotice(db, { ...input, recipient, values: mask.values, after: boundary?.createdAt, boundaryId: issue.boundaryId,
     generation: issue.conversationAgentId ? issue.generation : null }).catch(() => null) : null;
-  if (!entries.length && !conversation) return null;
+  // Fork: without that file the server's own record says what the agent had already done. An odd record never stops a start.
+  const forgotten = conversation || input.responsibleUserId === undefined ? null : await describeForgottenTurns(db, { companyId, issueId, agentId, before: input.before,
+    after: boundary?.createdAt, generation: issue.conversationAgentId ? issue.generation : null, responsibleUserId: input.responsibleUserId, mask }).catch((err: unknown) => {
+    logger.warn({ err, issueId, agentId }, "an agent's earlier turns could not be read for its fresh conversation");
+    return FORGOTTEN_TURNS_UNREADABLE;
+  });
+  if (!entries.length && !conversation && !forgotten) return null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);
   // Give each indispensable category an early slot before filling the budget
   // with older messages. A long recent exchange cannot crowd out every answer
@@ -265,7 +273,7 @@ export async function buildNativeSessionHandoff(input: {
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
   const why = await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF : undefined; // Fork
-  const done = conversation ?? undefined; // Fork
+  const done = conversation ?? forgotten ?? undefined; // Fork
   return renderNativeSessionHandoff({ why, done, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),

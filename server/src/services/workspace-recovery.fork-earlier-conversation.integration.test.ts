@@ -515,6 +515,8 @@ describe("a fresh conversation after retained workspace recovery", () => {
   it.each([0, 2])("brings the cut turn after %i earlier turns, even without a saved answer", async earlier => {
     const f = await cut("", earlier), next = await fresh(f, { elsewhere: earlier > 0 });
     const sentence = next.prompt.split("\n").find(line => line.includes(notice));
+    // The file says it all: the list of what the agent had done stays out (forgotten-turns.fork.ts).
+    expect(next.prompt).not.toContain("You do not remember your earlier turns");
     expect(sentence).toMatch(/part.*missing/i); // torn final write without a newline
     expect(sentence).toContain(next.file);
     expect(sentence).toMatch(/mid-turn.*record, not an order.*may already have run.*check their effects before you repeat/i);
