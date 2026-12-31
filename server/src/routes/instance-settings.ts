@@ -164,7 +164,7 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
-    const settings = await svc.get({ withLinkSwitches: true });
+    const settings = await svc.get({ withServerControls: true });
     res.json({ ...settings, experimental: visibleExperimental(settings.experimental, req) });
   });
 
@@ -215,7 +215,7 @@ export function instanceSettingsRoutes(
 
   // The General endpoint audits each company as before. The delegated endpoint logs in the actor's company
   // only: neither another company's identity nor any other General setting belongs in that response or event.
-  function saveModelSlots(req: Request, settings: ReturnType<typeof instanceSettingsService>, patch: PatchInstanceGeneralSettings, companyId?: string) {
+  function saveAuditedGeneral(req: Request, settings: ReturnType<typeof instanceSettingsService>, patch: PatchInstanceGeneralSettings, companyId?: string) {
     const actor = getActorInfo(req);
     return settings.updateGeneral(patch, async (tx, previous, updated) => {
       const targets = companyId ? [{ id: companyId }] : await tx.select({ id: companies.id }).from(companies);
@@ -224,7 +224,8 @@ export function instanceSettingsRoutes(
         runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
         action: companyId ? "instance.run_slots_by_model.updated" : "instance.settings.general_updated",
         entityType: "instance_settings", entityId: updated.id,
-        details: { old: previous.runSlotsByModel ?? {}, new: updated.general.runSlotsByModel ?? {},
+        details: {
+          ...(patch.runSlotsByModel ? { old: previous.runSlotsByModel ?? {}, new: updated.general.runSlotsByModel ?? {} } : {}),
           ...(companyId ? {} : { general: updated.general, changedKeys: Object.keys(patch).sort() }) },
       });
     });
@@ -250,7 +251,7 @@ export function instanceSettingsRoutes(
       }
       const settings = instanceSettingsService(txDb);
       if (req.method !== "PATCH") return (await settings.getReadOnly())?.general.runSlotsByModel ?? {};
-      const updated = await saveModelSlots(req, settings, { runSlotsByModel: req.body }, companyId);
+      const updated = await saveAuditedGeneral(req, settings, { runSlotsByModel: req.body }, companyId);
       return updated.general.runSlotsByModel ?? {};
     });
     res.json(result);
@@ -262,7 +263,7 @@ export function instanceSettingsRoutes(
     // General settings (e.g. feedbackDataSharingPreference) are readable by any
     // authenticated org member or instance admin. Only PATCH requires instance-admin.
     assertBoardOrgAccess(req);
-    res.json(await svc.getGeneral({ withLinkSwitches: true }));
+    res.json(await svc.getGeneral({ withServerControls: true }));
   });
 
   router.patch(
@@ -291,7 +292,7 @@ export function instanceSettingsRoutes(
       const hidden = getHiddenSettings();
       await assertNoHiddenSettingChanges(
         req.body,
-        () => svc.getGeneral({ withLinkSwitches: true }),
+        () => svc.getGeneral({ withServerControls: true }),
         (field) => hidden.has(`instance.general.${field}`),
       );
       const changesLinkKillSwitch = Object.prototype.hasOwnProperty.call(req.body, "primaryAgentLinksStopped");
@@ -301,8 +302,8 @@ export function instanceSettingsRoutes(
           code: "instance_admin_required",
         });
       }
-      if (Object.hasOwn(req.body, "runSlotsByModel")) {
-        const updated = await saveModelSlots(req, svc, req.body);
+      if (Object.hasOwn(req.body, "runSlotsByModel") || Object.hasOwn(req.body, "automaticUpdates") || Object.hasOwn(req.body, "updateChannel")) {
+        const updated = await saveAuditedGeneral(req, svc, req.body);
         res.json(updated.general);
         return;
       }
