@@ -1946,24 +1946,49 @@ function createSandboxEnvironmentDriver(
     return { state: "worker_unavailable" as const, resolved: installed };
   }
 
-  async function resolvePluginSandboxRuntimeConfig(input: {
+  function dropCachedPluginSandboxRuntimeConfig(leaseId: string): void {
+    if (!configCache) return;
+    // An older in-flight resolution must not resurrect this lease after eviction.
+    configCache.version += 1;
+    for (const [key, entry] of configCache.entries) {
+      if (entry.leaseId === leaseId) configCache.entries.delete(key);
+    }
+  }
+
+  async function resolvePluginSandboxRuntimeConfig(
+    input: Parameters<typeof readPluginSandboxRuntimeConfig>[0],
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await readPluginSandboxRuntimeConfig(input);
+    } catch (error) {
+      // What this read was refused must not reach a later step from an earlier read.
+      dropCachedPluginSandboxRuntimeConfig(input.lease.id);
+      throw error;
+    }
+  }
+
+  async function readPluginSandboxRuntimeConfig(input: {
     environment: Pick<Environment, "id" | "driver" | "config">;
     lease: EnvironmentLease;
     provider: string;
     // The release or destroy of the lease: resolve again, keep nothing after.
     leaseEnding?: boolean;
     confirmReadable?: boolean;
+    // For a connection, which outlives this call and can outlive the lease: take nothing that was kept, and keep nothing.
+    bypassCache?: boolean;
   }): Promise<Record<string, unknown>> {
     const active = () => !input.leaseEnding && input.lease.status === "active" && !input.lease.releasedAt;
-    if (configCache && !active()) {
-      // An older in-flight resolution must not resurrect this lease after eviction.
-      configCache.version += 1;
+    if (!active()) dropCachedPluginSandboxRuntimeConfig(input.lease.id);
+    if (configCache) {
+      // Settings whose time is over go at the next read for any lease: they can hold secrets.
       for (const [key, entry] of configCache.entries) {
-        if (entry.leaseId === input.lease.id) configCache.entries.delete(key);
+        if (entry.expiresAtMs <= Date.now()) configCache.entries.delete(key);
       }
     }
-    const runtimeConfigCache = active() ? configCache : null;
+    const runtimeConfigCache = active() && !input.bypassCache ? configCache : null;
     const secretWrites = finishedSecretWriteCount();
+    // Counted from before the read: a slow one doesn't lengthen the time in which later steps get what it read.
+    const reusableUntilMs = Date.now() + PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS;
     let secretBacked = false;
     const resolution = {
       readOnlyInspection: options.readOnlyInspection,
@@ -1996,7 +2021,7 @@ function createSandboxEnvironmentDriver(
 
     const storeCached = (resolved: Record<string, unknown>): Record<string, unknown> => {
       if (
-        runtimeConfigCache && active() && !secretBacked && finishedSecretWriteCount() === secretWrites &&
+        runtimeConfigCache && active() && reusableUntilMs > Date.now() && finishedSecretWriteCount() === secretWrites &&
         runtimeConfigCache.version === cacheVersion &&
         globalPluginSandboxRuntimeConfigPeerEpoch === peerEpoch
       ) {
@@ -2011,7 +2036,7 @@ function createSandboxEnvironmentDriver(
           leaseId: input.lease.id,
           secretWrites,
           config: structuredClone(resolved),
-          expiresAtMs: Date.now() + PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS,
+          expiresAtMs: reusableUntilMs,
           peerEpoch,
         });
       }
@@ -3867,20 +3892,22 @@ function createSandboxEnvironmentDriver(
       if (!pluginId || !providerKey || !input.lease.providerLeaseId) {
         throw new Error("Sandbox runner ingress is missing its provider identity.");
       }
-      const config = await resolvePluginSandboxRuntimeConfig({
-        environment: input.environment,
-        lease: input.lease,
-        provider: providerKey,
-      });
-      const sanitizedConfig = stripSandboxProviderEnvelope(
-        config as SandboxEnvironmentConfig,
-      );
       const currentRunId =
         readString(input.runId) ??
         readString(input.lease.heartbeatRunId) ??
         runnerIngressRunIdFromPath(input.path);
       const leaseMetadata = runnerIngressLeaseMetadata(input.lease.metadata, currentRunId);
       const acquire = async (): Promise<RunnerIngressEndpoint> => {
+        // Read at each opening and each renewal, which can come hours after the opening.
+        const config = await resolvePluginSandboxRuntimeConfig({
+          environment: input.environment,
+          lease: input.lease,
+          provider: providerKey,
+          bypassCache: true,
+        });
+        const sanitizedConfig = stripSandboxProviderEnvelope(
+          config as SandboxEnvironmentConfig,
+        );
         const result = await pluginWorkerManager.call(
           pluginId,
           "environmentRunnerIngressEndpoint",
@@ -4449,6 +4476,10 @@ function dropInternalPluginSandboxConfigKeys(
   return sanitized;
 }
 
+// The resolved settings can hold the environment's secrets. A change made through this process drops them at once. No
+// server tells another of one (nothing attaches the bus's peer transport), so this time is also how long a secret that
+// was changed or taken away through another server goes on working here. It counts from before the settings are read.
+// A connection to a sandbox's runner is opened and renewed without what is kept.
 const PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_TTL_MS = 15_000;
 const MAX_PLUGIN_SANDBOX_RUNTIME_CONFIG_CACHE_ENTRIES = 256;
 const PLUGIN_SANDBOX_RUNTIME_CONFIG_MUTATION_TABLES = new Set<unknown>([
