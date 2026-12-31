@@ -224,6 +224,7 @@ import {
   queuedCommentIdsFromRunContext,
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
+  readWakeChatConversationId,
 } from "../../lib/queued-comment-context.js";
 import { mapWithConcurrency } from "../../lib/map-with-concurrency.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -7970,6 +7971,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               (wakeCommentId || opts.manualUserWake) && payload?.mutation !== "interaction"
               ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
                 .where(stopHeldAnswersFor(issue.companyId, issue.id, opts.requestedByActorId)).limit(1) : [];
+            // Fork: a waiting run that answers a message from an outside chat (a GitHub review, for one) works with the
+            // rights of whoever that message came from. Another person's comment would take those rights away.
+            const answersAnotherPerson = Boolean(replyUser && holder.responsibleUserId && holder.responsibleUserId !== replyUser &&
+              ["queued", "scheduled_retry"].includes(holder.status) && readWakeChatConversationId(holder.contextSnapshot));
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -7998,9 +8003,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               liveRunExecutions: pendingResumeHold ? { has: () => true }
                 : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
+              answersAnotherPerson,
               // A run holding one person's input, or leaving messages for their own turns after a crash:
               // keep the same author boundary here as when fresh-issue-run takes the waiting messages.
-              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
+              onePersonAuthorId: replyUser && (answersAnotherPerson || keepsInputToOnePerson(agent) || holder.contextSnapshot?.leavesWaitingMessages === true
                 || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
