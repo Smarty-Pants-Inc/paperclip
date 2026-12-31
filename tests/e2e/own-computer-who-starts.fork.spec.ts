@@ -88,6 +88,24 @@ for (const who of ["a teammate", "a teammate's agent"] as const) test(`a task th
   } finally { await worker.stop(); }
 });
 
+test("a timer that a teammate sets on her task starts nothing; her own does", async () => {
+  const { anna, bob, worker, task, times, done, stillNothing } = await bakery();
+  try {
+    const waiting = await task(anna);
+    await done(waiting);
+    await anna.ok("PATCH", `/issues/${waiting}`, { status: "in_review" });
+    const timer = async (who: Person, notes: string) => {
+      const set = await who.ok("PATCH", `/issues/${waiting}`, { executionPolicy: { stages: [], monitor: { nextCheckAt: new Date(Date.now() + 5_000).toISOString(), notes, scheduledBy: "board" } } });
+      expect(set.monitorNextCheckAt ?? set.executionPolicy?.monitor?.nextCheckAt).toBeTruthy();
+    };
+    const before = times(waiting);
+    await timer(bob, "Bake rye instead");
+    await stillNothing(waiting, before, "it's Bob's timer");
+    await timer(anna, "Is the bread done?");
+    await expect.poll(() => times(waiting), { timeout: 90_000 }).toBe(before + 1);
+  } finally { await worker.stop(); }
+});
+
 test("only she answers a question that her agent asks in the middle of its work", async () => {
   const { anna, bob, worker, task, done } = await bakery();
   const got: string[] = [];

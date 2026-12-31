@@ -167,7 +167,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { countRepeatedRefusal, isMuseWireProvider, isOwnComputerAgent, ownerStartsTask, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/own-computer.js";
+import { countRepeatedRefusal, FROM_OUTSIDE, isFromOutside, isMuseWireProvider, isOwnComputerAgent, ownerStartsTask, refuseOwnComputerStart, refuseOwnComputerWake } from "../../modules/external-agents/own-computer.js";
 import {
   afterTransactionCommit,
   agents,
@@ -5446,18 +5446,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const [task] = issueId && isUuidLike(issueId)
         ? await db.select({ id: issues.id, parentId: issues.parentId, responsibleUserId: issues.responsibleUserId }).from(issues)
           .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))) : [];
-      operatorResponsibleUserId ??= await ownerStartsTask(db, { agent, issueId: task?.id ?? null, contextSnapshot: enrichedContextSnapshot,
+      const start = { payload, contextSnapshot: enrichedContextSnapshot };
+      operatorResponsibleUserId ??= await ownerStartsTask(db, { agent, issueId: task?.id ?? null, ...start,
         actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null });
       const refusal = await refuseOwnComputerWake(db, { agent, issueId: task?.id ?? null,
         responsibleUserId: await resolveQueuedResponsibleUserId((task ?? null) as IssueAttributionSnapshot | null),
         identityCause: readNonEmptyString(enrichedContextSnapshot.executionIdentityCause),
-        actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null });
+        actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null, ...start });
       if (refusal) {
         const refusedAs = `own_computer.${refusal}`;
-        if (!executionWaitRequestId && await countRepeatedRefusal(db, { companyId: agent.companyId, agentId, issueId: task?.id ?? null,
+        // A message from outside is a request of its own each time, so it is saved and never counted on an earlier one.
+        const fromOutside = await isFromOutside(db, agent.companyId, { ...start, actorId: opts.requestedByActorId });
+        if (!executionWaitRequestId && !fromOutside && await countRepeatedRefusal(db, { companyId: agent.companyId, agentId, issueId: task?.id ?? null,
           reason: refusedAs, refusedReason: reason, actorType: opts.requestedByActorType ?? null, actorId: opts.requestedByActorId ?? null,
           interactionId: readNonEmptyString(payload?.interactionId) })) { opts.onSkip?.(refusedAs); return null; }
-        await writeSkippedRequest(refusedAs, { payload: { ...(payload ?? {}), ...(issueId ? { issueId } : {}), refusedReason: reason } });
+        await writeSkippedRequest(refusedAs, { payload: { ...(payload ?? {}), ...(issueId ? { issueId } : {}), refusedReason: reason,
+          ...(fromOutside ? { [FROM_OUTSIDE]: true } : {}) } });
         return null;
       }
     }

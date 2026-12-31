@@ -1,8 +1,8 @@
 import { isMuseWireProvider, isUuidLike, OWN_COMPUTER_PROVIDER, type InstanceSettings } from "@paperclipai/shared";
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import {
   activityLog, agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
-  issueThreadInteractions, museAgentBindings, runIdentityContexts, userCompanyPreferences, type Db,
+  issueComments, issueThreadInteractions, museAgentBindings, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { forbidden } from "../../errors.js";
 import { nativeQuestionInteractionKey } from "../../services/native-runtime/native-question-key.js";
@@ -130,44 +130,116 @@ export async function ownComputerOwner(db: Reader, agent: Pick<AgentRef, "id" | 
   return binding?.ownerId ?? null;
 }
 
+/** A list of our own fixed words as an SQL array. */
+const textArray = (words: string[]) => sql`${sql.param(words)}::text[]`;
+
 type Request = {
   companyId: string; agentId: string; issueId: string | null; ownerId: string;
   actorType: string | null; actorId: string | null; askedAt: Date;
 };
 
+/** The mark of a refused start whose message nobody in the organization wrote: an email, a chat channel, another organization. */
+export const FROM_OUTSIDE = "messageFromOutside";
+
+/**
+ * What somebody does on a task without asking for work on it: reading, their own Inbox, a message, a file beside it,
+ * a label. Every other step counts as asking, also one that the server learns only later.
+ */
+const ASKS_FOR_NOTHING = "^issue\\.(read_|inbox_|file_resource_|attachment|work_product_|comment|queued_comment(_edited|_discarded|s_reordered)|"
+  + "document_annotation_|thread_interaction_created|feedback_|kv_labels_|break_glass_read|tree_control_previewed|cross_issue_influence_|attribution_spoof_)";
+const CHANGES_THAT_ASK_FOR_NOTHING = ["priority", "labels", "labelIds", "goalId", "projectId", "statusVersion", "updatedAt"];
+/** Of the owner and of the computer's own agent only a clear request counts, so that nobody else's step hides behind a small one of theirs. */
+const REQUESTS_BY_ACTION = ["issue.monitor_scheduled", "issue.recovery_action_resolved", "issue.retry_requested"];
+const CHANGES_THAT_REQUEST = ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "title", "description"];
+
 /**
  * A continuation inherits the last request, including a refused one. A plain
- * comment by somebody else does not move the task. A reopen or answer does.
- * Some edits (for example changing blockers without changing status) record
- * a move in the activity log without sending the assignee a wake.
+ * comment by somebody else does not move the task. A reopen or answer does,
+ * and so does a message from outside the organization, because it reopens a
+ * finished task without a trace of its own. Many steps wake nobody (a timer, a
+ * recovery decision, changed blockers) and are only in the activity log.
  */
 async function lastRequest(db: Reader, scope: Request, before?: Date) {
   const w = agentWakeupRequests;
   const [wake, concurrent] = await db.select({
     actorType: w.requestedByActorType, actorId: w.requestedByActorId, askedAt: w.requestedAt,
+    outside: sql<boolean>`coalesce(${w.payload}->>'${sql.raw(FROM_OUTSIDE)}' = 'true', false)`,
   }).from(w).where(and(
     eq(w.companyId, scope.companyId), eq(w.agentId, scope.agentId),
-    inArray(w.requestedByActorType, ["user", "agent"]),
     before ? lt(w.requestedAt, before) : undefined,
     sql`coalesce(${w.payload}->>'issueId', ${w.payload}->>'taskId',
       ${w.payload} #>> '{_paperclipWakeContext,issueId}', ${w.payload} #>> '{_paperclipWakeContext,taskId}') = ${scope.issueId}`,
-    sql`(coalesce(${w.payload}->>'refusedReason', ${w.reason}, '') not in ('issue_commented', 'issue_comment_mentioned')
-      or ${w.payload}->>'interactionId' is not null
-      or (${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${scope.ownerId}))`,
+    or(sql`${w.payload}->>'${sql.raw(FROM_OUTSIDE)}' = 'true'`, and(inArray(w.requestedByActorType, ["user", "agent"]),
+      sql`(coalesce(${w.payload}->>'refusedReason', ${w.reason}, '') not in ('issue_commented', 'issue_comment_mentioned')
+        or ${w.payload}->>'interactionId' is not null
+        or (${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${scope.ownerId}))`)),
   )).orderBy(desc(w.requestedAt)).limit(2);
-  const log = activityLog;
+  const log = activityLog, changes = sql`${log.details}->'changes'`;
+  const theirs = or(and(eq(log.actorType, "user"), eq(log.actorId, scope.ownerId)), and(eq(log.actorType, "agent"), eq(log.actorId, scope.agentId)));
   const [move, otherMove] = await db.select({
     actorType: log.actorType, actorId: log.actorId, askedAt: log.createdAt,
   }).from(log).where(and(
     eq(log.companyId, scope.companyId), eq(log.entityType, "issue"), eq(log.entityId, scope.issueId!),
-    eq(log.action, "issue.updated"), inArray(log.actorType, ["user", "agent"]),
-    before ? lt(log.createdAt, before) : undefined,
-    sql`${log.details}->'changes' ?| array['status','assigneeAgentId','assigneeUserId','blockedByIssueIds','title','description']`,
+    ne(log.actorType, "system"), before ? lt(log.createdAt, before) : undefined,
+    sql`case when ${theirs}
+      then (${log.action} = 'issue.updated' and coalesce(${changes} ?| ${textArray(CHANGES_THAT_REQUEST)}, false))
+        or (${log.actorType} = 'user' and ${log.action} = any(${textArray(REQUESTS_BY_ACTION)}))
+      when ${log.action} = 'issue.updated' then jsonb_typeof(${changes}) is distinct from 'object'
+        or exists (select 1 from jsonb_object_keys(case when jsonb_typeof(${changes}) = 'object' then ${changes} else '{}'::jsonb end) key
+          where key <> all(${textArray(CHANGES_THAT_ASK_FOR_NOTHING)}))
+      else ${log.action} !~ ${ASKS_FOR_NOTHING} end`,
   )).orderBy(desc(log.createdAt)).limit(2);
   const latest = !wake || (move && move.askedAt > wake.askedAt) ? move : wake;
-  if (!latest || [wake, concurrent, move, otherMove].some(row => row?.askedAt.getTime() === latest.askedAt.getTime()
+  if (!latest || latest === wake && wake.outside || [wake, concurrent, move, otherMove].some(row => row?.askedAt.getTime() === latest.askedAt.getTime()
     && (row.actorType !== latest.actorType || row.actorId !== latest.actorId))) return null;
   return latest;
+}
+
+type Start = { payload?: unknown; contextSnapshot?: unknown; actorId?: string | null };
+const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const idsIn = (value: Record<string, unknown>) => [value.commentId, value.wakeCommentId, ...(Array.isArray(value.wakeCommentIds) ? value.wakeCommentIds : [])];
+
+/** The messages a start was made for. A retry of a run also carries what others wrote meanwhile, and that starts nothing. */
+function messagesOf({ payload, contextSnapshot, actorId }: Start): string[] {
+  // The server's own notice that a part of the task was stopped. It is the next step of the task, like a finished part.
+  if (actorId === "issue_stop_relay") return [];
+  const wake = record(payload), context = { ...record(wake._paperclipWakeContext), ...record(contextSnapshot) };
+  const ids = [...idsIn(wake), ...(context.retryOfRunId ? [] : idsIn(context))];
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && isUuidLike(id)))];
+}
+
+/** Whether a start came for a message that nobody in the organization wrote. */
+export const isFromOutside = async (db: Reader, companyId: string, start: Start): Promise<boolean> => {
+  const ids = messagesOf(start);
+  if (!ids.length) return false;
+  const known = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    inArray(issueComments.id, ids), or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.authorAgentId))));
+  return known.length < ids.length;
+};
+
+/**
+ * What the server starts by itself for a message, an answer or a plugin counts for whoever that came from, not for
+ * the last person who asked. The server names the owner as responsible for all of these.
+ */
+async function refusalForCause(db: Reader, input: Request, start: Start): Promise<OwnComputerRefusal | null> {
+  const wake = record(start.payload), context = record(start.contextSnapshot);
+  // The server signs its own starts with a word or with nothing. An id is a plugin or somebody in a chat channel.
+  if (wake.pluginId || context.pluginId || input.actorId && isUuidLike(input.actorId)) return "starter_unknown";
+  const ids = messagesOf(start);
+  if (ids.length) {
+    const authors = await db.select({ userId: issueComments.authorUserId, agentId: issueComments.authorAgentId }).from(issueComments)
+      .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, ids)));
+    const hers = authors.some(author => author.userId === input.ownerId && !author.agentId)
+      || authors.length === ids.length && authors.every(author => author.agentId === input.agentId);
+    if (!hers) return authors.length === ids.length && authors.every(author => author.userId || author.agentId) ? "asked_by_other" : "starter_unknown";
+  }
+  const interactionId = wake.interactionId ?? context.interactionId;
+  if (typeof interactionId === "string" && isUuidLike(interactionId)) {
+    const [answer] = await db.select({ userId: issueThreadInteractions.resolvedByUserId }).from(issueThreadInteractions)
+      .where(and(eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.id, interactionId)));
+    if (answer?.userId && answer.userId !== input.ownerId) return "asked_by_other";
+  }
+  return null;
 }
 
 /**
@@ -194,6 +266,12 @@ async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingA
   }).from(r).where(and(eq(r.companyId, companyId), eq(r.agentId, askingAgentId),
     lte(r.startedAt, at), or(isNull(r.finishedAt), gte(r.finishedAt, at)))).limit(17);
   if (!turns.length || turns.length > 16) return "starter_unknown";
+  // Somebody else's message can join a turn that runs already. From then on the agent works for both.
+  const identity = runIdentityContexts;
+  const [joined] = await db.select({ id: identity.id }).from(identity).where(and(eq(identity.companyId, companyId),
+    inArray(identity.runId, turns.map(turn => turn.id)), eq(identity.status, "accepted"),
+    or(lte(identity.acceptedAt, at), and(isNull(identity.acceptedAt), lte(identity.createdAt, at))), ne(sql`coalesce(${identity.responsibleUserId}, '')`, ownerId))).limit(1);
+  if (joined) return "asked_by_other";
   for (const turn of turns) {
     if (!turn.responsibleUserId || turn.source === "timer" || turn.contextSnapshot?.executionIdentityCause === "company_default") return "starter_unknown";
     if (turn.responsibleUserId !== ownerId) return "asked_by_other";
@@ -204,17 +282,19 @@ async function askedInOwnersTurn(db: Reader, scope: { companyId: string; askingA
 }
 
 /** Who asked, judged alike when a wake-up is made and when its run reaches the computer. */
-async function refusalForRequester(db: Reader, input: Request, depth = 0): Promise<OwnComputerRefusal | null> {
+async function refusalForRequester(db: Reader, input: Request, start: Start, depth = 0): Promise<OwnComputerRefusal | null> {
   if (depth > 12) return "starter_unknown";
   if (input.actorType === "user") return input.actorId === input.ownerId ? null : input.actorId ? "asked_by_other" : "starter_unknown";
   if (input.actorType === "agent") {
     return input.actorId ? askedInOwnersTurn(db, { companyId: input.companyId, askingAgentId: input.actorId, at: input.askedAt, ownerId: input.ownerId }, depth) : "starter_unknown";
   }
   if (!input.issueId || (input.actorType !== "system" && input.actorType !== null)) return "starter_unknown";
+  const refusal = await refusalForCause(db, input, { ...start, actorId: input.actorId });
+  if (refusal) return refusal;
   // Recheck the current task at every fence. For an agent's earlier turn,
   // only a request that already existed when that turn started can explain it.
   const request = await lastRequest(db, input, depth ? input.askedAt : undefined);
-  return request ? refusalForRequester(db, { ...input, ...request }, depth + 1) : "starter_unknown";
+  return request ? refusalForRequester(db, { ...input, ...request }, {}, depth + 1) : "starter_unknown";
 }
 
 /**
@@ -224,25 +304,24 @@ async function refusalForRequester(db: Reader, input: Request, depth = 0): Promi
  * the owner. A wake-up that carries a message always belongs to its author.
  */
 export async function ownerStartsTask(db: Reader, input: {
-  agent: AgentRef; issueId: string | null; contextSnapshot: Record<string, unknown>; actorType: string | null; actorId: string | null;
+  agent: AgentRef; issueId: string | null; payload: unknown; contextSnapshot: Record<string, unknown>; actorType: string | null; actorId: string | null;
 }): Promise<string | null> {
-  const { wakeCommentIds, wakeCommentId, commentId } = input.contextSnapshot;
-  if (!input.issueId || wakeCommentId || commentId || (Array.isArray(wakeCommentIds) && wakeCommentIds.length)) return null;
+  if (!input.issueId || messagesOf({ payload: input.payload, contextSnapshot: { ...input.contextSnapshot, retryOfRunId: null } }).length) return null;
   const ownerId = await ownComputerOwner(db, input.agent);
-  return ownerId && !await refusalForRequester(db, { ...input, askedAt: new Date(), companyId: input.agent.companyId, agentId: input.agent.id, ownerId })
+  return ownerId && !await refusalForRequester(db, { ...input, askedAt: new Date(), companyId: input.agent.companyId, agentId: input.agent.id, ownerId }, input)
     ? ownerId : null;
 }
 
 /** First check, when a wake-up is made: refuses early and with a reason. The task or message itself stays saved. */
 export async function refuseOwnComputerWake(db: Reader, input: {
   agent: AgentRef; issueId: string | null; responsibleUserId: string | null; identityCause: string | null;
-  actorType: string | null; actorId: string | null;
+  actorType: string | null; actorId: string | null; payload?: unknown; contextSnapshot?: unknown;
 }): Promise<OwnComputerRefusal | null> {
   const ownerId = await ownComputerOwner(db, input.agent);
   if (!ownerId) return "not_connected";
   if (!input.responsibleUserId || input.identityCause === "company_default") return "starter_unknown";
   if (input.responsibleUserId !== ownerId) return "not_owner";
-  return refusalForRequester(db, { ...input, askedAt: new Date(), companyId: input.agent.companyId, agentId: input.agent.id, ownerId });
+  return refusalForRequester(db, { ...input, askedAt: new Date(), companyId: input.agent.companyId, agentId: input.agent.id, ownerId }, input);
 }
 
 /**
@@ -282,7 +361,8 @@ async function refusalForWake(db: Reader, run: RunRef, ownerId: string, depth = 
   const context = (run.contextSnapshot ?? {}) as Record<string, unknown>;
   return refusalForRequester(db, { companyId: run.companyId, agentId: run.agentId, ownerId,
     issueId: run.nativeIssueId ?? run.issueId ?? (typeof context.issueId === "string" ? context.issueId : null),
-    actorType: wake.requestedByActorType, actorId: wake.requestedByActorId, askedAt: wake.requestedAt }, depth);
+    actorType: wake.requestedByActorType, actorId: wake.requestedByActorId, askedAt: wake.requestedAt },
+    { payload: wake.payload, contextSnapshot: context }, depth);
 }
 
 /**
