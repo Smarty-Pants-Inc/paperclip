@@ -17,7 +17,6 @@ import {
   agents,
   agentWakeupRequests,
   approvals,
-  authUsers,
   companies,
   companyMemberships,
   heartbeatRuns,
@@ -44,20 +43,26 @@ import { createPublicMcpOAuth } from "../services/public-mcp/oauth.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { testSignIn } from "./helpers/test-sign-in.fork.js";
 
 describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", () => {
   const ctx = useEmbeddedPostgres("owner-message-credential-");
   const ORIGIN = "https://paperclip.example";
   const RESOURCE = `${ORIGIN}/mcp/paperclip`;
   const REDIRECT = "https://assistant.example/callback";
-  const saved = { jwt: process.env.PAPERCLIP_AGENT_JWT_SECRET, master: process.env.PAPERCLIP_SECRETS_MASTER_KEY };
+  const ENV = ["PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_SECRETS_MASTER_KEY", "BETTER_AUTH_SECRET", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED"] as const;
+  const saved = ENV.map(name => [name, process.env[name]] as const);
   let app: express.Express;
+  let signIn: ReturnType<typeof testSignIn>;
   let gate: string;
 
   beforeAll(async () => {
     gate = await mkdtemp(join(tmpdir(), "owner-message-credential-"));
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
     process.env.PAPERCLIP_SECRETS_MASTER_KEY = randomBytes(32).toString("base64");
+    process.env.BETTER_AUTH_SECRET = randomBytes(32).toString("hex");
+    // Every step signs up its own people, all from this box.
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
     const db = ctx.db;
     const oauth = createPublicMcpOAuth(db, { origin: ORIGIN, resource: RESOURCE });
     const api = express.Router();
@@ -72,19 +77,17 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     api.use(attentionRoutes(db));
     api.use(issueRoutes(db, {} as never));
     app = express();
+    signIn = testSignIn(db, ORIGIN);
+    signIn.mount(app);
     app.use(express.json());
     app.use(publicMcpIngressRoutes(oauth, createPublicMcpExecutor(db, oauth, createMcpApiDispatch(api))));
-    // The browser session's cookie, resolved to its person; every other credential is read by the server's own middleware.
-    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async (req) => {
-      const userId = req.header("x-test-session");
-      return userId ? { user: { id: userId, name: "Pat Example", email: `${userId}@example.test` }, session: { id: "s", userId } } : null;
-    } }));
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: signIn.resolveSession }));
     app.use("/api", api);
     app.use(errorHandler);
   }, 60_000);
   afterAll(async () => {
     await rm(gate, { recursive: true, force: true });
-    for (const [name, value] of [["PAPERCLIP_AGENT_JWT_SECRET", saved.jwt], ["PAPERCLIP_SECRETS_MASTER_KEY", saved.master]] as const) {
+    for (const [name, value] of saved) {
       if (value === undefined) delete process.env[name]; else process.env[name] = value;
     }
   });
@@ -99,9 +102,8 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
 
   /** P (an owner, signed in) with the switch on, SP P's primary agent, X an agent that asks, and P's chat with SP. */
   async function world() {
-    const { companyId, userId: P } = await seedCompanyWithBoardAccess(ctx.db, "OM");
-    await ctx.db.insert(authUsers).values({ id: P, name: "Pat Example", email: `${P}@example.test`, emailVerified: true,
-      createdAt: new Date(), updatedAt: new Date() });
+    const { userId: P, cookie } = await signIn.signUp(app, "Pat Example");
+    const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "OM", P);
     const agent = async (name: string) => {
       const [row] = await ctx.db.insert(agents).values({ companyId, name, role: "general", status: "idle", adapterType: "process",
         adapterConfig: { command: "sh", args: ["-c", `until [ -e "${gate}/$PAPERCLIP_RUN_ID" ] || [ ! -d "${gate}" ]; do sleep 0.1; done`], graceSec: 1 }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).returning();
@@ -111,7 +113,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     };
     const SP = await agent("Pat's agent");
     const X = await agent("Asker");
-    const asP = (verb: Verb, path: string) => request(app)[verb](`/api${path}`).set("x-test-session", P).set("Origin", ORIGIN);
+    const asP = (verb: Verb, path: string) => request(app)[verb](`/api${path}`).set("Cookie", cookie).set("Origin", ORIGIN);
     await ok(asP("put", `/companies/${companyId}/primary-agent/me`).send({ primaryAgentId: SP }));
     await ok(asP("put", `/companies/${companyId}/primary-agent/me/answers`).send({ enabled: true }));
     const chat = (await ok(asP("post", `/companies/${companyId}/chats/${SP}`).send({}))).id as string;
@@ -648,9 +650,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
 
   it("no answer that carries a chat message says how it was sent: not to the person, another member, the agent or the assistant", async () => {
     const w = await world();
-    const K = `user-${randomUUID()}`;
-    await ctx.db.insert(authUsers).values({ id: K, name: "Kim Example", email: `${K}@example.test`, emailVerified: true,
-      createdAt: new Date(), updatedAt: new Date() });
+    const { userId: K, cookie: kCookie } = await signIn.signUp(app, "Kim Example");
     await ctx.db.insert(companyMemberships).values({ companyId: w.companyId, principalType: "user", principalId: K,
       status: "active", membershipRole: "admin", updatedAt: new Date() });
     const answers: Array<[string, request.Response]> = [];
@@ -665,7 +665,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
       .send({ body: "Second message.", clientRequestId: randomUUID() }));
     expect(await marks(w)).toEqual(["session", "mcp_oauth", "session"]);
     const [company] = await ctx.db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, w.companyId));
-    const asK = (path: string) => request(app).get(`/api${path}`).set("x-test-session", K).set("Origin", ORIGIN);
+    const asK = (path: string) => request(app).get(`/api${path}`).set("Cookie", kCookie).set("Origin", ORIGIN);
     for (const [who, read] of [["P", (path: string) => w.asP("get", path)], ["K", asK], ["SP", (path: string) => own.asSP("get", path)]] as Array<[string, (path: string) => request.Test]>) {
       await keep(`${who}: the list`, read(`/issues/${w.chat}/comments`));
       await keep(`${who}: one message`, read(`/issues/${w.chat}/comments/${sent.body.id}`));
