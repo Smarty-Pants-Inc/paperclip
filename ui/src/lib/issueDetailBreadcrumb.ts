@@ -1,7 +1,7 @@
 import type { Issue } from "@paperclipai/shared";
 import { taskStatusIconProps, type TaskStatusPresentationInput } from "./task-status-presentation";
 
-type TaskStatusEvidence = Pick<Issue, "externalConversationState" | "unblockDescriptor" | "blockedInboxAttention" | "interruption">
+type TaskStatusEvidence = Pick<Issue, "externalConversationState" | "blockedInboxAttention" | "interruption">
   & Pick<TaskStatusPresentationInput, "actionRequired">;
 type TaskRevision = { updatedAt?: Date | string };
 import { TASK_VIEW_PARAM, normalizeTaskViewKey, taskView } from "./task-views";
@@ -87,6 +87,7 @@ function isIssueDetailHeaderSeed(value: unknown): value is IssueDetailHeaderSeed
 function createIssueDetailHeaderSeed(issue: IssueDetailHeaderSeedSource): IssueDetailHeaderSeed {
   return {
     ...taskStatusIconProps(issue),
+    blockedInboxAttention: issue.blockedInboxAttention ?? null,
     id: issue.id,
     updatedAt: issue.updatedAt,
     identifier: issue.identifier ?? null,

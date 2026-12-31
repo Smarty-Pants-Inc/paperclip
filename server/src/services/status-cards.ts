@@ -1,5 +1,5 @@
 import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
-import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { issueStatusProjectionFields, settleActionRequired } from "./issue-display-status.js";
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import {
@@ -591,7 +591,7 @@ export function statusCardService(
         identifier: issues.identifier,
         title: issues.title,
         status: issues.status,
-        displayStatus: issueDisplayStatusSql(),
+        ...issueStatusProjectionFields(companyId),
         priority: issues.priority,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
@@ -604,6 +604,7 @@ export function statusCardService(
         inArray(issues.id, issueIds),
         options.issueReadCondition ?? sql<boolean>`true`,
       ));
+    await settleActionRequired(queryDb, companyId, rows, (row) => row.id);
     return rows.map((row) => ({
       ...row,
       status: row.status as CompanySearchIssueSummary["status"],

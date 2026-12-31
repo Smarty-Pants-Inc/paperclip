@@ -161,6 +161,17 @@ async function loadApprovalLane(
   );
 }
 
+/** Classification flags only: deciding which confirmations survive never needs the card contents. */
+export function interactionSummaryPayload(includeTarget = false) {
+  const { payload } = issueThreadInteractions;
+  return sql<Record<string, unknown>>`jsonb_build_object(
+    ${includeTarget ? sql`'target', ${payload}->'target',` : sql``}
+    'qualityReview', ${jsonbTruthy(sql`${payload}->'qualityReview'`)},
+    'toolAction', ${jsonbTruthy(sql`${payload}->'toolAction'`)},
+    'secretProposal', ${jsonbTruthy(sql`${payload}->'secretProposal'`)},
+    'connectionAuthorization', ${jsonbTruthy(sql`${payload}->'connectionAuthorization'`)})`;
+}
+
 export async function loadInteractionLane(
   options: Pick<
     AttentionSourceLaneOptions,
@@ -168,22 +179,7 @@ export async function loadInteractionLane(
   >,
 ) {
   const { readDb, companyId, summaryOnly, includeQueues, dismissals, questionIssueIds, timing } = options;
-  const interactionPayloadSelect = !summaryOnly
-    ? issueThreadInteractions.payload
-    : includeQueues
-      ? sql<Record<string, unknown>>`jsonb_build_object(
-          'target', ${issueThreadInteractions.payload}->'target',
-          'qualityReview', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'qualityReview'`)},
-          'toolAction', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'toolAction'`)},
-          'secretProposal', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'secretProposal'`)},
-          'connectionAuthorization', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'connectionAuthorization'`)}
-        )`
-      : sql<Record<string, unknown>>`jsonb_build_object(
-          'qualityReview', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'qualityReview'`)},
-          'toolAction', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'toolAction'`)},
-          'secretProposal', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'secretProposal'`)},
-          'connectionAuthorization', ${jsonbTruthy(sql`${issueThreadInteractions.payload}->'connectionAuthorization'`)}
-        )`;
+  const interactionPayloadSelect = summaryOnly ? interactionSummaryPayload(includeQueues) : issueThreadInteractions.payload;
   const rows = questionIssueIds && questionIssueIds.length === 0
     ? []
     : await timing.time("lane_interactions", () =>
@@ -554,6 +550,21 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
   );
 }
 
+/** A card stays with its agent only while that agent can run and dispatch hasn't refused the wake. */
+export async function cardsAwaitingAgent(
+  db: Db, companyId: string, cards: Parameters<typeof addresseeRefusedCardIds>[2],
+  roster?: Awaited<ReturnType<typeof loadCompanyAgents>>,
+) {
+  const ids = new Set(cards.flatMap(card => card.addresseeAgentId ? [card.addresseeAgentId] : []));
+  if (!ids.size) return new Set<string>();
+  const agents = roster ?? await loadCompanyAgents(db, companyId);
+  const byId = new Map(agents.map(agent => [agent.id, agent]));
+  const runnable = new Set([...ids].filter(id => evaluateAgentInvokability(byId.get(id), agents).invokable));
+  const addressed = cards.filter(card => card.addresseeAgentId && runnable.has(card.addresseeAgentId));
+  const refused = await addresseeRefusedCardIds(db, companyId, addressed);
+  return new Set(addressed.filter(card => !refused.has(card.id)).map(card => card.id));
+}
+
 export async function loadCompanyAgents(readDb: Db, companyId: string) {
   return readDb.select({
     id: agents.id, companyId: agents.companyId, name: agents.name,
@@ -648,22 +659,8 @@ async function loadReviewAndInteractionPreLane(
     ]);
 
     const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
-    const invokabilityCache = new Map<string, boolean>();
-    const isAgentInvokable = (agentId: string) => {
-      const cached = invokabilityCache.get(agentId);
-      if (cached !== undefined) return cached;
-      const result = evaluateAgentInvokability(companyAgentMap.get(agentId), companyAgentRows).invokable;
-      invokabilityCache.set(agentId, result);
-      return result;
-    };
-
-    // The dispatch gate refuses an addressee that is not the task's assignee, so
-    // its card reaches a person the same way a card for a stuck agent does.
-    const refusedCardIds = await addresseeRefusedCardIds(readDb, companyId,
-      interactionRows.filter((row) => row.addresseeAgentId !== null && isAgentInvokable(row.addresseeAgentId)));
-    const boardInteractionRows = interactionRows.filter((row) =>
-      row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId) || refusedCardIds.has(row.id),
-    );
+    const awaitingAgent = await cardsAwaitingAgent(readDb, companyId, interactionRows, companyAgentRows);
+    const boardInteractionRows = interactionRows.filter(row => !awaitingAgent.has(row.id));
     const visibleInteractionRows = collapsePendingConfirmationsToNewest(
       boardInteractionRows,
       newestSettledConfirmationAt,

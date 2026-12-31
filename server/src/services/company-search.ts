@@ -1,4 +1,4 @@
-import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { issueDisplayStatusSql, readActionRequired } from "./issue-display-status.js";
 import { externalConversationStateSql } from "./slack-conversation-state.js";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
@@ -668,6 +668,8 @@ export function companySearchService(db: Db) {
           }
         }
         options?.onNextMembershipChange?.(nextMembershipChange);
+        const actions = await readActionRequired(db, companyId, issueRowsRaw.map((row) => row.id));
+        for (const row of issueRowsRaw) row.actionRequired = actions.get(row.id);
         return {
           rows: await enrichIssueSnippets(db, companyId, issueRowsRaw, taskSearch),
           aggregates,

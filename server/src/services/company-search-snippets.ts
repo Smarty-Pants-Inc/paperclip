@@ -28,6 +28,7 @@ export type IssueSearchRow = {
   displayStatus: string;
   /** Ours: the task-detail sign descriptor (null when none). */
   unblockDescriptor?: CompanySearchIssueSummary["unblockDescriptor"];
+  actionRequired?: CompanySearchIssueSummary["actionRequired"];
   priority: string;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;

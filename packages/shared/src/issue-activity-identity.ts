@@ -18,6 +18,17 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** A blocked task can wait on any unhidden, nonterminal child or blocker.
+ * Prefer the committed diff to echoed fields; native transitions use from/to. */
+export function issueUpdateChangesTaskWait(details: unknown): boolean {
+  const update = asRecord(details);
+  if (!update) return false;
+  if (update.toStatus !== undefined && update.toStatus !== update.fromStatus) return true;
+  const fields = asRecord(update.changes) ?? asRecord(update.patch) ?? update;
+  return "parentId" in fields || "hiddenAt" in fields || "blockedByIssueIds" in fields
+    || ("status" in fields && fields.status !== update.previousStatus);
+}
+
 export function issueActivityChangesTaskIdentity(
   action: unknown,
   details: unknown,

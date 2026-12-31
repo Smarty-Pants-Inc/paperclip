@@ -108,6 +108,7 @@ export function issueResult(
     status: row.status as CompanySearchIssueSummary["status"],
     displayStatus: row.displayStatus as CompanySearchIssueSummary["displayStatus"],
     unblockDescriptor: row.unblockDescriptor ?? null,
+    ...(row.actionRequired !== undefined ? { actionRequired: row.actionRequired } : {}),
     priority: row.priority as CompanySearchIssueSummary["priority"],
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,

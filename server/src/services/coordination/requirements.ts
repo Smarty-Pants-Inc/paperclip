@@ -64,6 +64,7 @@ import {
   wakeTasksUnblockedByRequirements,
   type EvaluationBatchContext,
 } from "./evaluation.js";
+import { issueStatusProjectionFields, settleActionRequired } from "../issue-display-status.js";
 
 export { assertAgentCannotWeakenProtectedRequirement, defaultRequirementScopeFinalized };
 
@@ -275,11 +276,14 @@ export async function hydrateRecordRequirementDtosInTx(params: {
       identifier: issues.identifier,
       title: issues.title,
       status: issues.status,
+      ...issueStatusProjectionFields(companyId),
       assigneeAgentId: issues.assigneeAgentId,
     })
     .from(issueRequirementLinks)
     .innerJoin(issues, eq(issues.id, issueRequirementLinks.issueId))
     .where(and(...taskLinkClauses));
+
+  await settleActionRequired(tx as unknown as Db, companyId, taskLinks, (link) => link.issueId);
 
   const tasksByRrId = new Map<string, RecordRequirementLinkedTaskSummary[]>();
   for (const link of taskLinks) {
@@ -289,6 +293,8 @@ export async function hydrateRecordRequirementDtosInTx(params: {
       identifier: link.identifier ?? null,
       title: link.title,
       status: link.status as IssueStatus,
+      displayStatus: link.displayStatus,
+      actionRequired: link.actionRequired,
       assigneeAgentId: link.assigneeAgentId ?? null,
       role: link.role,
     });

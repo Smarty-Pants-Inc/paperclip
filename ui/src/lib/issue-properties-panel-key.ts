@@ -5,6 +5,7 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "id"
   | "status"
   | "displayStatus"
+  | "actionRequired"
   | "priority"
   | "assigneeAgentId"
   | "assigneeUserId"
@@ -23,10 +24,11 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "blocks"
   | "blockedBy"
   | "ancestors"
+  | "relatedWork"
   | "watchdog"
 >;
 
-type IssuePropertiesPanelKeyChild = Pick<Issue, "id" | "updatedAt" | "identifier" | "title">;
+type IssuePropertiesPanelKeyChild = Pick<Issue, "id" | "updatedAt" | "identifier" | "title" | "actionRequired">;
 
 export function buildIssuePropertiesPanelKey(
   issue: IssuePropertiesPanelKeyIssue | null | undefined,
@@ -38,6 +40,7 @@ export function buildIssuePropertiesPanelKey(
     id: issue.id,
     status: issue.status,
     displayStatus: issue.displayStatus,
+    actionRequired: issue.actionRequired,
     priority: issue.priority,
     assigneeAgentId: issue.assigneeAgentId,
     assigneeUserId: issue.assigneeUserId,
@@ -82,6 +85,7 @@ export function buildIssuePropertiesPanelKey(
       title: relation.title,
       status: relation.status,
       displayStatus: relation.displayStatus,
+      actionRequired: relation.actionRequired,
     })),
     blockedBy: (issue.blockedBy ?? []).map((relation) => ({
       id: relation.id,
@@ -89,6 +93,7 @@ export function buildIssuePropertiesPanelKey(
       title: relation.title,
       status: relation.status,
       displayStatus: relation.displayStatus,
+      actionRequired: relation.actionRequired,
     })),
     watchdog: issue.watchdog
       ? {
@@ -104,11 +109,15 @@ export function buildIssuePropertiesPanelKey(
           id: issue.ancestors[0].id,
           identifier: issue.ancestors[0].identifier ?? null,
           title: issue.ancestors[0].title,
+          status: issue.ancestors[0].status,
         }
       : null,
+    relatedSigns: (issue.relatedWork?.outbound ?? []).map(({ issue: related }) =>
+      [related.id, related.status, related.displayStatus, related.actionRequired]),
     childIssues: childIssues.map((child) => ({
       id: child.id,
       updatedAt: String(child.updatedAt),
+      actionRequired: child.actionRequired,
       identifier: child.identifier ?? null,
       title: child.title,
     })),

@@ -4,7 +4,7 @@ import type {
   IssueThreadInteractionResolverPolicyProvenance,
 } from "../constants.js";
 import type { IssueDisplayStatus } from "../constants.js";
-import type { IssueUnblockDescriptor } from "./issue.js";
+import type { IssueUnblockDescriptor, IssueActionRequired } from "./issue.js";
 import type { InboxDismissalKind } from "./inbox-dismissal.js";
 import type { IssueThreadInteraction } from "./issue.js";
 
@@ -42,6 +42,7 @@ export interface AttentionSubject {
   /** Task sign projection, present on issue subjects and related issues. */
   displayStatus?: IssueDisplayStatus;
   unblockDescriptor?: IssueUnblockDescriptor | null;
+  actionRequired?: IssueActionRequired | null;
   kind: AttentionSubjectKind;
   id: string;
   companyId: string;

@@ -1,7 +1,7 @@
 import { and, eq, inArray, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, issues } from "@paperclipai/db";
-import { issueStatusProjectionFields } from "./issue-display-status.js";
+import { issueStatusProjectionFields, settleActionRequired } from "./issue-display-status.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -54,7 +54,7 @@ export async function queryIssuesForRun(
       identifier: issues.identifier,
       title: issues.title,
       status: issues.status,
-      ...issueStatusProjectionFields(),
+      ...issueStatusProjectionFields(run.companyId),
       priority: issues.priority,
     })
     .from(issues)
@@ -67,6 +67,7 @@ export async function queryIssuesForRun(
       ),
     )
     .orderBy(issues.id);
+  await settleActionRequired(db, run.companyId, matchedIssues, (row) => row.issueId);
 
   if (!contextIssueId || activityIssueIds.has(contextIssueId)) {
     return matchedIssues;

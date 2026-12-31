@@ -12,6 +12,7 @@
  * inventory for the mapping. No timing/motion values live here — those are
  * CSS motion tokens in ui/src/index.css.
  */
+import type { TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { RunWorkMark } from "@/api/activity";
 import type { NativeRunReasoningSource } from "@/components/transcript/useNativeRunReasoning";
@@ -757,7 +758,8 @@ export interface TaskChatTurnItem {
 export interface TaskChatTaskCreatedItem {
   id: string;
   kind: "task_created";
-  task: Pick<Issue, "id" | "identifier" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "unblockDescriptor" | "blockedInboxAttention" | "interruption">;
+  task: Pick<Issue, "id" | "identifier" | "title" | "status" | "displayStatus" | "externalConversationState" | "blockerAttention" | "blockedInboxAttention" | "interruption">
+    & Pick<TaskStatusPresentationInput, "actionRequired">;
   isSubtask: boolean;
   originRunId?: string | null;
   atMs?: number;

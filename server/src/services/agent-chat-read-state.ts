@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, issueComments, issueReadStates, issues, type Db } from "@paperclipai/db";
-import { isUuidLike, normalizeAgentUrlKey, type IssueDisplayStatus } from "@paperclipai/shared";
-import { issueDisplayStatusSql } from "./issue-display-status.js";
+import { isUuidLike, normalizeAgentUrlKey, type IssueActionRequired, type IssueDisplayStatus } from "@paperclipai/shared";
+import { issueActionRequiredSql, issueDisplayStatusSql, settleActionRequired } from "./issue-display-status.js";
 import { markdownToPlainText } from "chat";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -243,6 +243,7 @@ export async function listConversationsWithReadState(
 export type ProjectedConversationIssue = Omit<IssueRow, "claimTokenHash"> & {
   claimTokenHash: null;
   displayStatus: IssueDisplayStatus;
+  actionRequired?: IssueActionRequired | null;
   externalConversationState: "active" | "waiting" | null;
 };
 
@@ -338,6 +339,7 @@ export async function getConversationByAgentRefWithReadState(
       ...(includeIssueProjections
         ? {
             displayStatus: sql<IssueDisplayStatus | null>`case when ${issues.id} is null then null else (${issueDisplayStatusSql()}) end`,
+            actionRequired: issueActionRequiredSql(companyId),
           }
         : {}),
     })
@@ -388,7 +390,9 @@ export async function getConversationByAgentRefWithReadState(
       claimTokenHash: null,
       displayStatus: (row as { displayStatus?: IssueDisplayStatus | null }).displayStatus ?? (row.issue.status as IssueDisplayStatus),
       externalConversationState: null,
+      actionRequired: (row as { actionRequired?: IssueActionRequired | null }).actionRequired,
     };
+    await settleActionRequired(db, companyId, [projectedIssue], (issue) => issue.id);
   }
 
   const previews = row.readable

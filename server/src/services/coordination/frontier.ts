@@ -47,6 +47,7 @@ import {
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
 import { refreshRecordRequirementCaches } from "./evaluation.js";
+import { issueStatusProjectionFields, settleActionRequired } from "../issue-display-status.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
 
@@ -471,6 +472,7 @@ export async function inspectWorkFrontier(
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
+          ...issueStatusProjectionFields(companyId),
           assigneeAgentId: issues.assigneeAgentId,
           updatedAt: issues.updatedAt,
         })
@@ -487,6 +489,7 @@ export async function inspectWorkFrontier(
         .orderBy(desc(issues.updatedAt))
         .limit(100);
 
+      await settleActionRequired(tx as unknown as Db, companyId, openIssues, (i) => i.id);
       const openIds = openIssues.map((i) => i.id);
       if (openIds.length > 0) {
         const [linkedRecRows, issueBlockerRows, reqBlockerRows] = await Promise.all([
@@ -608,6 +611,8 @@ export async function inspectWorkFrontier(
             identifier: iss.identifier ?? null,
             title: iss.title,
             status: iss.status as IssueStatus,
+            displayStatus: iss.displayStatus,
+            actionRequired: iss.actionRequired,
             assigneeAgentId: iss.assigneeAgentId ?? null,
             updatedAt: iss.updatedAt.toISOString(),
             linkedRecordIds: linkedRecs.map((r) => r.id),

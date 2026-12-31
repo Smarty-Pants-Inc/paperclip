@@ -224,7 +224,7 @@ function KanbanColumn({
         <span className={cn("text-xs font-semibold uppercase tracking-wide", tone.header)}>
           {statusLabel(status)}
         </span>
-        <span className={cn("count-badge count-status ml-auto text-xs tabular-nums", uiStyle(tone.count, brandChipBadge[issueStatusColor[status] ?? "gray"]))}>
+        <span className={cn("count-badge count-status ml-auto text-xs tabular-nums", uiStyle(tone.count, brandChipBadge[status === "blocked" && !issues.some((issue) => issue.actionRequired) ? "gray" : issueStatusColor[status] ?? "gray"]))}>
           {issues.length}
         </span>
       </div>
