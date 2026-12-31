@@ -1023,6 +1023,8 @@ export async function admitExplicitNativeContinuation(input: {
     && unrecoverableSavedFilesFailure(readSystemRecovery(action.evidence)) !== null);
   const unrecoverable = unrecoverableSource
     ? unrecoverableSavedFilesFailure(readSystemRecovery(unrecoverableSource.evidence)) : null;
+  // Every hold that this message settles, for the task's history.
+  const settledHolds = new Set(actions.map(action => action.id));
   if (actions.length) await db.transaction(async tx => {
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
   // Fork: the stall's own hold can have ended before this message, when a person set the task going. What it promised still holds.
@@ -1040,6 +1042,7 @@ export async function admitExplicitNativeContinuation(input: {
         nextAction: "The conversation goes on from its saved point.", resolutionNote: "person_message_continues_stalled_conversation",
         evidence: { ...action.evidence, explicitUserContinuation: authorization, ...stalled } })
         .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, action.id)));
+      settledHolds.add(action.id);
       continue;
     }
     if (action === endedHold) continue;
@@ -1079,7 +1082,7 @@ export async function admitExplicitNativeContinuation(input: {
   await persistActivity(db, { companyId, actorType: direction ? "agent" : "user", actorId,
     action: "issue.execution_recovery_settled", entityType: "issue", entityId: issueId,
     details: { continuation: retry ? "explicit_user_retry" : "explicit_user_message", ...authorization,
-      recoveryActionIds: actions.map(action => action.id), previousRunIds: sources.map(run => run.id) },
+      recoveryActionIds: [...settledHolds], previousRunIds: sources.map(run => run.id) },
   });
   if (!input.taskRetryRequestId) await retireTaskRetriesContinuedBy(db, { companyId, issueId, agentId,
     sourceRunIds: sources.map(run => run.id) });

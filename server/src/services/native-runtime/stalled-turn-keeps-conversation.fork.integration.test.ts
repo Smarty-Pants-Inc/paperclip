@@ -1403,6 +1403,12 @@ child.on('exit', code => process.exit(code ?? 0));
       const next = await t.openTurn(writer === "Avery" ? t.avery : t.blake, "Please go on.");
       if (writer === "Avery") await expectSameConversation(t, next);
       else expect((await t.read(next)).nativeSessionId).not.toBe((await t.read(run)).nativeSessionId);
+      // The task's history names every hold that the message settled, also the stall's own when it goes on from that one.
+      const [ended] = await t.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, t.companyId),
+        eq(issueRecoveryActions.sourceIssueId, t.issueId), eq(issueRecoveryActions.cause, "stalled_conversation_kept")));
+      const [settled] = await t.db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, t.companyId),
+        eq(activityLog.entityId, t.issueId), eq(activityLog.action, "issue.execution_recovery_settled")));
+      expect((settled!.details as { recoveryActionIds: string[] }).recoveryActionIds.includes(ended!.id)).toBe(writer === "Avery");
       expect(await activeHolds(t)).toEqual([]);
     });
 
