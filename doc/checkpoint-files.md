@@ -11,6 +11,7 @@ node_modules/.bin/tsx scripts/checkpoint-files.ts move "$company" --archive-chec
 node_modules/.bin/tsx scripts/checkpoint-files.ts move "$company" --archive-check "$manifest" --apply
 node_modules/.bin/tsx scripts/checkpoint-files.ts check "$company"
 node_modules/.bin/tsx scripts/checkpoint-files.ts restore "$company"
+node_modules/.bin/tsx scripts/checkpoint-files.ts restore "$company" --archive-check "$manifest"
 node_modules/.bin/tsx scripts/checkpoint-files.ts tidy "$company"
 ```
 
@@ -20,11 +21,32 @@ changes without `--apply`. Only a closed task and a settled successful run
 can qualify. The age defaults to three days (minimum two); task and session
 must both be quiet. Runs with a recovered execution failure or a finalizer
 failure code are excluded even when marked successful. The header is never
-moved or rewritten. An unproved recovery, an unclosed warm owner, a record
+moved or rewritten. An unproved recovery, an unaccounted warm owner, a record
 above 4 MiB or a journal above the 64 MiB inspection bound stays in the
 database. A refused entry is named, following entries are still tried and
 the command exits nonzero. The store must support listing, a single PUT per
 piece, and a verified read of an existing conversation backup.
+
+## When the former servers have stopped
+
+By default a warm writer needs a matching close receipt. An expired lease
+is not proof: the old process may still save. If all server processes that
+started before a known instant have exited, an operator can confirm that
+fact on a preview and again on the actual move:
+
+```sh
+node_modules/.bin/tsx scripts/checkpoint-files.ts move "$company" --archive-check "$manifest" --servers-ended-before "$cutoff"
+node_modules/.bin/tsx scripts/checkpoint-files.ts move "$company" --archive-check "$manifest" --servers-ended-before "$cutoff" --apply
+```
+
+Use UTC, e.g. `2026-01-01T00:00:00Z` (up to six fractional digits).
+Never supply a future time or infer termination from a lease. The command
+prints the operator's confirmation and includes it in the summary. This
+offers an alternative only to the close receipts. There must be no
+unfinished work. All recorded server starts for this run and later runs
+of the session, and every checkpoint row's last write, must be strictly
+before the cutoff. A missing server record contributes no start time.
+These checks run again under the session lock before the swap.
 
 ## Independent comparison
 
@@ -66,8 +88,12 @@ piece before a short, version-fenced swap. An interrupted attempt can leave
 unreferenced sealed files, not a partly moved database journal. After a lost
 commit reply inspect the run before proceeding. `check` verifies live files
 without restoring. `restore` is restartable and preserves newer loose rows
-and explicit removals. Before rollback to an older server, stop all movers,
-restore and require no remaining markers. `tidy` only lists candidates:
+and explicit removals. Supply the original comparison file to restore only
+its listed runs for one company. The digest is validated for format, not
+compared with the new ciphertext. Already restored runs are safe to list
+again. Failures are named; `stillMoved` counts only listed markers. Without
+a file, restore keeps its original scope. Before rollback to an older
+server, stop all movers, restore everything and require no remaining markers. `tidy` only lists candidates:
 database backups can still need an apparently orphaned file.
 
 Starts prefetch the latest successful writer for the selected session, not

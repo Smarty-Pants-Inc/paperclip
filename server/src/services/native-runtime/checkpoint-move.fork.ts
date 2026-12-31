@@ -12,6 +12,7 @@ import { checkpointListing, openCheckpointPiece, pieceGroups, sealPiece, wrapChe
 
 type Candidate = SavedRun & {
   session: string; agent: string; runner: string; reason: string | null;
+  serversEndedBefore?: string;
   snapshot: { identity?: Record<string, unknown> }; recovery: unknown;
 };
 type Row = SavedRecord & { revision: string };
@@ -21,10 +22,32 @@ const MiB = 1024 * 1024;
 export class Refused extends Error {}
 const refuse = (reason: string): never => { throw new Refused(reason); };
 
+// A completed attachment may be saved under a later run's authority.
+// Registration requires that run's own coordinator and boot. Check all
+// recorded starts (including restart claims), not just the current lease.
+// Older installations can lack either the boot registry or the stamp.
+function endedWriters(time?: string) {
+  if (!time) return sql``;
+  const cutoff = sql`${time}::timestamptz`;
+  return sql`when ${cutoff} <= clock_timestamp()
+    and not exists (select from native_runner_checkpoints p
+      where p.run_id=r.id and p.updated_at>=${cutoff})
+    and not exists (select from heartbeat_runs o
+      join native_run_finalizations g on g.run_id=o.id
+      left join controller_instances b on b.boot_id=g.controller_boot_id
+      where o.company_id=r.company_id and o.native_session_id=r.native_session_id
+        and (o.created_at>=r.created_at or o.finished_at>=r.finished_at)
+        and (g.controller_process_started_at>=${cutoff} or b.started_at>=${cutoff}
+          or exists (select from jsonb_array_elements(g.recovery_history) claim
+            left join controller_instances prior on prior.boot_id=claim->>'controllerBootId'
+            where prior.started_at>=${cutoff} or (claim->>'controllerProcessStartedAt')::timestamptz>=${cutoff})))
+    then null`;
+}
+
 // One predicate for the header walk, the manifest and the final check.
-// A warm owner can keep retrying a save indefinitely. Require affirmative
-// closure for that exact boot, not just the absence of a current lease.
-function eligibility(days: number) {
+// Explicit process termination is an alternative to the two close receipts
+// only. An expired lease alone does not prevent a late save.
+function eligibility(days: number, serversEndedBefore?: string) {
   const cutoff = sql`now() - make_interval(hours => ${days * 24}::int)`;
   return sql`case
     when r.id is null or i.id is null then 'missing task or run'
@@ -43,6 +66,7 @@ function eligibility(days: number) {
       and (o.issue_id=r.native_issue_id or o.native_issue_id=r.native_issue_id or o.native_session_id=r.native_session_id)
       and (o.finished_at is null or o.finished_at >= ${cutoff} or o.status in ('queued','running','scheduled_retry')))
       then 'recent or unfinished work'
+    ${endedWriters(serversEndedBefore)}
     when (r.runner_profile_json #>> '{nativeExecutionInput,session,lifecyclePolicy,mode}'='per_turn'
       or (r.runner_profile_json #>> '{nativeExecutionInput,session,lifecyclePolicy,mode}'='warm'
         and f.controller_boot_id is not null and f.failure_detail #>> '{warmSessionClosed,controllerBootId}'=f.controller_boot_id
@@ -55,12 +79,12 @@ function eligibility(days: number) {
     end`;
 }
 
-function candidates(tx: Tx, scope: SQL, days: number) {
+function candidates(tx: Tx, scope: SQL, days: number, serversEndedBefore?: string) {
   return tx.execute<Candidate>(sql`with h as materialized (${scope})
     select h.run_id as "runId", h.company_id as "companyId", r.native_issue_id as "issueId",
       r.native_session_id as session, r.agent_id as agent, r.runner_instance_id as runner,
       r.runner_profile_json->'sessionCheckpoint' as snapshot, r.runner_profile_json->'nativeControllerRecovery' as recovery,
-      ${eligibility(days)} as reason
+      ${eligibility(days, serversEndedBefore)} as reason
     from h left join heartbeat_runs r on r.id=h.run_id and r.company_id=h.company_id
     left join issues i on i.id=r.native_issue_id and i.company_id=h.company_id
     left join native_run_finalizations f on f.run_id=r.id and f.company_id=r.company_id and f.issue_id=r.native_issue_id
@@ -79,10 +103,10 @@ export async function* walk(db: Db, company: string, days: number): AsyncGenerat
   }
 }
 
-export async function candidate(tx: Tx, company: string, id: string, days: number) {
-  const [run] = await candidates(tx, sql`select ${company}::uuid as company_id, ${id}::uuid as run_id`, days);
+export async function candidate(tx: Tx, company: string, id: string, days: number, serversEndedBefore?: string) {
+  const [run] = await candidates(tx, sql`select ${company}::uuid as company_id, ${id}::uuid as run_id`, days, serversEndedBefore);
   if (!run || run.reason) throw new Refused(run?.reason ?? "run missing");
-  return run;
+  return { ...run, serversEndedBefore };
 }
 
 function prove(run: Candidate) {
@@ -130,12 +154,13 @@ async function commit(tx: Tx, run: Candidate, days: number, versions: Map<string
   await tx.execute(sql`select 1 from native_run_finalizations where run_id=${run.runId}::uuid for update`);
   await tx.execute(sql`select 1 from heartbeat_runs where id=${run.runId}::uuid for update`);
   await tx.execute(sql`select 1 from native_runner_checkpoints c where ${owner(run)} and part='header' for update`);
-  const current = await candidate(tx, run.companyId, run.runId, days);
-  prove(current);
-  if (JSON.stringify(current) !== JSON.stringify(run)) refuse("recovery changed");
   const locked = await tx.execute<Version>(sql`select part, ${revision} as revision from native_runner_checkpoints c
     where ${owner(run)} for update`);
   match(versions, locked);
+  // Take a fresh snapshot after every lock wait, including loose parts.
+  const current = await candidate(tx, run.companyId, run.runId, days, run.serversEndedBefore);
+  prove(current);
+  if (JSON.stringify(current) !== JSON.stringify(run)) refuse("recovery changed");
   const wrapped = await local(tx, run, versions.get("header")!, seed, key => wrapCheckpointKey(run, index, key));
   const deleted = await tx.execute(sql`delete from native_runner_checkpoints c where ${owner(run)} and c.part<>'header' returning part`);
   if (deleted.length !== versions.size - 1) refuse("delete count changed");
