@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agents, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
@@ -62,10 +62,12 @@ export async function closedByAwaitedResult(tx: Db, task: Task, wake: Wake, deci
       task.assigneeAgentId !== wake.agentId) return false;
   const [closed] = await tx.select({ id: statusDecisions.id }).from(statusDecisions)
     .innerJoin(issues, and(eq(issues.companyId, statusDecisions.companyId), eq(issues.id, statusDecisions.issueId),
-      eq(issues.lastStatusDecisionId, statusDecisions.id), lte(issues.completedAt, statusDecisions.appliedAt)))
+      eq(issues.lastStatusDecisionId, statusDecisions.id),
+      // A board reopen and close keeps the decision ID but advances the version, even if its clock is behind.
+      sql`${statusDecisions.decisionJson}->'projectedStatusVersion' = to_jsonb(${issues.statusVersion})`))
     .where(and(eq(statusDecisions.companyId, task.companyId), eq(statusDecisions.issueId, task.id),
       eq(statusDecisions.id, task.lastStatusDecisionId), eq(statusDecisions.runId, decision.sourceRunId),
-      eq(statusDecisions.toStatus, "done"), ne(statusDecisions.fromStatus, "done")));
+      eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.toStatus, "done"), ne(statusDecisions.fromStatus, "done")));
   if (!closed) return false;
   const [agent] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.companyId, task.companyId), eq(agents.id, wake.agentId)));
   return !!agent && isHeartbeatWakeOnDemandEnabled(agent) && await savedInputFollowsStops(tx, task, wake.agentId, wake.requestedAt, decision.sourceRunId);
