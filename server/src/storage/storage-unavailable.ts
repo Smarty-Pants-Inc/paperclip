@@ -97,9 +97,20 @@ export function presentStorageFailureMessage(run: { error?: string | null; error
   return run.error;
 }
 
+// A local storage admission deadline is retryable even if no provider
+// request was made. Do not synthesize a provider diagnostic for it.
+export class StorageWaitTimeout extends Error {
+  constructor() { super("Timed out waiting for skill package storage."); }
+}
+
 export function isStorageUnavailableError(error: unknown): boolean {
   const recorded = recordedStorageFailure(error);
-  if (!recorded) return false;
+  if (!recorded) {
+    for (let candidate = error, depth = 0; candidate && depth < 6; candidate = ownValue(candidate, "cause"), depth++) {
+      if (candidate instanceof StorageWaitTimeout) return true;
+    }
+    return false;
+  }
   const { diagnostics } = recorded;
   if (isCredentialRejectionCode(diagnostics.errorCode, diagnostics.httpStatus)) return true;
   const status = diagnostics.httpStatus;

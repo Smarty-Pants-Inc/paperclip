@@ -27668,9 +27668,11 @@ async function createRunnerdBackendWithinSessionClaim(
         : null;
   // A reconnect to a live remote Runner stages nothing unless it relaunches, so
   // it does not wait on this server's skill cache before reaching the Runner.
+  const skillRunSignal = providerArtifactsSignal(predecessorWaitStop(input.execution.binding.runId));
   const runtimeContextSource = "runtimeContext" in input.execution
     ? await prepareRuntimeContextSource(input.db, input.execution.binding, input.execution.runtimeContext,
-      { deferUntilStaged: input.restartRecovery?.kind === "reattach_remote_runner" && remoteRunnerFilesystemRoot !== null,
+      { runSignal: skillRunSignal,
+        deferUntilStaged: input.restartRecovery?.kind === "reattach_remote_runner" && remoteRunnerFilesystemRoot !== null,
         remoteLaunch: remoteRunnerFilesystemRoot !== null && input.restartRecovery?.kind !== "reattach_remote_runner" })
     : null;
   const sourceRuntimeContext = runtimeContextSource?.described ?? null;
@@ -29237,7 +29239,7 @@ async function createRunnerdBackendWithinSessionClaim(
           const bundlesAbsent = runtimeBundlesProbeSkippable;
           runtimeBundlesProbeSkippable = false;
           const skillDelivery = launchScope === "launch" && remoteBinary && remoteNativeArtifacts?.supportsSkillPackages()
-            ? { binary: remoteBinary, workspace: remoteTarget.remoteCwd, packages: new Map() } : undefined;
+            ? { binary: remoteBinary, workspace: remoteTarget.remoteCwd, packages: new Map(), runSignal: skillRunSignal } : undefined;
           await stageRemoteLaunchAssets({
             scope: launchScope,
             bundlesAbsent,

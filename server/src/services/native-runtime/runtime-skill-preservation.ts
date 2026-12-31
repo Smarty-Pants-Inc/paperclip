@@ -580,14 +580,25 @@ export async function rehydratePreservedRuntimeSkill(db: Db, row: Parameters<typ
     }
   });
   if (healthy) return local;
-  return store.withIsolatedPackage(row.companyId, asset.packageSnapshotId, async (root, manifest) => {
-    if (manifest.files.length !== files.length || files.some(file => !manifest.files.some(entry => entry.path === file.path
-      && entry.sha256 === file.sha256 && entry.size === file.size && entry.executable === Boolean(file.mode & 0o111)))) throw new Error("runtime_skill_package_mismatch");
-    // Package storage preserves executable bits; the authenticated native
-    // manifest additionally restores the exact original read/execute mode.
-    for (const file of files) await fs.chmod(path.join(root, file.path), file.mode);
-    const bundle = await materialize(root);
+  // A publisher of this digest may itself need an archive. Take ownership of
+  // the verified tree on the same filesystem, then drop the storage permit
+  // and private DB connection before waiting for the publication lock. The
+  // name is one the cache trim removes after a crash.
+  let temporary: string | undefined;
+  try {
+    const source = await store.withIsolatedPackage(row.companyId, asset.packageSnapshotId, async (root, manifest) => {
+      if (manifest.files.length !== files.length || files.some(file => !manifest.files.some(entry => entry.path === file.path
+        && entry.sha256 === file.sha256 && entry.size === file.size && entry.executable === Boolean(file.mode & 0o111)))) throw new Error("runtime_skill_package_mismatch");
+      for (const file of files) await fs.chmod(path.join(root, file.path), file.mode);
+      temporary = await fs.mkdtemp(path.join(path.dirname(root), ".verify-"));
+      const target = path.join(temporary, "source");
+      await fs.rename(root, target);
+      return target;
+    }, false);
+    const bundle = await materialize(source);
     if (!sameRuntimeSkill({ ...skill, bundle }, asset)) throw new Error("runtime_skill_projection_mismatch");
     return bundle;
-  }, false);
+  } finally {
+    if (temporary) await fs.rm(temporary, { recursive: true, force: true });
+  }
 }

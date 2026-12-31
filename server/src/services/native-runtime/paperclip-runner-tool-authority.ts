@@ -1239,7 +1239,8 @@ export class PaperclipRunnerToolAuthority {
           return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
         }
         const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input, SKILL_FILE_PAGE, async (skill, relative) => {
-          const restored = await rehydratePinnedSkillAssets(this.db, this.binding, { ...runtimeContext, skills: [skill] }, relative);
+          const restored = await rehydratePinnedSkillAssets(this.db, this.binding, { ...runtimeContext, skills: [skill] },
+            relative, undefined, this.#scriptAbortController.signal);
           return restored.skills[0]!;
         }));
         const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;

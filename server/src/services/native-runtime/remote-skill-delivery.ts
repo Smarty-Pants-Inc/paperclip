@@ -3,6 +3,7 @@ import { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference, RuntimeSkillDelivery, RuntimeSkillPackage } from "../../vendor/paperclip-runner/index.js";
+import { withRunSkillIo } from "../skill-package-io-context.js";
 import { skillPackageStore, type StoredSkillVersion } from "../skill-package-store.js";
 import { fullSkillArchive } from "../skill-runtime-receipt.js";
 import { repositoryPolicyPath } from "../skill-repository-package.js";
@@ -56,6 +57,7 @@ export async function authorizedSkillPackage(
 export type RemoteSkillDelivery = {
   binary: string;
   workspace: string;
+  runSignal?: AbortSignal;
   packages: Map<number, AuthorizedSkillPackage>;
 };
 
@@ -90,11 +92,14 @@ export async function deliverSkillPackages(
   if (!missing.length) return;
   const uploads: Upload[] = [];
   try {
-    await stageMissingSkillPackages(packages, missing, stageBatch, async (archiveSha256, sourcePath, signal) => {
-      const id = randomUUID();
-      uploads.push({ archiveSha256, id });
-      await stageFile({ sourcePath, signal, targetPath: posix.join(filesystemRoot, "context", "skill-uploads", id), mode: 0o600 });
-    });
+    // Native launch alone owns this admission. The plugin calls the shared
+    // helper directly. Stage and its fallback share one budget, not two.
+    await withRunSkillIo(delivery.runSignal, stop =>
+      stageMissingSkillPackages(packages, missing, stageBatch, async (archiveSha256, sourcePath, signal) => {
+        const id = randomUUID();
+        uploads.push({ archiveSha256, id });
+        await stageFile({ sourcePath, signal, targetPath: posix.join(filesystemRoot, "context", "skill-uploads", id), mode: 0o600 });
+      }, stop));
     if (!uploads.length) return;
     const requested = missing.flatMap(index => packages.has(index) ? [packages.get(index)!.reference] : []);
     const outstanding = await exchange({ ...request, packages: requested, uploads });
