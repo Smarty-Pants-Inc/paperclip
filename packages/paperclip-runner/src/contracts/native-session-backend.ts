@@ -323,6 +323,9 @@ export interface NativeSession {
     reason: string;
     signal: AbortSignal;
     failureCleanup?: boolean;
+    /** Run/issue cancellation only: allow a racing terminal this long after
+     * an answered interrupt refusal. Silence keeps the ordinary stop limit. */
+    refusedInterruptGraceMs?: number;
   }): NativeSessionCancellation;
   settleCancelledTurn?(input: { turnId: string; reason: string }): Promise<CancelledTurnSettlement | null>;
   resolveRuntimeRequest?(input: {

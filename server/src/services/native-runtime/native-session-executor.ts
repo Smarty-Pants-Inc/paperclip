@@ -15682,6 +15682,7 @@ async function performNativeCancellation(
             const cleanup = active.session.cancel({
               reason,
               signal: cancellationAbort.signal,
+              ...(options?.scope !== "turn" ? { refusedInterruptGraceMs: NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS } : {}),
             }).cleanup;
             let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([

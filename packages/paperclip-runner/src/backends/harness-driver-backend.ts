@@ -476,7 +476,7 @@ class HarnessNativeSession implements NativeSession {
   #betweenTurns = false;
   #endEventWait: ((error: Error) => void) | null = null;
 
-  #limitStoppedTurn() {
+  #limitStoppedTurn(limitMs = STOPPED_TURN_LIMIT_MS) {
     if (this.#stoppedTurnTimer !== null) return;
     const after = (wait: number) => {
       this.#stoppedTurnTimer = setTimeout(() => {
@@ -486,7 +486,7 @@ class HarnessNativeSession implements NativeSession {
       }, wait);
       this.#stoppedTurnTimer.unref?.();
     };
-    after(STOPPED_TURN_LIMIT_MS);
+    after(limitMs);
   }
 
   #clearStoppedTurnLimit() {
@@ -494,7 +494,7 @@ class HarnessNativeSession implements NativeSession {
     this.#stoppedTurnTimer = null;
   }
 
-  /** Fork: the driver's events. After a Stop they are waited for until its limit, two minutes, is over, also when some still come. */
+  /** Fork: after a Stop, wait for events up to its limit, even if some still come. */
   async *#eventsWithinStopLimit(): AsyncIterable<PrpEvent> {
     const events = this.#session.events()[Symbol.asyncIterator]();
     let silent = false;
@@ -909,7 +909,7 @@ class HarnessNativeSession implements NativeSession {
     return this.#withProtocolIntegrity(() => this.#session.settleCancelledTurn?.(input) ?? null);
   }
 
-  cancel(input: { reason: string; signal: AbortSignal; failureCleanup?: boolean }) {
+  cancel(input: Parameters<NonNullable<NativeSession["cancel"]>>[0]) {
     if (input.signal.aborted) {
       throw (
         input.signal.reason ?? new Error("native session cancellation aborted")
@@ -921,6 +921,7 @@ class HarnessNativeSession implements NativeSession {
     if (input.failureCleanup === true) this.#explicitlyCancelled = true;
     else this.revokeTurnPublication();
     const interrupt = this.#session.interrupt;
+    const limit = this.#stoppedTurnTimer;
     return {
       ...(this.terminalDrainTimeoutMs === undefined ? {} : { terminalDrainTimeoutMs: this.terminalDrainTimeoutMs }),
       cleanup:
@@ -931,7 +932,20 @@ class HarnessNativeSession implements NativeSession {
                 reason: input.reason,
                 signal: input.signal,
               }),
-            ),
+            ).catch((error: unknown) => {
+              // A cancelled run cannot publish again. A Runner that refused its
+              // interrupt may never send a terminal. Shorten only this turn's
+              // event wait; the runtime still owns the close and its recovery.
+              const grace = input.refusedInterruptGraceMs;
+              if (grace !== undefined && !input.failureCleanup && this.#stopRequested
+                && limit !== null && this.#stoppedTurnTimer === limit
+                && error instanceof Error && "runnerCommandResult" in error
+                && plainRecord(error.runnerCommandResult)?.code === "command_execution_failed") {
+                this.#clearStoppedTurnLimit();
+                this.#limitStoppedTurn(grace);
+              }
+              throw error;
+            }),
     };
   }
 
