@@ -22,6 +22,7 @@ import type {
 } from "@paperclipai/shared";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../../run-log-store.js";
 import { logActivity, type LogActivityInput } from "../../activity-log.js";
+import { openCopyStore } from "../../run-event-copies/store.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
@@ -85,6 +86,18 @@ type IssueDeletionRow = typeof issueConnectionContentDeletions.$inferSelect;
 type JobRow = Pick<DeletionRow, "id" | "companyId" | "status" | "progress" | "updatedAt" | "requestedAt" | "requestedByActorType" | "requestedByActorId">;
 type JobActivity = Pick<LogActivityInput, "action" | "entityType" | "entityId" | "details">;
 
+function noEventCopies(companyId: string) {
+  return sql`not exists (select from heartbeat_run_event_copies where company_id=${companyId})
+    and not exists (select from heartbeat_run_event_shortenings where company_id=${companyId})`;
+}
+
+class CopyHold extends Error {}
+
+async function checkNotes(db: Db, companyId: string) {
+  const [row] = await db.execute(sql`select 1 where ${noEventCopies(companyId)}`);
+  if (!row) throw new CopyHold("run_event_copies_present");
+}
+
 type JobStore<Row extends JobRow> = {
   load(id: string): Promise<Row | undefined>;
   scope(row: Row): Scope;
@@ -92,7 +105,7 @@ type JobStore<Row extends JobRow> = {
   save(tx: Db, row: Row, progress: Progress, waitMs: number | null): Promise<Row | undefined>;
   finish(tx: Db, row: Row, now: Date): Promise<Row | undefined>;
   activity(row: Row, counts: ToolConnectionContentDeletionCounts): JobActivity | null;
-  fail(row: Row, message: string): Promise<void>;
+  fail(row: Row, message: string, notBefore?: Date): Promise<void>;
 };
 
 type Scope = {
@@ -654,6 +667,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       ));
     if (saved.length > 0) await withdrawRunTasks(db, companyId, [runId]);
     for (const asset of saved) {
+      await checkNotes(db, companyId);
       await storage().deleteObject(companyId, asset.objectKey, { signal, allVersions: true });
       await db.delete(assets).where(and(eq(assets.id, asset.id), eq(assets.companyId, companyId)));
     }
@@ -800,14 +814,15 @@ export function createConnectionContentDeletion(db: Db, deps: {
         eq(toolConnectionContentDeletions.id, row.id),
         eq(toolConnectionContentDeletions.status, "pending"),
         eq(toolConnectionContentDeletions.updatedAt, row.updatedAt),
+        noEventCopies(row.companyId),
         sql`${toolConnectionContentDeletions.progress}->>'phase' = 'done' and coalesce(${toolConnectionContentDeletions.progress}->>'waiting', 'false') <> 'true'`,
       ))
       .returning())[0],
     activity: (row, counts) => ({ action: "tool_connection.content_deleted", entityType: "tool_connection", entityId: row.connectionId, details: { ...counts } }),
-    fail: async (row, message) => {
+    fail: async (row, message, notBefore) => {
       await db
         .update(toolConnectionContentDeletions)
-        .set({ attempts: sql`${toolConnectionContentDeletions.attempts} + 1`, lastError: message, updatedAt: new Date() })
+        .set({ notBefore, attempts: sql`${toolConnectionContentDeletions.attempts} + 1`, lastError: message, updatedAt: new Date() })
         .where(and(eq(toolConnectionContentDeletions.id, row.id), eq(toolConnectionContentDeletions.status, "pending")));
     },
   };
@@ -838,6 +853,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         eq(issueConnectionContentDeletions.id, row.id),
         eq(issueConnectionContentDeletions.status, "pending"),
         eq(issueConnectionContentDeletions.updatedAt, row.updatedAt),
+        noEventCopies(row.companyId),
         sql`${issueConnectionContentDeletions.progress}->>'phase' = 'done' and coalesce(${issueConnectionContentDeletions.progress}->>'waiting', 'false') <> 'true'`,
       ))
       .returning())[0],
@@ -848,10 +864,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
       return { action: open > 0 ? "issue.connection_content_deletion_incomplete" : "issue.connection_content_deleted",
         entityType: "issue", entityId: row.issueId, details: { ...counts } };
     },
-    fail: async (row, message) => {
+    fail: async (row, message, notBefore) => {
       await db
         .update(issueConnectionContentDeletions)
-        .set({ attempts: sql`${issueConnectionContentDeletions.attempts} + 1`, lastError: message, updatedAt: new Date() })
+        .set({ notBefore, attempts: sql`${issueConnectionContentDeletions.attempts} + 1`, lastError: message, updatedAt: new Date() })
         .where(and(eq(issueConnectionContentDeletions.id, row.id), eq(issueConnectionContentDeletions.status, "pending")));
     },
   };
@@ -899,7 +915,9 @@ export function createConnectionContentDeletion(db: Db, deps: {
     const progress = readProgress(job);
     const deletedAt = job.requestedAt.toISOString();
     if (progress.currentRun?.stage === "log") {
+      await checkNotes(db, scope.companyId);
       const removedLog = await removeRunLog(scope.companyId, progress.currentRun.id, signal);
+      await checkNotes(db, scope.companyId);
       const removedResults = await removeSavedResults(scope.companyId, progress.currentRun.id, signal);
       if (removedLog || removedResults) progress.currentRun.changed = true;
     }
@@ -917,6 +935,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
     }
     return db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
+      await checkNotes(tx, scope.companyId);
       const done = progress.phase === "invocations" ? await invocationsStep(tx, scope, progress, deletedAt)
         : progress.phase === "events" ? await eventsStep(tx, scope, progress, deletedAt)
           : progress.phase === "auditEvents" ? await auditEventsStep(tx, scope, progress, deletedAt)
@@ -944,7 +963,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
     return db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const done = await store.finish(tx, job, new Date());
-      if (!done) return null;
+      if (!done) {
+        await checkNotes(tx, job.companyId);
+        return null;
+      }
       const activity = store.activity(job, counts);
       if (activity) {
         await logActivity(tx, {
@@ -964,6 +986,18 @@ export function createConnectionContentDeletion(db: Db, deps: {
     if (!loaded || loaded.status !== "pending") return loaded ?? null;
     let job: Row = loaded;
     try {
+      // After a database restore there may be a file but no longer a note.
+      // Any subsequent upload must commit its note before it can start.
+      await checkNotes(db, job.companyId);
+      let found = false;
+      try {
+        if (storage().provider === "s3") {
+          const copies = openCopyStore();
+          try { found = await copies.any(job.companyId, AbortSignal.any([signal, AbortSignal.timeout(15_000)])); }
+          finally { copies.close(); }
+        }
+      } catch { throw new CopyHold("run_event_copy_listing_failed"); }
+      if (found) throw new CopyHold("run_event_copies_present");
       while (!signal.aborted) {
         const current = readProgress(job);
         if (current.phase === "done" && !current.waiting) return await complete(store, job);
@@ -973,6 +1007,10 @@ export function createConnectionContentDeletion(db: Db, deps: {
       }
       return job;
     } catch (error) {
+      if (error instanceof CopyHold) {
+        await store.fail(job, error.message, new Date(Date.now() + 3_600_000));
+        return store.load(job.id);
+      }
       if (error instanceof ProgressConflict) return null;
       await store.fail(job, error instanceof Error ? error.message.slice(0, 500) : "content deletion failed");
       throw error;

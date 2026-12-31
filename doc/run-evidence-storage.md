@@ -7,7 +7,8 @@ It adds no payload table, per-record SQL, or database-to-object compactor.
 Structured events default to the existing `heartbeat_run_events` database path.
 Native events committed there before a Runner ACK still provide the recovery
 source for an interrupted canonical native log export. That path adds no event
-copy or payload write.
+copy or payload write. A separate, optional copy of the event rows of finished
+runs is described in [run-event-copies.md](run-event-copies.md).
 When native object logging uses runtime observability credentials, their log
 redaction values are registered once in the existing encrypted run-secret
 registry. This is bounded redaction metadata, not a transcript copy or a
