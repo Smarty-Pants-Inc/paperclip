@@ -62,8 +62,7 @@ import {
 import { ExecutionStageDecisionCard } from "../ExecutionStageDecisionCard";
 import { useExecutionPolicy } from "../../hooks/useExecutionPolicy";
 import {
-  areAutomaticMonitorChecksPaused,
-  canCheckIssueMonitorNow,
+  monitorPauseReason,
   formatMonitorAbsolute,
   formatMonitorAbsoluteFull,
   formatMonitorEta,
@@ -1393,8 +1392,8 @@ export function IssueProperties({
   const monitorLastTriggeredAt = issue.monitorLastTriggeredAt ?? monitorState?.lastTriggeredAt ?? null;
   const monitorServiceName = executionPolicy?.monitor?.serviceName ?? monitorState?.serviceName ?? null;
   const monitorNotes = executionPolicy?.monitor?.notes ?? monitorState?.notes ?? null;
-  const monitorPaused = areAutomaticMonitorChecksPaused(issue);
-  const canCheckMonitorNow = canCheckIssueMonitorNow(issue, monitorServiceName);
+  const monitorPaused = monitorPauseReason(issue, monitorServiceName);
+  const canCheckMonitorNow = !monitorPaused;
   const monitorNow = useMonitorCountdown(monitorPaused ? null : monitorNextCheckAt);
   const monitorRelative = monitorNextCheckAt ? formatMonitorEta(monitorNextCheckAt, monitorNow) : null;
   const monitorIsDueNow = monitorRelative === "due now";
@@ -1406,7 +1405,7 @@ export function IssueProperties({
       : "None";
   const monitorSecondary = monitorNextCheckAt
     ? monitorPaused
-      ? canCheckMonitorNow ? "Check now to request a manual check" : "Resume this task to continue checking"
+      ? monitorPaused
       : monitorIsDueNow
       ? "checking momentarily…"
       : `${formatMonitorAbsolute(monitorNextCheckAt, {}, monitorNow)}${monitorIsOverdue ? " · fires on next tick" : monitorAttemptCount > 0 ? ` · Attempt ${monitorAttemptCount}` : ""}`

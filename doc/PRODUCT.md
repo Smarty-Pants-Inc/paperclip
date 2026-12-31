@@ -184,14 +184,14 @@ status, and the monitor banner shows when the next check is due.
 While a task-linked run is queued or running, hide its monitor banner and
 composer notice. For a check the agent scheduled itself, keep both hidden until
 an hour after the last message from a person, even if the run ends sooner.
-Overdue checks, review requests, paused checks and system waits still appear
-as usual. The schedule and **Check now** in task properties are unchanged.
+Overdue checks, checks on blocked tasks, review requests, paused checks and
+system waits still appear as usual. The schedule and **Check now** in task properties are unchanged.
 
-Automatic monitor checks pause when a task is blocked. A person can use Check now
-to request one check of a retained monitor through normal execution admission.
-Dependencies, recovery, pause, budgets and ownership still apply. Provider-usage
-recovery stays paused until the task resumes. A check that
-cannot start reports that result instead of claiming it was queued.
+Blocking a task keeps its existing one-shot check. At the deadline the assignee
+can check even with open dependencies; the check does not resolve them. A person
+can bring the same check forward with **Check now**. A pause, stop or execution
+recovery hold keeps the check pending, and the task explains why. Provider-usage
+recovery waits until the task resumes. Budget and ownership checks still apply.
 
 When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses

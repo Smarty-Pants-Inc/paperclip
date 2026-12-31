@@ -273,12 +273,13 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: null });
   });
 
-  it("lets a human check a blocked task without resuming automatic checks", async () => {
+  it("lets a human bring a blocked check forward before its automatic deadline", async () => {
     const f = await fixture();
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issue.id));
-    expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 0, enqueued: 0, skipped: 0 });
+    const before = new Date(dueAt.getTime() - 1);
+    expect(await f.scheduler.tickTimers(before)).toEqual({ checked: 0, enqueued: 0, skipped: 0 });
     expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
-    await expect(f.scheduler.triggerIssueMonitor(f.issue.id, { now, actorType: "user", actorId: "board-user" }))
+    await expect(f.scheduler.triggerIssueMonitor(f.issue.id, { now: before, actorType: "user", actorId: "board-user" }))
       .resolves.toMatchObject({ outcome: "triggered" });
     expect(f.deps.enqueueWakeup).toHaveBeenCalledExactlyOnceWith(f.agent.id, expect.objectContaining({
       source: "on_demand", requestedByActorType: "user", requestedByActorId: "board-user",

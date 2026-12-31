@@ -178,7 +178,7 @@ export function scheduledIssueMonitorWait(
   agentId: string,
 ): string | null {
   if (issue.assigneeAgentId !== agentId || issue.assigneeUserId ||
-      !["in_progress", "in_review"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
+      !["in_progress", "in_review", "blocked"].includes(issue.status) || !issue.monitorNextCheckAt) return null;
   const monitor = normalizeIssueExecutionPolicy(issue.executionPolicy)?.monitor;
   if (!monitor || monitor.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME ||
       Date.parse(monitor.nextCheckAt) !== issue.monitorNextCheckAt.getTime()) return null;
@@ -239,7 +239,7 @@ export async function verifyIssueMonitorWake(
       eq(issues.companyId, input.companyId),
       eq(issues.assigneeAgentId, input.agentId),
       isNull(issues.assigneeUserId),
-      inArray(issues.status, ["in_progress", "in_review"]),
+      inArray(issues.status, ["in_progress", "in_review", "blocked"]),
     ))
     .where(and(
       eq(agentWakeupRequests.companyId, input.companyId),

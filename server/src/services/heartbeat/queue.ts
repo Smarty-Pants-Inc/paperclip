@@ -15,6 +15,7 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
+import { blockedMonitorHoldSql } from "../blocked-monitor.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
@@ -6438,6 +6439,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             } : undefined,
           });
           const { blocker: executionBlocker, ownsReconstruction: ownsReconstructionContinuation } = recovery;
+          // A booked check must not turn a blocked task's recovery hold into
+          // a fresh continuation. Leave its original deadline with the monitor
+          // worker, which parks on this recovery action until it changes.
+          if (issue.status === "blocked" && issueStateGuard?.monitorNextCheckAt !== undefined) {
+            if (executionBlocker) {
+              issueStateGuard.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
+              return skippedWake("execution_reconciliation_required");
+            }
+            const [current] = await tx.select({ hold: blockedMonitorHoldSql() }).from(issues)
+              .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+            if (current?.hold) return skippedWake("monitor_held");
+          }
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: (continuationWait ?? unnamedExecutionWait(null)).message,
           };

@@ -15,6 +15,8 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "hiddenAt"
   | "labelIds"
   | "executionPolicy"
+  | "monitorHold"
+  | "executionBlocker"
   | "executionState"
   | "executionWorkspaceId"
   | "executionWorkspacePreference"
@@ -66,6 +68,8 @@ export function buildIssuePropertiesPanelKey(
         }
       : null,
     executionPolicy: issue.executionPolicy ?? null,
+    monitorHold: issue.monitorHold ?? null,
+    waitingForRecovery: issue.status === "blocked" && Boolean(issue.executionBlocker),
     executionState: issue.executionState
       ? {
           status: issue.executionState.status,

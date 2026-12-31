@@ -1,3 +1,4 @@
+import { blockedMonitorHoldSql } from "../blocked-monitor.js";
 import { textAsUuid } from "../../database-id-filter.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -859,6 +860,7 @@ export function createHeartbeatScheduling(
             ...monitorMetadata,
             ...reviewRecoveryContext,
             source: input.activitySource,
+            ...(claimed.status === "blocked" ? { blockedMonitor: true } : {}),
           },
           requestedByActorType: input.actorType,
           requestedByActorId: input.actorId,
@@ -1066,8 +1068,8 @@ export function createHeartbeatScheduling(
       // ordinary wake admission. It must not consume a blocked task's monitor.
       throw conflict("Resume this task before checking provider usage.", { code: "blocked_quota_monitor" });
     }
-    // A human can request one check of a blocked task. Admission still owns
-    // dependencies, recovery, pause and budget gates; automatic ticks stay idle.
+    // Only a person can bring a blocked check forward. Automatic delivery
+    // below has its own due-time gate; it never calls this manual entry point.
     const allowedStatuses = actorType === "user"
       ? ["in_progress", "in_review", "blocked"]
       : ["in_progress", "in_review"];
@@ -1094,6 +1096,7 @@ export function createHeartbeatScheduling(
             isNull(issues.assigneeUserId),
             sql`${issues.assigneeAgentId} is not null`,
             inArray(issues.status, allowedStatuses),
+            sql`${blockedMonitorHoldSql()} is null`,
             or(
               isNull(issues.monitorWakeRequestedAt),
               lt(issues.monitorWakeRequestedAt, staleClaimThreshold),
@@ -1122,10 +1125,32 @@ export function createHeartbeatScheduling(
     });
   }
 
+  function automaticMonitorStatus() {
+    return and(inArray(issues.status, ["in_progress", "in_review", "blocked"]),
+      sql`${blockedMonitorHoldSql()} is null`);
+  }
+
+  // A restart can uncover a backlog. All workers pick the same oldest check
+  // per company. Between scans, the pending claim and then the wake receipt
+  // cover the first second, including a second server starting mid-dispatch.
+  function blockedCheckSlot(now: Date) {
+    const since = new Date(now.getTime() - 1000).toISOString();
+    return sql`("issues"."status" <> 'blocked' or (
+      not exists (select from ${issues} busy where busy.company_id = "issues"."company_id"
+        and busy.monitor_next_check_at is not null and busy.status = 'blocked'
+        and busy.monitor_wake_requested_at > ${since}::timestamptz)
+      and not exists (select from ${agentWakeupRequests} wake where wake.company_id = "issues"."company_id"
+        and wake.requested_at > ${since}::timestamptz and wake.requested_by_actor_id = 'heartbeat_scheduler'
+        and wake.reason = 'issue_monitor_due' and wake.payload->>'blockedMonitor' = 'true')))`;
+  }
+
   async function tickDueIssueMonitors(now: Date, canContinue: () => boolean) {
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
-    const dueMonitors = await db
-      .select(issueMonitorDispatchColumns)
+    const candidates = db
+      .select({ id: issues.id, companyId: issues.companyId, status: issues.status,
+        at: issues.monitorNextCheckAt, updatedAt: issues.updatedAt,
+        position: sql<number>`row_number() over (partition by ${issues.companyId}, ${issues.status}
+          order by ${issues.monitorNextCheckAt}, ${issues.updatedAt}, ${issues.id})`.as("position") })
       .from(issues)
       .innerJoin(companies, eq(companies.id, issues.companyId))
       .where(
@@ -1137,14 +1162,18 @@ export function createHeartbeatScheduling(
           eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
-          inArray(issues.status, ["in_progress", "in_review"]),
+          automaticMonitorStatus(),
+          blockedCheckSlot(now),
           or(
             isNull(issues.monitorWakeRequestedAt),
             lt(issues.monitorWakeRequestedAt, staleClaimThreshold),
           ),
         ),
       )
-      .orderBy(asc(issues.monitorNextCheckAt), asc(issues.updatedAt))
+      .as("due");
+    const dueMonitors = await db.select().from(candidates)
+      .where(sql`${candidates.status} <> 'blocked' or ${candidates.position} = 1`)
+      .orderBy(asc(candidates.at), asc(candidates.updatedAt), asc(candidates.id))
       .limit(50);
 
     let triggered = 0;
@@ -1169,7 +1198,9 @@ export function createHeartbeatScheduling(
               eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
               isNull(issues.assigneeUserId),
               sql`${issues.assigneeAgentId} is not null`,
-              inArray(issues.status, ["in_progress", "in_review"]),
+              eq(issues.status, due.status),
+              automaticMonitorStatus(),
+              blockedCheckSlot(now),
               or(
                 isNull(issues.monitorWakeRequestedAt),
                 lt(issues.monitorWakeRequestedAt, staleClaimThreshold),
@@ -1193,7 +1224,9 @@ export function createHeartbeatScheduling(
           actorId: "heartbeat_scheduler",
           agentId: null,
           runId: null,
-          clearOnClientError: true,
+          // A pause or stop can race the claim. Retain the blocked check
+          // through admission refusals and use the normal deferral backoff.
+          clearOnClientError: claimed.status !== "blocked",
           activitySource: "scheduled",
         });
         if (result.outcome === "triggered") triggered += 1;
@@ -1224,7 +1257,7 @@ export function createHeartbeatScheduling(
       .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
         sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(monitorWakeHeldByManualPause()),
         isNull(issues.assigneeUserId),
-        sql`${issues.assigneeAgentId} is not null`, inArray(issues.status, ["in_progress", "in_review"])));
+        sql`${issues.assigneeAgentId} is not null`, automaticMonitorStatus()));
 
     return row?.at == null ? null : new Date(row.at).getTime();
   }

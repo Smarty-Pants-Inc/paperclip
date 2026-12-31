@@ -20,8 +20,7 @@ import { cn } from "@/lib/utils";
 import { CONTINUATION_WAIT_LABEL, isContinuationReason } from "@/lib/runRetryState";
 import { useContinuationPlacement } from "./task-chat/TaskChatStatusContext";
 import {
-  areAutomaticMonitorChecksPaused,
-  canCheckIssueMonitorNow,
+  monitorPauseReason,
   deriveMonitorState,
   formatMonitorAbsolute,
   formatMonitorEta,
@@ -76,6 +75,7 @@ export function buildMonitorSurfaceCopy(
   hasActiveRun = false,
   quietUntil: number | null = null,
   continuation = isContinuationReason(scheduledRetryReason),
+  pauseReason = monitorPauseReason({ status: issueStatus }, derived.serviceName),
 ): MonitorSurfaceCopy | null {
   if (!isWaitingMonitorState(derived.state) || !derived.nextCheckAt) return null;
   if (derived.source === "monitor" && hasActiveRun) return null;
@@ -87,18 +87,14 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
-  if (derived.source === "monitor" && areAutomaticMonitorChecksPaused({ status: issueStatus })) {
-    const canCheckNow = canCheckIssueMonitorNow({ status: issueStatus }, derived.serviceName);
-    const hint = canCheckNow
-      ? "This task is blocked. You can ask the agent to check now."
-      : "Resume this task to continue checking.";
+  if (derived.source === "monitor" && pauseReason) {
     return {
       bannerTitle: "Automatic checks paused",
       stripTitle: "Automatic checks paused",
-      bannerMeta: [hint],
-      stripMeta: [hint],
+      bannerMeta: [pauseReason],
+      stripMeta: [pauseReason],
       tone: "info",
-      checkUnavailable: !canCheckNow,
+      checkUnavailable: true,
     };
   }
 
@@ -254,7 +250,9 @@ export function buildMonitorSurfaceCopy(
       // message is answered now; "Resumes in 2h" read as if the task were asleep.
       bannerTitle = isScheduledRetryOnly ? `Agent resumes ${eta}` : "You can write any time";
       stripTitle = isScheduledRetryOnly ? `Resumes ${eta}` : "You can write any time";
-      if (!isScheduledRetryOnly) statusHint = `The agent also checks back by itself ${eta}`;
+      if (!isScheduledRetryOnly) statusHint = issueStatus === "blocked"
+        ? `The agent will check once ${eta}, even while this task is blocked.`
+        : `The agent also checks back by itself ${eta}`;
       break;
     case "due-now":
       bannerTitle = isScheduledRetryOnly ? "Agent retry due now" : "Waiting on monitor — due now";
@@ -303,7 +301,7 @@ function useMonitorSurfaceCopy(
   const nextCheckAt = useMemo(() => {
     const derived = deriveMonitorState(issue);
     if (derived.source === "scheduled-retry" && placement) return null;
-    return derived.source === "monitor" && areAutomaticMonitorChecksPaused(issue) ? null : derived.nextCheckAt;
+    return derived.source === "monitor" && monitorPauseReason(issue, derived.serviceName) ? null : derived.nextCheckAt;
   }, [issue, placement]);
   const quietUntil = useMemo(() => monitorQuietUntil(issue, comments), [issue, comments]);
   const now = useMonitorCountdown(nextCheckAt, quietUntil);
@@ -311,7 +309,8 @@ function useMonitorSurfaceCopy(
     const derived = deriveMonitorState(issue, now);
     if (derived.source === "scheduled-retry" && placement && placement !== "strip") return null;
     return buildMonitorSurfaceCopy(derived, now, scheduled?.scheduledRetryReason,
-      pendingPullRequestReviews, issue.status, hasActiveRun, quietUntil, placement === "strip");
+      pendingPullRequestReviews, issue.status, hasActiveRun, quietUntil, placement === "strip",
+      monitorPauseReason(issue, derived.serviceName));
   }, [issue, now, scheduled, pendingPullRequestReviews, hasActiveRun, quietUntil, placement]);
 }
 
