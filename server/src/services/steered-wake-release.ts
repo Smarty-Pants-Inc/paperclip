@@ -487,7 +487,9 @@ export async function carryHeldInput(db: Db, input: { companyId: string; runId: 
     await tx.update(heartbeatRuns).set({ contextSnapshot: { ...record(run?.context), carriedQuestionCommentIds } })
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     const at = new Date().toISOString();
-    for (const commentId of ids) settlements[commentId] = { ...(owed.includes(commentId) ? { carried: input.runId } : { skipped: "not_owed" }), cardId: input.cardId, at };
+    // A message given back before keeps that record beside the new one.
+    for (const commentId of ids) settlements[commentId] = { ...(owed.includes(commentId) ? { carried: input.runId } : { skipped: "not_owed" }), cardId: input.cardId, at,
+      ...(settlements[commentId] ? { earlier: settlements[commentId] } : {}) };
     await tx.update(heartbeatRuns).set({ resultJson: { ...result, cardHoldSettlements: settlements } })
       .where(and(eq(heartbeatRuns.id, source!.id), eq(heartbeatRuns.companyId, input.companyId)));
     return carriedQuestionCommentIds;

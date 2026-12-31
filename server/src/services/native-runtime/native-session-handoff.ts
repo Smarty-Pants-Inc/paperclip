@@ -25,9 +25,11 @@ const STORED_REPLY_LIMIT = 20;
 
 export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
 
-export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): () => Promise<string | null> {
+export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0],
+  /** Fork: the messages this run carries and its own text lacks. Asked at the first turn: they are chosen after the loader is made. */
+  carried: () => string[] = () => []): () => Promise<string | null> {
   let packet: Promise<string | null> | undefined;
-  return () => packet ??= buildNativeSessionHandoff(input);
+  return () => packet ??= buildNativeSessionHandoff({ ...input, carriedCommentIds: carried() });
 }
 
 /** Deterministic background, never a substitute for the current authorized wake. */
@@ -88,6 +90,8 @@ export function renderNativeSessionHandoff(input: {
 export async function buildNativeSessionHandoff(input: {
   db: Db; companyId: string; issueId: string; agentId: string; before: Date;
   throughCommentId?: string | null; excludeCommentIds?: string[];
+  /** Fork: in the history also where the end or the exclusions above would leave them out. A new conversation has not heard them. */
+  carriedCommentIds?: string[];
   /** Fork: only what belongs to these runs: their messages, their answers and cards, and what was written from `since` on, up to
    * `throughCommentId`. What was written after that still waits for its own turn. The runs' own answers can be newer.
    * A card belongs to them also when they brought its answer (`cardIds`), or when it was answered since, whoever had asked. Not the one that
@@ -121,6 +125,8 @@ export async function buildNativeSessionHandoff(input: {
     linkDirection: sql<string | null>`${issueComments.metadata} #>> '{primaryAgentLink,direction}'`,
   };
   const through = cutoff ? sql`(${issueComments.createdAt}, ${issueComments.id}) <= (${cutoff.createdAt.toISOString()}::timestamptz, ${cutoff.id}::uuid)` : missing && input.throughCommentId ? sql`false` : undefined;
+  const carried = input.carriedCommentIds ?? [];
+  const excluded = (input.excludeCommentIds ?? []).filter(id => !carried.includes(id));
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
     isNull(issueComments.conversationSessionGeneration),
     // Ours: the card-wait line is the product's pointer to a card, not conversation history (it has no author and would
@@ -131,7 +137,7 @@ export async function buildNativeSessionHandoff(input: {
     lte(issueComments.createdAt, input.before),
     missing ? or(inArray(issueComments.createdByRunId, missing.runIds), missing.commentIds.length ? inArray(issueComments.id, missing.commentIds) : undefined,
       and(gte(issueComments.createdAt, missing.since), through, or(isNotNull(issueComments.authorUserId), isNotNull(issueComments.authorAgentId)))) : undefined,
-    input.excludeCommentIds?.length ? notInArray(issueComments.id, input.excludeCommentIds) : undefined,
+    excluded.length ? notInArray(issueComments.id, excluded) : undefined,
     // A message moved to a later slot may be older than the active prompt.
     // Don't put still-waiting input in the handoff as if it were history.
     issue.conversationAgentId ? sql`not exists (select 1 from ${agentWakeupRequests}
@@ -141,7 +147,7 @@ export async function buildNativeSessionHandoff(input: {
         and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
         and ${agentWakeupRequests.payload} ? ${WAKE_DISPATCH_SLOT}::text)` : undefined,
     boundary ? sql`(${issueComments.createdAt}, ${issueComments.id}) > (${boundary.createdAt.toISOString()}::timestamptz, ${boundary.id}::uuid)` : undefined,
-    missing ? undefined : through);
+    missing ? undefined : through && carried.length ? or(through, inArray(issueComments.id, carried)) : through);
   const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',

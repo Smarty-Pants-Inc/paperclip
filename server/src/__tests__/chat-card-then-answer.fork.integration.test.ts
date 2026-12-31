@@ -532,8 +532,13 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     ["the Runner refuses the saved session", { turns: 2, unattachable: 1, newSession: true }],
     ["the server cancels its run before it starts", { turns: 2, cancels: "the server" }],
     ["the person stops its run before it starts", { turns: 1, cancels: "the person" }],
-  ] as Array<[string, { turns: number; falls?: Array<Fell["events"]>; unattachable?: number; cancels?: "the server" | "the person"; newSession?: true }]>)(
+    ["the answer comes after it and the answer's turn falls", { turns: 3, falls: [failedTurn()], late: true }],
+    ["the answer comes after it and the model is overloaded", { turns: 3, falls: [OVERLOADED], newSession: true, late: true }],
+    ["the answer comes after it and the Runner is lost", { turns: 3, falls: [LOST], newSession: true, late: true }],
+    ["the answer comes after it and the answer's turn stops at the Runner's receipt limit", { turns: 3, falls: [FULL], newSession: true, late: true }],
+  ] as Array<[string, { turns: number; falls?: Array<Fell["events"]>; unattachable?: number; cancels?: "the server" | "the person"; newSession?: true; late?: true }]>)(
     "the person answers while the asking turn runs, and then %s: each message gets one reply, with the answer", async (_name, plan) => {
+    let asking = "";
     const f = await chat();
     const asked = Promise.withResolvers<void>();
     const falls = [...plan.falls ?? []];
@@ -542,6 +547,8 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
         asked.resolve();
         await turn.read();
         await turn.card("questions", "Which colour?", {}, async card => {
+          asking = card.id;
+          if (plan.late) return;
           if (plan.cancels) closeProcessRunAdmission();
           unattachable = plan.unattachable ?? 0;
           await f.answer(card.id);
@@ -556,6 +563,10 @@ describeEmbeddedPostgres("a chat turn that puts up a card (cross-process work ON
     const first = await f.send("Where do the beans go?");
     await asked.promise;
     const second = await f.sendInto("And the peas?");
+    if (plan.late) {
+      await f.ended();
+      await f.answer(asking);
+    }
     const runs = () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, card: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'interactionId'` })
       .from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId)).orderBy(asc(heartbeatRuns.createdAt));
     if (plan.cancels) {

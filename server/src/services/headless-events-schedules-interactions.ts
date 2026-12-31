@@ -1095,10 +1095,11 @@ async function resolveInteractionOnIssue(
       && (await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id })).length > 0;
     // Ours: a plain yes or no rides on that input's wake instead, so that the agent has both in one turn.
     const heldInputRestored = restoredHere && (cardMayReturnHeldInput(updatedInteraction) || decisionGoesWithHeldInput(updatedInteraction));
-    // A question its own chat turn held input on, or may still hold it on (the turn still has the chat), answered here: the answer goes through
-    // the same durable delivery as the respond route, whose wake is the one successor. The later wake below is not made.
+    // A question its own chat turn held input on, or may still hold it on (the turn still has the chat and this route wakes the agent for the answer), answered
+    // here: the answer goes through the same durable delivery as the respond route, whose wake is the one successor. The later wake below is not made.
     const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)
       && (Boolean(issue.conversationAgentId) && issue.executionRunId === updatedInteraction.sourceRunId
+          && policyAllowsAssigneeResume
         || await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
           runId: updatedInteraction.sourceRunId! }));
     if (answerDelivered) {
