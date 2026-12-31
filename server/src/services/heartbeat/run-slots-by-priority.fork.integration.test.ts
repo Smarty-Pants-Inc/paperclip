@@ -218,6 +218,46 @@ describe("a free place goes to the most important waiting task", () => {
     expect(line([run("b", "busy"), run("n", "paused", { agentIdle: true, agentRoom: 0 })])).toEqual(["b", "n"]);
   });
 
+  it("gives a turn that a lost machine or this server cut off its place back before every new start of its priority", async () => {
+    const many = { runtimeConfig: { heartbeat: { maxConcurrentRuns: 9 } } }, busy = await agent(many);
+    await db.insert(heartbeatRuns).values({ companyId: company, agentId: busy, status: "running", invocationSource: "automation",
+      triggerDetail: "system", startedAt: new Date() });
+    /** A task whose agent already had these turns on it, oldest first; the next one waits. */
+    const after = async (turns: object[], o: Parameters<typeof waits>[1] = {}, priority: Priority = "high") => {
+      const run = await waits(priority, { agentId: busy, ...o });
+      let minute = 60 + turns.length;
+      for (const turn of turns) await db.insert(heartbeatRuns).values({ companyId: company, agentId: busy, issueId: run.issueId, status: "failed",
+        invocationSource: "automation", triggerDetail: "system", createdAt: new Date(Date.now() - 86_400_000 + 60_000 * -minute--), startedAt: new Date(),
+        finishedAt: new Date(), contextSnapshot: { issueId: run.issueId }, ...turn });
+      return run.runId;
+    };
+    const crash = { errorCode: "native_provider_process_crashed" };
+    const old = await after([]), idle = (await waits("high")).runId, critical = await after([], {}, "critical");
+    const failed = await after([crash, { errorCode: "adapter_failed" }]), stopped = await after([{ status: "cancelled", errorCode: "cancelled" }]);
+    const quota = await after([{ errorCode: "provider_limit_wait" }]), done = await after([crash, { status: "succeeded" }]);
+    const other = await after([{ ...crash, agentId: await agent() }]), unstarted = await after([{ ...crash, startedAt: null }]);
+    const always = await after([crash, crash, crash]), lesser = await after([crash], {}, "medium");
+    const crashed = await after([{ status: "succeeded" }, crash]), restarted = await after([crash, { status: "interrupted", errorCode: "process_lost" }]);
+    const lost = await after([{ errorCode: "adapter_failed", resultJson: { nativeRunnerLost: { openCalls: 1 } } }]);
+    const machine = await after([crash, crash, { status: "succeeded" }, { errorCode: "environment_provider_unavailable" }]);
+    vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "50");
+    const waiting = await readRunsWaitingForSlot(db, { cutoff: null }), cut = [crashed, restarted, lost, machine];
+    expect(waiting.filter(run => run.cutOff).map(run => run.id)).toEqual([lesser, ...cut]);
+    expect(lineUpForSlots(waiting, new Set()).map(run => run.id))
+      .toEqual([critical, ...cut, idle, old, failed, stopped, quota, done, other, unstarted, always, lesser]);
+  }, 120_000);
+
+  it("puts a cut-off run before an idle agent's first, never past a person's word or a higher priority", () => {
+    const run = (id: string, agentId: string, o: object = {}) => ({ id, agentId, priority: "high", person: false, agentIdle: false, agentRoom: 1, cutOff: null, ...o });
+    const line = (runs: object[]) => lineUpForSlots(runs as never, new Set()).map(entry => entry.id);
+    expect(line([run("b", "busy"), run("i", "idle", { agentIdle: true }), run("x", "busy", { cutOff: true }), run("c", "busy", { priority: "critical" }), run("p", "busy", { person: true })]))
+      .toEqual(["p", "c", "x", "i", "b"]);
+    // Its cut-off run puts the idle agent to work, so its older one is not lifted, too.
+    expect(line([run("b", "busy"), run("i1", "idle", { agentIdle: true }), run("i2", "idle", { agentIdle: true, cutOff: true })])).toEqual(["i2", "b", "i1"]);
+    expect(line([run("b", "busy"), run("f", "full", { agentRoom: 0, cutOff: true })])).toEqual(["b", "f"]);
+    expect(line([run("p1", "busy", { person: true }), run("p2", "busy", { person: true, cutOff: true })])).toEqual(["p1", "p2"]);
+  });
+
   it("asks who goes first before an agent goes on with its own next task", async () => {
     const [turn] = await works(1), s = server(1);
     const older = await waits("medium"), next = await waits("medium", { agentId: turn!.agentId }), critical = await waits("critical");
