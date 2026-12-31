@@ -69,17 +69,22 @@ function hintsAfterCommit(db: Db, client: ReturnType<typeof createDb>["$client"]
     if (gone.length > 0) void readAnewIfFallen(gone);
   };
   async function readAnewIfFallen(bootIds: string[]) {
-    // When the database stands still, every lease runs out and every server sees all others gone. Those that live renew it.
-    await new Promise(resolve => setTimeout(resolve, RUN_START_HANDOVER_RENEW_MS + 1_000).unref());
-    if (stopped) return;
-    try {
+    for (;;) {
+      // When the database stands still, every lease runs out and every server sees all others gone. Those that live renew it.
+      await new Promise(resolve => setTimeout(resolve, RUN_START_HANDOVER_RENEW_MS + 1_000).unref());
+      if (stopped) return;
+      const asked = Date.now();
       // A server that leaves in order gives its lease back. One that fell only lets it run out.
       const fallen = await client<{ boot_id: string }[]>`select boot_id from controller_instances
-        where boot_id = any(${bootIds}) and (fenced_at is not null or dispatch_lease_expires_at <= clock_timestamp())`;
-      if (fallen.length === 0) return;
+        where boot_id = any(${bootIds}) and (fenced_at is not null or dispatch_lease_expires_at <= clock_timestamp())`.catch(() => null);
+      // A late answer comes from the standstill itself, before the others could renew. Reading everything then would be the
+      // worst moment, and nobody could read before it ended.
+      if (!fallen || Date.now() - asked > 1_000) continue;
+      if (fallen.length === 0 || stopped) return;
       logger.info({ bootIds: fallen.map(row => row.boot_id) }, "another server fell; reading this server's queues anew for hints it could no longer send");
-    } catch (err) { logger.warn({ err, bootIds }, "could not see how another server ended; reading this server's queues anew"); }
-    reconcileDatabaseWorkNotifications(db, { everything: true });
+      reconcileDatabaseWorkNotifications(db, { everything: true });
+      return;
+    }
   }
   look();
   const unsubscribe = subscribeRunControllerReadiness(look);
