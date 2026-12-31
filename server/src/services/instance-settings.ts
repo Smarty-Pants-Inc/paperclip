@@ -68,10 +68,15 @@ import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitch
 
 const DEFAULT_SINGLETON_KEY = "default";
 type LinkSwitches = Pick<typeof instanceSettings.$inferSelect, "primaryAgentLinksStopped" | "primaryAgentLinksEnabled">;
-type EverydayRow = Omit<typeof instanceSettings.$inferSelect, keyof LinkSwitches>;
-/** What every log line and every run reads. The switches of links are not in it: only links and the settings page need them. */
-const { primaryAgentLinksStopped: _linksStopped, primaryAgentLinksEnabled: _linksEnabled, ...EVERYDAY_COLUMNS } = getTableColumns(instanceSettings);
-const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
+type ServerControls = LinkSwitches & Pick<typeof instanceSettings.$inferSelect, "automaticUpdates" | "updateChannel">;
+type EverydayRow = Omit<typeof instanceSettings.$inferSelect, keyof ServerControls>;
+/** Keep server controls out of the cached row read by every run and log line. */
+const {
+  primaryAgentLinksStopped, primaryAgentLinksEnabled, automaticUpdates, updateChannel, ...EVERYDAY_COLUMNS
+} = getTableColumns(instanceSettings);
+const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema
+  .omit({ automaticUpdates: true, updateChannel: true })
+  .strip();
 const instanceExperimentalSettingsStorageSchema = instanceExperimentalSettingsSchema.strip();
 const TRUTHY_RUNTIME_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
 
@@ -502,12 +507,14 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   // back to the schema default (see stripOperatorGeneralEchoes).
   const operatorDefaults = getOperatorSettingDefaults(options.runtimeEnv ?? process.env);
 
-  type StoredSettings = Pick<EverydayRow, "general"> & Partial<LinkSwitches>;
+  type StoredSettings = Pick<EverydayRow, "general"> & Partial<ServerControls>;
   type StoredExperimental = Pick<EverydayRow, "experimental"> & Partial<LinkSwitches>;
 
   function toGeneralView(row: StoredSettings): InstanceGeneralSettings {
     return {
       ...applyOperatorGeneralDefaults(normalizeGeneralSettings(row.general), operatorDefaults),
+      ...(row.automaticUpdates !== undefined ? { automaticUpdates: row.automaticUpdates } : {}),
+      ...(row.updateChannel !== undefined ? { updateChannel: row.updateChannel } : {}),
       // Absent => links run; only carry through the kill switch while it is on.
       ...(row.primaryAgentLinksStopped ? { primaryAgentLinksStopped: true } : {}),
     };
@@ -537,7 +544,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     return experimental;
   }
 
-  function toInstanceSettings(row: EverydayRow & Partial<LinkSwitches>, experimental = toExperimentalView(row)): InstanceSettings {
+  function toInstanceSettings(row: EverydayRow & Partial<ServerControls>, experimental = toExperimentalView(row)): InstanceSettings {
     return {
       id: row.id,
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
@@ -595,13 +602,22 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     return row ?? { primaryAgentLinksStopped: false, primaryAgentLinksEnabled: false };
   }
 
+  // General and full settings reads include all four columns without widening link-only reads.
+  async function readServerControls(runner: Pick<Db, "select"> = db): Promise<ServerControls> {
+    const [controls] = await runner.select({
+      primaryAgentLinksStopped, primaryAgentLinksEnabled, automaticUpdates, updateChannel,
+    }).from(instanceSettings).where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+    if (!controls) throw new Error("Instance settings row missing");
+    return controls;
+  }
+
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
     return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
   }
 
   return {
-    get: async (readOptions?: { withLinkSwitches?: boolean }): Promise<InstanceSettings> =>
-      toInstanceSettings({ ...await getCachedRow(), ...(readOptions?.withLinkSwitches ? await readLinkSwitches() : {}) }),
+    get: async (readOptions?: { withServerControls?: boolean }): Promise<InstanceSettings> =>
+      toInstanceSettings({ ...await getCachedRow(), ...(readOptions?.withServerControls ? await readServerControls() : {}) }),
 
     /** The guard and the kill switch of links between a person's primary agents, as they are now. */
     getLinkSwitches: async (runner: Pick<Db, "select"> = db): Promise<{ enabled: boolean; stopped: boolean }> => {
@@ -652,10 +668,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     },
 
     getGeneral: async (
-      readOptions?: { db?: InstanceSettingsWriteDb; withLinkSwitches?: boolean },
+      readOptions?: { db?: InstanceSettingsWriteDb; withServerControls?: boolean },
     ): Promise<InstanceGeneralSettings> => {
       const row = await getCachedRow(readOptions?.db);
-      return toGeneralView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
+      return toGeneralView(readOptions?.withServerControls ? { ...row, ...await readServerControls(readOptions.db) } : row);
     },
 
     getExperimentalReadOnly: async (runner: Pick<Db, "select"> = db): Promise<InstanceExperimentalSettingsWithManaged> => {
@@ -691,13 +707,14 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       // Every General writer replaces one JSON object, even if it only changes an unrelated field.
       // Read it under the row lock. The first writer's upsert takes the same lock when there was no row.
       const current = await getOrCreateRow(runner, true);
+      const { automaticUpdates, updateChannel, ...generalPatch } = patch;
       const storedGeneral = normalizeGeneralSettings(current.general);
       // A full-GET echo carries the overlaid operator value for a field the
       // user never chose; stripping it keeps the overlay strictly read-time,
       // so changing or unsetting the variable later still takes effect.
       const nextGeneral = stripOperatorGeneralEchoes(
         storedGeneral,
-        normalizeGeneralSettings({ ...storedGeneral, ...patch,
+        normalizeGeneralSettings({ ...storedGeneral, ...generalPatch,
           ...(patch.runSlotsByModel ? { runSlotsByModel: mergeModelSlots(storedGeneral.runSlotsByModel, patch.runSlotsByModel) } : {}),
         }),
         operatorDefaults,
@@ -713,7 +730,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const [updated] = await runner
         .update(instanceSettings)
         .set({
-          general: { ...nextGeneral, ...(typeof runSlotsByModelChangedAt === "number" ? { runSlotsByModelChangedAt } : {}) },
+          // A channel or opt-out change leaves the original JSON (including unknown keys) untouched.
+          ...(Object.keys(generalPatch).length ? {
+            general: { ...nextGeneral, ...(typeof runSlotsByModelChangedAt === "number" ? { runSlotsByModelChangedAt } : {}) },
+          } : {}),
+          automaticUpdates,
+          updateChannel,
           // Written only by a save that names it: no other save, and no older build, touches the kill switch.
           ...(Object.hasOwn(patch, "primaryAgentLinksStopped") ? { primaryAgentLinksStopped: patch.primaryAgentLinksStopped === true } : {}),
           updatedAt: now,
