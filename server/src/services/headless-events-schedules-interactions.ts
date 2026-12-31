@@ -77,6 +77,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { beforeCardDecision } from "./message-credential.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, decisionGoesWithHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { withholdHeldAnswers } from "./held-answer-reads.js";
@@ -742,6 +743,8 @@ async function resolveInteractionOnIssue(
       sourceCommentId: string | null;
       actor: HeadlessActorContext;
     }) => Promise<void>;
+    /** Fork: the kind of sign-in that decides (message-credential.ts). */
+    credential?: string | null;
   } = {},
 ): Promise<InteractionView> {
   enforceHeadlessScopes(actor, { action: "interactions.resolve" });
@@ -764,6 +767,7 @@ async function resolveInteractionOnIssue(
       issue,
       actor,
     );
+    await beforeCardDecision(tx as unknown as Db, { userId: actor.userId, agentId: actor.agentId }, issue, opts.credential);
 
     let interaction: typeof issueThreadInteractions.$inferSelect | undefined;
     if (input.interactionId) {
@@ -1317,6 +1321,7 @@ export async function createSchedule(
       entityId: inserted!.id,
       details: {
         target: normalizedTarget,
+        ...(targetIssueId ? { issueId: targetIssueId } : {}),
         nextRunAt: nextRunAt.toISOString(),
         intervalMs,
         ...(reminderForUserId ? { forChatOwner: true } : {}),
@@ -1571,7 +1576,7 @@ export async function cancelSchedule(
       entityType: "scheduled_board_post",
       entityId: row.id,
       details: {
-        ...(masked ? {} : { target: row.target }),
+        ...(masked ? {} : { target: row.target, ...(row.issueId ? { issueId: row.issueId } : {}) }),
         // A reason code only: company activity names no one and no conversation.
         ...(cancelledByOther ? { reason: SCHEDULE_CANCELLED_BY_OTHER } : {}),
       },

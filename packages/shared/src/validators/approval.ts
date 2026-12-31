@@ -7,6 +7,8 @@ export const createApprovalSchema = z.object({
   requestedByAgentId: z.string().guid().optional().nullable(),
   payload: z.record(z.string(), z.unknown()),
   issueIds: z.array(z.string().guid()).optional(),
+  /** Set by the requester: only the person's own click decides this approval, never a main agent deciding for them. */
+  ownClickRequired: z.boolean().optional(),
 });
 
 export type CreateApproval = z.infer<typeof createApprovalSchema>;

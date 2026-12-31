@@ -82,10 +82,9 @@ export type BoardActor = {
 
 export type SeededCompany = { companyId: string; userId: string; actor: BoardActor };
 
-/** Creates a company whose board user holds company-scoped read and write grants. */
-export async function seedCompanyWithBoardAccess(db: Db, name: string): Promise<SeededCompany> {
+/** Creates a company whose board user holds company-scoped read and write grants: a new user's id, or one who signed up. */
+export async function seedCompanyWithBoardAccess(db: Db, name: string, userId = `user-${randomUUID()}`): Promise<SeededCompany> {
   const companyId = randomUUID();
-  const userId = `user-${randomUUID()}`;
   await db.insert(companies).values({
     id: companyId,
     name: `${name} ${companyId}`,

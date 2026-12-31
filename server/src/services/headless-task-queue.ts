@@ -765,6 +765,9 @@ export async function claimTask(
           claimAttemptCount: nextAttemptCount,
           leaseExpiresAt: leaseExpiresAt.toISOString(),
           holderProfile: updated!.claimHolderProfile,
+          // Fork: a claim can take a task out of review (issue-review-policy.ts).
+          fromStatus: lockedIssue.status,
+          toStatus: updated!.status,
         },
       });
 
@@ -1100,6 +1103,7 @@ export async function releaseTaskClaim(
       details: {
         claimEpoch: Number(updated!.claimEpoch ?? 0),
         status: nextStatus,
+        previousStatus: issue.status,
         ...(finalChannel ? { channel: finalChannel.path } : {}),
       },
     });
@@ -1379,6 +1383,8 @@ export async function completeTaskClaim(
       details: {
         claimEpoch: Number(updated!.claimEpoch ?? 0),
         ...(input.prUrl ? { prUrl: input.prUrl } : {}),
+        fromStatus: issue.status,
+        toStatus: updated!.status,
       },
     });
 

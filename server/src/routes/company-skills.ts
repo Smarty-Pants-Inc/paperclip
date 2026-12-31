@@ -975,6 +975,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
             details: {
               title: created.title,
               identifier: created.identifier,
+              status: created.status,
               harnessKind: "skill_test",
               source: "company_skill_test_run",
               skillId,

@@ -11,6 +11,7 @@ import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrim
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { PrimaryAgentLinks } from "@/components/primary-agent/PrimaryAgentLinks";
 import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
+import { OwnerAgentAnswersControl } from "@/components/primary-agent/OwnerAgentAnswersControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -1370,7 +1371,7 @@ export function AgentDetail() {
       {activeView === "overview" && <PrimaryAgentLinks agent={agent} />}
 
       {activeView === "instructions" && (
-        <div><SmartiesListingControl agent={agent} />
+        <div><SmartiesListingControl agent={agent} /><OwnerAgentAnswersControl agent={agent} />
         <AgentLook agent={agent} onSave={(appearance) => agentsApi.update(agent.id, { appearance }, agent.companyId).then((saved) => { // Not headerUpdate: after a rename elsewhere it moves the page and drops unsaved text.
           queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : undefined); // undefined leaves other pages alone, with any read they are due.
           return queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(saved.id) });

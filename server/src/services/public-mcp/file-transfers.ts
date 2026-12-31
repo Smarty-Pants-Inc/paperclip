@@ -9,6 +9,7 @@ import { logger } from "../../middleware/logger.js";
 import type { StorageService } from "../../storage/types.js";
 import { authorizationService } from "../authorization.js";
 import { issueService } from "../issues.js";
+import { beforeChatPartChange } from "../message-credential.js";
 import { prepareExternalDeliverablePublication, readExternalDeliverablePublication } from "../native-runtime/external-deliverable-publication.js";
 import { logActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -182,6 +183,8 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
         companyId: upload.companyId, issueId: upload.taskId, ...session, uploadId: upload.id,
         workSessionId: row.workSessionId!, filename: upload.originalFilename, byteSize: bytes.length, sha256: digest,
       }) : undefined;
+      // Fork: the assistant's file is in the chat, so no turn reads the messages there as only the person's own (message-credential.ts).
+      if (!session && !upload.attachmentId) await beforeChatPartChange(tx as unknown as Db, { type: "board", source: "mcp_oauth" }, issue);
       const result = upload.attachmentId
         ? await attachmentAccess(current, upload.attachmentId, tx as unknown as Db, row.workSessionId ?? undefined)
         : await issueService(tx as unknown as Db).createAttachment({ issueId: upload.taskId, ...stored!, createdByUserId: session ? null : current.grant.userId, createdByAgentId: session?.agentId, createdByRunId: session?.runId });

@@ -119,6 +119,8 @@ export function primaryAgentService(db: Db) {
     return {
       companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false,
       listed: row?.primaryAgentListed ?? true,
+      // Present when the person's own switch is on; the switch route always states it.
+      ...(row?.primaryAgentAnswersEnabled ? { answersEnabled: true } : {}),
     };
   }
   return {
@@ -144,6 +146,31 @@ export function primaryAgentService(db: Db) {
           entityType: "user_preference", entityId: userId, details: { listed },
         });
         return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+      });
+      if (result.publication) publishActivity(result.publication);
+      return result.preference;
+    },
+    /**
+     * The person's own switch: their current primary agent may answer the cards and approvals that are theirs, and read
+     * their Inbox, in a run their own chat message started (off by default). The route lets only the signed-in person
+     * reach this, for their own row. It writes no grant and touches none: the read right is decided at each read.
+     * One activity record names the person and the new choice.
+     */
+    async setAnswersEnabled(companyId: string, userId: string, enabled: boolean) {
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if ((locked?.primaryAgentAnswersEnabled ?? false) === enabled) {
+          return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled }, publication: null };
+        }
+        await tx.update(userCompanyPreferences).set({ primaryAgentAnswersEnabled: enabled, updatedAt: new Date() })
+          .where(preferenceWhere(companyId, userId));
+        const { publication } = await persistActivity(txDb, {
+          companyId, actorType: "user", actorId: userId, action: "primary_agent.answers_updated",
+          entityType: "user_preference", entityId: userId, details: { enabled },
+        });
+        return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled }, publication };
       });
       if (result.publication) publishActivity(result.publication);
       return result.preference;

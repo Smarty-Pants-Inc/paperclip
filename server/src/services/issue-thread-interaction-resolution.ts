@@ -20,6 +20,29 @@ export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
   "interaction_governed_action_denied",
   "review_policy_denied",
   "interaction_conversation_owner_required",
+  // A person's own primary agent answering a card of theirs (their switch on): the refusals of that check.
+  "delegation_not_enabled",
+  "inbox_management_disabled",
+  "inbox_agent_not_allowed",
+  "card_raised_by_owner_agent",
+  "card_raised_by_person",
+  "not_recorded_as_theirs",
+  "newer_than_their_message",
+  "person_wrote_again",
+  "person_wrote_on_it",
+  "approval_requester_excluded",
+  "own_click_required",
+  "change_consent_his_own",
+  "app_question_his_own",
+  "approval_without_linked_task",
+  "origin_not_person",
+  "origin_mixed",
+  "origin_limited_credential",
+  "origin_steered",
+  "origin_goal",
+  "origin_decided_since",
+  "origin_ended",
+  "origin_unproven",
 ] as const;
 
 export type IssueThreadInteractionResolutionDenialCode =
@@ -36,6 +59,13 @@ export type IssueThreadInteractionResolverActor =
        * the bound user's latest comment. It never makes the agent a human.
        */
       relayedHumanUserId?: string | null;
+      /**
+       * Set only by the answer routes after the owner-primary-agent check passed: this agent is the current primary
+       * agent of this person, the person's own switch is on, the person's own message started this run, the card
+       * is the person's and none of their primary agents raised it. It never makes the agent a human, and the
+       * addressee wake and the review-attention classifier never set it.
+       */
+      ownerPrimaryAgentForUserId?: string | null;
     }
   | { type: "system"; systemId: string };
 
@@ -61,6 +91,8 @@ export type IssueThreadInteractionResolverAudienceInput = {
     effectiveResolverPolicy: IssueThreadInteractionResolverPolicy | string;
     effectiveResolverPolicySource?: string | null;
     resolverPolicyProvenance?: string | null;
+    /** The asker's own marker: only a person answers the card, never an agent, not even as the relay of their reply. */
+    ownClickRequired?: boolean | null;
   };
   /**
    * A server-derived restriction owned by a binding flow such as issue review.
@@ -78,7 +110,7 @@ export type IssueThreadInteractionResolverAudienceDecision =
       allowed: true;
       effectiveResolverPolicy: IssueThreadInteractionCanonicalResolverPolicy;
       reason: "allow_anyone" | "allow_addressee" | "allow_human" | "allow_system" | "allow_human_override"
-        | "allow_relayed_human";
+        | "allow_relayed_human" | "allow_owner_primary_agent";
     }
   | {
       allowed: false;
@@ -91,6 +123,7 @@ export type IssueThreadInteractionResolverAudienceDecision =
         | "interaction_creator_excluded"
         | "interaction_addressee_mismatch"
         | "interaction_governed_action_denied"
+        | "own_click_required"
         | "review_policy_denied"
       >;
       message: string;
@@ -200,6 +233,9 @@ export function addressedHumanOnlyDenialMessage(addresseeName: string | null | u
     + "and do not ask the person asking to accept or decline it.";
 }
 
+export const OWN_CLICK_REQUIRED_MESSAGE =
+  "The asker marked this card for the person's own click; no agent can answer it for them.";
+
 /**
  * The single pure audience evaluator for issue-thread interaction resolution.
  * Resource access, run validation, containment, and current-target checks must
@@ -296,6 +332,63 @@ export function evaluateIssueThreadInteractionResolverAudience(
       code: "interaction_governed_action_denied",
       message: "This interaction is bound to a governed action that requires independent authorization",
     };
+  }
+
+  // Before every road an agent has: its own answer, an answer for its person, and the relay of a person's chat reply.
+  if (input.interaction.ownClickRequired) {
+    return {
+      allowed: false,
+      effectiveResolverPolicy,
+      status: 403,
+      code: "own_click_required",
+      message: OWN_CLICK_REQUIRED_MESSAGE,
+    };
+  }
+
+  const ownerUserId = input.actor.ownerPrimaryAgentForUserId?.trim() || null;
+  if (ownerUserId) {
+    // The person's own primary agent answers for them: what the person could answer, minus the agent's own card.
+    if (input.interaction.addresseeUserId && input.interaction.addresseeUserId !== ownerUserId) {
+      return {
+        allowed: false,
+        effectiveResolverPolicy,
+        status: 403,
+        code: "interaction_human_only",
+        message: addressedHumanOnlyDenialMessage(null, false),
+        details: { addresseeUserId: input.interaction.addresseeUserId, askerIsNotAddressee: false },
+      };
+    }
+    if (
+      input.interaction.createdByAgentId === input.actor.agentId
+      || (Boolean(input.interaction.sourceRunId) && input.interaction.sourceRunId === input.actor.runId)
+    ) {
+      return {
+        allowed: false,
+        effectiveResolverPolicy,
+        status: 403,
+        code: "interaction_creator_excluded",
+        message: "This issue-thread interaction was raised by this agent or its run, so it cannot answer it for the person",
+      };
+    }
+    if (creatorExcluded && input.interaction.createdByUserId === ownerUserId) {
+      return {
+        allowed: false,
+        effectiveResolverPolicy,
+        status: 403,
+        code: "interaction_creator_excluded",
+        message: "This issue-thread interaction requires a resolver other than its creator",
+      };
+    }
+    if (
+      reviewRestrictionExcludesActor(additionalRestriction, { type: "agent", id: input.actor.agentId })
+      || reviewRestrictionExcludesActor(additionalRestriction, { type: "user", id: ownerUserId })
+    ) {
+      return reviewPolicyDeniedDecision(
+        effectiveResolverPolicy,
+        additionalRestriction?.excludedActor !== null,
+      );
+    }
+    return { allowed: true, effectiveResolverPolicy, reason: "allow_owner_primary_agent" };
   }
 
   if (effectiveResolverPolicy === "human_only") {
@@ -423,7 +516,8 @@ export function issueThreadInteractionAttentionAgentAllowed(input: {
     ? input.interaction.sourceRunId ?? "attention-owner-creator-run"
     : "attention-owner-non-source-run";
   return evaluateIssueThreadInteractionResolverAudience({
-    actor: { type: "agent", agentId: input.agentId, runId: attentionRunId },
+    // Never the owner-primary-agent pass: a card for a person stays in that person's Inbox until someone answers it.
+    actor: { type: "agent", agentId: input.agentId, runId: attentionRunId, ownerPrimaryAgentForUserId: null },
     interaction: input.interaction,
     additionalRestriction: input.additionalRestriction,
     governedAction: input.governedAction,

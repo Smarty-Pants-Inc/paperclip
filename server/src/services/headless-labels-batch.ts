@@ -601,6 +601,7 @@ export async function createBatchIssuesPlan(
           entityId: inserted!.id,
           details: {
             identifier,
+            status: inserted!.status,
             channel: channel?.path ?? null,
             batchKey: task.key,
             blockedByIssueIds: blockerIds,

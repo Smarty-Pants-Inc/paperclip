@@ -32,6 +32,7 @@ import { listStalledDependencies } from "../services/recovery/blocker-stall-wake
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { beforeChatPartChange, messageCredentialOf, signedBy, withoutSenderCredential } from "../services/message-credential.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -83,7 +84,7 @@ import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, policiesDifferBesidesMonitor, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
-import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
+import type { IssuePrivacyConstraints, IssueThreadInteraction, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { nativeReviewResumeOffer, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
@@ -288,7 +289,21 @@ import type { StorageService } from "../storage/types.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
 import * as serviceIndex from "../services/index.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
-import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
+import { attentionHandledDetails, attentionHandledFor, ownerPrimaryAgentHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
+import {
+  evaluateOwnerPrimaryAgentAnswer,
+  type OwnerPrimaryAgentInteractionCard,
+} from "../services/owner-primary-agent-answers.js";
+import { logActivityAfterCommit } from "../services/activity-log.js";
+
+/** A person's own primary agent answering for that person, after the owner-primary-agent check passed. */
+type OwnerPrimaryAgentAnswer = {
+  forUserId: string;
+  agentId: string;
+  runId: string;
+  originCommentId: string;
+  audienceReason: string;
+};
 import {
   accessService,
   agentService,
@@ -554,12 +569,13 @@ import {
 import {
   addressedHumanOnlyDenialMessage,
   evaluateIssueThreadInteractionResolverAudience,
+  issueThreadInteractionResolutionError,
   conversationInteractionResponderAllowed,
   issueThreadInteractionAttentionAgentAllowed,
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { assertAgentChatAddressee, resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js"; // Fork: the chat addressee rule.
+import { assertAgentChatAddressee, resolveSelectedSuggestedTasks, type InteractionResolutionMutationOptions } from "../services/issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
@@ -2850,6 +2866,8 @@ async function queueResolvedInteractionContinuationWakeup(input: {
   workspaceRefreshReason?: string | null;
   newlyResolvedItemIds?: string[];
   idempotencyKey?: string | null;
+  /** The person a person's own primary agent answered for: the wake names the agent, for that person. */
+  answeredForUserId?: string | null;
 }) {
   if (!input.issue.assigneeAgentId || isClosedIssueStatus(input.issue.status))
     return;
@@ -3022,6 +3040,7 @@ async function queueResolvedInteractionContinuationWakeup(input: {
           ? { paperclipAgentMessage: rejectionAgentMessage }
           : {}),
         ...(reviewPathContext ?? {}),
+        ...(input.answeredForUserId ? { answeredForUserId: input.answeredForUserId } : {}),
         mutation: "interaction",
       },
       idempotencyKey:
@@ -6975,19 +6994,24 @@ export function issueRoutes(
       addresseeUserId?: string | null;
       kind: string;
       status: string;
+      createdAt: Date | string;
       payload?: unknown;
     },
     runId: string | null,
     // Candidate only: resolveConfirmationFromComment re-verifies the comment
     // and re-runs this audience under its locks before any mutation.
     relayedHumanUserId?: string | null,
+    // Only the answer routes (accept, reject, respond, verdicts, decision) let a
+    // person's own primary agent answer that person's card (their switch on).
+    options: { ownerAnswer?: boolean } = {},
   ) {
     const reviewRestriction = await resolvePendingReviewInteractionRestriction(
       issue,
       interaction,
     );
     const resolverPolicyRestriction = reviewRestriction?.restriction ?? null;
-    if (reviewRestriction?.binding === "legacy") {
+    const deferLegacyReviewCheck = options.ownerAnswer === true && req.actor.type === "agent";
+    if (reviewRestriction?.binding === "legacy" && !deferLegacyReviewCheck) {
       await assertPendingReviewInteractionVerdictAllowed(
         req,
         issue,
@@ -7003,7 +7027,11 @@ export function issueRoutes(
           })
         : null;
     const actor = getActorInfo(req);
-    const decision: IssueThreadInteractionResolverAudienceDecision =
+    const governedAction =
+      interaction.kind === "request_confirmation" &&
+      (payload?.toolAction !== undefined ||
+        payload?.secretProposal !== undefined || payload?.projectGitAuthorization !== undefined);
+    const evaluateFor = (ownerPrimaryAgentForUserId: string | null) =>
       evaluateIssueThreadInteractionResolverAudience({
         actor:
           actor.actorType === "agent"
@@ -7012,15 +7040,62 @@ export function issueRoutes(
                 agentId: actor.agentId,
                 runId: runId || actor.runId,
                 relayedHumanUserId,
+                ownerPrimaryAgentForUserId,
               }
             : { type: "user", userId: actor.actorId },
         interaction,
         additionalRestriction: resolverPolicyRestriction,
-        governedAction:
-          interaction.kind === "request_confirmation" &&
-          (payload?.toolAction !== undefined ||
-            payload?.secretProposal !== undefined || payload?.projectGitAuthorization !== undefined),
+        governedAction,
       });
+    let decision: IssueThreadInteractionResolverAudienceDecision = evaluateFor(null);
+    let ownerAnswer: OwnerPrimaryAgentAnswer | null = null;
+    if (
+      options.ownerAnswer === true
+      && actor.actorType === "agent"
+      && !relayedHumanUserId
+      && !decision.allowed
+      && (decision.code === "interaction_human_only" || decision.code === "interaction_addressee_mismatch")
+    ) {
+      const outcome = await evaluateOwnerPrimaryAgentAnswer(db, {
+        actor: { ...req.actor, runId: runId || actor.runId },
+        companyId: issue.companyId,
+        card: {
+          sourceKind: "issue_thread_interaction",
+          interaction: interaction as OwnerPrimaryAgentInteractionCard["interaction"],
+          issue: issue as OwnerPrimaryAgentInteractionCard["issue"],
+          governedAction,
+          additionalRestriction: resolverPolicyRestriction,
+        },
+      });
+      if (outcome.kind === "refused") {
+        return denyIssueThreadInteractionResolution(res, {
+          status: outcome.status,
+          code: outcome.code,
+          message: outcome.message,
+          details: { effectiveResolverPolicy: decision.effectiveResolverPolicy, ...outcome.details },
+        });
+      }
+      if (outcome.kind === "eligible") {
+        decision = evaluateFor(outcome.forUserId);
+        if (decision.allowed) {
+          ownerAnswer = {
+            forUserId: outcome.forUserId,
+            agentId: outcome.agentId,
+            runId: outcome.runId,
+            originCommentId: outcome.originCommentId,
+            audienceReason: outcome.audienceReason,
+          };
+        }
+      }
+    }
+    if (reviewRestriction?.binding === "legacy" && deferLegacyReviewCheck) {
+      await assertPendingReviewInteractionVerdictAllowed(
+        req,
+        issue,
+        interaction,
+        ownerAnswer?.forUserId ?? null,
+      );
+    }
     if (!decision.allowed) {
       const addresseeUserId = decision.code === "interaction_human_only" && typeof decision.details?.addresseeUserId === "string"
         ? decision.details.addresseeUserId
@@ -7055,7 +7130,7 @@ export function issueRoutes(
       ))
     )
       return false;
-    return { decision, resolverPolicyRestriction } as const;
+    return { decision, resolverPolicyRestriction, ownerAnswer } as const;
   }
 
   async function getIssueThreadInteractionResolutionAuthorization(
@@ -7064,6 +7139,7 @@ export function issueRoutes(
     issue: Parameters<typeof assertAgentIssueMutationAllowed>[2] & { conversationAgentId?: string | null; conversationUserId?: string | null },
     interactionId: string,
     relayedHumanUserId?: string | null,
+    options: { ownerAnswer?: boolean } = {},
   ) {
     if (req.actor.type === "board" && !conversationInteractionResponderAllowed(issue, req.actor.userId)) {
       throw forbidden("Only the conversation owner can respond to chat interactions");
@@ -7089,9 +7165,100 @@ export function issueRoutes(
         current,
         runId,
         relayedHumanUserId,
+        options,
       );
     if (!resolutionAuthorization) return false;
     return { interactionSvc, current, resolutionAuthorization } as const;
+  }
+
+  /**
+   * The activity row of a card's answer, written once. For an answer by a person's own primary agent it is saved in
+   * the answer's own transaction, because it alone keeps the message that authorised the answer; it is published
+   * after the commit. Every other answer, and an outcome that does not reach the hook, saves it afterwards.
+   * `mutationOptions` is the service's trailing argument: none for every other answer, so those calls keep the
+   * arguments they always had.
+   */
+  function answerActivity(
+    resolution: { mutationOptions: InteractionResolutionMutationOptions } | null,
+    record: (interaction: IssueThreadInteraction) => Parameters<typeof logActivity>[1],
+  ) {
+    let saved = false;
+    const mutationOptions: InteractionResolutionMutationOptions[] = resolution ? [{
+      ...resolution.mutationOptions,
+      afterResolveInTransaction: async (tx, interaction) => {
+        await logActivityAfterCommit(tx as unknown as Db, record(interaction));
+        saved = true;
+      },
+    }] : [];
+    return {
+      mutationOptions,
+      saveIfNotSaved: async (interaction: IssueThreadInteraction) => {
+        if (!saved) await logActivity(db, record(interaction));
+      },
+    };
+  }
+
+  /**
+   * What an answer by a person's own primary agent adds on an answer route: the person it answers for on the
+   * service actor, the whole check again under the card's lock (the switch is read there), and the record (the
+   * person, the message that started the run, and the receipt in the person's For you feed).
+   */
+  async function ownerAnswerResolution(
+    req: Request,
+    issue: { id: string; companyId: string },
+    interactionId: string,
+    ownerAnswer: OwnerPrimaryAgentAnswer | null,
+  ) {
+    if (!ownerAnswer) return null;
+    const recheckUnderLock = async (tx: unknown) => {
+      const txDb = tx as Db;
+      const [lockedInteraction] = await txDb.select().from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, issue.companyId),
+        eq(issueThreadInteractions.issueId, issue.id))).for("update");
+      const [lockedIssue] = await txDb.select({
+        id: issueRows.id, companyId: issueRows.companyId,
+        conversationAgentId: issueRows.conversationAgentId, conversationUserId: issueRows.conversationUserId,
+      }).from(issueRows).where(and(eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId)));
+      if (!lockedInteraction || !lockedIssue) throw notFound("Interaction not found");
+      const lockedPayload = readObject(lockedInteraction.payload);
+      const again = await evaluateOwnerPrimaryAgentAnswer(txDb, {
+        actor: { ...req.actor, runId: ownerAnswer.runId },
+        companyId: issue.companyId,
+        card: {
+          sourceKind: "issue_thread_interaction",
+          interaction: lockedInteraction as OwnerPrimaryAgentInteractionCard["interaction"],
+          issue: lockedIssue,
+          governedAction: lockedInteraction.kind === "request_confirmation"
+            && (lockedPayload.toolAction !== undefined || lockedPayload.secretProposal !== undefined
+              || lockedPayload.projectGitAuthorization !== undefined),
+          additionalRestriction: (await resolvePendingReviewInteractionRestriction(
+            issue as Parameters<typeof resolvePendingReviewInteractionRestriction>[0],
+            lockedInteraction as Parameters<typeof resolvePendingReviewInteractionRestriction>[1],
+          ))?.restriction ?? null,
+        },
+        lock: true,
+      });
+      if (again.kind === "refused") {
+        throw issueThreadInteractionResolutionError(again.status, again.code, again.message, again.details);
+      }
+      if (again.kind !== "eligible" || again.forUserId !== ownerAnswer.forUserId) {
+        throw issueThreadInteractionResolutionError(403, "interaction_human_only",
+          "This card is no longer one this agent may answer for the person");
+      }
+    };
+    const handledFor = await ownerPrimaryAgentHandledFor(db, issue.companyId,
+      { sourceKind: "issue_thread_interaction", sourceId: interactionId },
+      { agentId: ownerAnswer.agentId, forUserId: ownerAnswer.forUserId });
+    return {
+      actorFields: { ownerPrimaryAgentForUserId: ownerAnswer.forUserId },
+      mutationOptions: { beforeResolveInTransaction: recheckUnderLock },
+      handledFor,
+      activityDetails: {
+        answeredForUserId: ownerAnswer.forUserId,
+        originCommentId: ownerAnswer.originCommentId,
+        ownerAudienceReason: ownerAnswer.audienceReason,
+      },
+    };
   }
 
   async function assertSuggestedTaskEffectsAllowed(
@@ -7317,6 +7484,7 @@ export function issueRoutes(
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
     },
+    ownerPrimaryAgentForUserId: string | null = null,
   ) {
     if (
       issue.status !== "in_review" ||
@@ -7332,7 +7500,7 @@ export function issueRoutes(
     const actor = getActorInfo(req);
     await assertIssueReviewVerdictActorAllowed(db, {
       issue,
-      actor: { type: actor.actorType, id: actor.actorId },
+      actor: { type: actor.actorType, id: actor.actorId, forUserId: ownerPrimaryAgentForUserId },
     });
   }
 
@@ -10393,7 +10561,7 @@ export function issueRoutes(
     const targetUserId = String(req.params.userId ?? "").trim();
     // The one authority for an agent's read of a person's inbox view, shared with GET /agents/me/inbox/mine?userId=
     // (agent-inbox-read.fork.ts): the key scope, company access and the inbox:read grant, each refusal logged.
-    await authorizeAgentInboxRead(db, access, req, companyId, targetUserId);
+    const inboxReadReason = await authorizeAgentInboxRead(db, access, req, companyId, targetUserId);
     const membership = await access.getMembership(companyId, "user", targetUserId);
     // The person's own read applies their admin rights. On a cloud-managed instance that elevation comes
     // from the request's stack role, which is not stored for the person, so the delegated view carries
@@ -10413,7 +10581,7 @@ export function issueRoutes(
       // The grant opens the person's inbox, not their private link thread: that stays with its own readers.
       actor: Object.assign(viewer, { inboxDelegate: req.actor }),
       // Whose inbox, read by which agent in which run: no item contents, only how many items.
-      onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length),
+      onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length, inboxReadReason),
     });
   });
 
@@ -11143,6 +11311,23 @@ export function issueRoutes(
           issue.id,
           req.body,
         );
+        // Fork: a person's word on the task too (person-acted-on-item.ts). Never the goal's text. The same request sent again is
+        // answered with what became of the first, and has its entry already.
+        if (accepted.status === "accepted") {
+          const actor = getActorInfo(req);
+          await logActivity(db, {
+            companyId: issue.companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.session_goal_changed",
+            entityType: "issue",
+            entityId: issue.id,
+            details: { action: req.body.action, sessionAgentId: req.body.agentId },
+          });
+        }
         res.status(202).json(accepted);
       } catch (error) {
         if (error instanceof RunnerGoalConflictError) {
@@ -14881,6 +15066,7 @@ export function issueRoutes(
         }
       }
       const sourceTrust = await sourceTrustForActorWrite(issue, actor);
+      await beforeChatPartChange(db, req.actor, issue); // Fork: message-credential.ts
       const product = await workProductsSvc.update(id, {
         ...patch,
         ...(sourceTrust ? { sourceTrust } : {}),
@@ -14902,6 +15088,9 @@ export function issueRoutes(
         details: {
           workProductId: product.id,
           changedKeys: Object.keys(req.body).sort(),
+          // Fork: whether it was sent back (person-decided-since.ts). The row itself keeps only its last state.
+          ...(req.body.reviewState !== undefined ? { reviewState: product.reviewState } : {}),
+          ...(req.body.status !== undefined ? { status: product.status } : {}),
         },
       });
       await revalidateActiveSourceRecoveryAfterCommittedWrite({
@@ -14946,6 +15135,7 @@ export function issueRoutes(
     await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+    await beforeChatPartChange(db, req.actor, issue); // Fork: message-credential.ts
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!removed) {
       res.status(404).json({ error: "Work product not found" });
@@ -18188,6 +18378,11 @@ export function issueRoutes(
       const persistTransitionActivityTransactionally =
         enteringReviewRequested || Boolean(reviewInteractionId) ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
+      // Fork: a person's cancellation, move to the backlog or edit must be attributable as soon as it
+      // is visible, not after the run stop and other post-commit work.
+      const savesPersonEdit = !persistTransitionActivityTransactionally &&
+        actor.actorType === "user" && (updateFields.status === "cancelled" || updateFields.status === "backlog" ||
+          updateFields.title !== undefined || updateFields.description !== undefined);
 
       const nextAssigneeAgentId =
         updateFields.assigneeAgentId === undefined
@@ -18669,6 +18864,10 @@ export function issueRoutes(
               )
             : svc.update(id, issueUpdateData, tx);
         }
+        // The service opens this transaction, and repeats it when PostgreSQL ends it as a deadlock victim.
+        if (savesPersonEdit) {
+          return svc.update(id, issueUpdateData, db, undefined, undefined, { afterLockedUpdate: savePersonEdit });
+        }
         return shouldCollectCompletionPublication
           ? svc.update(id, issueUpdateData, db, postCommitActivityPublications)
           : svc.update(id, issueUpdateData);
@@ -18741,6 +18940,133 @@ export function issueRoutes(
           },
           postCommitActivityPublications,
         );
+      };
+      type SavedUpdate = Pick<typeof issueRows.$inferSelect,
+        "id" | "companyId" | "identifier" | "title" | "description" | "status"> & IssueWorkspaceAuditInput & { changes?: IssueChanges };
+      const commentEffects = (updated: SavedUpdate) => {
+        const statusChanged = updated.changes?.status?.from !== undefined;
+        const reopened =
+          commentBody &&
+          effectiveMoveToTodoRequested &&
+          (isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers)) &&
+          statusChanged &&
+          updated.status === "todo";
+        return {
+          reopened,
+          reopenFromStatus: reopened ? existing.status : null,
+          scheduledRetrySupersededByComment:
+            shouldResumeInProgressScheduledRetry &&
+            statusChanged &&
+            existing.status === "in_progress" &&
+            updated.status === "todo",
+        };
+      };
+      // Fork: the one description of a saved update, whether its entry is written with the update or after it.
+      const issueUpdatedActivity = async (
+        reader: Db,
+        updated: SavedUpdate,
+        referenceDiff: ReturnType<typeof issueReferencesSvc.diffIssueReferenceSummary> | null,
+        cancelledStatusRunId: string | null,
+      ) => {
+        const changes = updated.changes ?? {};
+        const previous: Record<string, unknown> = Object.fromEntries(
+          Object.entries(changes).map(([key, change]) => [key, change.from]),
+        );
+        const { reopened, reopenFromStatus, scheduledRetrySupersededByComment } = commentEffects(updated);
+        let workspaceChange = null;
+        if (hasIssueWorkspaceAuditChange(previous)) {
+          try {
+            const read = (from: Db) =>
+              buildIssueWorkspaceChangeActivityDetails(from, updated.companyId, existing, updated);
+            // Within the update, a failed read must not end its transaction.
+            workspaceChange = await (reader === db
+              ? read(db)
+              : reader.transaction((savepoint) => read(savepoint as unknown as Db)));
+          } catch (err) {
+            logger.warn(
+              { err, issueId: updated.id },
+              "failed to enrich issue workspace change activity details",
+            );
+            const fallbackNames = emptyWorkspaceNameMaps();
+            workspaceChange = {
+              from: summarizeIssueWorkspaceForActivity(existing, fallbackNames),
+              to: summarizeIssueWorkspaceForActivity(updated, fallbackNames),
+            };
+          }
+        }
+        return {
+          companyId: updated.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          responsibleUserIdOverride: authenticatedActorResponsibleUserId(req),
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: updated.id,
+          details: {
+            ...updateFields,
+            ...parentAdjustedActivityDetails,
+            identifier: updated.identifier,
+            authorizationReason: issueMutationAuthorizationReason,
+            changes,
+            ...(reviewInteractionId ? { reviewInteractionId } : {}),
+            ...(commentBody ? { source: "comment" } : {}),
+            ...(resumeRequested === true
+              ? { resumeIntent: true, followUpRequested: true }
+              : {}),
+            ...(reopened
+              ? { reopened: true, reopenedFrom: reopenFromStatus }
+              : {}),
+            ...(scheduledRetrySupersededByComment
+              ? {
+                  scheduledRetrySupersededByComment: true,
+                  scheduledRetryRunId:
+                    scheduledRetryForHumanComment?.runId ?? null,
+                  ...(cancelledScheduledRetryRunId
+                    ? { cancelledScheduledRetryRunId }
+                    : {}),
+                }
+              : {}),
+            ...(interruptedRunId ? { interruptedRunId } : {}),
+            ...(cancelledStatusRunId ? { cancelledStatusRunId } : {}),
+            ...(workspaceChange ? { workspaceChange } : {}),
+            _previous: Object.keys(changes).length > 0 ? previous : undefined,
+            ...summarizeIssueReferenceActivityDetails(
+              referenceDiff
+                ? {
+                    addedReferencedIssues:
+                      referenceDiff.addedReferencedIssues.map(
+                        summarizeIssueRelationForActivity,
+                      ),
+                    removedReferencedIssues:
+                      referenceDiff.removedReferencedIssues.map(
+                        summarizeIssueRelationForActivity,
+                      ),
+                    currentReferencedIssues:
+                      referenceDiff.currentReferencedIssues.map(
+                        summarizeIssueRelationForActivity,
+                      ),
+                  }
+                : null,
+            ),
+          },
+        } satisfies Parameters<typeof logActivity>[1];
+      };
+      // Fork: saves a person's edit together with its whole entry. Only `cancelledStatusRunId` can't be in it: that run is
+      // stopped after the commit, and `heartbeat.cancelled` names it.
+      let personEditSaved = false;
+      const savePersonEdit = async (tx: unknown, updated: SavedUpdate, publications: ActivityPublication[]) => {
+        const reader = tx as Db;
+        const referenceDiff = updateReferenceSummaryBefore
+          ? issueReferencesSvc.diffIssueReferenceSummary(
+              updateReferenceSummaryBefore,
+              await issueReferencesSvc.listIssueReferenceSummary(updated.id, reader, { companyId: updated.companyId, text: updated }),
+            )
+          : null;
+        await logActivity(reader, await issueUpdatedActivity(reader, updated, referenceDiff, null), publications);
+        personEditSaved = true;
       };
       // Reopen the closed isolated workspace only after every access, validation,
       // and policy gate passes, and just before the update persists. A rejected
@@ -18819,9 +19145,16 @@ export function issueRoutes(
         shouldRelayStop ||
         persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
+      const queuedPublicationCount = postCommitActivityPublications.length;
       try {
         if (shouldUseTransactionalIssueUpdate) {
-          issue = await db.transaction(async (tx) => {
+          const saveUpdate = () => db.transaction(async (tx) => {
+            // A deadlock victim saved nothing. Forget what its try left here.
+            postCommitActivityPublications.length = queuedPublicationCount;
+            postCommitIssueActions.length = 0;
+            transactionalComment = null;
+            stopRelayResult.value = null;
+            personEditSaved = false;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -18902,9 +19235,11 @@ export function issueRoutes(
             }
 
             await persistTransitionActivity(tx, updated);
+            if (savesPersonEdit) await savePersonEdit(tx, updated, postCommitActivityPublications);
 
             return updated;
           });
+          issue = await (savesPersonEdit ? retryDeadlockVictim(saveUpdate) : saveUpdate());
         } else {
           issue = await updateIssue();
         }
@@ -19111,43 +19446,8 @@ export function issueRoutes(
       // Requested fields alone miss server-side effects such as cleared run locks,
       // status timestamps, goal fallback, and normalized relation arrays.
       const issueChanges = issue.changes ?? {};
-      const previous: Record<string, unknown> = Object.fromEntries(
-        Object.entries(issueChanges).map(([key, change]) => [key, change.from]),
-      );
       const hasFieldChanges = Object.keys(issueChanges).length > 0;
-      let workspaceChange = null;
-      if (hasIssueWorkspaceAuditChange(previous)) {
-        try {
-          workspaceChange = await buildIssueWorkspaceChangeActivityDetails(
-            db,
-            issue.companyId,
-            existing,
-            issue,
-          );
-        } catch (err) {
-          logger.warn(
-            { err, issueId: issue.id },
-            "failed to enrich issue workspace change activity details",
-          );
-          const fallbackNames = emptyWorkspaceNameMaps();
-          workspaceChange = {
-            from: summarizeIssueWorkspaceForActivity(existing, fallbackNames),
-            to: summarizeIssueWorkspaceForActivity(issue, fallbackNames),
-          };
-        }
-      }
-      const reopened =
-        commentBody &&
-        effectiveMoveToTodoRequested &&
-        (isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers)) &&
-        previous.status !== undefined &&
-        issue.status === "todo";
-      const reopenFromStatus = reopened ? existing.status : null;
-      const scheduledRetrySupersededByComment =
-        shouldResumeInProgressScheduledRetry &&
-        previous.status !== undefined &&
-        existing.status === "in_progress" &&
-        issue.status === "todo";
+      const { reopened, reopenFromStatus, scheduledRetrySupersededByComment } = commentEffects(issue);
       const statusChangedFromBlockedToTodo =
         existing.status === "blocked" &&
         issue.status === "todo" &&
@@ -19176,66 +19476,8 @@ export function issueRoutes(
           activeRecoveryAction: null,
         };
       }
-      if (!persistTransitionActivityTransactionally)
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          agentId: actor.agentId,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          responsibleUserIdOverride: authenticatedActorResponsibleUserId(req),
-          action: "issue.updated",
-          entityType: "issue",
-          entityId: issue.id,
-          details: {
-            ...updateFields,
-            ...parentAdjustedActivityDetails,
-            identifier: issue.identifier,
-            authorizationReason: issueMutationAuthorizationReason,
-            changes: issueChanges,
-            ...(reviewInteractionId ? { reviewInteractionId } : {}),
-            ...(commentBody ? { source: "comment" } : {}),
-            ...(resumeRequested === true
-              ? { resumeIntent: true, followUpRequested: true }
-              : {}),
-            ...(reopened
-              ? { reopened: true, reopenedFrom: reopenFromStatus }
-              : {}),
-            ...(scheduledRetrySupersededByComment
-              ? {
-                  scheduledRetrySupersededByComment: true,
-                  scheduledRetryRunId:
-                    scheduledRetryForHumanComment?.runId ?? null,
-                  ...(cancelledScheduledRetryRunId
-                    ? { cancelledScheduledRetryRunId }
-                    : {}),
-                }
-              : {}),
-            ...(interruptedRunId ? { interruptedRunId } : {}),
-            ...(cancelledStatusRunId ? { cancelledStatusRunId } : {}),
-            ...(workspaceChange ? { workspaceChange } : {}),
-            _previous: hasFieldChanges ? previous : undefined,
-            ...summarizeIssueReferenceActivityDetails(
-              updateReferenceDiff
-                ? {
-                    addedReferencedIssues:
-                      updateReferenceDiff.addedReferencedIssues.map(
-                        summarizeIssueRelationForActivity,
-                      ),
-                    removedReferencedIssues:
-                      updateReferenceDiff.removedReferencedIssues.map(
-                        summarizeIssueRelationForActivity,
-                      ),
-                    currentReferencedIssues:
-                      updateReferenceDiff.currentReferencedIssues.map(
-                        summarizeIssueRelationForActivity,
-                      ),
-                  }
-                : null,
-            ),
-          },
-        });
+      if (!persistTransitionActivityTransactionally && !personEditSaved)
+        await logActivity(db, await issueUpdatedActivity(db, issue, updateReferenceDiff, cancelledStatusRunId));
 
       if (
         existing.status === "in_progress" &&
@@ -20383,6 +20625,8 @@ export function issueRoutes(
             : {}),
           _previous: {
             status: issue.status,
+            // A task that a person had leaves them here: what they wrote on it still has to be read (person-decided-since.ts).
+            ...(issue.assigneeUserId ? { assigneeUserId: issue.assigneeUserId } : {}),
             ...(checkoutResponsibleUserChange
               ? { responsibleUserId: checkoutResponsibleUserChange.from }
               : {}),
@@ -21667,10 +21911,13 @@ export function issueRoutes(
           res,
           issue,
           interactionId,
+          undefined,
+          { ownerAnswer: true },
         );
       if (!authorizedResolution) return;
       const { interactionSvc, current, resolutionAuthorization } =
         authorizedResolution;
+      const ownerResolution = await ownerAnswerResolution(req, issue, interactionId, resolutionAuthorization.ownerAnswer);
       if (current.kind === "connection_intent") {
         throw unprocessable(
           "Connection intents must be resolved through the connection intent endpoints",
@@ -21705,14 +21952,14 @@ export function issueRoutes(
           interactionId: current.id,
           actionRequestId: current.payload.toolAction.actionRequestId,
           rememberAction: req.body.rememberAction === true,
-          actor: {
+          actor: signedBy(req.actor, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
             ...(canApproveFormalApproval !== undefined
               ? { canApproveFormalApproval }
               : {}),
-          },
+          }),
         });
         res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
@@ -21722,14 +21969,52 @@ export function issueRoutes(
           "Remembered permission is only supported for tool reviews",
         );
       // Who the card was for, read before the answer (PAP-749 plan §6).
-      const handledFor = await attentionHandledFor(
+      const handledFor = ownerResolution?.handledFor ?? await attentionHandledFor(
         db,
         issue.companyId,
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
+      const activity = answerActivity(ownerResolution, (interaction) => ({
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action:
+          interaction.status === "expired"
+            ? "issue.thread_interaction_expired"
+            : "issue.thread_interaction_accepted",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          interactionId: interaction.id,
+          interactionKind: interaction.kind,
+          interactionStatus: interaction.status,
+          resolutionActorKind: actor.actorType,
+          requestedResolverPolicy: interaction.requestedResolverPolicy,
+          effectiveResolverPolicy: interaction.effectiveResolverPolicy,
+          resolverPolicyProvenance: interaction.resolverPolicyProvenance,
+          effectiveResolverPolicySource:
+            interaction.effectiveResolverPolicySource,
+          resolverAuthorizationReason: resolutionAuthorization.decision.reason,
+          ...(ownerResolution?.activityDetails ?? {}),
+          createdTaskCount:
+            interaction.kind === "suggest_tasks"
+              ? (interaction.result?.createdTasks?.length ?? 0)
+              : 0,
+          skippedTaskCount:
+            interaction.kind === "suggest_tasks"
+              ? (interaction.result?.skippedClientKeys?.length ?? 0)
+              : 0,
+          // The receipt uses the history verb: an accepted card reads
+          // "Approved by @x", an answered one "Answered by @x" (PAP-767).
+          ...(interaction.status === "expired" ? {} : attentionHandledDetails(handledFor, interaction.status === "answered" ? "answered" : "approved")),
+        },
+      }));
       const { interaction, createdIssues, continuationIssue } =
-        await interactionSvc.acceptInteraction(issue, interactionId, req.body, {
+        await interactionSvc.acceptInteraction(issue, interactionId, req.body, signedBy(req.actor, {
           authorizationActor: req.actor,
           agentId: actor.agentId,
           runId: actor.runId,
@@ -21738,7 +22023,8 @@ export function issueRoutes(
           resolverPolicyRestriction:
             resolutionAuthorization.resolverPolicyRestriction,
           suggestedTaskEffectsAuthorized,
-        });
+          ...(ownerResolution?.actorFields ?? {}),
+        }), ...activity.mutationOptions);
       const toolAction =
         interaction.payload && typeof interaction.payload === "object"
           ? (
@@ -21771,14 +22057,14 @@ export function issueRoutes(
           issueId: issue.id,
           interactionId: interaction.id,
           actionRequestId: toolAction.actionRequestId,
-          actor: {
+          actor: signedBy(req.actor, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
             ...(isCloudSupportSession(req.actor) ? { supportSession: true } : {}),
             ...(canApproveFormalApproval !== undefined
               ? { canApproveFormalApproval }
               : {}),
-          },
+          }),
         });
         const approval = readObject(approvalResult);
         const executionStatus = readToolActionExecutionStatus(approval.status);
@@ -21889,43 +22175,7 @@ export function issueRoutes(
       }
       const continuationWakeIssue = continuationIssue ?? issue;
 
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action:
-          interaction.status === "expired"
-            ? "issue.thread_interaction_expired"
-            : "issue.thread_interaction_accepted",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          interactionId: interaction.id,
-          interactionKind: interaction.kind,
-          interactionStatus: interaction.status,
-          resolutionActorKind: actor.actorType,
-          requestedResolverPolicy: interaction.requestedResolverPolicy,
-          effectiveResolverPolicy: interaction.effectiveResolverPolicy,
-          resolverPolicyProvenance: interaction.resolverPolicyProvenance,
-          effectiveResolverPolicySource:
-            interaction.effectiveResolverPolicySource,
-          resolverAuthorizationReason: resolutionAuthorization.decision.reason,
-          createdTaskCount:
-            interaction.kind === "suggest_tasks"
-              ? (interaction.result?.createdTasks?.length ?? 0)
-              : 0,
-          skippedTaskCount:
-            interaction.kind === "suggest_tasks"
-              ? (interaction.result?.skippedClientKeys?.length ?? 0)
-              : 0,
-          // The receipt uses the history verb: an accepted card reads
-          // "Approved by @x", an answered one "Answered by @x" (PAP-767).
-          ...(interaction.status === "expired" ? {} : attentionHandledDetails(handledFor, interaction.status === "answered" ? "answered" : "approved")),
-        },
-      });
+      await activity.saveIfNotSaved(interaction);
 
       if (continuationIssue) {
         await logActivity(db, {
@@ -21948,6 +22198,8 @@ export function issueRoutes(
             assigneeUserId: continuationIssue.assigneeUserId ?? null,
             source: "request_confirmation_accept",
             interactionId: interaction.id,
+            // The task update of an answer by a person's own primary agent names the agent (the actor), for the person.
+            ...(ownerResolution?.activityDetails ?? {}),
             _previous: {
               status: issue.status,
               workMode: issue.workMode,
@@ -22001,6 +22253,7 @@ export function issueRoutes(
         interaction: continuationInteraction,
         actor,
         source: "issue.interaction.accept",
+        answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
         forceFreshSession: acceptedPlanConfirmation,
         workspaceRefreshReason: acceptedPlanConfirmation
           ? "accepted_plan_confirmation"
@@ -22031,10 +22284,13 @@ export function issueRoutes(
           res,
           issue,
           interactionId,
+          undefined,
+          { ownerAnswer: true },
         );
       if (!authorizedResolution) return;
       const { interactionSvc, current, resolutionAuthorization } =
         authorizedResolution;
+      const ownerResolution = await ownerAnswerResolution(req, issue, interactionId, resolutionAuthorization.ownerAnswer);
       if (current.kind === "connection_intent") {
         throw unprocessable(
           "Connection intents must be resolved through the connection intent endpoints",
@@ -22061,39 +22317,25 @@ export function issueRoutes(
           interactionId: current.id,
           actionRequestId: current.payload.toolAction.actionRequestId,
           reason: req.body.reason,
-          actor: {
+          actor: signedBy(req.actor, {
             agentId: actor.agentId,
             userId: actor.actorType === "user" ? actor.actorId : null,
             ...(canApproveFormalApproval !== undefined
               ? { canApproveFormalApproval }
               : {}),
-          },
+          }),
         });
         res.json(await agentVisibleCard(req, await interactionSvc.getById(current.id)));
         return;
       }
       // Who the card was for, read before the answer (PAP-749 plan §6).
-      const handledFor = await attentionHandledFor(
+      const handledFor = ownerResolution?.handledFor ?? await attentionHandledFor(
         db,
         issue.companyId,
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await interactionSvc.rejectInteraction(
-        issue,
-        interactionId,
-        req.body,
-        {
-          agentId: actor.agentId,
-          runId: actor.runId,
-          source: actor.actorSource,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-          resolverPolicyRestriction:
-            resolutionAuthorization.resolverPolicyRestriction,
-        },
-      );
-
-      await logActivity(db, {
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -22117,6 +22359,7 @@ export function issueRoutes(
           effectiveResolverPolicySource:
             interaction.effectiveResolverPolicySource,
           resolverAuthorizationReason: resolutionAuthorization.decision.reason,
+          ...(ownerResolution?.activityDetails ?? {}),
           rejectionReason:
             interaction.kind === "suggest_tasks"
               ? (interaction.result?.rejectionReason ?? null)
@@ -22127,7 +22370,24 @@ export function issueRoutes(
           // Reject and Revise… both record "Changes requested" (PAP-767).
           ...(interaction.status === "expired" ? {} : attentionHandledDetails(handledFor, "changes_requested")),
         },
-      });
+      }));
+      const interaction = await interactionSvc.rejectInteraction(
+        issue,
+        interactionId,
+        req.body,
+        signedBy(req.actor, {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          source: actor.actorSource,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          resolverPolicyRestriction:
+            resolutionAuthorization.resolverPolicyRestriction,
+          ...(ownerResolution?.actorFields ?? {}),
+        }),
+        ...activity.mutationOptions,
+      );
+
+      await activity.saveIfNotSaved(interaction);
 
       await queueResolvedInteractionContinuationWakeup({
         db,
@@ -22136,6 +22396,7 @@ export function issueRoutes(
         interaction,
         actor,
         source: "issue.interaction.reject",
+        answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
       });
 
       res.json(await agentVisibleCard(req, interaction));
@@ -22161,37 +22422,26 @@ export function issueRoutes(
           res,
           issue,
           interactionId,
+          undefined,
+          { ownerAnswer: true },
         );
       if (!authorizedResolution) return;
       const { interactionSvc, current, resolutionAuthorization } =
         authorizedResolution;
+      const ownerResolution = await ownerAnswerResolution(req, issue, interactionId, resolutionAuthorization.ownerAnswer);
 
       const actor = getActorInfo(req);
       if (current.kind === "ask_user_questions") {
         await validateNativeQuestionResponseInput(current, req.body);
       }
       // Who the card was for, read before the answer (PAP-749 plan §6).
-      const handledFor = await attentionHandledFor(
+      const handledFor = ownerResolution?.handledFor ?? await attentionHandledFor(
         db,
         issue.companyId,
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await interactionSvc.answerQuestions(
-        issue,
-        interactionId,
-        req.body,
-        {
-          agentId: actor.agentId,
-          runId: actor.runId,
-          source: actor.actorSource,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-          resolverPolicyRestriction:
-            resolutionAuthorization.resolverPolicyRestriction,
-        },
-      );
-
-      await logActivity(db, {
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -22212,13 +22462,31 @@ export function issueRoutes(
           effectiveResolverPolicySource:
             interaction.effectiveResolverPolicySource,
           resolverAuthorizationReason: resolutionAuthorization.decision.reason,
+          ...(ownerResolution?.activityDetails ?? {}),
           answeredQuestionCount:
             interaction.kind === "ask_user_questions"
               ? (interaction.result?.answers?.length ?? 0)
               : 0,
           ...(interaction.status === "answered" ? attentionHandledDetails(handledFor, "answered") : {}),
         },
-      });
+      }));
+      const interaction = await interactionSvc.answerQuestions(
+        issue,
+        interactionId,
+        req.body,
+        signedBy(req.actor, {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          source: actor.actorSource,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          resolverPolicyRestriction:
+            resolutionAuthorization.resolverPolicyRestriction,
+          ...(ownerResolution?.actorFields ?? {}),
+        }),
+        ...activity.mutationOptions,
+      );
+
+      await activity.saveIfNotSaved(interaction);
 
       await questionResponseDeliveries.deliver(interaction.id).catch((err) => {
         logger.warn(
@@ -22255,34 +22523,31 @@ export function issueRoutes(
           res,
           issue,
           interactionId,
+          undefined,
+          { ownerAnswer: true },
         );
       if (!authorizedResolution) return;
       const { interactionSvc, resolutionAuthorization } = authorizedResolution;
+      const ownerResolution = await ownerAnswerResolution(req, issue, interactionId, resolutionAuthorization.ownerAnswer);
 
       const actor = getActorInfo(req);
       // Who the card was for, read before the answer (PAP-749 plan §6).
-      const handledFor = await attentionHandledFor(
+      const handledFor = ownerResolution?.handledFor ?? await attentionHandledFor(
         db,
         issue.companyId,
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const { interaction, newlyResolvedItemIds } =
-        await interactionSvc.submitItemVerdicts(
-          issue,
-          interactionId,
-          req.body,
-          {
-            agentId: actor.agentId,
-            runId: actor.runId,
-            source: actor.actorSource,
-            userId: actor.actorType === "user" ? actor.actorId : null,
-            resolverPolicyRestriction:
-              resolutionAuthorization.resolverPolicyRestriction,
-          },
-        );
-
-      await logActivity(db, {
+      // Inside the transaction only the saved card is known: the items this answer resolved carry its update time.
+      let resolvedItemIds: string[] | null = null;
+      const itemIdsResolvedBy = (interaction: IssueThreadInteraction) => {
+        if (resolvedItemIds) return resolvedItemIds;
+        const items = interaction.kind === "request_item_verdicts" ? interaction.result?.items ?? [] : [];
+        const savedAt = new Date(interaction.updatedAt).getTime();
+        const savedNow = new Set(items.filter(item => new Date(item.resolvedAt).getTime() === savedAt).map(item => item.id));
+        return (req.body.verdicts as Array<{ id: string }>).map(verdict => verdict.id).filter(itemId => savedNow.has(itemId));
+      };
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -22306,11 +22571,12 @@ export function issueRoutes(
           effectiveResolverPolicySource:
             interaction.effectiveResolverPolicySource,
           resolverAuthorizationReason: resolutionAuthorization.decision.reason,
+          ...(ownerResolution?.activityDetails ?? {}),
           submittedVerdictCount: Array.isArray(req.body?.verdicts)
             ? req.body.verdicts.length
             : 0,
-          newlyResolvedItemCount: newlyResolvedItemIds.length,
-          newlyResolvedItemIds,
+          newlyResolvedItemCount: itemIdsResolvedBy(interaction).length,
+          newlyResolvedItemIds: itemIdsResolvedBy(interaction),
           complete:
             interaction.kind === "request_item_verdicts"
               ? (interaction.result?.complete ?? false)
@@ -22318,7 +22584,26 @@ export function issueRoutes(
           // Only the verdict that completes the review closes the card.
           ...(interaction.status === "answered" ? attentionHandledDetails(handledFor, "answered") : {}),
         },
-      });
+      }));
+      const { interaction, newlyResolvedItemIds } =
+        await interactionSvc.submitItemVerdicts(
+          issue,
+          interactionId,
+          req.body,
+          signedBy(req.actor, {
+            agentId: actor.agentId,
+            runId: actor.runId,
+            source: actor.actorSource,
+            userId: actor.actorType === "user" ? actor.actorId : null,
+            resolverPolicyRestriction:
+              resolutionAuthorization.resolverPolicyRestriction,
+            ...(ownerResolution?.actorFields ?? {}),
+          }),
+          ...activity.mutationOptions,
+        );
+
+      resolvedItemIds = newlyResolvedItemIds;
+      await activity.saveIfNotSaved(interaction);
 
       if (newlyResolvedItemIds.length > 0) {
         await queueResolvedInteractionContinuationWakeup({
@@ -22328,6 +22613,7 @@ export function issueRoutes(
           interaction,
           actor,
           source: "issue.interaction.verdicts",
+          answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
           newlyResolvedItemIds,
           idempotencyKey: buildRequestItemVerdictsWakeIdempotencyKey({
             issueId: issue.id,
@@ -22359,31 +22645,21 @@ export function issueRoutes(
           res,
           issue,
           interactionId,
+          undefined,
+          { ownerAnswer: true },
         );
       if (!authorizedResolution) return;
       const { interactionSvc, resolutionAuthorization } = authorizedResolution;
+      const ownerResolution = await ownerAnswerResolution(req, issue, interactionId, resolutionAuthorization.ownerAnswer);
 
       const actor = getActorInfo(req);
-      const handledFor = await attentionHandledFor(
+      const handledFor = ownerResolution?.handledFor ?? await attentionHandledFor(
         db,
         issue.companyId,
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await interactionSvc.submitDecisionView(
-        issue,
-        interactionId,
-        req.body,
-        {
-          agentId: actor.agentId,
-          runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-          resolverPolicyRestriction:
-            resolutionAuthorization.resolverPolicyRestriction,
-        },
-      );
-
-      await logActivity(db, {
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -22407,12 +22683,29 @@ export function issueRoutes(
           effectiveResolverPolicySource:
             interaction.effectiveResolverPolicySource,
           resolverAuthorizationReason: resolutionAuthorization.decision.reason,
-          summary: interaction.result?.summary ?? null,
+          ...(ownerResolution?.activityDetails ?? {}),
+          summary: interaction.kind === "request_decision_view" ? interaction.result?.summary ?? null : null,
           ...(interaction.status === "answered"
             ? attentionHandledDetails(handledFor, "answered")
             : {}),
         },
-      });
+      }));
+      const interaction = await interactionSvc.submitDecisionView(
+        issue,
+        interactionId,
+        req.body,
+        signedBy(req.actor, {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          resolverPolicyRestriction:
+            resolutionAuthorization.resolverPolicyRestriction,
+          ...(ownerResolution?.actorFields ?? {}),
+        }),
+        ...activity.mutationOptions,
+      );
+
+      await activity.saveIfNotSaved(interaction);
 
       if (interaction.status === "answered") {
         await queueResolvedInteractionContinuationWakeup({
@@ -22422,11 +22715,12 @@ export function issueRoutes(
           interaction,
           actor,
           source: "issue.interaction.decision",
+          answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
           idempotencyKey: `interaction:${interaction.id}:${interaction.status}`,
         });
       }
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
@@ -22479,7 +22773,7 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const interaction = await issueThreadInteractionService(db).dismissInteraction(
         issue, req.params.interactionId as string,
-        { userId: actor.actorType === "user" ? actor.actorId : null },
+        signedBy(req.actor, { userId: actor.actorType === "user" ? actor.actorId : null }),
         async (tx) => enqueueOwnQuestionDismissalWake(tx, {
           companyId: issue.companyId, issueId: issue.id, interactionId: req.params.interactionId as string,
         }),
@@ -22525,11 +22819,11 @@ export function issueRoutes(
       );
       const interaction = await issueThreadInteractionService(
         db,
-      ).skipInteraction(issue, interactionId, req.body, {
+      ).skipInteraction(issue, interactionId, req.body, signedBy(req.actor, {
         agentId: actor.agentId,
         runId: actor.runId,
         userId: actor.actorType === "user" ? actor.actorId : null,
-      });
+      }));
 
       await logActivity(db, {
         companyId: issue.companyId,
@@ -22610,10 +22904,10 @@ export function issueRoutes(
         issue,
         interactionId,
         req.body,
-        {
+        signedBy(req.actor, {
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
-        },
+        }),
         {
           afterResolveInTransaction: async (tx, resolved) => {
             if (resolved.kind !== "ask_user_questions") return;
@@ -22830,7 +23124,7 @@ export function issueRoutes(
         },
       });
 
-      res.json(removed);
+      res.json(withoutSenderCredential(removed));
       return;
     }
 
@@ -23361,6 +23655,7 @@ export function issueRoutes(
           const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            senderCredential: messageCredentialOf(req.actor),
             ...(resubmittedCommentIds ? { metadata: { version: 1, sections: [], resubmittedCommentIds } } : {}),
             ...(req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),
@@ -24969,6 +25264,8 @@ export function issueRoutes(
         body: fileBody,
       });
 
+      // Fork: before the file is there, so that no turn reads it as the person's own (message-credential.ts).
+      await beforeChatPartChange(db, req.actor, issue);
       let attachment: Awaited<ReturnType<typeof svc.createAttachment>>;
       try {
         attachment = await svc.createAttachment({
@@ -25161,6 +25458,8 @@ export function issueRoutes(
       return;
     if (req.actor.type === "agent") assertAgentDeletesOnlyAgentsFile(attachment);
 
+    // Fork: a file taken from the chat changes it too (message-credential.ts).
+    await beforeChatPartChange(db, req.actor, issue);
     // Withdraw shared task content before removal. The service commits the unlink and durable cleanup together.
     await recordTaskContentWithdrawn(db, { companyId: attachment.companyId, issueIds: [attachment.issueId] });
     const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });

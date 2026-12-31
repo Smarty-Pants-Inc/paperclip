@@ -1,9 +1,10 @@
 import { Router, type Request } from "express";
-import { eq, type SQL } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService, ownerPrimaryAccess, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import { beforeChatChange, credentialMayAnswer, messageCredentialOf } from "../services/message-credential.js";
 import { primaryAgentService } from "../services/primary-agent.js";
 import { hasCompanyAccess } from "./authz.js";
 
@@ -76,14 +77,25 @@ async function loadGatedIssue(db: Db, where: SQL): Promise<GatedConversationIssu
 
 /** The issue an `/issues/:id` reference names (a UUID or an identifier such as PAP-12), or null. */
 export async function gatedIssueByReference(db: Db, raw: string): Promise<GatedConversationIssue | null> {
-  const ref = raw.trim();
-  if (isUuidLike(ref)) return loadGatedIssue(db, eq(issues.id, ref.toLowerCase()));
-  const identifier = normalizeIssueIdentifier(ref);
-  return identifier ? loadGatedIssue(db, eq(issues.identifier, identifier)) : null;
+  const named = namedByReference(raw);
+  return named ? loadGatedIssue(db, named) : null;
 }
 
 export async function gatedIssueById(db: Db, issueId: string): Promise<GatedConversationIssue | null> {
   return isUuidLike(issueId) ? loadGatedIssue(db, eq(issues.id, issueId)) : null;
+}
+
+function namedByReference(raw: string): SQL | null {
+  const ref = raw.trim();
+  if (isUuidLike(ref)) return eq(issues.id, ref.toLowerCase());
+  const identifier = normalizeIssueIdentifier(ref);
+  return identifier ? eq(issues.identifier, identifier) : null;
+}
+
+/** Fork: the same, read only in these companies. */
+async function gatedIssueWithin(db: Db, companyIds: string[], raw: string): Promise<GatedConversationIssue | null> {
+  const named = namedByReference(raw);
+  return named ? loadGatedIssue(db, and(inArray(issues.companyId, companyIds), named)!) : null;
 }
 
 /**
@@ -202,6 +214,30 @@ export function primaryConversationWriteGate(db: Db) {
         && await ownerPrimaryAccess(db, req.actor, issue.companyId)) return next();
     // Peer messaging does not grant PATCH, file, document or hold changes.
     await assertMayWriteConversation(db, req, issue, req.method === "POST" && /^\/comments\/?$/i.test(req.path));
+    next();
+  });
+  // Fork: after the gate, for every write there but a message that is sent (it carries its own sender's mark): when a sign-in
+  // that may not answer for the person makes it, no message that is in the chat by then counts as the person's own any more.
+  router.use("/issues/:id", async (req, _res, next) => {
+    if (["GET", "HEAD", "OPTIONS"].includes(req.method) || READ_OR_OWN_STATE_PATHS.test(req.path)
+      || (req.method === "POST" && /^\/comments\/?$/i.test(req.path))
+      || req.actor.type !== "board" || credentialMayAnswer(messageCredentialOf(req.actor))) return next();
+    const chat = await gatedIssueWithin(db, req.actor.companyIds ?? [], req.params.id as string);
+    if (chat?.conversationUserId && hasCompanyAccess(req, chat.companyId)) await beforeChatChange(db, req.actor, chat);
+    next();
+  });
+  // Fork: and for every write on a run of the chat. A Stop can take back what waits there, and the answer to a question that
+  // the agent asks goes straight into its turn.
+  router.use("/heartbeat-runs/:runId", async (req, _res, next) => {
+    const runId = req.params.runId as string;
+    if (["GET", "HEAD", "OPTIONS"].includes(req.method) || req.actor.type !== "board"
+      || credentialMayAnswer(messageCredentialOf(req.actor)) || !isUuidLike(runId)) return next();
+    const [run] = await db.select({ companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId,
+      contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId.toLowerCase()), inArray(heartbeatRuns.companyId, req.actor.companyIds ?? [])));
+    const chat = run && hasCompanyAccess(req, run.companyId)
+      ? await gatedIssueWithin(db, [run.companyId], run.nativeIssueId ?? run.issueId ?? run.contextIssueId ?? "") : null;
+    if (chat?.conversationUserId && chat.companyId === run!.companyId) await beforeChatChange(db, req.actor, chat);
     next();
   });
   return router;
