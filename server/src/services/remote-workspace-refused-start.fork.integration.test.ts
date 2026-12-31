@@ -245,6 +245,41 @@ describe("a new task whose first starts get no sandbox", () => {
     expect((await folders.getById(workspace.id))!.config).toMatchObject(setting);
   }, 120_000);
 
+  it("starts early although the task is being edited, with its unchanged workspace settings sent along, when the checkout is sealed", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    const task = await newTask(), settings = { mode: "isolated_workspace" as const };
+    await db.update(issues).set({ executionWorkspaceSettings: settings }).where(eq(issues.id, task.issueId));
+    await task.refused();
+    const { runId, workspace } = await task.start(), lease = await task.lease(runId);
+    let editing: Promise<unknown> | undefined;
+    const ready = await prepareRemoteWorkspace({ db, storage: task.storage, runId, workspace, lease, deferInitialSave: true,
+      target: sandbox(await fs.mkdtemp(path.join(directory, "editing-")), lease),
+      assertOwned: async () => {
+        const recipe = initialRecipe(await task.read(workspace.id));
+        if (!recipe || recipe.sealedAt || editing) return;
+        await new Promise<void>((resolve, reject) => {
+          editing = db.transaction(async tx => {
+            // An edit holds its task before it writes the settings into the folder. If the seal held the folder and waited for
+            // the task, each would wait for the other. The longer timeout makes the seal the one that PostgreSQL then ends.
+            await tx.execute(sql`set local deadlock_timeout = '10s'`);
+            await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, task.issueId)).for("update");
+            resolve();
+            await vi.waitFor(async () => expect((await db.execute(sql`select 1 from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'`)).length).toBe(1), { timeout: 20_000, interval: 10 });
+            await issueService(tx as unknown as typeof db).update(task.issueId, { priority: "high", executionWorkspaceSettings: settings });
+          });
+          editing.catch(reject);
+        });
+      } });
+    await editing;
+    expect(editing).toBeDefined();
+    expect(await initialSaveDispatch(db, ready.workspace, runId, "native", async () => {
+      throw new Error("unexpected save before the turn");
+    })).toBe("overlap");
+    expect(initialRecipe(await task.read(workspace.id))).toMatchObject({ epoch: 1, runId, sealedAt: expect.any(String) });
+    expect((await db.select({ priority: issues.priority }).from(issues).where(eq(issues.id, task.issueId)))[0]).toEqual({ priority: "high" });
+  }, 120_000);
+
   it("keeps the receipts for files that ended runs left in their sandboxes when the folder's settings are saved from an older page", async () => {
     const task = await newTask(), { workspace } = await task.refused(), folders = executionWorkspaceService(db);
     const page = (await folders.getById(workspace.id))!, receipts = [{ epoch: 1, runId: randomUUID() }];
