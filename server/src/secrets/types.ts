@@ -108,6 +108,8 @@ export interface SecretProviderRuntimeContext {
   secretId: string;
   secretKey: string;
   version: number;
+  /** When the secret's row last changed. A provider that keeps values uses one only while this is the same. */
+  secretChangedAt?: Date;
 }
 
 export interface SecretProviderVaultRuntimeConfig {
