@@ -9697,7 +9697,7 @@ export function issueService(db: Db) {
   // bundled execution lock cols) when the row's checkoutRunId points at a
   // heartbeat run that is terminal or no longer exists. No assignee/status
   // precondition. Explicit retry claims remain owned by queue-first settlement.
-  // A removal may already own execution while checkout still names the crashed editor.
+  // A removal or saved wake may own execution while checkout still names the previous run.
   async function clearCheckoutRunIfTerminal(
     issueId: string,
     expectedCompanyId?: string,
@@ -15104,7 +15104,11 @@ export function issueService(db: Db) {
       }
 
       const clearedTerminalOwner = await clearExecutionRunIfTerminal(id, companyId);
-      await clearCheckoutRunIfTerminal(id, companyId, options.removal ? checkoutRunId : null);
+      // A save retry can finish after its worker has left. The next saved
+      // message already owns execution, but checkout still names that ended
+      // run. Clear only the terminal checkout; recheck the receipt below.
+      const preserveClaim = options.removal || options.savedRun?.id === checkoutRunId;
+      await clearCheckoutRunIfTerminal(id, companyId, preserveClaim ? checkoutRunId : null);
 
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
