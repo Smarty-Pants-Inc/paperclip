@@ -2562,7 +2562,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
           // Fork: a rejected model never wrote the inherited thread or its settings.
           const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
-            nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
+            nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) ||
+            // Fork: this run replaces the saved conversation once its own turn is admitted, not where its start failed.
+            (livenessRun.contextSnapshot?.replacesSavedSession != null && !parseObject(livenessRun.contextSnapshot.replacesSavedSession).admitted) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
