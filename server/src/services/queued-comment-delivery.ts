@@ -32,10 +32,15 @@ export async function undeliveredLegacyUserCommentIds(
 export async function undeliveredPersonCommentIds(
   db: Db, companyId: string, issueId: string, agentId: string, commentIds: string[],
 ): Promise<string[]> {
-  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, sql`(${signedInAuthorSql()}
+  return undeliveredCommentIds(db, companyId, issueId, agentId, commentIds, personAuthorSql(companyId, issueId));
+}
+
+/** A person wrote the comment: signed in, or from a chat channel without an account of theirs here. */
+export function personAuthorSql(companyId: string, issueId: string) {
+  return sql`(${signedInAuthorSql()}
     or (${issueComments.authorType} = 'system' and exists (select 1 from chat_actions inbound
       where inbound.company_id = ${companyId} and inbound.kind = 'inbound_wakeup'
-        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`);
+        and inbound.payload->>'issueId' = ${issueId} and inbound.payload->>'commentId' = ${issueComments.id}::text)))`;
 }
 
 function signedInAuthorSql() {
