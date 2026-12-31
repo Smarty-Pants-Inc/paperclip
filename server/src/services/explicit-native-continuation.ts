@@ -13,7 +13,7 @@ import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
-import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay } from "./native-runtime/kept-restart-source.fork.js";
+import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay, stoppedAsStalled } from "./native-runtime/kept-restart-source.fork.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
 import { readStallTurnStop, settleStalledHold, stalledRunStillOwned } from "./stalled-turn.fork.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
@@ -146,10 +146,19 @@ function hasRequestedStopMark(run: Run): boolean {
     || REQUESTED_STOP_CONTEXT_MARKS.some(mark => isMarked(context?.[mark]));
 }
 
+/** Fork: the watchdog's own cancellation of a stalled turn (stalled-turn.fork.ts), and no other stop of the run. */
+function onlyTheWatchdogStopped(run: Run): boolean {
+  const { startupCancellation, executionCancellation: _request, nativeCancellation: _native, ...others } = run.resultJson ?? {};
+  const cancellation = readRunCancellation(run.resultJson);
+  return readStallTurnStop(run.resultJson) !== null && cancellation?.expected === true && cancellation.source === "control_plane"
+    && cancellation.initiator.type === "system" && (startupCancellation as { errorCode?: unknown } | null | undefined)?.errorCode === RUN_STALLED_CODE
+    && !hasRequestedStopMark({ ...run, resultJson: others });
+}
+
 function isUnrequestedNativeCancellation(run: Run, coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {
-  // Fork: the watchdog's stop of a stalled turn leaves a stop's records, but no one asked for it.
-  if (run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE
-    && !["user", "agent"].includes(readRunCancellation(run.resultJson)?.initiator.type ?? "")) return true;
+  // Fork: the watchdog's stop of a stalled turn leaves a stop's records, but no one asked for it. Its own records don't count.
+  // The mark of anyone else's stop beside them does.
+  if (run.runtimeMode === "native" && stoppedAsStalled(run)) return onlyTheWatchdogStopped(run);
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || hasRequestedStopMark(run)) return false;
   // Fork: nor for its interrupt, when the turn then ended as cancelled.
   if (readStallTurnStop(run.resultJson)?.interrupt) return true;
