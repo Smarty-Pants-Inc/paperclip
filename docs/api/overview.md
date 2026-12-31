@@ -80,10 +80,17 @@ cloud keys.
 ## Server updates
 
 **Settings → General → Updates** shows the running version from `GET /api/health`.
-The switch and channel appear only when the updater follows these preferences
-(`features.updatesFollowSettings` is `true` in the authenticated health response).
-Otherwise, even an instance admin gets `403` for a `PATCH` that includes either
-preference. The server rejects the entire request and preserves the saved values.
+The switch and channel require `features.updatesFollowSettings` to be `true`
+in the authenticated health response. This reports the server's configuration,
+not a test of the updater. Before enabling the controls,
+[verify that the updater](../deploy/environment-variables.md#verify-the-updater-before-enabling-controls)
+honors the opt-out and channel, installs only when nobody is chatting, and
+automatically restores the last working version and its data after a failed
+installation.
+
+Without the flag, even an instance admin gets `403` for a `PATCH` that includes
+either preference. The server rejects the entire request and preserves the
+saved values.
 
 Members can read the preferences with `GET /api/instance/settings/general`.
 Only an instance admin on a server with `PAPERCLIP_UPDATES_FOLLOW_SETTINGS=true`

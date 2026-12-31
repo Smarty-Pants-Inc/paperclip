@@ -36,7 +36,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC` | (unset) | Optional pinned npm package spec (for example, `@openai/codex@0.177.4`) installed inside each fresh remote lease when its Codex harness is not baked into the sandbox image. Mutually exclusive with `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH`; Paperclip verifies the installed executable before starting `runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
 | `PAPERCLIP_KEEP_TURN_END_BACKUP_SINCE` | (off) | The UTC time from which a warm session that closes unchanged keeps the backup its last turn stored, for example `2026-12-23T00:00:00Z`. Before that time it is off. Needs S3 storage with object versions; without them, and in any doubt, the close saves in full as before. For each company, the first such close of each server process, and one in twenty after it, saves in full all the same and compares the two backups. If one differs, every server saves that company's sessions in full again, reports `native_harness_backup_turn_end_differed`, and stays so until this is set to a later time. Set the same value on every process that owns runs. |
-| `PAPERCLIP_UPDATES_FOLLOW_SETTINGS` | (unset) | Only the exact value `true` enables editing [server update preferences](../api/overview.md#server-updates). Use it only with an updater that honors those preferences. Otherwise General → Updates shows just the running version, and the API refuses changes to either preference. This flag does not install an updater or change the saved values. |
+| `PAPERCLIP_UPDATES_FOLLOW_SETTINGS` | (unset) | Set to exactly `true` only after you verify the updater respects the opt-out and channel, installs only when nobody is chatting, and automatically restores the last good version on failure. See [Verify the updater before enabling controls](#verify-the-updater-before-enabling-controls). |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
@@ -196,6 +196,43 @@ The Daytona environment editor's **Configure image** action can create this
 image without a separate container registry: install the executables in its
 setup sandbox, finish setup, and Paperclip captures and promotes the resulting
 Daytona snapshot for future leases.
+
+### Verify the updater before enabling controls
+
+Leave `PAPERCLIP_UPDATES_FOLLOW_SETTINGS` unset until the exact server and updater
+versions you plan to deploy pass all the checks below. The flag tells Paperclip
+which behavior you verified. It does not install or test an updater.
+
+Use a disposable installation with test data and the same update and recovery
+configuration as the target. Run the actual updater, not just the settings API.
+Use the test fixture to set the preferences on the default row of
+`instance_settings` without enabling the controls on the target server.
+
+1. **Opt-out and channel.** Offer a newer version with automatic updates off.
+   Confirm that the server stays on its current version. Turn updates on and
+   verify that only a version from the selected channel can install. Change
+   the channel or switch updates off while an update waits. Confirm that the
+   updater does not stop the server for the obsolete choice.
+2. **Idle-only installation.** Keep a chat active while a valid update is
+   available. Verify that the updater does not stop the server or install
+   the update during the chat. End the chat and verify that the update
+   installs automatically when nobody is chatting.
+3. **Automatic recovery.** Cause an installation to fail after the previous
+   server stops. Without manual intervention, the updater must restore the
+   last working version with its matching database and settings. Check
+   `GET /api/health`, read back the saved preferences and confirm that the
+   restored server accepts a chat message. Starting an older binary alone is not
+   proof of recovery.
+
+Record both revisions and the results. If any check fails, is skipped or lacks
+evidence, leave the flag unset. Repeat the checks when either version or the
+recovery configuration changes. Only after all checks pass may you set
+`PAPERCLIP_UPDATES_FOLLOW_SETTINGS=true`.
+
+Without the flag, **General → Updates** shows only the running version.
+Removing the flag hides the controls again and prevents changes through the
+[settings API](../api/overview.md#server-updates). It does not clear saved
+preferences or stop an external updater.
 
 ### Hiding settings surfaces
 
