@@ -13,6 +13,7 @@ export type PreparedPin =
   | "heartbeat.settled-hold-wakes"
   | "execution-blocker.verify-candidate"
   | "github.response-run-state"
+  | "github.terminal-by-issue"
   | "native.response-presentation"
   | "native.run-projection"
   | "recovery.assigned-batch";
