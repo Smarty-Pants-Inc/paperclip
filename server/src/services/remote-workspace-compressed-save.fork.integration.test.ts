@@ -389,7 +389,10 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await fs.rm(path.join(root, ".paperclip-runtime", "workspace-capture-cache"), { recursive: true, force: true });
     const compressed = await save();
     // Only the save at the end of the run was told that it may compress, up to 32 GiB and from 64 MiB.
-    expect(captures.map(told => told.slice(1))).toEqual([[], [], [String(32 * 1024 ** 3), String(64 * 1024 ** 2)]]);
+    expect(captures.map(told => told.slice(1, 3))).toEqual([[], [], [String(32 * 1024 ** 3), String(64 * 1024 ** 2)]]);
+    // Behind the two sizes stands what the save before had checked of the folder's Git repository.
+    const digest = expect.stringMatching(/^[a-f0-9]{64}$/);
+    expect(JSON.parse(captures[2]![3]!)).toEqual({ states: [digest], packs: [digest] });
     expect(ordinary).toMatchObject({ format: PLAIN, manifestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(compressed).toMatchObject({ format: COMPRESSED, status: "committed", manifestDigest: ordinary.manifestDigest });
     // The large log alone shrinks by more than this; the random files do not.

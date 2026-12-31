@@ -241,6 +241,28 @@ includes a new sandbox restored from a snapshot, and a tree whose Git storage
 the fingerprint cannot cover: a linked worktree, a common directory or alternate
 objects outside the workspace, or a link inside Git storage.
 
+A full capture checks every Git repository in its private copy before it reports
+success: `git fsck --connectivity-only` for the history, `git index-pack
+--verify` for each pack, and a hash of each loose object. What passed is named by
+a digest of its content, and the server keeps those digests as
+`metadata.gitCheck` of the snapshot, in the transaction that commits it. The next
+capture gets the record of its parent snapshot as an argument:
+
+- A repository with the same content in every file of `.git` skips the history
+  and pack checks. Only the file times, file numbers, owners and sizes in the
+  index don't count, because `git status` rewrites them after a restore.
+- In any other repository the history check runs in full, and so does the check
+  of each pack that the record doesn't name.
+- Loose objects are hashed every time.
+
+The check's version, Git's version and the object format are part of each digest.
+A record that is missing, cut to its limit of 150 digests, or made for anything
+else therefore costs the whole check and never skips one. Nothing is read from
+the sandbox to decide this. An import that reads its source only once leaves no
+record. An unchanged folder that was checked in full gives its record to the
+parent snapshot. `saveTiming.gitCheckRuns` on the save's operation counts the
+repositories, and the histories and packs that had to be checked.
+
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming
 bytes renew that idle deadline, so a large download can take longer while it
