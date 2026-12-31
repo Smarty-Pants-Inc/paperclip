@@ -56,14 +56,18 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       notInArray(agents.status, NOT_READY_AGENT_STATUSES),
       after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.at}::timestamptz, ${after.runId}::uuid)` : undefined,
       sql`coalesce(${liveRuns.count}, 0) < ${maxConcurrentRunsSql()}`,
-      // Fork: the tasks at work are read once, not once for each waiting run. `materialized` keeps the database from
-      // folding the list back in: after an unlucky count of the table it then unpacks the whole context of every run at
-      // work again for each waiting one.
-      sql`not exists (with task_live as materialized (
-          select work.company_id, work.context_snapshot->>'issueId' as issue_id from ${heartbeatRuns} work
-          where work.status in ('running', 'scheduled_retry')${companyId ? sql` and work.company_id = ${companyId}` : sql``})
-        select 1 from task_live where task_live.company_id = ${heartbeatRuns.companyId}
-          and task_live.issue_id = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId'))`,
+      // Probe the live context index first. OFFSET 0 prevents a stale estimate of zero
+      // workers turning this into a scan of all running contexts per waiting run.
+      // A queued row or a legacy taskId alone must not block dispatch.
+      sql`not exists (select 1 from (
+          select work.status, work.context_snapshot from ${heartbeatRuns} work
+          where work.company_id = ${heartbeatRuns.companyId}
+            and work.status in ('queued', 'running', 'scheduled_retry')
+            and coalesce(work.context_snapshot->>'issueId', work.context_snapshot->>'taskId') =
+              coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')
+          offset 0
+        ) matching where matching.status in ('running', 'scheduled_retry')
+          and matching.context_snapshot->>'issueId' = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId'))`,
     ))
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
     .limit(limit);
