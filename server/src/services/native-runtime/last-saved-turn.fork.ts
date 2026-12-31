@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { and, desc, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -15,6 +15,7 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import type { environmentRuntimeService } from "../environment-runtime.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
@@ -22,7 +23,7 @@ import { cutOffTurn, itsSandboxesStandStill } from "./cut-off-turn.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 import { heardNothing, LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, runsPassedOver, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
-import { scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { refusedRunnerHasExited, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { readKeptPiCrash } from "./native-terminal-hold.js";
 
@@ -46,6 +47,106 @@ export const fellBeforeTurn = sql<boolean>`(${heartbeatRuns.runtimeMode} = 'nati
     and (work.event_type in (${sql.join(TURN_START_EVENTS.map(type => sql`${type}`), sql`, `)})
       or work.event_type like 'turn.%' or work.event_type like 'item.%' or work.event_type like 'tool.%' or work.event_type like 'semantic_tool.%')
     and not (work.event_type = 'turn.failed' and coalesce(work.payload#>>'{error,code}', work.payload#>>'{prpEvent,payload,error,code}', '') = ${ONLY_THE_CONNECTION})))`;
+
+const openingContext = heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["conversationSessionGeneration", "handedOnFor", "wakeCommentIds",
+  "wakeCommentId", "commentId", "firstTurnQueuedInput", "requireSameSession", "preTurnRetrySession", "refusedBackupSourceRunId",
+  "forceFreshSession", "freshOnlyAfterUnfinishedRun"]);
+const submittedAt = sql<string | null>`(select extract(epoch from max(e.created_at)) * 1000 from heartbeat_run_events e
+  where e.company_id = heartbeat_runs.company_id and e.run_id = heartbeat_runs.id and e.event_type = 'turn.submitted')`;
+// A submission can follow harness.ready and session.resumed. Neither confirms the request. Check every
+// attempt of this run, not just the second start that refused to open it.
+const worked = sql<boolean>`exists (select 1 from heartbeat_run_events e where e.company_id = heartbeat_runs.company_id and e.run_id = heartbeat_runs.id
+    and (e.event_type ~ '^(provider|item|tool|semantic_tool|run[.]result)[.]' or e.event_type in ('session.started','session.updated')
+      or e.event_type like 'turn.%' and e.event_type <> 'turn.submitted')
+    and not (e.event_type = 'turn.failed' and coalesce(e.payload#>>'{error,code}', e.payload#>>'{prpEvent,payload,error,code}', '') = ${ONLY_THE_CONNECTION}))
+  or exists (select 1 from native_run_results r where r.company_id = heartbeat_runs.company_id and r.run_id = heartbeat_runs.id)
+  or exists (select 1 from tool_invocations t where t.company_id = heartbeat_runs.company_id and t.run_id = heartbeat_runs.id)`;
+
+/** A failed opening can inherit a process without a checkpoint. Only the task's own saved writer immediately
+ * before it can fill that hole. A submission is different: never use this as permission to resume it in place. */
+export async function savedBeforeRefusal(db: Db, { companyId, agentId, issueId, sessionId, runId }: Session & { runId: string },
+  context?: Record<string, unknown>) {
+  const [current] = await db.select({ writer: agentTaskSessions.lastRunId, person: heartbeatRuns.responsibleUserId,
+    context: openingContext, created: heartbeatRuns.createdAt, chat: issues.conversationAgentId,
+    user: issues.conversationUserId, generation: issues.conversationSessionGeneration }).from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.assigneeAgentId, agentId)))
+    .innerJoin(agentTaskSessions, and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
+      eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId),
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${sessionId}`))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "running"),
+      sql`(${heartbeatRuns.nativeIssueId} is null or ${heartbeatRuns.nativeIssueId} = ${issueId})`,
+      sql`(${heartbeatRuns.nativeSessionId} is null or ${heartbeatRuns.nativeSessionId} = ${sessionId})`));
+  const wake = record(current?.context);
+  if (!current?.writer || !current.person || current.chat && (current.chat !== agentId || current.user !== current.person)
+    || wake.requireSameSession || wake.preTurnRetrySession || wake.refusedBackupSourceRunId
+    || wake.forceFreshSession && !(conversationsGoBack() && onlyAfterUnfinishedRun(wake))) return null;
+
+  // Pick by when the runs actually ran, before testing the agent, session or eligibility. In particular an
+  // unsaved turn, even one put back into the queue, is not a reason to look for a different writer.
+  const [failed, saved] = await db.select({ id: heartbeatRuns.id, created: heartbeatRuns.createdAt, started: heartbeatRuns.startedAt,
+    agent: heartbeatRuns.agentId, person: heartbeatRuns.responsibleUserId, session: heartbeatRuns.nativeSessionId,
+    mode: heartbeatRuns.runtimeMode, driver: heartbeatRuns.driverKind, status: heartbeatRuns.status, code: heartbeatRuns.errorCode,
+    context: openingContext, after: heartbeatRuns.sessionIdAfter, instance: heartbeatRuns.runnerInstanceId,
+    result: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["executionRecovery", "nativeResult", "startupCancellation", "nativeExactResumeRefusal",
+      "contentDeletedAt", "answerCopiesDeletedAt", "personStop", "personStopHeld", "cancellation", "nativeCancellation", "cancelledByActorType"]),
+    detail: nativeRunFinalizations.failureDetail, nativeIssue: heartbeatRuns.nativeIssueId,
+    ownJournal: sql<boolean>`exists (select 1 from native_runner_checkpoints j where j.company_id = heartbeat_runs.company_id and j.run_id = heartbeat_runs.id)`,
+    ownRecovery: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'nativeControllerRecovery' is not null`,
+    checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
+    unsaved: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'nativeProviderStateUnsaved' is not null`,
+    wentBack: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'lastSavedTurn' is not null`,
+    phase: nativeRunFinalizations.phase, lease: nativeRunFinalizations.leaseOwner, recovery: nativeRunFinalizations.recoveryState,
+    resultId: nativeRunFinalizations.resultId, fellBeforeTurn, submittedAt, worked,
+  }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId),
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.issueId, issueId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId),
+      or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId))))
+    .orderBy(...ranLast).limit(2);
+  if (!saved || !failed || saved.id !== current.writer || saved.status !== "succeeded" || saved.phase !== "committed"
+    || !saved.started || !failed.started || saved.started >= failed.started || failed.created > current.created
+    || failed.phase !== "terminal_failure" || failed.status !== "failed" || failed.resultId || failed.after || failed.worked || failed.wentBack
+    || failed.context?.forceFreshSession || failed.result?.nativeResult || failed.result?.startupCancellation
+    || saved.recovery || failed.recovery && failed.recovery !== "blocked" || record(failed.result?.executionRecovery).providerWorkStarted === true) return null;
+  const source = record(saved.checkpoint);
+  if (typeof source.sessionId !== "string" || !source.sessionId || typeof source.providerSessionId !== "string" || !source.providerSessionId) return null;
+  for (const row of [failed, saved]) {
+    const result = record(row.result);
+    if (row.agent !== agentId || row.nativeIssue !== issueId || row.person !== current.person || row.session !== sessionId || row.mode !== "native" || row.driver !== "pi_rpc"
+      || row.lease || row.unsaved || result.contentDeletedAt || result.answerCopiesDeletedAt || result.personStop || result.personStopHeld
+      || result.cancellation || result.nativeCancellation || result.cancelledByActorType === "user") return null;
+    if (row.checkpoint == null) continue;
+    const checkpoint = record(row.checkpoint), identity = record(checkpoint.identity);
+    if (identity.runId !== row.id || identity.companyId !== companyId || identity.agentId !== agentId || identity.issueId !== issueId
+      || identity.sessionId !== sessionId || checkpoint.sessionId !== source.sessionId || checkpoint.providerSessionId !== source.providerSessionId
+      || checkpoint.activeTurnId != null || row === failed && (checkpoint.terminal != null || checkpoint.semanticResult != null
+        || checkpoint.terminalTurns != null && (!Array.isArray(checkpoint.terminalTurns) || checkpoint.terminalTurns.length))
+      || checkpoint.pendingRuntimeRequests != null && (!Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length)) return null;
+  }
+  if (failed.submittedAt === null) {
+    const exact = failed.code === "native_checkpoint_resume_refused" && failed.context?.requireSameSession === true;
+    if (!failed.fellBeforeTurn || failed.ownJournal || failed.ownRecovery || failed.detail?.providerEventsExist === true
+      || !exact && !(failed.code === "native_session_interrupted" && failed.detail?.beforeFirstTurn === true)) return null;
+  } else {
+    const refused = OPENING_REFUSED.includes(failed.code ?? "") || failed.result?.nativeExactResumeRefusal || failed.code === "native_session_interrupted";
+    if (!conversationsGoBack() || !refused) return null;
+  }
+  const inputs = [wake, record(failed.context), record(saved.context), ...(context ? [context] : [])];
+  if (inputs.some(input => (input.conversationSessionGeneration ?? (current.chat ? null : 0)) !== current.generation
+    || input.handedOnFor && input.handedOnFor !== current.person)) return null;
+  const wakeCommentIds = inputs.flatMap(input => {
+    const claimed = record(input.firstTurnQueuedInput).commentIds;
+    return [...queuedCommentIdsFromRunContext(input), input.wakeCommentId, input.commentId, ...(Array.isArray(claimed) ? claimed : [])];
+  });
+  if (!await actsForTheSamePerson(db, { companyId, runId, context: { wakeCommentIds }, requireCommentsOn: issueId }, current.person)) return null;
+  const [archive, other] = await db.select({ manifest: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups)
+    .innerJoin(nativeRunnerCheckpoints, and(eq(nativeRunnerCheckpoints.companyId, companyId), eq(nativeRunnerCheckpoints.issueId, issueId),
+      eq(nativeRunnerCheckpoints.runId, saved.id), eq(nativeRunnerCheckpoints.part, "header")))
+    .where(and(eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId),
+      eq(nativeHarnessBackups.runId, saved.id), eq(nativeHarnessBackups.status, "current"))).limit(2);
+  return archive && !other ? { savedRunId: saved.id, failedRunId: failed.id, instance: failed.instance,
+    manifestSha256: archive.manifest, submittedAt: failed.submittedAt } : null;
+}
 
 /** The runs whose turn this server holds a copy of, the newest copy first. A copy is checked when it is opened, not here. */
 async function copiesOfThisServer(profile: Record<string, unknown>): Promise<string[]> {
@@ -180,9 +281,12 @@ export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId
   const latest = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.agentId, agentId),
       ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.startedAt))).orderBy(...ranLast).limit(1);
-  const [before] = await db.select({ status: heartbeatRuns.status, heardNothing, fellBeforeTurn, wentBack: sql<boolean>`${heartbeatRuns.runnerProfileJson} ? ${LAST_SAVED_TURN_KEY}::text` })
+  const [before] = await db.select({ status: heartbeatRuns.status, heardNothing, fellBeforeTurn,
+    unconfirmed: sql<boolean>`case when ${heartbeatRuns.status} = 'failed' and ${heartbeatRuns.driverKind} = 'pi_rpc'
+      then ${submittedAt} is not null and not (${worked}) else false end`,
+    wentBack: sql<boolean>`${heartbeatRuns.runnerProfileJson} ? ${LAST_SAVED_TURN_KEY}::text` })
     .from(heartbeatRuns).where(eq(heartbeatRuns.id, latest));
-  return before !== undefined && (before.heardNothing || before.fellBeforeTurn || before.status === "cancelled" && before.wentBack === true);
+  return before !== undefined && (before.heardNothing || before.fellBeforeTurn || before.unconfirmed || before.status === "cancelled" && before.wentBack === true);
 }
 
 /**
@@ -225,6 +329,25 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const crash = exact && kept ? await readKeptPiCrash(db, input) : null;
   if (exact && crash?.nativeSessionId !== sessionId) return null;
   if (!kept && !onlyAfterUnfinishedRun(context) || context.refusedBackupSourceRunId) return null;
+  // Do not weaken fellBeforeTurn: submission is not proof of silence. The old Runner must be gone,
+  // and both the journal and the files must come from the writer *before* the submission.
+  if (!exact && !context.preTurnRetrySession) {
+    const prior = await savedBeforeRefusal(db, input, context);
+    if (prior && (!context.previousRunId || context.previousRunId === prior.failedRunId)) {
+      if (prior.submittedAt === null) return kept ? null : "again";
+      const { savedRunId, failedRunId, manifestSha256 } = prior;
+      const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+        eq(environmentLeases.issueId, issueId), eq(environmentLeases.heartbeatRunId, failedRunId)));
+      const target = input.target;
+      if (!lease.providerLeaseId || !leases.length || !leases.every(held => held.providerLeaseId === lease.providerLeaseId)
+        || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask
+        || target.sandboxLeaseAcquisition?.outcome !== "resumed" || target.sandboxLeaseAcquisition.providerLeaseId !== lease.providerLeaseId) return null;
+      if (!await refusedRunnerHasExited(target, failedRunId, sessionId, prior.instance)
+        && !await restartedWithEveryFile(input, Number(prior.submittedAt))) return null;
+      return { savedRunId, cutRunId: failedRunId, missingRunIds: [failedRunId], answers: 0, from: "store",
+        retry: { failedRunId, manifestSha256 } };
+    }
+  }
   // A start that failed without a turn, or that was refused before the agent heard anything, can stand between.
   const cut = await newestRealTurn(db, input);
   if (!cut || cut.driver !== "pi_rpc") return null;
@@ -332,7 +455,8 @@ export async function actsForTheSamePerson(db: Db, input: { companyId: string; r
 /** The decision of `crashedTurn`, once the start has found nothing else that asks for a new conversation. */
 export async function goOnFromCrashedTurn(db: Db, input: Session & { runId: string }, found: Exclude<Awaited<ReturnType<typeof crashedTurn>>, "given_up" | "again" | null>): Promise<boolean> {
   const { from, cutRunId, ...turns } = found;
-  return bindLastSavedTurn(db, { ...input, lostRunId: cutRunId }, { ...turns, sandbox: "restarted" }, from);
+  const sandbox = turns.retry?.failedRunId === cutRunId ? "unconfirmed" : "restarted";
+  return bindLastSavedTurn(db, { ...input, lostRunId: cutRunId }, { ...turns, sandbox }, from);
 }
 
 /** Writes the decision into the run that goes on. It is said once the conversation has opened (missing-turns-handoff.fork.ts). */
@@ -343,7 +467,8 @@ async function bindLastSavedTurn(db: Db, input: { companyId: string; agentId: st
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]))).returning({ id: heartbeatRuns.id });
   if (!bound) return false;
   await appendHeartbeatRunEvent(db, { companyId, runId, agentId, eventType: "native.last_saved_turn.selected", stream: "system", level: "warn",
-    message: pin.cutOff ? "The line to the last turn's sandbox broke in the middle of it, and it is in no save. The conversation goes on from the last saved turn."
+    message: pin.sandbox === "unconfirmed" ? "The last submission was not confirmed. The conversation goes on from the save before it."
+      : pin.cutOff ? "The line to the last turn's sandbox broke in the middle of it, and it is in no save. The conversation goes on from the last saved turn."
       : pin.sandbox === "restarted" ? "The sandbox stopped in the middle of the last turn. The conversation goes on from the last saved turn."
       : "The last turn was not saved and its sandbox can't be used any more. The conversation goes on from the last saved turn.",
     payload: { ...turns, from } });

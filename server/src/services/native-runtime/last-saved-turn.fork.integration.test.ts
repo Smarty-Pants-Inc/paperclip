@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, agentTaskSessions, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues,
+  nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "../../__tests__/helpers/query-plan.js";
-import { turnBeforeWantsALook } from "./last-saved-turn.fork.js";
+import { crashedTurn, goOnFromCrashedTurn, turnBeforeWantsALook } from "./last-saved-turn.fork.js";
+import { findNativeSessionResumeRun } from "./native-session-resume.js";
 
 describe("the turn before a possible recovery", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -29,6 +31,92 @@ describe("the turn before a possible recovery", () => {
     await db.insert(heartbeatRuns).values({ ...cancelled, id: runId, issueId, startedAt: late, status: "running" });
     return { companyId, agentId, issueId, runId };
   }
+
+  async function refusal() {
+    const { issueId, runId } = await task(), saved = randomUUID(), failed = randomUUID(), person = randomUUID(), session = randomUUID();
+    const common = { companyId, agentId, issueId, responsibleUserId: person, runtimeMode: "native", driverKind: "pi_rpc",
+      nativeIssueId: issueId, nativeSessionId: session, contextSnapshot: { issueId, conversationSessionGeneration: 0 } };
+    await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ ...common, runnerProfileJson: {} }).where(eq(heartbeatRuns.id, runId));
+    const before = new Date(start.getTime() - 2000);
+    await db.insert(heartbeatRuns).values([
+      { ...common, id: saved, status: "succeeded", createdAt: before, startedAt: before, runnerProfileJson: { sessionCheckpoint: {
+        sessionId: "session", providerSessionId: "thread", identity: { companyId, agentId, issueId, sessionId: session, runId: saved } } } },
+      { ...common, id: failed, status: "failed", createdAt: start, startedAt: start, processStartedAt: before,
+        contextSnapshot: { ...common.contextSnapshot, requireSameSession: true }, errorCode: "native_checkpoint_resume_refused" },
+    ]);
+    await db.insert(nativeRunFinalizations).values([{ companyId, issueId, runId: saved, phase: "committed" },
+      { companyId, issueId, runId: failed, phase: "terminal_failure", failureCode: "native_checkpoint_resume_refused" }]);
+    await db.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId: saved, part: "header", material: {} });
+    await db.insert(nativeHarnessBackups).values({ companyId, issueId, runId: saved, status: "current", manifestSha256: randomUUID(), scopeDigest: randomUUID(), reference: {} });
+    await db.insert(agentTaskSessions).values({ companyId, agentId, taskKey: issueId, adapterType: "paperclip_runner", lastRunId: saved, sessionParamsJson: { sessionId: session } });
+    const select = (includeProgressBarrier = false) => findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId: session,
+      currentRunId: runId, beforeCreatedAt: late, includeProgressBarrier });
+    return { saved, failed, select, issueId, runId, common };
+  }
+
+  it("admission and controller recovery agree, but a late receipt, a live owner or another reader stops both", async () => {
+    const { select, saved, failed, runId, common, issueId } = await refusal();
+    const sources = async () => [(await select())?.id, (await select(true))?.id];
+    expect(await sources()).toEqual([saved, saved]);
+    const blocked = [undefined, failed];
+    for (const eventType of ["turn.submitted", "turn.accepted", "turn.started", "provider.event", "provider.rpc_result", "tool.execution.started", "semantic_tool.input", "item.completed"]) {
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: failed, seq: 1, eventType });
+      expect(await sources(), eventType).toEqual(blocked);
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, failed));
+    }
+    await db.update(nativeRunFinalizations).set({ leaseOwner: "still held" }).where(eq(nativeRunFinalizations.runId, failed));
+    expect(await sources()).toEqual(blocked);
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null }).where(eq(nativeRunFinalizations.runId, failed));
+    await db.update(agentTaskSessions).set({ lastRunId: failed }).where(eq(agentTaskSessions.taskKey, issueId));
+    expect(await sources()).toEqual(blocked);
+    await db.update(agentTaskSessions).set({ lastRunId: saved }).where(eq(agentTaskSessions.taskKey, issueId));
+    expect(await sources()).toEqual([saved, saved]);
+    for (const change of [{ responsibleUserId: randomUUID() }, { contextSnapshot: { ...common.contextSnapshot, conversationSessionGeneration: 1 } },
+      { contextSnapshot: { ...common.contextSnapshot, forceFreshSession: true } }]) {
+      await db.update(heartbeatRuns).set({ ...common, ...change }).where(eq(heartbeatRuns.id, runId));
+      expect(await sources()).toEqual(blocked);
+    }
+  });
+
+  it("pins an unconfirmed submission only after restart and refuses the pin on late acceptance", async () => {
+    const { select, common, saved, failed, runId, issueId } = await refusal();
+    const session = { companyId, agentId, issueId, runId, sessionId: common.nativeSessionId }, providerLeaseId = randomUUID();
+    await db.update(heartbeatRuns).set({ errorCode: "runner_harness_state_mismatch", contextSnapshot: common.contextSnapshot,
+      resultJson: { firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, failed));
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: failed, seq: 1, eventType: "turn.submitted", createdAt: start });
+    await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: failed, providerLeaseId, status: "released" });
+    type Input = Parameters<typeof crashedTurn>[1];
+    const look = (restarted: boolean) => crashedTurn(db, { ...session, context: common.contextSnapshot,
+      lease: { providerLeaseId } as Input["lease"], environment: {} as Input["environment"],
+      target: { kind: "remote", transport: "sandbox", remoteCwd: "/work", sandboxLeaseAcquisition: { providerLeaseId, outcome: "resumed" } },
+      inspect: async () => ({ providerLeaseId, state: restarted ? "active" as const : "stopped" as const, files: "whole",
+        ...(restarted ? { lastReboot: { at: late.toISOString(), observedAt: late.toISOString() } } : {}) }) });
+    vi.stubEnv("PAPERCLIP_PI_HISTORY_STEPS_BACK", "1");
+    try {
+      expect(await turnBeforeWantsALook(db, session)).toBe(true);
+      expect(await look(false)).toBeNull();
+      expect(await select()).toBeNull();
+      const back = await look(true);
+      if (!back || typeof back === "string") throw new Error("missing saved turn");
+      expect(back).toMatchObject({ savedRunId: saved, missingRunIds: [failed], retry: { failedRunId: failed } });
+      expect(await goOnFromCrashedTurn(db, session, back)).toBe(true);
+      expect((await select())?.id).toBe(saved);
+      expect((await select(true))?.id).toBe(saved);
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: failed, seq: 2, eventType: "turn.accepted" });
+      expect(await select()).toBeNull();
+      expect((await select(true))?.id).not.toBe(saved);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("a refused start does not let an older save stand in for a turn that worked but was not saved", async () => {
+    const { select, common, failed } = await refusal();
+    const id = randomUUID(), between = new Date(start.getTime() - 1000);
+    await db.insert(heartbeatRuns).values({ ...common, id, status: "failed", startedAt: between, createdAt: between });
+    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: id, seq: 1, eventType: "turn.started" });
+    expect(await select()).toBeNull();
+    expect((await select(true))?.id).toBe(failed);
+  });
 
   it("checks just the last started run, breaking ties by creation time then ID, excluding this start and other scopes", async () => {
     const input = await task(), { issueId } = input;

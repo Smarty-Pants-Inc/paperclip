@@ -2826,6 +2826,14 @@ function suspendedRunnerHasExited(entry: Pick<WarmNativeSession, "runId" | "norm
     && inspection.markerRunnerIdMatchesState && !inspection.processes.some(process => process.carriesRunnerId);
 }
 
+/** A refused same-run resume may have found a suspended Runner on the same boot. Read only:
+ * a live Runner or an undelivered event rules out replacing its files with the previous save. */
+export async function refusedRunnerHasExited(target: AdapterExecutionTarget, runId: string, normalizedSessionId: string, instance: string | null) {
+  if (!instance || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner || target.runnerTask) return false;
+  const inspected = await inspectSandboxSessionRunner({ runner: target.runner, stateDirectory: remoteRunnerStateDirectory(target.remoteCwd, normalizedSessionId) });
+  return inspected?.state?.runnerInstanceId === instance && suspendedRunnerHasExited({ runId, normalizedSessionId }, inspected);
+}
+
 export const warmRetainedRunnerStopWait = { waitMs: 10_000, pollMs: 500 };
 
 async function stopRetainedRunnerOfFinishedOwner(entry: WarmNativeSession, error: unknown, db: Db): Promise<boolean> {
@@ -26931,7 +26939,7 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!backup) throw new Error("runner_harness_backup_unavailable");
     // Verification can fall back to another local slot. Do not pair a retry's journal with a different save.
     const back = conversationsGoBack() ? await readLastSavedTurnPin(input.db, input.execution.binding) : null;
-    restoringLastSavedTurn = back?.sandbox === "restarted";
+    restoringLastSavedTurn = back?.sandbox === "restarted" || back?.sandbox === "unconfirmed";
     if (back?.retry) {
       const state = readBoundedNativeFile(resolve(backup.root, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large");
       if (record(JSON.parse(state.toString("utf8"))).runId !== back.savedRunId || back.retry.manifestSha256 &&

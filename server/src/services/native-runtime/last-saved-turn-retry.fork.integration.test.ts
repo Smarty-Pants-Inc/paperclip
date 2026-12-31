@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
@@ -64,6 +64,72 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     };
     return { ...t, current, shorter, saved, recover, afterCrash, session: { companyId, agentId, issueId, sessionId: saved.nativeSessionId! } };
   }
+
+  // Start with a real journal and archive. Seed only the failed start, not a new session or a recovery decision.
+  async function refusedStart(submitted: boolean, enabled = true) {
+    const t = await savedConversation(enabled), { db, companyId, agentId, issueId, saved } = t;
+    const runId = randomUUID(), errorCode = submitted ? "runner_harness_state_mismatch" : "native_checkpoint_resume_refused";
+    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+    const [comment] = submitted ? await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: t.owner, body: CUT }).returning() : [];
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", id: runId, responsibleUserId: t.owner,
+      status: "failed", runtimeMode: "native", driverKind: "pi_rpc", nativeIssueId: issueId, nativeSessionId: saved.nativeSessionId,
+      startedAt: new Date(), finishedAt: new Date(), processStartedAt: saved.startedAt, runnerInstanceId: saved.runnerInstanceId,
+      errorCode, error: submitted ? "runner_harness_state_mismatch: provider_identity_incomplete (identity_binding)"
+        : "The saved Pi conversation could not be resumed exactly after a provider crash.",
+      contextSnapshot: { issueId, taskId: issueId, ...(comment ? { wakeCommentId: comment.id } : { requireSameSession: true }) },
+      resultJson: submitted ? { firstTurnDispatchCommitted: true } : {} });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure", failureCode: errorCode,
+      recoveryState: "blocked", attempt: submitted ? 2 : 1 });
+    if (submitted) {
+      await db.insert(heartbeatRunEvents).values(["session.resumed", "turn.submitted"].map((eventType, seq) => ({ companyId, agentId, runId, eventType, seq: seq + 1 })));
+      const [providerLeaseId, box] = [...t.boxes][0]!;
+      await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, providerLeaseId, status: "released" });
+      box.halt();
+      t.provider.rebootedAt = new Date().toISOString();
+    }
+    expect(await db.select({ id: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
+      eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)))).toEqual([{ id: saved.id }]);
+    return { ...t, runId };
+  }
+
+  boxIt.each(["person", "server"])("after a refused exact crash resume the %s continues without stepping back", async who => {
+    await followRefusal(false, who);
+  }, 300_000);
+
+  boxIt.each(["person", "server"])("after an unconfirmed submission the %s opens the save, not the uncertain turn", async who => {
+    await followRefusal(true, who);
+  }, 300_000);
+
+  async function followRefusal(submitted: boolean, who: string) {
+    const t = await refusedStart(submitted), { agentId, issueId, saved, runId } = t;
+    if (who === "person") await t.say(NEXT);
+    else await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      payload: { issueId, mutation: "assigned_work_invariant" }, requestedByActorType: "system", requestedByActorId: null,
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.assigned_work_invariant", previousRunId: runId } });
+    const next = (await t.drain()).at(-1)!;
+    expect(next, next.error ?? "next start").toMatchObject({ status: "succeeded", nativeSessionId: saved.nativeSessionId });
+    if (submitted) expect(next.runnerProfileJson?.lastSavedTurn).toMatchObject({ savedRunId: saved.id, missingRunIds: [runId],
+      retry: { failedRunId: runId }, sandbox: "unconfirmed" });
+    else expect(next.runnerProfileJson?.lastSavedTurn).toBeUndefined();
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
+    if (submitted) expect(turns[2]!.text).toContain("acceptance wasn't confirmed");
+    expect(turns[2]!.text!.split(NEXT)).toHaveLength(who === "person" ? 2 : 1);
+    expect(turns[2]!.text!.split(CUT)).toHaveLength(submitted ? 2 : 1);
+    await t.recover();
+    expect(await t.turns()).toHaveLength(3);
+  }
+
+  boxIt("a submission stays a barrier with history steps off", async () => {
+    const t = await refusedStart(true, false);
+    await t.say(NEXT);
+    const next = (await t.drain()).at(-1)!;
+    expect(next.status, next.error ?? "fresh start").toBe("succeeded");
+    expect(next.nativeSessionId).not.toBe(t.saved.nativeSessionId);
+    expect(next.runnerProfileJson?.lastSavedTurn).toBeUndefined();
+    expect((await t.turns()).at(-1)?.before).toBe(0);
+  }, 300_000);
 
   async function cutTurn() {
     const t = await savedConversation(), { db, companyId, agentId, issueId, saved } = t;
