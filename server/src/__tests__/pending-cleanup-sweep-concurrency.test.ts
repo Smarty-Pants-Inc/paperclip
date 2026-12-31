@@ -273,6 +273,8 @@ suite("the cleanup sweep stops many sandboxes at once", () => {
       expect(hint).not.toHaveBeenCalled();
       await save(issueId);
       expect(await nextEnvironmentCleanupAt(db)).toBe(first + 5_000);
+      // The worker gathers hints for a second before it looks, and this clock only moves by hand.
+      vi.setSystemTime(first + 3_000);
       await until("cleanup kept its five-minute alarm", () => coordinator.nextWakeAt() === first + 5_000);
       expect(errors).toEqual([]);
     } finally { unsubscribe(); cleanup.stop(); await coordinator.stop(); }

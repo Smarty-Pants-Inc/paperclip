@@ -33,6 +33,9 @@ export function registerEnvironmentCleanupWork(
     minimumSpacing = spacing, lease?: InstanceScanLease) {
     let requested = 1, reconciled = 0, next: number | null = null, earliest = 0;
     let sweepComplete = false;
+    // A burst of hints reads the deadline once. The read comes no later than the first check of a stop that was just asked for.
+    let deadlineReadAt = 0;
+    const deadlineReadGap = Math.min(STOP_CHECK_DELAYS_MS[0], minimumSpacing);
     let sharedDenied = false;
     let localPending = false;
     let idleDrainNonemptyGeneration: number | null = null;
@@ -42,6 +45,7 @@ export function registerEnvironmentCleanupWork(
     // Only a waiting stop can shorten ordinary spacing. If it stays overdue
     // (e.g. all places taken), allow one pass per short gap, not one per wake.
     async function readDeadline(passStarted?: number) {
+      deadlineReadAt = Date.now();
       const due = await deadline(earliest);
       if (due === null) return null;
       if (due < earliest && queue === DELIVERY_QUEUES.environmentCleanup) {
@@ -143,6 +147,8 @@ export function registerEnvironmentCleanupWork(
       run: async signal => {
         if (!await admit(signal)) return;
         if (Date.now() < earliest) {
+          const readAgainAt = deadlineReadAt + deadlineReadGap;
+          if (sweepComplete && Date.now() < readAgainAt) { next = Math.min(next ?? earliest, earliest, readAgainAt); return; }
           const generation = requested;
           const due = sweepComplete ? await readDeadline() : earliest;
           if (due === null) { next = null; reconciled = generation; }
