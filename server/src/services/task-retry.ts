@@ -12,7 +12,11 @@ import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
-import { persistActivity } from "./activity-log.js";
+import { logActivity, persistActivity, type ActivityPublication } from "./activity-log.js";
+import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../modules/run-dispatch/index.js";
+import { REMOTE_WORKSPACE_WRITER_PENDING_CODE } from "./remote-workspace-writer-hold.js";
+import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { createSystemRecovery, readSystemRecovery, savedFilesUnrecoverable } from "./system-recovery-state.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "./system-recovery.js";
 import { notifyChatActionWork } from "./chat-work-notifications.js";
@@ -32,7 +36,7 @@ import { parseObject } from "../adapters/utils.js";
 import { applyPiChatModelCorrection, isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt,
   resolvePiChatModelCorrection, type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
 import { normalizePiIssueModelSelection } from "../adapters/pi-model-selection.js";
-import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
+import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "./deferred-execution-wait.js";
 import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-finalization-retry.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
@@ -216,6 +220,50 @@ async function readBoardMessageRetrySource(db: Db, input: {
   return parent && parent.commentId === intent.boardMessageOrigin.commentId &&
     parent.identityContextId === intent.boardMessageOrigin.identityContextId
     ? { commentId: parent.commentId, identityContextId: identity.id } : null;
+}
+
+/** Under the task lock, before consuming the click or selecting a fresh workspace.
+ * Cleanup and receipt recovery both come back through this same admission. */
+export async function deferRetryDuringSetupCleanup(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  wake: typeof agentWakeupRequests.$inferSelect, input: { issueId: string; workspaceId: string; runId: string }, publications: ActivityPublication[]) {
+  const { companyId, agentId, id: requestId } = wake;
+  const { issueId, workspaceId, runId } = input;
+  const [source] = await tx.select({ finishedAt: heartbeatRuns.finishedAt, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.agentId, agentId), eq(boundRunIssueIdSql(), issueId), eq(heartbeatRuns.status, "failed"),
+      eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.errorCode, "setup_failed"),
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}' = ${workspaceId}`));
+  if (!source) return false;
+  const db = tx as unknown as Db;
+  const now = new Date();
+  const settling = !source.finishedAt || adapterExecutionControls.has(runId) ||
+    (source.controllerLeaseExpiresAt && source.controllerLeaseExpiresAt > now);
+  if (!settling) {
+    // Cleanup may wake us before the file worker. Use its proof, not the end of the
+    // lease, to release an unchanged folder. Normal workspace selection still decides.
+    if (parseObject(wake.payload?.executionWait).reason === "setup_workspace_settling" && await remoteExecutionHasReleased(db, companyId, runId)) {
+      const { releaseUnchangedRemoteWorkspaceWriterById } = await import("./remote-workspace-unchanged-release.js");
+      await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId, workspaceId, runId });
+    }
+    return false;
+  }
+  const { preTurnRetrySession } = await import("./native-runtime/pre-turn-session.js");
+  const saved = await preTurnRetrySession(tx, { companyId, issueId, agentId, runId, retry: "task" }, true);
+  if (saved?.driverKind !== "pi_rpc") return false;
+  if (now.getTime() - (source.finishedAt ?? wake.requestedAt).getTime() < WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS) {
+    await writeDeferredExecutionWait(db, { companyId, issueId, agentId, requestId }, { reason: "setup_workspace_settling",
+      message: "Waiting for the previous setup to finish cleanup. Your message is saved." }, { replace: true, publications });
+    return true;
+  }
+  // Expire only this click. Leave the failed setup and its unanswered input visible for Retry.
+  await notifyStrandedAgentStatus(db, { companyId, agentId });
+  await notifyExternalConversationSettlement(db, { companyId, issueId });
+  const [expired] = await tx.update(agentWakeupRequests).set({ status: "failed", error: REMOTE_WORKSPACE_WRITER_PENDING_CODE,
+    finishedAt: now, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, requestId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
+  if (expired) await logActivity(db, { companyId, actorType: "system", actorId: "task-retry", action: "issue.retry_expired",
+    entityType: "issue", entityId: issueId, agentId, runId, details: { requestId, reason: REMOTE_WORKSPACE_WRITER_PENDING_CODE } }, publications);
+  return true;
 }
 
 /** Caller holds the issue dispatch lock. Newer work supersedes an unadmitted

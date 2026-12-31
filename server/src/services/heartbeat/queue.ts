@@ -68,7 +68,7 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatResponseAvailability } from "../chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
-import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
+import { assertTaskRetryConversationAllowed, deferRetryDuringSetupCleanup, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
   restartHasSavedInput, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
@@ -5799,6 +5799,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // Carry provenance, not a second delivery or an exact-run retry.
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
+              if (!retry.initiatedBy && retry.strategy === "evaluate" && lockedIssue?.executionWorkspaceId &&
+                  lockedIssue.assigneeAgentId === agentId && agent.adapterType === "paperclip_runner" &&
+                  await deferRetryDuringSetupCleanup(tx, pending, { issueId, workspaceId: lockedIssue.executionWorkspaceId,
+                    runId: retry.sourceRunId }, issueActivityPublications))
+                return { kind: "deferred" as const };
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") {
                 restartCommentIds = retry.wakeCommentIds ?? [];

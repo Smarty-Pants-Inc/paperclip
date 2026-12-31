@@ -591,6 +591,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
   if (["running", "queued"].includes(run.status)) return { ...base, state: "working" };
   // Paperclip is continuing the task by itself: no failed attempt and no Retry.
+  if (retryWait?.sourceRunId === run.id && retryWait.executionWaitReason === "setup_workspace_settling")
+    return { ...base, intentId: retryWait.id, state: "working", retryWait: { reason: retryWait.executionWaitReason,
+      message: "Retry will start automatically when the previous setup finishes releasing the workspace." } };
   if (input.freshContinuation?.state === "continuing") {
     const pendingSince = input.freshContinuation.pendingSince;
     if (pendingSince !== undefined && !input.retryWait && run.agentId === issue.assigneeAgentId

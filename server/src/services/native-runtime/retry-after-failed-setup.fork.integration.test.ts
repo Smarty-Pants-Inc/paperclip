@@ -7,11 +7,13 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
+import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../../modules/run-dispatch/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -21,6 +23,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { retiredOpeningReset } from "../fresh-workspace-continuation.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -97,9 +100,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   }
   const LOST = expect.stringContaining("Your last turn couldn't be saved");
 
-  /** One press of the board's Retry button, and the run it starts. */
-  async function press(userId: string) {
-    const failed = (await t.runs()).at(-1)!;
+  async function click(userId: string, failed: Run) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -111,6 +112,13 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     app.use(errorHandler);
     const response = await request(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
     expect(response.status, response.body.error).toBeLessThan(300);
+    return response.body;
+  }
+
+  /** One press of the board's Retry button, and the run it starts. */
+  async function press(userId: string) {
+    const failed = (await t.runs()).at(-1)!;
+    await click(userId, failed);
     await expect.poll(async () => (await t.drain()).at(-1)!.id, { timeout: 20_000 }).not.toBe(failed.id);
     return (await t.drain()).at(-1)!;
   }
@@ -134,6 +142,73 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     if (how === "one press") expect(await newSessionNotes(answered)).toEqual([NATIVE_FRESH_SESSION_MARKER]);
     if (how === "a press beside a message") expect(await t.heard(MORE)).toBe(1);
     else expect(await t.answerCount()).toBe(2);
+  }, 120_000);
+
+  boxIt.each(["settles", "is lost", "stays busy past the deadline"])("one press while setup is closing: the folder %s", async outcome => {
+    t.provider.reopenRecordedFolder = true;
+    const [first] = await t.wake();
+    expect(first!.status).toBe("succeeded");
+    const folder = (run: Run) => remoteWorkspaceRunReferenceSchema.parse(run.runnerProfileJson?.remoteWorkspace).workspaceId;
+    const workspaceId = folder(first!);
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    const working = refuse(writesInSetup);
+    await t.say(WORDS);
+    const failed = (await t.drain()).at(-1)!;
+    working();
+    expect(failed).toMatchObject({ status: "failed", runtimeMode: "legacy", errorCode: "setup_failed" });
+    expect(folder(failed)).toBe(workspaceId);
+
+    // Recreate the view from another server after the sandbox stopped but before the
+    // failing controller dropped its lease. No process-local execution is keeping this gate shut.
+    const source = eq(heartbeatRuns.id, failed.id);
+    await t.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() + WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS) }).where(source);
+    const { accepted, requestId } = await click(t.owner, failed);
+    expect(accepted).toBe(true);
+    const receipt = async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, requestId)))[0]!;
+    const sweep = () => t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId, requestId });
+    await sweep();
+    expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { taskRetry: { strategy: "evaluate", sourceRunId: failed.id }, executionWait: { reason: "setup_workspace_settling" } } });
+    expect(await t.runs()).toHaveLength(2);
+    expect(await t.heard(WORDS)).toBe(0);
+
+    if (outcome === "stays busy past the deadline") {
+      const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+      expect(await taskInterruptionPresentation(t.db, issue!)).toMatchObject({ state: "working", canRetry: false, intentId: requestId });
+      const cutoff = Date.now() - WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS;
+      await t.db.update(heartbeatRuns).set({ finishedAt: new Date(cutoff + 60_000) }).where(source);
+      await sweep();
+      expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await t.db.update(heartbeatRuns).set({ finishedAt: new Date(cutoff - 1_000) }).where(source);
+      await sweep();
+      expect(await receipt()).toMatchObject({ status: "failed", runId: null });
+      expect(await taskInterruptionPresentation(t.db, issue!)).toMatchObject({ state: "failed", canRetry: true });
+      await t.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: null }).where(source);
+      await sweep();
+      expect(await t.runs()).toHaveLength(2);
+      expect(await t.heard(WORDS)).toBe(0);
+      return;
+    }
+    // Without the record of the files as setup found them this dirty folder cannot be handed on.
+    const lost = outcome === "is lost";
+    if (lost) await t.db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata} - 'remoteWorkspaceUnchangedBaseline'` })
+      .where(eq(executionWorkspaces.id, workspaceId));
+    await t.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: null }).where(source);
+    // The end-of-cleanup callback and the deferred receipt worker can both see the same click.
+    await Promise.all([t.heartbeat.resumeRemoteStopComments(failed), sweep()]);
+    const runs = await settled();
+    expect(runs).toHaveLength(3);
+    const answered = runs[2]!;
+    expect(answered.status, answered.error ?? "first press").toBe("succeeded");
+    expect(await receipt()).toMatchObject({ status: "coalesced", runId: answered.id });
+    expect(folder(answered) === workspaceId).toBe(!lost);
+    expect(answered.nativeSessionId === first!.nativeSessionId).toBe(!lost);
+    if (lost) expect(answered.contextSnapshot?.forceFreshSession).toBe(true);
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.before)).toEqual([0, lost ? 0 : 1]);
+    expect(turns[1]!.thread === turns[0]!.thread).toBe(!lost);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.answerCount()).toBe(2);
   }, 120_000);
 
   boxIt("the server's own next run keeps the conversation when the same box and folder come back", async () => {
