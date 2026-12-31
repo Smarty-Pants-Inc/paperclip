@@ -335,6 +335,7 @@ import { prepareHoldersEmergencyStop, refuseAfterEmergencyStop, refuseStartOnEme
   stopWaitsOnEmergencyStop, wakeSandboxUnlessStopped } from "./own-sandbox-stop.fork.js";
 import { conversationsGoBack } from "./native-runtime/last-saved-turn-pin.fork.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
+import { hasFolderWithoutItsBase } from "./remote-workspace-lost-base.fork.js";
 import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
@@ -4980,7 +4981,10 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
   // Fork: a replaced sandbox is kept, stopped, also when its last save is older than its last turn.
-  if (!row || !(await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
+  if (!row) return false;
+  // Fork: so is one that alone has a folder whole, because the store has lost the base of its last save.
+  const folder = await hasFolderWithoutItsBase(db, row);
+  if (!folder && !(await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
   // The stop is written only while the run holding the lease is not live again,
   // in the same statement, as the destroy claim checks it.
   const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
@@ -4988,7 +4992,8 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   const stopping = await prepareOwedWarmSandboxStop(db, row, {
     claimAttemptId: options.ownedClaimAttemptId, condition: and(options.condition, runNotLive) });
   logger.warn({ leaseId: row.id, runId: row.heartbeatRunId, providerLeaseId: row.providerLeaseId, failureReason,
-    stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox whose warm session has no backup newer than its run");
+    stopAndKeep: Boolean(stopping) }, folder ? "refused to destroy a sandbox that has the last copy of a task's folder, whose save needs a base that is gone"
+    : "refused to destroy a sandbox whose warm session has no backup newer than its run");
   return true;
 }
 
@@ -5737,6 +5742,12 @@ export function environmentRuntimeService(
       }
       if (!hasStopOnlyCleanup(input.lease) && await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
         throw new Error("Unsaved files from an abandoned workspace are held on this sandbox; destructive cleanup is forbidden.");
+      }
+      // Fork: the claim that this cleanup holds becomes a stop, which the next try dispatches.
+      if (!hasStopOnlyCleanup(input.lease) && await hasFolderWithoutItsBase(db, input.lease)) {
+        const attempt = input.lease.metadata?.pendingCleanupAttemptId;
+        await keepSandboxForUnsavedWarmSession(db, input.lease, "recorded_teardown", { ownedClaimAttemptId: typeof attempt === "string" ? attempt : undefined });
+        throw new Error("This sandbox has the last copy of a task's folder whose save needs a base that is gone. It is stopped, not destroyed.");
       }
       if (input.lease.metadata?.legacyShutdownWorkspaceSettlement) {
         const current = await environmentsSvc.getLeaseById(input.lease.id);
