@@ -63,8 +63,8 @@ for (const width of [1440, 390]) for (const surface of ["task", "chat"]) {
           const joined = async () => (await comments()).find(c => c.body === question);
           await expect.poll(async () => (await joined())?.id).toBeTruthy();
           input = (await joined())!.id;
-          // Hold the real comment requests, never replace a response. Let the run result reach the UI first.
-          if (mode === "late") await page.route(/\/issues\/[^/]+\/(recent-)?comments(\?|$)/, async route => {
+          // Hold both list reads and the live update's single-comment read until the result is visible.
+          if (mode === "late") await page.route(/\/issues\/[^/]+\/(?:recent-comments|comments(?:\/[^/?]+)?)(?:\?|$)/, async route => {
             if (route.request().method() === "GET") await gate.promise;
             await route.continue();
           });
