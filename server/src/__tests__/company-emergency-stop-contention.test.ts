@@ -204,8 +204,10 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
       cancelled.push(id);
       await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
     } });
+    // The press answers before the last look, which goes on behind it. Its last question comes after the Resume and the write.
+    await expect.poll(() => looks, { timeout: 15_000 }).toBeGreaterThan(1);
     finishWrite();
-    expect(looks).toBeGreaterThan(0);
+    await new Promise(resolve => setTimeout(resolve, 500));
     expect(cancelled).toEqual([]);
     const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(run?.status).toBe("queued");
