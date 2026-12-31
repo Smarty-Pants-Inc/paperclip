@@ -99,62 +99,6 @@
    "error": "Error: Retry is unavailable. This task is on hold, placed by Receipt operator. Release the hold to retry."
   },
   {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > builds a sanitized shared bundle without reading external instruction roots",
-   "error": "AssertionError: expected 'local_only' to be 'pending' // Object.is equality"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > can flush a single shared trace immediately by trace id",
-   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: 1, failed: +0 }"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > captures Claude project session artifacts as full traces",
-   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > captures OpenCode message and part files as full traces",
-   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > enables sharing metadata on the first consented vote and upserts subsequent votes",
-   "error": "AssertionError: expected false to be true // Object.is equality"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > flushes pending shared traces into configured object storage and marks them sent",
-   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: 1, failed: +0 }"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > keeps earlier local votes local when a later vote enables sharing",
-   "error": "AssertionError: expected 'local_only' to be 'pending' // Object.is equality"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > leaves aborted and unstarted exports available for recovery after shutdown",
-   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > leaves the run and harness session out of a shared trace when the session used Google Workspace",
-   "error": "AssertionError: expected \"vi.fn()\" to be called 1 times, but got 0 times"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > marks pending shared traces as failed when no feedback export backend is configured",
-   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > marks pending shared traces as failed when remote export upload fails",
-   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > retries an unsent feedback export when log page 0 is busy",
-   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > retries an unsent feedback export when log page 1 is busy",
-   "error": "AssertionError: expected { attempted: +0, sent: +0, failed: +0 } to match object { attempted: 1, sent: +0, failed: 1 }"
-  },
-  {
-   "title": "@paperclipai/server src/__tests__/feedback-service.test.ts > feedbackService.saveIssueVote > stores a trace record for document revision feedback targets",
-   "error": "AssertionError: expected false to be true // Object.is equality"
-  },
-  {
    "title": "@paperclipai/server src/__tests__/heartbeat-execution-configuration.test.ts > heartbeat execution configuration through adapter dispatch > defaults existing SSH environments to remote authentication and honors the saved choice (saved=false)",
    "error": "AssertionError: expected [Function] to throw error including 'fixture managed account reached' but got 'Configuration changed before launch; …'"
   },
