@@ -828,6 +828,7 @@ export type {
   IssueReviewRequest,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentSignIn,
   IssueCommentChatDeliveryIntent,
   IssueRecentComments,
   IssueChatBootstrap,

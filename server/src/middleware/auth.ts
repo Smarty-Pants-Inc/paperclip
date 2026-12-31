@@ -1,3 +1,4 @@
+import { deviceKind } from "../services/comment-sign-ins.js";
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { onPrimaryAgentLinkMembershipChanged } from "../services/primary-agent-links.js";
@@ -429,6 +430,8 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
             type: "board",
             userId,
             sessionId: session.session.id,
+            signIn: session.session.createdAt ? { kind: "browser", device: deviceKind(session.session.userAgent),
+              signedInAt: session.session.createdAt } : undefined,
             userName: session.user.name ?? null,
             userEmail: session.user.email ?? null,
             companyIds: memberships.map((row) => row.companyId),
@@ -484,6 +487,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
         ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
         keyId: boardKey.id,
+        signIn: { kind: "api_key", device: null, signedInAt: boardKey.createdAt },
         keyCompanyId: boardKey.companyId ?? null,
         keyLockedProfile: boardKey.lockedProfile ?? null,
         keyScopes: boardKey.scopes ?? null,

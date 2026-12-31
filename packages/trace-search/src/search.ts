@@ -31,6 +31,8 @@ export type SearchRequest = {
    * (S3 Vectors has no offset). Sent as run_id $nin (s3-vectors-metadata-filtering.html, read 2026-12-15).
    */
   excludeRunIds?: string[];
+  /** Server only, never an agent argument: agents (UUIDs) whose input (role user) is left out of the search. */
+  excludeInputOfAgentIds?: string[];
 };
 
 export type SearchHit = {
@@ -58,7 +60,7 @@ export type SearchPage = SearchResult & { withheldKeys: string[]; returned: numb
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
 
 /** The S3 Vectors metadata filter for the optional narrowing fields. */
-export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "runId" | "agentId" | "role" | "tool" | "excludeRunIds">) {
+export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "runId" | "agentId" | "role" | "tool" | "excludeRunIds" | "excludeInputOfAgentIds">) {
   const clauses: Record<string, unknown>[] = [];
   const epoch = (value: string | undefined, name: string) => {
     if (value === undefined) return undefined;
@@ -85,6 +87,14 @@ export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "r
     if (excluded.some(value => !isUuid(value) || credentialMatches(value).length)) throw new Error("trace_search_run_id_invalid");
     if (excluded.length > 100) throw new Error("trace_search_exclude_run_ids_too_many");
     if (excluded.length) clauses.push({ run_id: { $nin: excluded } });
+  }
+  if (request.excludeInputOfAgentIds?.length) {
+    if (request.excludeInputOfAgentIds.some(value => !isUuid(value))) throw new Error("trace_search_agent_id_invalid");
+    const notInput = { role: { $ne: "user" } };
+    // One query may compare at most 100 values (s3-vectors-metadata-filtering.html, Filter constraints per query, read
+    // 2026-12-24). With more agents than fit beside the other clauses, no agent's input is searched.
+    clauses.push(request.excludeInputOfAgentIds.length > 80 ? notInput
+      : { $or: [notInput, { agent_id: { $nin: request.excludeInputOfAgentIds } }] });
   }
   return clauses.length === 0 ? undefined : clauses.length === 1 ? clauses[0] : { $and: clauses };
 }

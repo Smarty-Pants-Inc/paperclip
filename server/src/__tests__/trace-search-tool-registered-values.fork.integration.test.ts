@@ -320,6 +320,27 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       for (const held of [OUTPUT_VALUE, encoded, fake, "harbor", owner, runs.quoting]) expect(lines[0]).not.toContain(held);
     });
 
+    it("withholds a copy of the note about a person's sign-ins, and names it only when it also carries a credential", async () => {
+      const note = `it said:\n- Safari on iPhone, since 2026-12-21 06:00:00 UTC: message ${randomUUID()}`;
+      const heading = "[Paperclip note, not from the person: which of their sign-ins each message came through, and since when that sign-in exists. Only this person and you, their primary agent, are shown it; do not repeat it where others can read it, nor in your thinking.]";
+      vectors = [
+        passage(runs.quoting, "1", `harbor, ${note}`),
+        passage(runs.quoting, "2", `harbor ${OUTPUT_VALUE}, ${note}`),
+        passage(runs.quoting, "3", "clean harbor note"),
+        // Cut off where the index parts a long text: behind our heading, a piece of a line is enough.
+        passage(runs.quoting, "4", `harbor, ${heading}\n- Safari on iPhone, since 2026-12`),
+        passage(runs.quoting, "5", "harbor list\n- Safari on iPhone, since 2026-12"),
+      ];
+      const lines = await logged(async () => {
+        expect((await search()).results?.map(hit => hit.entry_id).sort()).toEqual([`${runs.quoting}#3`, `${runs.quoting}#5`]);
+      });
+      const [credential, copy] = lines.map(line => JSON.parse(line) as Record<string, unknown>);
+      expect(lines).toHaveLength(2);
+      expect(credential).toMatchObject({ withheld: 1, packageWithheld: 0, entries: [hash(`${runs.quoting}#2`)] });
+      expect(copy).toMatchObject({ companyId, runId: runs.caller, notes: 2 });
+      for (const line of lines) expect(line).not.toMatch(/iPhone|harbor/);
+    });
+
     it("names no key as such, also when the package withheld every hit and no registry was read", async () => {
       vectors = [passage(runs.quoting, "3", `harbor key AKIA${"ABCDEFGHIJKLMNOP"}`)];
       const lines = await logged(async () => { expect((await search()).results).toEqual([]); });

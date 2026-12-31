@@ -189,6 +189,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       userName: access.user.name, userEmail: access.user.email,
       // Even instance administrators get only the explicitly consented company.
       companyIds: [grant.companyId], memberships: [membership], isInstanceAdmin: false,
+      signIn: { kind: "connected_app", device: null, signedInAt: grant.createdAt },
     };
   }
 

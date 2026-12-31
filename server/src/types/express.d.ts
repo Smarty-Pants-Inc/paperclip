@@ -1,6 +1,7 @@
 export {};
 
 import type { AgentApiKeyScope, ClientScopes } from "@paperclipai/shared";
+import type { RequestSignIn } from "../lib/request-attribution.js";
 
 declare global {
   namespace Express {
@@ -14,6 +15,8 @@ declare global {
         companyId?: string;
         companyIds?: string[];
         sessionId?: string | null;
+        /** The person's sign-in this request came through, in words only. Saved beside the messages they write. */
+        signIn?: RequestSignIn;
         memberships?: Array<{
           companyId: string;
           membershipRole?: string | null;

@@ -27,11 +27,11 @@ export function coordinatorRelativeLabel(value: string | Date, clock: number) {
   if (elapsed < 604_800_000) return `${Math.floor(elapsed / 86_400_000)}d ago`;
   return new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(new Date(value).getFullYear() !== new Date(clock).getFullYear() ? { year: "numeric" as const } : {}) });
 }
-export const CoordinatorRelativeTime = memo(function CoordinatorRelativeTime({ value, className }: { value: string | Date; className?: string }) {
+export const CoordinatorRelativeTime = memo(function CoordinatorRelativeTime({ value, className, detail }: { value: string | Date; className?: string; /** A second line for the tooltip. */ detail?: string }) {
   const clock = useCoordinatorRelativeClock();
   const label = coordinatorRelativeLabel(value, clock);
   if (!label) return null;
   const date = new Date(value);
   const exact = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" });
-  return <time dateTime={date.toISOString()} title={exact} aria-label={exact} tabIndex={0} className={className}>{label}</time>;
+  return <time dateTime={date.toISOString()} title={detail ? `${exact}\n${detail}` : exact} aria-label={detail ? `${exact}. ${detail}` : exact} tabIndex={0} className={className}>{label}</time>;
 });

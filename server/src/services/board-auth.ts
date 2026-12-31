@@ -51,6 +51,7 @@ export type AuthenticatedBoardApiKey = {
     scopes: ClientScopes | null;
     expiresAt: Date | null;
     revokedAt: Date | null;
+    createdAt: Date;
   };
   access: {
     user: { id: string; name: string | null; email: string | null };
@@ -118,6 +119,7 @@ export function boardApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
       scopes: boardApiKeys.scopes,
       expiresAt: boardApiKeys.expiresAt,
       revokedAt: boardApiKeys.revokedAt,
+      createdAt: boardApiKeys.createdAt,
       user: sql<{ id: string; name: string | null; email: string | null } | null>`(select jsonb_build_object('id', ${authUsers}."id", 'name', ${authUsers}."name", 'email', ${authUsers}."email") from ${authUsers} where ${authUsers}."id" = ${boardApiKeys}."user_id")`,
       isInstanceAdmin: sql<boolean>`exists (select 1 from ${instanceUserRoles} where ${instanceUserRoles}."user_id" = ${boardApiKeys}."user_id" and ${instanceUserRoles}."role" = 'instance_admin')`,
       memberships: sql<Array<{ companyId: string; membershipRole: string | null; status: string }> | null>`(select coalesce(jsonb_agg(jsonb_build_object('companyId', ${companyMemberships}."company_id", 'membershipRole', ${companyMemberships}."membership_role", 'status', ${companyMemberships}."status")), '[]'::jsonb) from ${companyMemberships} where ${companyMemberships}."principal_type" = 'user' and ${companyMemberships}."principal_id" = ${boardApiKeys}."user_id" and ${companyMemberships}."status" = 'active')`,
@@ -404,6 +406,7 @@ export function boardAuthService(db: Db) {
         scopes: row.scopes ?? null,
         expiresAt: row.expiresAt ?? null,
         revokedAt: row.revokedAt ?? null,
+        createdAt: row.createdAt,
       },
       access: {
         user: row.user,

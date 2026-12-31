@@ -10,6 +10,9 @@ import * as schema from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { callSearchTraces, traceSearchReady } from "../services/native-runtime/trace-search-tool.js";
+import { turnSignInNote } from "../services/native-runtime/turn-sign-in-note.js";
+import { ownCommentSignIns } from "../services/comment-sign-ins.js";
+import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // search_traces must never serve a passage of a run on the company's deny list, and must fail closed when the
@@ -77,18 +80,19 @@ function cosineSimilarity(a: ArrayLike<number>, b: ArrayLike<number>): number {
   return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
 }
 
-function bm25Scores(documents: string[], query: string): number[] {
+/** Like S3 Vectors, it weighs a word by how rare it is in the whole index, whatever the filter leaves. */
+function bm25Scores(documents: string[], query: string, wholeIndex: string[]): number[] {
   const queryTerms = [...new Set(tokens(query))];
-  const terms = documents.map(tokens);
-  const avgLength = terms.reduce((sum, doc) => sum + doc.length, 0) / Math.max(1, terms.length);
+  const terms = documents.map(tokens), all = wholeIndex.map(tokens);
+  const avgLength = all.reduce((sum, doc) => sum + doc.length, 0) / Math.max(1, all.length);
   const k1 = 1.2, b = 0.75;
   return terms.map(doc => {
     let score = 0;
     for (const term of queryTerms) {
       const tf = doc.filter(token => token === term).length;
       if (!tf) continue;
-      const df = terms.filter(other => other.includes(term)).length;
-      const idf = Math.log(1 + (terms.length - df + 0.5) / (df + 0.5));
+      const df = all.filter(other => other.includes(term)).length;
+      const idf = Math.log(1 + (all.length - df + 0.5) / (df + 0.5));
       score += idf * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * doc.length / Math.max(1, avgLength)));
     }
     return score;
@@ -108,11 +112,18 @@ function matchesFilter(metadata: Record<string, string | number>, filter: unknow
       if (Array.isArray(ops.$nin) && ops.$nin.includes(value)) return false;
       if (Array.isArray(ops.$in) && !ops.$in.includes(value)) return false;
       if ("$eq" in ops && value !== ops.$eq) return false;
+      if ("$ne" in ops && value === ops.$ne) return false;
       if (typeof ops.$gte === "number" && (typeof value !== "number" || value < ops.$gte)) return false;
       if (typeof ops.$lte === "number" && (typeof value !== "number" || value > ops.$lte)) return false;
     } else if (value !== condition) return false;
   }
   return true;
+}
+
+/** The values a filter compares; S3 Vectors refuses more than 100 in one query. */
+function constraints(filter: unknown): number {
+  if (Array.isArray(filter)) return filter.reduce((sum: number, item) => sum + constraints(item), 0);
+  return filter && typeof filter === "object" ? constraints(Object.values(filter)) : filter === undefined ? 0 : 1;
 }
 
 function header(request: IncomingMessage, name: string): string | undefined {
@@ -186,6 +197,10 @@ function createLocalS3Vectors() {
       return;
     }
     queries.push({ authorization: request.headers.authorization, securityToken: header(request, "x-amz-security-token") });
+    if (constraints(body.filter) > 100) {
+      sendJson(response, 400, { message: "too many filter constraints" });
+      return;
+    }
     const index = indexes.get(key) ?? new Map<string, StoredVector>();
     const topK = Math.max(1, Math.min(Number(body.topK ?? 10), 10_000));
     const filtered = [...index.values()].filter(vector => matchesFilter(vector.metadata, body.filter));
@@ -195,8 +210,9 @@ function createLocalS3Vectors() {
     const hasVector = Array.isArray(queryVector) && queryVector.length > 0;
     const metadataKey = queryTexts[0]?.metadataKey ?? "text";
     const queryText = queryTexts.map(item => item.text ?? "").join(" ");
+    const texts = (vectors: StoredVector[]) => vectors.map(vector => String(vector.metadata[metadataKey] ?? ""));
     const bm25 = hasText
-      ? bm25Scores(filtered.map(vector => String(vector.metadata[metadataKey] ?? "")), queryText)
+      ? bm25Scores(texts(filtered), queryText, texts([...index.values()]))
       : [];
     const bm25Order = filtered.map((vector, i) => ({ vector, score: bm25[i]! }))
       .sort((a, b) => b.score - a.score || a.vector.key.localeCompare(b.vector.key));
@@ -603,6 +619,74 @@ describe("search_traces honors the company deny list and fails closed", () => {
     expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#1000`]);
     const served = JSON.stringify(result);
     for (const item of listed) expect(served).not.toContain(item.key);
+  });
+
+  const chatWith = async (name: string) => {
+    const [agent] = await db.insert(schema.agents).values({ companyId, name, adapterType: "paperclip_runner", status: "active" }).returning();
+    const [chat] = await db.insert(schema.issues).values({ companyId, title: "Chat", status: "in_progress", priority: "medium", visibility: "open",
+      responsibleUserId: memberId, assigneeAgentId: agent.id, conversationAgentId: agent.id, conversationUserId: memberId, conversationState: "active" }).returning();
+    return { agentId: agent.id, chatId: chat.id };
+  };
+  const said = (seq: number, by: string, role: string, text: string) => {
+    const hit = passage(runs.unlisted, seq, `[seq ${seq} · ${role} · 2026-12-21T12:00:01.000Z]\n${text}`);
+    return { ...hit, metadata: { ...hit.metadata, agent_id: by, role } };
+  };
+  /** Whose primary agent an agent is belongs to one case. */
+  afterEach(async () => { await db.delete(schema.userCompanyPreferences); });
+  const makePrimary = (primaryAgentId: string, userId = memberId) => db.insert(schema.userCompanyPreferences).values({ companyId, userId, primaryAgentId,
+    primaryAgentInitialized: true }).onConflictDoUpdate({ target: [schema.userCompanyPreferences.companyId, schema.userCompanyPreferences.userId], set: { primaryAgentId } });
+
+  it("never serves what was said to a person's primary agent, which can hold a note for two", async () => {
+    const { agentId: chatAgentId } = await chatWith("Chat Agent");
+    await makePrimary(chatAgentId);
+    const others = [
+      said(1, chatAgentId, "assistant", "The harbor compass is on the iPhone page"), said(2, agentId, "user", "harbor notes for Chrome and macOS"),
+      ...Array.from({ length: 12 }, (_, n) => said(10 + n, agentId, "assistant",
+        `${"harbor ".repeat(n % 4 + 1)}${"iPhone ".repeat(n % 3)}${"macOS ".repeat((n + 1) % 3)}${"compass page notes ".repeat(n % 5)}`)),
+    ];
+    const ids = Array.from({ length: 17 }, () => randomUUID());
+    await seed([...others, said(3, chatAgentId, "user", `harbor compass\n\n- Safari on iPhone, since 2026-12-21 06:00:00 UTC: message ${ids[0]}`),
+      said(4, chatAgentId, "user", ` ${ids.join(", ")},`)]);
+    for (const mode of ["bm25", "hybrid"]) for (const query of ["harbor iPhone", "Safari iPhone page", ids[0]!]) {
+      const found = (await search({ query, mode, limit: 25 })).results?.map(hit => hit.entry_id.split("#")[1]);
+      expect.soft(found, `${mode}: ${query}`).toEqual(expect.arrayContaining(["1", "2"]));
+      expect.soft(found?.filter(seq => seq === "3" || seq === "4"), `${mode}: ${query}`).toEqual([]);
+    }
+    expect.soft((await search({ query: "message", role: "user", agent_id: chatAgentId })).results).toEqual([]);
+    // More such agents than one query can name: the search still answers, without anyone's input.
+    for (let n = 0; n < 100; n++) await makePrimary((await chatWith(`Chat Agent ${n}`)).agentId, `member-${n}`);
+    expect.soft((await search({ query: "harbor", limit: 25 })).results?.map(hit => hit.entry_id.split("#")[1]).sort())
+      .toEqual(["1", ...Array.from({ length: 12 }, (_, n) => String(10 + n))].sort());
+  });
+
+  it("leaves out what was said to a former primary agent, and finds what was said to one that never was", async () => {
+    const former = await chatWith("Former Agent"), never = await chatWith("Never Agent"), successor = await chatWith("Successor");
+    const write = (chat: typeof former, body: string) => issueService(db).addComment(chat.chatId, body, { userId: memberId },
+      { authorType: "user", signIn: { kind: "browser", device: "Safari on iPhone", signedInAt: new Date("2026-12-21T06:00:00Z") } });
+    const open = async (chat: typeof former, wakeCommentIds: string[]) => {
+      const [run] = await db.insert(schema.heartbeatRuns).values({ companyId, agentId: chat.agentId, status: "running", scopeKind: "issue", issueId: chat.chatId,
+        nativeIssueId: chat.chatId, responsibleUserId: memberId, contextSnapshot: { issueId: chat.chatId, wakeCommentIds } }).returning();
+      return run!.id;
+    };
+    const found = async () => (await search({ query: "harbor", limit: 25 })).results?.map(hit => hit.entry_id.split("#")[1]).sort();
+    await seed([said(1, former.agentId, "user", "harbor, first"), said(2, never.agentId, "user", "harbor, second"), said(3, former.agentId, "assistant", "harbor, third")]);
+    expect(await found(), "nobody was told anything").toEqual(["1", "2", "3"]);
+
+    // A real turn of each chat, opened by a message with a known sign-in. The person has only one of the two as their primary agent.
+    await makePrimary(former.agentId);
+    const [asked, other] = [await write(former, "Which one?"), await write(never, "Which one?")];
+    const runId = await open(former, [asked.id]), joined = await write(former, "And this?");
+    expect(await turnSignInNote(db, { companyId, runId, messageId: joined.id }), "a message that joins, before the agent is on the list").toBeNull();
+    expect(await turnSignInNote(db, { companyId, runId })).toContain(`message ${asked.id}`);
+    expect(await turnSignInNote(db, { companyId, runId, messageId: joined.id })).toContain(`message ${joined.id}`);
+    expect(await turnSignInNote(db, { companyId, runId: await open(never, [other.id]) })).toBeNull();
+
+    // The person takes another one. What the former one was told stays in the index.
+    await makePrimary(successor.agentId);
+    expect(await found()).toEqual(["2", "3"]);
+    expect((await search({ query: "harbor", role: "user", agent_id: former.agentId })).results).toEqual([]);
+    // The list itself shows nowhere: the person's own read knows only their messages.
+    expect((await ownCommentSignIns(db, { companyId, issueId: former.chatId, userId: memberId })).map(row => row.commentId).sort()).toEqual([asked.id, joined.id].sort());
   });
 
   it("answers the unavailable refusal when the deny list cannot be read", async () => {

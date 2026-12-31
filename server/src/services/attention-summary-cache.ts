@@ -39,6 +39,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   onBehalfOfUserId: true,
   authorizingUserId: true,
   identityContextId: true,
+  signIn: true,
   source: true,
 } satisfies Record<keyof Express.Request["actor"] | keyof AuthorizationActor, true>;
 

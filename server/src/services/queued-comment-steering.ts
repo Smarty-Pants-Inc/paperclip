@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { providerInputRedactor } from "./provider-input-redaction.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { turnSignInNote } from "./native-runtime/turn-sign-in-note.js";
 import { queuedCommentIdsFromRunContext } from "./issue-queued-comment-queue.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { sentBeforeAndForgotten } from "./open-steering-acceptance.fork.js";
@@ -311,7 +312,8 @@ export async function deliverSteeredMessage(db: Db, input: {
   const copy = await steerableCopy(input.executor ?? db, input);
   const note = input.openingInstruction === undefined
     ? await steeredOpeningInstruction(input.executor ?? db, input).catch(noOpeningNote) : input.openingInstruction;
-  const message = note ? copy + note.text : copy;
+  const signIn = await turnSignInNote(input.executor ?? db, input).catch(() => null);
+  const message = `${copy}${note?.text ?? ""}${signIn ? `\n\n${signIn}` : ""}`;
   const attribution = note?.combinedOpeningId ? { combinedOpeningId: note.combinedOpeningId } : {};
 
   const onAcknowledged = input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined);

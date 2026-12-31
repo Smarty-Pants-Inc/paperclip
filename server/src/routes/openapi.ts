@@ -1637,6 +1637,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/issues/{id}/pending-questions",
   "GET /api/issues/{id}/decision-receipts",
   "GET /api/issues/{id}/chat-handoffs",
+  "GET /api/issues/{id}/comment-sign-ins",
   "GET /api/companies/{companyId}/attention/history",
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
@@ -9826,6 +9827,23 @@ registry.registerPath({
       limit: z.coerce.number().int().min(1).max(100).optional(),
     }).strict(),
   },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/comment-sign-ins",
+  tags: ["issues"],
+  summary: "List the sign-ins your own messages came through",
+  description:
+    "Requires a user signed in with a browser session and issue read access. Returns an IssueCommentSignIn for each of the caller's own newest messages on the task (at most 2000, from the message `from` on when it is given) whose sign-in was kept: the kind of device and when that sign-in was made. Never another person's messages, and never an address, token or session id.",
+  request: { params: z.object({ id: z.string() }), query: z.object({ from: z.uuid().optional() }) },
   responses: {
     200: r.ok(),
     400: r.badRequest,

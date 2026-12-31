@@ -53,6 +53,7 @@ import {
   type AttachmentRef,
 } from "./task-chat-attachments";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
+import { useCommentSignIn } from "./comment-sign-ins";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
 import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
@@ -263,8 +264,9 @@ function TaskChatBubbleContent({
   const answerTarget = useTaskChatAnswerTarget(item.id, item.author === "agent" && footer !== undefined);
   const coordinator = useCoordinatorPresentation();
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
+  const signIn = useCommentSignIn(item.author === "human" && item.isCurrentUser === true ? item.id : null);
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
-    ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
+    ? <CoordinatorRelativeTime value={recordedTimestamp} detail={signIn?.detail} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
   const openText = useContext(TextAttachmentContext);
   const queuedLabelFor = useContext(TaskChatQueuedLabel);
@@ -303,10 +305,11 @@ function TaskChatBubbleContent({
   const seenCard = isHuman ? null : <TaskChatSeenCard messageId={item.id} />;
   const isOwnMessage = isHuman && isOwnSide(item);
   const sentFromIMessage = isHuman && item.sourceChannel === "imessage-photon";
-  // Short notes before the timestamp: the message ran as a swarm, or came from iMessage.
+  // Short notes before the timestamp: the message ran as a swarm, came from iMessage, or which of the reader's sign-ins it came through.
   const footerNotes = [
     isHuman && item.nativeCommand === "swarm" ? "Swarm" : null,
     sentFromIMessage ? "Sent from iMessage" : null,
+    signIn?.note ?? null,
   ].filter((note): note is string => note !== null);
   const footerLine = (
     <>
@@ -316,7 +319,7 @@ function TaskChatBubbleContent({
         </span>
       ))}
       {footerNotes.length > 0 && timestamp ? " · " : null}
-      {timestamp}
+      {signIn ? <span title={signIn.detail} data-testid="task-chat-sign-in">{timestamp}</span> : timestamp}
     </>
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
