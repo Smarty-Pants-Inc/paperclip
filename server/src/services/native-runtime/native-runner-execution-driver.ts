@@ -16,13 +16,33 @@ import type { NativeRunTrace } from "./native-run-trace.js";
 import type { Db } from "@paperclipai/db";
 import { nativeRunnerCheckpointRegistration, registeredNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 import { nativeRunnerIncarnation, retireNativeRunnerIncarnation } from "./native-runner-retirement.js";
-import { readEnvironmentRunnerIngressFailure, type PluginEnvironmentRunnerIngressFailure } from "@paperclipai/plugin-sdk";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentRunnerIngressFailure, type PluginEnvironmentRunnerIngressFailure } from "@paperclipai/plugin-sdk";
 import { logger } from "../../middleware/logger.js";
 
 export class NativeRunnerIngressAcquisitionError extends Error {
   constructor(readonly failure: PluginEnvironmentRunnerIngressFailure) {
     super(`Runner connection endpoint could not be acquired (HTTP ${failure.httpStatus}).`);
     this.name = "NativeRunnerIngressAcquisitionError";
+  }
+}
+
+/** Fork: a sandbox provider can refuse the way to a Runner once: a file it could not lay in the sandbox, a 502. The start then falls after
+ * the last Runner's state was put aside, its own retries fall too, and the person's next message begins a new conversation. No order goes to
+ * a Runner before its registration has the way, and each renewal of a line asks the same question, so it is asked again. A refused sign-in,
+ * another refusal of this request and a call without an answer in time are final. One asking can take 20 s: none begins after ASK_WITHIN_MS. */
+const ASK_AGAIN_AFTER_MS = [2_000, 5_000], ASK_WITHIN_MS = 30_000;
+async function askForTheWay<T>(ask: () => Promise<T>, runId: string): Promise<T> {
+  const from = Date.now();
+  for (let asked = 0; ; asked++) {
+    try { return await ask(); }
+    catch (error) {
+      const wait = ASK_AGAIN_AFTER_MS[asked], status = readEnvironmentRunnerIngressFailure(error)?.httpStatus;
+      const mayPass = error instanceof JsonRpcCallError && error.code === PLUGIN_RPC_ERROR_CODES.WORKER_ERROR
+        && (status === undefined || status === 429 || status >= 500);
+      if (!mayPass || wait === undefined || Date.now() + wait - from > ASK_WITHIN_MS) throw error;
+      logger.warn({ runId, asked: asked + 1, httpStatus: status ?? null, waitMs: wait }, "the sandbox provider refused the way to the Runner; asking again");
+      await new Promise(resolve => setTimeout(resolve, wait));
+    }
   }
 }
 
@@ -168,9 +188,9 @@ export async function prepareNativeRemoteRunner(input: RemotePreparation) {
  */
 export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDriverInput): RunnerExecutionDriver {
   const acquireIngress = (timing: ReturnType<typeof registrationTiming>, runId: string, sshRunnerRemotePort?: number | null) => timing.measure("runner.ingress.acquire",
-    () => resolvePaperclipRunnerTransport({ target: input.target, runId, runnerIngressAuthorized: true, localConnectUrl: "ws://127.0.0.1/unused",
+    () => askForTheWay(() => resolvePaperclipRunnerTransport({ target: input.target, runId, runnerIngressAuthorized: true, localConnectUrl: "ws://127.0.0.1/unused",
       runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath,
-      acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress, sshRunnerRemotePort }))
+      acquireSshRunnerIngress: input.acquireSshRunnerIngress ?? acquireSshRunnerIngress, sshRunnerRemotePort }), runId))
     .catch(error => { const failure = readEnvironmentRunnerIngressFailure(error); throw failure ? new NativeRunnerIngressAcquisitionError(failure) : error; });
   let prefetched: { runId: string; transport: Promise<PaperclipRunnerTransport> } | undefined;
   let activeSshRemotePort: number | null = input.sshRunnerRemotePort ?? null;
