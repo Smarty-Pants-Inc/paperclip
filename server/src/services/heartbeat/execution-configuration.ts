@@ -1040,8 +1040,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
           assignmentsPreparation.then(() => time("configuration_connection_instructions", async () => {
             // Tell the run about a permitted connection the left-out rule drops for its health (optional: a failed read leaves the
             // notice out). The two reads are independent, so they run together, each in its own span; both settle before an error.
+            let installationDeferred = false;
             const binding = { companyId: agent.companyId, agentId: agent.id, runId: run.id,
-              ...(isSyntheticPrewarm ? { prewarmContext: { responsibleUserId } } : {}) };
+              ...(isSyntheticPrewarm ? { prewarmContext: { responsibleUserId, deferInstallationCheck: () => { installationDeferred = true; } } } : {}) };
             const gateway = hasAssignedMcpGateway(db);
             // Connections whose guidance this run's identity cannot use: a notice for this turn, never the standing snapshot.
             const unavailable: ConnectionInstructionOmission[] = [];
@@ -1050,7 +1051,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
                 logger.warn({ err: error, runId: run.id }, "Connections left out for their health could not be read; the run continues without the notice");
                 return []; }), gateway ? time("configuration_connection_instruction_read", () => resolveAssignedConnectionInstructionsForRun(db, binding, unavailable)) : resolveAssignedConnectionInstructionsForRun(db, binding, unavailable)]);
             if (snapshot.status === "rejected") throw snapshot.reason;
-            return { snapshot: snapshot.value, unavailable, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
+            return { snapshot: snapshot.value, unavailable, installationDeferred, leftOutForHealth: leftOutForHealth.status === "fulfilled" ? leftOutForHealth.value : [] };
           })),
           prepareAgentIdentity(),
           mcpSkillsPreparation,
@@ -1229,7 +1230,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
   const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
   // Fork: GitHub may restore an installation or recover from an outage before the next turn.
-  const recheckInstallation = preparedInstructions.value.unavailable.some(omission => omission.recheckInstallation);
+  const recheckInstallation = preparedInstructions.value.installationDeferred ||
+    preparedInstructions.value.unavailable.some(omission => omission.recheckInstallation);
   const canStoreWarmCache = Boolean(
     effectiveWarmEligible &&
     !prewarmSignal?.aborted &&

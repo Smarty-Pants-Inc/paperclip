@@ -1282,7 +1282,7 @@ export class PaperclipRunnerToolAuthority {
             && typeof error.details.digest === "string" && this.binding.enqueueWakeup) {
           // Fork: the winner for a repository can change at GitHub alone. A continuation
           // must not replay the very preparation whose instructions the call just rejected.
-          defaultWarmTurnPrepareCache.invalidate(this.binding);
+          defaultWarmTurnPrepareCache.invalidateAgent(this.binding.companyId, this.binding.agentId);
           await this.#queueConnectionRefresh(error.details.digest);
           throw new Error("Connection instructions changed. A continuation with updated instructions is queued. Finish independent work, then yield.");
         }

@@ -290,6 +290,16 @@ describe("the GitHub connections of a run, on the real server (fork)", () => {
     }, 300_000);
   }
 
+  it("delivers both guides when only a repository-specific tool can reach the second App", async () => {
+    const { app, turn } = await company("Separate repositories");
+    await app("Older", ["acme/older"]);
+    await app("Newer", ["acme/newer"], { only: "get_file_contents" });
+    const offered = await turn();
+    expect(offered.tools).toEqual(["Newer: get_file_contents", ...tools("Older")]);
+    expect(offered.texts).toEqual(["Newer", "Older"]);
+    expect(offered.leftOut).toEqual([]);
+  }, 300_000);
+
   it("refuses a tool of one App for a repository that the other one answers for", async () => {
     const { app, turn } = await company("Refusal");
     await app("Older", ["acme/both", "acme/older"]);

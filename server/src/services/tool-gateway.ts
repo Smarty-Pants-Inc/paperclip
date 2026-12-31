@@ -14969,13 +14969,18 @@ export function createToolGatewayService(
       companyId: string;
       agentId: string;
       runId: string;
-      prewarmContext?: { responsibleUserId: string | null };
+      prewarmContext?: { responsibleUserId: string | null; deferInstallationCheck?: () => void };
     }, unavailable?: ConnectionInstructionOmission[]) {
       const candidates = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"), sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
       ));
       if (!candidates.length) return null;
+      // A synthetic prewarm has no persisted run for policy to authorize. Never cache
+      // its missing App guidance as if the real run had checked the installation.
+      if (binding.prewarmContext && candidates.some(isGitHubAppInstallation)) {
+        binding.prewarmContext.deferInstallationCheck?.();
+      }
       const session = await agentRunSession(binding);
       const candidateIds = new Set(candidates.map((connection) => connection.id));
       // Prompt assembly needs authorization, not a full discovery listing. Share
