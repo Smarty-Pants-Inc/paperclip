@@ -120,7 +120,7 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
       providerLeaseId, replacesReusableLeaseId: original.id, metadata: { ...original.metadata, sandboxLeaseAcquisition: { outcome: "resumed" } } });
     expect(await preparePredecessorRetirementFallback(db, failed!, new NativePredecessorRetirementUnprovenError(
       first.id, providerLeaseId, new Error("close deferred")))).toMatchObject({ predecessorRunId: first.id });
-    const [ended] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, failed!.id)).returning();
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, failed!.id));
     await leases.releaseLease(source.id, "retained", { cleanupStatus: "success" });
     const stop = async () => {
       const stopped = await t.pluginWorkerManager.call(String(original.metadata!.pluginId), "environmentStopLease", {
@@ -148,27 +148,18 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
       expect(await t.histories()).toEqual([expect.any(String), null]);
       expect(await t.heard(WORDS)).toBe(0);
       await expect.poll(async () => (await owner(first.id)).failureDetail?.warmSessionClosed, { timeout: 30_000 }).toBeTruthy();
-      const receipt = await stop();
+      await stop();
       const tip = await leaseFor(failed!.id);
       expect(tip.metadata?.sandboxStopAndRetain).toBeUndefined();
       const stamp = readNativeHarnessBackupStamp(tip.metadata?.nativeHarnessBackup, providerLeaseId)!;
       expect(stamp.normalizedSessionId).toBe(first.nativeSessionId);
-      // Vary just one fact in the waiting start. Roll back each probe, including any claim it might make.
-      for (const danger of ["no stop", "early stop", "wrong lease", "no marker", "later work", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]) {
+      // Vary just one fact in the waiting start. Roll back each probe, including any claim it might make. This box is given up: no
+      // start gets it any more, so this line doesn't ask for the receipt of its stop.
+      for (const danger of ["later work", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]) {
         const undo = new Error(danger);
         await db.transaction(async tx => {
-          if (danger === "no marker") {
-            await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'replaceBeforeReuse'` })
-              .where(eq(environmentLeases.id, tip.id));
-          } else if (danger.endsWith("stop") || danger === "wrong lease") {
-            const termination = danger === "no stop" ? null : danger === "early stop"
-              ? { ...receipt, confirmedAt: new Date(ended!.finishedAt!.getTime() - 1).toISOString() } : { ...receipt, leaseId: original.id };
-            await tx.update(environmentLeases).set({ metadata: { ...tip.metadata, remoteExecutionTermination: termination } })
-              .where(eq(environmentLeases.id, tip.id));
-          } else {
-            await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId: danger === "later work" ? first.id : next!.id,
-              eventType: danger === "later work" ? "turn.started" : danger, message: danger });
-          }
+          await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId: danger === "later work" ? first.id : next!.id,
+            eventType: danger === "later work" ? "turn.started" : danger, message: danger });
           expect(await retiredSourceAuthorizesNativeBackupRestore(tx as unknown as Db, { companyId, currentRunId: next!.id,
             normalizedSessionId: stamp.normalizedSessionId, manifest: stamp, manifestSha256: stamp.manifestSha256,
             targetProviderLeaseId: target.providerLeaseId }), danger).toBe(false);
@@ -282,16 +273,7 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     return first!;
   }
 
-  boxIt("opens the saved conversation in no other box while the provider cannot confirm the stop", async () => {
-    let refused = 0;
-    t.provider.destroyRefused = () => ++refused > 0;
-    await cutTurnGivenUp();
-    expect(refused, "the provider was asked").toBeGreaterThan(0);
-    await t.say(WORDS);
-    expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "runner_harness_state_mismatch" });
-    expect((await t.opens()).map(open => open.event), "opened in its own box only").toEqual(["start"]);
-    expect(await t.heard(WORDS)).toBe(0);
-  }, 280_000);
+  // While the provider cannot confirm the stop: new-box-keeps-conversation.fork.integration.test.ts has that scene, with this line's rule.
 
   boxIt("keeps the box of a turn that the provider ended when only that box holds the turn", async () => {
     let refused = 0;
