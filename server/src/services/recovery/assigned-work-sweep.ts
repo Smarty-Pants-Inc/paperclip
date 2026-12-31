@@ -1093,9 +1093,6 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     if (fresh?.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
       pace?.release();
-      if (claimed.restoredTo) {
-        await revertRestoredBlock(issue, claimed);
-      }
       const settled = await db.transaction(async tx => {
         const [current] = await tx.select(issueColumns).from(issues)
           .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
@@ -1105,7 +1102,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           || current.assigneeUserId
           || current.hiddenAt
           || (claimed.restoredTo
-            ? current.status !== "blocked"
+            ? current.status !== claimed.restoredTo || current.statusVersion !== claimed.restoredStatusVersion
             : current.status !== issue.status || current.statusVersion !== issue.statusVersion)
         ) {
           return false;
@@ -1125,7 +1122,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               : undefined,
           ),
         )).limit(1);
-        if (newerOrLiveRun || await companyDefersStranding(tx, current)) return false;
+        const later = Boolean(newerOrLiveRun) || await companyDefersStranding(tx, current);
+        // Fork: the block goes back under the same lock as the checks above, so that a person's change in between stands. The limit's
+        // own hold replaces the one that the claim resolved: a task has one active hold.
+        const back = !claimed.restoredTo
+          || await revertRestoredBlock(issue, later ? claimed : { ...claimed, resolvedHold: null }, tx as unknown as Db);
+        if (later || !back) return false;
         if (!claimed.restoredTo) {
           await tx.update(issues).set({
             status: "blocked",
@@ -1458,9 +1460,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   }
 
   /** Put back a block lifted for a continuation that admission refused, when
-   * nothing changed the task since: same status version, nothing pending. */
-  async function revertRestoredBlock(issue: IssueRow, claimed: Claimed) {
-    const reverted = await db.transaction(async tx => {
+   * nothing changed the task since: same status version, nothing pending. Says whether it did. */
+  async function revertRestoredBlock(issue: IssueRow, claimed: Claimed, database: Db = db): Promise<boolean> {
+    const reverted = await database.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
       if (!current || current.status !== claimed.restoredTo || current.statusVersion !== claimed.restoredStatusVersion) return;
@@ -1510,6 +1512,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // The sweep can put back a block with no hold to notify anyone. Only our
     // own committed revert advances the version used to check this refusal.
     if (reverted) claimed.issue.statusVersion = reverted.statusVersion;
+    return Boolean(reverted);
   }
 
   /** The claim's activity entry says what happened only once the wake was
