@@ -327,10 +327,15 @@ describe("remote workspace transport safety with real sandbox commands", () => {
         return result;
       });
       const input = { target: remote, remoteCwd: root, archivePath: captured.archivePath,
-        manifestDigest: captured.manifestDigest, restorationIdentity: "a".repeat(64) };
+        manifestDigest: captured.manifestDigest, restorationIdentity: "a".repeat(64), restorationEpoch: 1,
+        savedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } };
       await expect(restoreRemoteWorkspaceDirectory(input)).rejects.toThrow("synthetic lost restore reply");
+      const cache = path.join(root, ".paperclip-runtime", "workspace-capture-cache");
+      await fs.rm(cache, { recursive: true, force: true });
       await fs.writeFile(path.join(root, "newer.txt"), "retain later edits\n");
+      // The retry cannot vouch for an already published tree.
       const restored = await restoreRemoteWorkspaceDirectory(input);
+      await expect(fs.stat(path.join(cache, "record.json"))).rejects.toMatchObject({ code: "ENOENT" });
       expect(restored.cleanupPending).toBe(true);
       await cleanupRemoteWorkspaceArchive({ target: remote, remoteCwd: restored.stagingRoot, operationId: restored.operationId });
       expect(await fs.readFile(path.join(root, "saved.txt"), "utf8")).toBe("saved synthetic files\n");
@@ -420,7 +425,8 @@ fs.unlinkSync(${JSON.stringify(postPublish)});throw Error('published_interrupted
       await walk(root);
       await fs.writeFile(lower, JSON.stringify(directories));
       const input = { target: remote, remoteCwd: root, archivePath: captured.archivePath, manifestDigest: captured.manifestDigest,
-        restorationIdentity: "9".repeat(64), restorationEpoch: 1, replaceRetiredRoot: true };
+        restorationIdentity: "9".repeat(64), restorationEpoch: 1, replaceRetiredRoot: true,
+        savedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } };
       const run = execute.getMockImplementation()!; let interrupt = scenario === "interrupted";
       execute.mockImplementation(async command => {
         if (!command.args?.[1]?.includes("remote_workspace_restore_failed")) return run(command);
@@ -442,7 +448,16 @@ fs.unlinkSync(${JSON.stringify(postPublish)});throw Error('published_interrupted
         await fs.writeFile(path.join(root, "later.txt"), "preserved after publication");
       }
       await restoreRemoteWorkspaceDirectory(input);
-      if (scenario === "published_interrupted") expect(await fs.readFile(path.join(root, "later.txt"), "utf8")).toBe("preserved after publication");
+      if (scenario === "published_interrupted") {
+        expect(await fs.readFile(path.join(root, "later.txt"), "utf8")).toBe("preserved after publication");
+        await expect(fs.stat(path.join(runtime, "workspace-capture-cache/record.json"))).rejects.toMatchObject({ code: "ENOENT" });
+      } else {
+        // Only a fingerprint of the final root, not the staging inode, can hit here.
+        const timing = {};
+        const saved = await captureRemoteWorkspaceArchive({ target: remote, remoteCwd: root, operationId: randomUUID(), timing,
+          reusesSavedArchive: async receipt => receipt.sha256 === captured.sha256 });
+        try { expect(timing).toMatchObject({ unchangedTree: true }); } finally { await saved.cleanup(); }
+      }
       expect((await fs.stat(root)).mode & 0o777).toBe(0o700);
       expect(await fs.readFile(path.join(root, "saved.txt"), "utf8")).toBe("newer saved work\n");
       expect(await fs.lstat(path.join(root, "stale.md")).catch(() => null)).toBeNull();

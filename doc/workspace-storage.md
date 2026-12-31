@@ -223,17 +223,26 @@ large Git repository, keeps saves fast when it lives outside the workspace.
 A save of an unchanged tree does not read the files again. After a full capture
 during which the tree did not change, the sandbox keeps the capture's receipt,
 its manifest and a fingerprint of the tree's metadata in
-`.paperclip-runtime/workspace-capture-cache`. The fingerprint records every
-entry's path, mode, size, modification and change times, device, inode, link
-count and link target, Git internals included. It is kept only if no entry
-changed in the 2 seconds before the capture. The next save fingerprints the tree
-again. On an exact match it offers the kept receipt, and the server accepts it
-only when it names the committed parent snapshot exactly: same manifest digest,
-archive hash and size. That save then reuses the parent snapshot without a
-capture, transfer or upload. Any other case runs the full capture. That
-includes a new sandbox restored from a snapshot, and a tree whose Git storage
-the fingerprint cannot cover: a linked worktree, a common directory or alternate
-objects outside the workspace, or a link inside Git storage.
+`.paperclip-runtime/workspace-capture-cache`. A full capture requires two quiet
+seconds and compares the whole fingerprint, including directory and index
+times, before and after capture. For reuse, folders count by name and mode,
+and Git's index by its staged entries and flags rather than cached file times.
+A `git status` that refreshes those times need not force a new capture.
+
+A fresh restore of a clean, committed version can leave the same record. The
+extractor keeps the manifest before consuming the archive. Under the restore
+lock, after publication and before any turn can write, it fingerprints the tree
+once, checking entries against the manifest and rechecking file contents from
+the extraction clock tick onward. It waits for the filesystem clock to pass the
+newest entry by 20 ms. If the clock stalls, verification fails or a retry adopts
+an existing tree, no new record is made. Restore timing reports `seedMs` and
+`seedWritten` for attempted seeds.
+
+The next save checks the fingerprint again, so setup changes count like any
+other edits. On a match it fetches just the manifest and offers the receipt.
+The server reuses only the committed parent with the same manifest digest,
+plaintext archive hash and size. Any doubt costs a normal capture, including
+Git storage the fingerprint cannot cover, such as external alternate objects.
 
 Loading an encrypted saved snapshot cancels its storage request after five
 minutes without incoming bytes, including a wait for response headers. Incoming

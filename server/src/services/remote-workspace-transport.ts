@@ -389,9 +389,10 @@ function remoteWorkspaceTreeSizeLimit() {
  * may have missed them. No record is written while a process has a file of the workspace mapped for shared
  * writing: its next change need not move the file's times. The fingerprint covers more than the capture reads (Git internals,
  * dependency trees), so it can only call a tree changed that the capture would call unchanged, never the
- * reverse. The record is kept only when no entry changed in the 2 s before the walk (as Git treats racily
- * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
- * save whose fingerprint matches returns that receipt without reading the files; the server then accepts it
+ * reverse. Full captures keep a record only after two quiet seconds: a change in the same clock tick
+ * could leave the times unchanged. A fresh, exclusive restore can instead wait for the filesystem clock
+ * to advance before allowing edits (see RESTORED_CAPTURE). A later save whose fingerprint matches
+ * returns that receipt without reading the files; the server then accepts it
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
@@ -399,7 +400,7 @@ const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
 export const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
 const ensureCaptureCacheDir=async root=>{let p=root;for(const s of ['.paperclip-runtime','workspace-capture-cache']){p=path.join(p,s);
   await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe_capture_cache');}return p;};
-const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),whole=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
+const treeFingerprint=async(root,ms,restore)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),whole=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
   const add=(line,times)=>{hash.update(line.join('\0')+'\n');whole.update([...line,...times].join('\0')+'\n');};
   const top=await fs.lstat(root,{bigint:true});add(['.',top.mode,top.dev,top.ino],[]);const rootReal=await fs.realpath(root);
   const inside=async p=>{const real=await fs.realpath(p).catch(()=>null);return real!==null&&(real===rootReal||real.startsWith(rootReal+path.sep));};
@@ -418,18 +419,24 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     const says=crypto.createHash('sha256').update((await git(['ls-files','-s','-v','-t','-z'])).stdout);
     if(await git(['rev-parse','-q','--verify','HEAD^{commit}']).then(()=>true,()=>false))says.update((await git(['diff-index','--cached','--raw','-z','HEAD','--'])).stdout);
     return says.digest('hex');};
+  // The restore runs alone in a one-shot sandbox process. Avoid a worker round trip per restored entry.
+  const inspect=restore?require('node:fs').lstatSync:fs.lstat;
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
-    const s=await fs.lstat(abs,{bigint:true}),folder=s.isDirectory(),of=[s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink];entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
+    const s=await inspect(abs,{bigint:true}),folder=s.isDirectory(),of=[s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink];entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
+    const link=s.isSymbolicLink()?await fs.readlink(abs):'';
+    if(restore&&!await restore.matches(r,s,abs,link))return false;
     // The digest counts a folder by its name and mode only, as the saved archive does: its times also move when a file in it comes
     // and goes (every "git status" does that in .git), and whatever is in it has its own line. The whole digest counts them.
     if(name==='FETCH_HEAD'&&s.isFile()&&r.split('/').includes('.git')&&!r.split('/').includes('refs'))continue;
     const says=name==='index'&&s.isFile()&&path.basename(dir)==='.git'?await indexSays(path.dirname(dir)).catch(()=>null):null;
-    if(says)add([r,s.mode,'index',says],of);else if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,s.isSymbolicLink()?await fs.readlink(abs):''],[]);
+    if(says)add([r,s.mode,'index',says],of);else if(folder)add([r,s.mode,'folder'],of);else add([r,s.mode,...of,link],[]);
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
-  if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');
-  const now=(await fs.lstat(mark,{bigint:true})).ctimeNs;return {digest:hash.digest('hex'),whole:whole.digest('hex'),entries,settled:newest<now-2000000000n};};
+  if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');
+  const clock=async()=>{await fs.rm(mark,{force:true});await fs.writeFile(mark,'',{flag:'wx',mode:0o600});return (await fs.lstat(mark,{bigint:true})).ctimeNs;};
+  const settled=restore?await restore.settled(newest,clock):newest<(await clock())-2000000000n;
+  return {digest:hash.digest('hex'),whole:whole.digest('hex'),entries,settled};};
 // A process that has a file of the workspace mapped shared and writable can go on changing it without a new time on the file.
 const mappedForWriting=async root=>{const real=await fs.realpath(root);for(const pid of await fs.readdir('/proc').catch(()=>[])){if(!/^\d+$/.test(pid))continue;
   const maps=await fs.readFile('/proc/'+pid+'/maps','utf8').catch(()=>'');
@@ -440,13 +447,15 @@ const readCaptureCache=async root=>{const dir=captureCacheDir(root),record=path.
   if(!r?.isFile()||r.isSymbolicLink()||r.size>16384||!m?.isFile()||m.isSymbolicLink())return null;
   const value=JSON.parse(await fs.readFile(record,'utf8'));if(value?.schema!=='paperclip.workspace-capture-cache.v1'||value.manifestBytes!==m.size)return null;
   return {...value,manifestPath:manifest};};
-const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=await ensureCaptureCacheDir(root),crypto=require('node:crypto');
-  await fs.rm(path.join(dir,'record.json'),{force:true});const handle=await fs.open(archive,'r');let manifestBytes;
+const captureManifest=async(archive,digest)=>{const handle=await fs.open(archive,'r'),crypto=require('node:crypto');
   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||!/^PCWS[12]\n$/.test(head.subarray(0,6).toString()))throw Error('invalid');
    const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');const body=Buffer.alloc(size);if((await handle.read(body,0,size,10)).bytesRead!==size)throw Error('truncated');
-   if(crypto.createHash('sha256').update(body).digest('hex')!==receipt.manifestDigest)throw Error('invalid');
-   const temp=path.join(dir,'manifest.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,Buffer.concat([head,body]),{mode:0o600,flag:'wx'});
-   await fs.rename(temp,path.join(dir,'manifest.pcws'));manifestBytes=10+size;}finally{await handle.close();}
+   if(crypto.createHash('sha256').update(body).digest('hex')!==digest)throw Error('invalid');
+   return Buffer.concat([head,body]);}finally{await handle.close();}};
+const writeCaptureCache=async(root,fingerprint,receipt,manifest)=>{const dir=await ensureCaptureCacheDir(root),crypto=require('node:crypto');
+  await fs.rm(path.join(dir,'record.json'),{force:true});const manifestBytes=manifest.length;
+  const copy=path.join(dir,'manifest.'+crypto.randomUUID()+'.tmp');await fs.writeFile(copy,manifest,{mode:0o600,flag:'wx'});
+  await fs.rename(copy,path.join(dir,'manifest.pcws'));
   const temp=path.join(dir,'record.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,JSON.stringify({schema:'paperclip.workspace-capture-cache.v1',
    fingerprint:fingerprint.digest,manifestBytes,receipt:{manifestDigest:receipt.manifestDigest,sha256:receipt.sha256,byteSize:receipt.byteSize,entries:receipt.entries}}),{mode:0o600,flag:'wx'});
   await fs.rename(temp,path.join(dir,'record.json'));};`;
@@ -907,7 +916,7 @@ export type RemoteWorkspaceSavePhaseTiming = {
   captureMs?: number;
   /** Provider download of the captured archive. */
   transferMs?: number;
-  /** The tree's metadata matched the last full capture, so its receipt was reused without reading the files. */
+  /** The tree matched a capture or restore record, so its receipt was reused without reading the files. */
   unchangedTree?: boolean;
   /** A refused capture waited this long for a resumed sandbox's restored disk; restoreRetried says whether it then ran once more. */
   restoreWaitMs?: number; restoreRetried?: boolean;
@@ -1077,7 +1086,7 @@ async function captureSandboxWorkspaceArchive(input: {
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
-  // A tree whose metadata still matches the last full capture's record reuses that capture's receipt
+  // A tree whose metadata still matches the capture or restore record reuses its receipt
   // without reading its files, but only when the caller proves those bytes are the saved parent.
   if (input.reusesSavedArchive) {
     // The manifest is fetched and verified first: the caller's reuse decision is asked for last, only for a
@@ -1126,7 +1135,8 @@ async function captureSandboxWorkspaceArchive(input: {
     result=await readPair(canonical,'captured',true);if(!result)throw Error('capture_missing');
     // Keep this receipt for a later save of the same, unchanged tree. Failing to keep it costs nothing.
     if(before?.settled){const after=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null);
-     if(after?.whole===before.whole&&!await mappedForWriting(root).catch(()=>true))await writeCaptureCache(root,before,result,path.join(canonical,'workspace.pcws')).catch(()=>{});}
+     if(after?.whole===before.whole&&!await mappedForWriting(root).catch(()=>true))await captureManifest(path.join(canonical,'workspace.pcws'),result.manifestDigest)
+      .then(manifest=>writeCaptureCache(root,before,result,manifest)).catch(()=>{});}
    }
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
    const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
@@ -1279,6 +1289,39 @@ async function downloadVerifiedManifest(target: RemoteWorkspaceTarget, operation
   }
 }
 
+/**
+ * Only the extracting attempt, still under the restore lock, can vouch for these files. A retry that
+ * finds the receipt might be looking at later edits. The extractor's final rename gives us a filesystem
+ * time fence: recheck bytes from that tick on, including files renamed during an in-place replacement.
+ * Check the manifest and fingerprint the published root in the same walk, without refreshing Git's index.
+ */
+const RESTORED_CAPTURE = String.raw`
+const seedRestoredCapture=async(root,manifest,digest,saved,fence,until)=>{
+  const {sha256,byteSize}=JSON.parse(saved);
+  if(!/^[a-f0-9]{64}$/.test(sha256)||!Number.isSafeInteger(byteSize)||byteSize<manifest.length)return false;
+  const {entries}=JSON.parse(manifest.subarray(10).toString()),expected=new Map();
+  for(const entry of entries)expected.set(entry.path,entry);
+  const matches=async(r,s,file,link)=>{const e=expected.get(r);if(!e)return false;
+    if(e.type==='symlink')return s.isSymbolicLink()&&link===e.target;
+    if(Number(s.mode&0o7777n)!==e.mode)return false;
+    if(e.type==='directory')return s.isDirectory();
+    if(!s.isFile()||s.nlink!==1n||s.size!==BigInt(e.size))return false;
+    if(s.ctimeNs<fence)return true;
+    const hash=crypto.createHash('sha256');
+    for await(const chunk of require('node:fs').createReadStream(file)){if(performance.now()>until)return false;hash.update(chunk);}
+    return hash.digest('hex')===e.sha256;};
+  // No writer has been admitted. Wait only for a distinct tick, and give up on a stalled or skewed clock.
+  const settled=async(newest,clock)=>{const stop=Math.min(until,performance.now()+250),past=newest+20000000n;
+    while(performance.now()<stop){const now=await clock();if(now>past)return true;
+      await new Promise(done=>setTimeout(done,Math.min(21,1+Number((past-now)/1000000n))));}
+    return false;};
+  const left=Math.floor(until-performance.now());if(left<=0)return false;
+  const current=await treeFingerprint(root,left,{matches,settled});
+  if(!current?.settled||current.entries!==entries.length||await mappedForWriting(root)||performance.now()>=until)return false;
+  await writeCaptureCache(root,current,{manifestDigest:digest,sha256,byteSize,entries:entries.length},manifest);
+  return true;
+};`;
+
 /** A full sandbox disk repeats on every retry of the same restore, so it names a refusal reason. */
 function restoreDiskFull(operation: RemoteWorkspaceOperation, stage: "helper" | "upload") {
   return new RemoteWorkspaceOperationError(
@@ -1298,6 +1341,8 @@ function sandboxDiskFull(error: unknown) {
 export async function restoreRemoteWorkspaceDirectory(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; archivePath: string; manifestDigest: string; restorationIdentity: string; restorationEpoch?: number; allowEmptyRoot?: boolean;
   allocationFiles?: Array<{ relativePath: string; sha256: string }>;
+  /** Plaintext identity from a verified load of the committed parent, never the storage object's receipt. */
+  savedArchive?: { sha256: string; byteSize: number };
   /** The server proved this sandbox's root is the workspace's own earlier allocation, fully saved. */
   replaceRetiredRoot?: boolean;
 }) {
@@ -1313,8 +1358,8 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   // Publish the restored folder and its identity together. A lost successful
   // reply can then adopt the same files without repeating a destructive restore.
   const restore = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process'),crypto=require('node:crypto');
-  ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
-  (async()=>{const [helper,archive,root,digest,identity,allowEmpty,rawFiles,replaceRetired,rawEpoch,budget,phase]=process.argv.slice(1),files=JSON.parse(rawFiles);
+  ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${RESTORED_CAPTURE}let stage='validate';
+  (async()=>{const started=performance.now(),[helper,archive,root,digest,identity,allowEmpty,rawFiles,replaceRetired,rawEpoch,budget,saved,phase]=process.argv.slice(1),files=JSON.parse(rawFiles);
    // The reclaim phase runs before the upload: it frees what this root's
    // earlier attempts and proven retired files hold, then stops before extraction.
    const reclaimOnly=phase==='reclaim';
@@ -1364,7 +1409,7 @@ export async function restoreRemoteWorkspaceDirectory(input: {
     stage='carry_runtime';const from=path.join(retired,'.paperclip-runtime'),to=path.join(root,'.paperclip-runtime');
     if(await stat(from)){await directory(from);await directory(to);
      for(const name of await fs.readdir(from)){
-      if(['workspace-ready.json','workspace-restored.json','workspace-snapshots'].includes(name)||await stat(path.join(to,name)))continue;
+      if(['workspace-ready.json','workspace-restored.json','workspace-snapshots','workspace-capture-cache'].includes(name)||await stat(path.join(to,name)))continue;
       await fs.rename(path.join(from,name),path.join(to,name));}}
     stage='cleanup_parked';await open(retired);await fs.rm(retired,{recursive:true,force:true});};
    const pendingInPlace=receipt=>receipt.schema==='paperclip.workspace-restore-pending.v1'&&receipt.root===root&&validEpoch(receipt.restorationEpoch)
@@ -1500,25 +1545,36 @@ export async function restoreRemoteWorkspaceDirectory(input: {
    // receipt and runtime state stay, so an interrupted restore repeats this step.
    if(retire){stage='reclaim_retired';const s=await fs.lstat(root);await fs.chmod(root,(s.mode&0o7777)|0o700);
     for(const name of await fs.readdir(root))if(name!=='.paperclip-runtime')await discard(path.join(root,name));
-    if(await stat(path.join(root,'.paperclip-runtime','workspace-snapshots')))await discard(path.join(root,'.paperclip-runtime','workspace-snapshots'));}
+    for(const name of ['workspace-snapshots','workspace-capture-cache']){const dir=path.join(root,'.paperclip-runtime',name);if(await stat(dir))await discard(dir);}}
    if(reclaimOnly)return;
    stage='extract';const staging=await fs.mkdtemp(root+'.restoring-'),staged=path.join(staging,'tree');
    // A private name keeps a later upload to the same path out of this extraction.
    const consuming=archive+'.'+crypto.randomUUID()+'.consuming';
    try{
     await fs.rename(archive,consuming);
+    // Keep the checked prefix before the helper starts truncating the upload.
+    const readAt=performance.now(),manifest=saved?await captureManifest(consuming,digest).catch(()=>null):null;
+    let readMs=performance.now()-readAt;
     await require('node:util').promisify(cp.execFile)(process.execPath,[helper,'restore',consuming,staged,digest,'consume'],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}});
+    const fenceAt=performance.now(),fence=manifest?await fs.lstat(staged,{bigint:true}).then(s=>s.ctimeNs,()=>null):null;
+    readMs+=performance.now()-fenceAt;
     stage='write_receipt';const runtime=path.join(staged,'.paperclip-runtime');await fs.mkdir(runtime,{mode:0o700});
     for(const file of retained)await fs.writeFile(path.join(runtime,file.name),file.content,{flag:'wx',mode:0o600});
     await fs.writeFile(path.join(runtime,'workspace-restored.json'),JSON.stringify(completedReceipt(identity,digest,restorationEpoch)),{flag:'wx',mode:0o600});
     stage='publish';if(await fs.realpath(path.dirname(root))!==path.dirname(root))throw Error('unsafe_root');
-    const holding=retire?retired:parked;
+    const holding=retire?retired:parked;let inPlace=false;
     if(prior){if(retire){if(!await ownReceipt(root))throw Error('occupied_root');}else await allocation(root);
      if(await stat(holding))throw Error('occupied_parking');
-     try{await fs.rename(root,holding);}catch(e){if(!retire||e?.code!=='EXDEV')throw e;await replaceInPlace(staged);return;}}
-    try{await fs.rename(staged,root);}catch(e){if(prior&&!await stat(root))await fs.rename(holding,root);throw e;}
-    stage='cleanup_parked';if(prior&&!retire){await allocation(parked);await fs.rm(parked,{recursive:true});}
-    await removeRetired();
+     try{await fs.rename(root,holding);}catch(e){if(!retire||e?.code!=='EXDEV')throw e;await replaceInPlace(staged);inPlace=true;}}
+    if(!inPlace){
+     try{await fs.rename(staged,root);}catch(e){if(prior&&!await stat(root))await fs.rename(holding,root);throw e;}
+     stage='cleanup_parked';if(prior&&!retire){await allocation(parked);await fs.rm(parked,{recursive:true});}
+     await removeRetired();}
+    if(saved){
+     const seedAt=performance.now(),until=Math.min(started+Number(budget)-5000,seedAt+${CAPTURE_FINGERPRINT_BOUND_MS});
+     let written=false;
+     if(fence&&seedAt<until)written=await seedRestoredCapture(root,manifest,digest,saved,fence,until).catch(()=>false);
+     process.stdout.write('seed_ms='+Math.round(readMs+performance.now()-seedAt)+' seed_written='+written);}
    }finally{await fs.rm(consuming,{force:true});await open(staging).catch(()=>{});await fs.rm(staging,{recursive:true,force:true});}
    }finally{lock.close();}
   })().catch(error=>{process.stderr.write(setupFailure('remote_workspace_restore_failed',stage,diskFull(error)?Error('sandbox_disk_full'):error));process.exitCode=1});`;
@@ -1529,7 +1585,9 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   const args = (phase: "reclaim" | "extract", budgetMs?: number) => ["-e", restore, path.posix.join(directory, "archive.cjs"), archive, input.remoteCwd,
     input.manifestDigest, input.restorationIdentity, String(input.allowEmptyRoot === true), JSON.stringify(input.allocationFiles ?? []),
     String(input.replaceRetiredRoot === true), input.restorationEpoch === undefined ? "" : String(input.restorationEpoch),
-    budgetMs === undefined ? "" : String(budgetMs), phase];
+    budgetMs === undefined ? "" : String(budgetMs),
+    phase === "extract" && input.savedArchive && !input.allowEmptyRoot && input.restorationEpoch !== undefined
+      ? JSON.stringify({ sha256: input.savedArchive.sha256, byteSize: input.savedArchive.byteSize }) : "", phase];
   // Free what this root's earlier attempts left before anything new needs space.
   const reclaimOutput = await command(input.target, "restore", args("reclaim"));
   if (reclaimOutput.trim() === "already_restored") {
@@ -1555,9 +1613,12 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   if (uploadResult.status === "rejected") throw uploadResult.reason;
   // Extraction writes and verifies every file of the archive: its budget follows the archive's expanded size.
   const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(expandedBytes);
-  await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),
+  const output = await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),
     undefined, extractTimeoutMs));
+  const report = /^seed_ms=(\d{1,9}) seed_written=(true|false)$/.exec(output.trim());
+  const seedTiming = report ? { seedMs: Number(report[1]), seedWritten: report[2] === "true" } : undefined;
+  if (seedTiming) logger.info({ operationId, ...seedTiming }, "Workspace restore capture seed");
   // Publish the restored location before cleanup can fail, stall, or lose its
   // reply. The owner journals this receipt and then reclaims disposable staging.
-  return { operationId, stagingRoot: parent, cleanupPending: true };
+  return { operationId, stagingRoot: parent, cleanupPending: true, seedTiming };
 }

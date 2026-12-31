@@ -378,6 +378,119 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     return archivePath;
   };
 
+  it.each(["untouched", "directories only", "Git reads", "size and mtime restored", "add", "delete", "edit at publish", "edit just after record",
+    "different archive", "clock stuck", "cache write fails"] as const)("first save on a rebuilt computer: %s", async scenario => {
+    const first = await nextRun(), original = await first.prepare();
+    const note = (root: string) => path.join(root, "note.txt");
+    if (scenario === "directories only") {
+      await fs.unlink(path.join(original.root, ".gitignore"));
+      await fs.mkdir(path.join(original.root, "empty"));
+    } else await fs.writeFile(note(original.root), "one\n");
+    const repo = (root: string) => path.join(root, "nested");
+    if (scenario === "Git reads") {
+      await fs.mkdir(repo(original.root));
+      await git(repo(original.root), "init", "-q", "-b", "main");
+      await fs.writeFile(note(repo(original.root)), "tracked\n");
+      await git(repo(original.root), "add", "."); await git(repo(original.root), "commit", "-qm", "first");
+      await fs.writeFile(path.join(repo(original.root), "staged"), "saved\n");
+      await git(repo(original.root), "add", "staged");
+      await fs.writeFile(path.join(repo(original.root), "staged"), "unstaged\n");
+    }
+    // Another real snapshot with the same manifest but a different plaintext archive.
+    const other = scenario === "different archive" ? await original.save({ boundary: "ordinary" }) : null;
+    compression(other || scenario === "untouched" ? "on" : "off");
+    if (other) await fs.rm(path.join(original.root, ".paperclip-runtime/workspace-capture-cache"), { recursive: true, force: true });
+    const parent = await original.save();
+    const next = await nextRun(first.workspaceId);
+    if (next.target.kind !== "remote" || next.target.transport !== "sandbox") throw Error("expected sandbox");
+    // Inject faults only in the publishing process, never in the later save.
+    const inject = ["edit at publish", "edit just after record", "clock stuck", "cache write fails"].includes(scenario);
+    const hook = path.join(next.remoteCwd, "publish.cjs");
+    if (inject) await fs.writeFile(hook, `const fs=require('node:fs/promises'),path=require('node:path'),root=process.argv[3];
+      const rename=fs.rename,lstat=fs.lstat,cache=path.join(root,'.paperclip-runtime/workspace-capture-cache');
+      const scenario=${JSON.stringify(scenario)},note=path.join(root,'note.txt');
+      if(scenario==='clock stuck')fs.lstat=(file,options)=>lstat(file===path.join(cache,'clock')?note:file,options);
+      fs.rename=async(from,to)=>{
+        const record=to===path.join(cache,'record.json');
+        if(record&&scenario==='cache write fails')throw Error('cache unavailable');
+        await rename(from,to);
+        if(to===root&&scenario==='edit at publish'||record&&scenario==='edit just after record')await fs.writeFile(note,'two\\n');
+      };`);
+    const runner = next.target.runner!, run = runner.execute.bind(runner);
+    let captures = 0;
+    runner.execute = async input => {
+      const result = await run(inject && input.args?.at(-1) === "extract"
+        ? { ...input, args: ["--require", hook, ...input.args] } : input);
+      if (result.stdout.includes('"layout":"captured"')) captures++;
+      return result;
+    };
+    const { root, save } = await next.prepare();
+    const cache = path.join(root, ".paperclip-runtime/workspace-capture-cache"), record = path.join(cache, "record.json");
+    const wrote = await fs.stat(record).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    });
+    if (wrote) {
+      const bytes = await fs.readFile(await load(first.workspaceId, parent.id)), end = 10 + bytes.readUInt32BE(6);
+      const saved = JSON.parse(await fs.readFile(record, "utf8"));
+      expect(await fs.readFile(path.join(cache, "manifest.pcws"))).toEqual(bytes.subarray(0, end));
+      expect(saved.receipt).toEqual({ manifestDigest: parent.manifestDigest, sha256: createHash("sha256").update(bytes).digest("hex"),
+        byteSize: bytes.length, entries: JSON.parse(bytes.subarray(10, end).toString()).entries.length });
+      if (scenario === "untouched") {
+        const tick = (await fs.stat(path.join(cache, "clock"), { bigint: true })).ctimeNs;
+        expect(tick - (await fs.stat(note(root), { bigint: true })).ctimeNs).toBeGreaterThan(20_000_000n);
+      }
+      if (other) {
+        expect(other.manifestDigest).toBe(parent.manifestDigest);
+        const old = await fs.readFile(await load(first.workspaceId, other.id));
+        expect(old.equals(bytes)).toBe(false);
+        await fs.writeFile(path.join(cache, "manifest.pcws"), old.subarray(0, end));
+        await fs.writeFile(record, JSON.stringify({ ...saved, receipt: { ...saved.receipt,
+          sha256: createHash("sha256").update(old).digest("hex"), byteSize: old.length } }));
+      }
+    }
+    if (scenario === "Git reads") {
+      const index = path.join(repo(root), ".git/index"), before = await fs.readFile(index);
+      for (const args of [["status"], ["diff"], ["log", "-1"]]) await exec("git", ["-C", repo(root), ...args], {
+        env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_OPTIONAL_LOCKS: "1" },
+      });
+      expect((await fs.readFile(index)).equals(before)).toBe(false);
+      expect(await git(repo(root), "show", ":staged")).toBe("saved\n");
+      expect(await fs.readFile(path.join(repo(root), "staged"), "utf8")).toBe("unstaged\n");
+    }
+    if (scenario.startsWith("edit ")) expect(await fs.readFile(note(root), "utf8")).toBe("two\n");
+    if (scenario === "size and mtime restored") {
+      const reference = path.join(next.remoteCwd, "timestamp"); await fs.writeFile(reference, "");
+      await exec("touch", ["-r", note(root), reference]); await fs.writeFile(note(root), "two\n");
+      await exec("touch", ["-r", reference, note(root)]);
+      expect((await fs.stat(note(root), { bigint: true })).mtimeNs).toBe((await fs.stat(reference, { bigint: true })).mtimeNs);
+    }
+    if (scenario === "add") await fs.writeFile(path.join(root, "new"), "new");
+    if (scenario === "delete") await fs.unlink(note(root));
+    // A non-final boundary cannot take the separate release-without-provider-work shortcut.
+    const hit = scenario === "untouched" || scenario === "directories only" || scenario === "Git reads";
+    const puts = () => s3.snapshot().requests.filter(r => r.method === "PUT").length, prior = puts();
+    const result = await save({ boundary: "after-restore" });
+    expect(captures).toBe(hit ? 0 : 1);
+    expect(wrote).toBe(!["edit at publish", "clock stuck", "cache write fails"].includes(scenario));
+    const operations = await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, next.runId));
+    expect(operations.find(op => op.phase === "remote_workspace_restore")?.metadata?.restoreTiming)
+      .toMatchObject({ seedMs: expect.any(Number), seedWritten: wrote });
+    const metadata = operations.find(op => op.metadata?.boundary === "after-restore")!.metadata!;
+    if (hit) {
+      expect(metadata).toMatchObject({ reusedSnapshotId: parent.id, saveTiming: { unchangedTree: true } });
+      expect(result.id).toBe(parent.id); expect(puts()).toBe(prior);
+    } else {
+      expect(metadata.saveTiming).not.toHaveProperty("unchangedTree");
+      if (!["different archive", "clock stuck", "cache write fails"].includes(scenario)) {
+        expect(result.id).not.toBe(parent.id);
+        const restored = path.join(directory, randomUUID());
+        await restoreRemoteWorkspaceArchive({ archivePath: await load(first.workspaceId, result.id), targetDir: restored, expectedManifestDigest: result.manifestDigest! });
+        expect(await tree(restored)).toEqual(await tree(root));
+      }
+    }
+  }, 60_000);
+
   it("restores the same folder from a compressed and an ordinary save, and every reader gives the same answer", async () => {
     const first = await nextRun(), { root, save } = await first.prepare();
     await work(root);
@@ -426,6 +539,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const second = await (await nextRun(first.workspaceId)).prepare();
     expect(await tree(second.root)).toEqual(restored[0]);
     expect(await gitState(second.root)).toEqual(state);
+    // Exercise conversion back to the ordinary format, not reuse of the compressed parent.
+    await fs.rm(path.join(second.root, ".paperclip-runtime/workspace-capture-cache"), { recursive: true, force: true });
     expect(await second.save()).toMatchObject({ format: PLAIN, status: "committed", manifestDigest: ordinary.manifestDigest });
     expect(await answers()).toEqual(fromCompressed);
   }, 120_000);

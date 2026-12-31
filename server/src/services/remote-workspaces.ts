@@ -682,14 +682,16 @@ export async function prepareRemoteWorkspace(input: {
           ? measureRunPhase("workspace.remote.retired_check", () => isRetiredOwnAllocation(input.db, input.workspace, input.lease, remoteRoot, initial.epoch))
           : Promise.resolve(false);
         retiredCheckPromise.catch(() => undefined);
-        const snapshot = await measureRunPhase("workspace.remote.snapshot_lookup", () => getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: initial.snapshotId! }));
+        const snapshot = await measureRunPhase("workspace.remote.snapshot_lookup", () => getWorkspaceSnapshot(input.db, {
+          companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: initial.snapshotId!, includeStatus: true }));
         if (!snapshot) throw new Error("remote_workspace_snapshot_missing");
         step = "snapshot_download";
         const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-restore-"));
         try {
           const archivePath = path.join(scratch, "workspace.pcws");
+          let savedArchive: { sha256: string; byteSize: number } | undefined;
           const downloadPromise = measureRunPhase("workspace.remote.snapshot_download", () => loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: snapshot, targetPath: archivePath,
-            temporaryParent: scratch, timing: restoreTiming }));
+            temporaryParent: scratch, timing: restoreTiming, onArchiveIdentity: archive => { savedArchive = archive; } }));
           const [retiredResult, downloadResult] = await Promise.allSettled([retiredCheckPromise, downloadPromise]);
           if (retiredResult.status === "rejected") {
             step = "snapshot_lookup";
@@ -704,6 +706,11 @@ export async function prepareRemoteWorkspace(input: {
           restoredExport = await measureRunPhase("workspace.snapshot.sandbox_restore", () => restoreRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, archivePath, manifestDigest: snapshot.manifestDigest,
             restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
             allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
+            // Seed inside the restore, never after repository setup, recovery imports or provisioning.
+            savedArchive: snapshot.status === "committed" && !initial.dirty && !migration && !resumeSetup
+              && !hasRetainedRecoveredFiles && !input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds
+              && (checkout.repositories ?? []).every(repo => isSavedWorkspaceRepository(input.workspace, initial, repo))
+              ? savedArchive : undefined,
             replaceRetiredRoot }));
         } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
       } catch (error) {
@@ -912,7 +919,7 @@ export async function prepareRemoteWorkspace(input: {
       const metadata = { epoch: authority.epoch, snapshotId: initial.snapshotId,
         exportCleanup: { ...authority.location, stagingRoot: restoredExport.stagingRoot,
           state: restoredExport.cleanupPending ? "pending" : "cleaned" },
-        restoreTiming: { schema: "paperclip.remote-workspace-restore-timing.v1", ...restoreTiming } };
+        restoreTiming: { schema: "paperclip.remote-workspace-restore-timing.v1", ...restoreTiming, ...restoredExport.seedTiming } };
       if (existing) await tx.update(workspaceOperations).set({ status: "succeeded", metadata, finishedAt: new Date(), updatedAt: new Date() })
         .where(eq(workspaceOperations.id, existing.id));
       else await tx.insert(workspaceOperations).values({ id: restoredExport.operationId, companyId: workspace.companyId,

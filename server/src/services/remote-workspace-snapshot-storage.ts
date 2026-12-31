@@ -101,9 +101,10 @@ export async function beginWorkspaceSnapshot(db: Db, input: {
   return row!;
 }
 
-export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string }) {
+export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string; includeStatus?: boolean }) {
   const [row] = await db.select().from(executionWorkspaceSnapshots).where(scope(input));
-  return row && ["uploaded", "committed", "superseded"].includes(row.status) ? reference(row) : null;
+  return row && ["uploaded", "committed", "superseded"].includes(row.status)
+    ? { ...reference(row), ...(input.includeStatus ? { status: row.status } : {}) } : null;
 }
 
 /** Only an explicit owner decision retires a published save. The automatic
@@ -836,6 +837,8 @@ export async function loadWorkspaceSnapshotArchive(input: {
   /** Receives per-step durations and storage request counts. */
   timing?: WorkspaceSnapshotStorageTiming;
   bypassCache?: boolean;
+  /** The archive identity bound to the key, not the encrypted object's hash and size. Use only after a successful load. */
+  onArchiveIdentity?: (archive: { sha256: string; byteSize: number }) => void;
 }): Promise<void> {
   return withRequestStats(input.timing, () => waitOutStorageOutages(() => storageOutageWaitFor("restoring the workspace", () => loadWorkspaceSnapshotArchiveTimed(input))));
 }
@@ -843,6 +846,7 @@ export async function loadWorkspaceSnapshotArchive(input: {
 async function loadWorkspaceSnapshotArchiveTimed(input: Parameters<typeof loadWorkspaceSnapshotArchive>[0]): Promise<void> {
   input.signal?.throwIfAborted();
   const ref = input.reference, wrapped = await snapshotKey(ref);
+  input.onArchiveIdentity?.({ sha256: wrapped.plaintextSha256, byteSize: wrapped.plaintextBytes });
   const cache = getSnapshotArchiveCache(input.storage);
   const cacheable = !input.bypassCache && wrapped.plaintextBytes <= cache.maxEntryBytes && cache.maxBytes >= wrapped.plaintextBytes;
   if (cacheable) {
