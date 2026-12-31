@@ -61,6 +61,8 @@ import { startedAfter } from "./native-run-order.fork.js";
 import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { opensTheSaveInstead, readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
+import { reportsOnlyProviderMessage } from "./own-question-wait.js";
+import { recordPausedReply } from "./native-pause-turn-delivery.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
 import { startsSince } from "./undelivered-attachment.fork.js";
@@ -645,6 +647,7 @@ type ActiveNativeSession = {
   cancellationSettled?: Promise<void>;
   /** Fork: the turn that a confirmed Stop interrupted last, and when. */
   stoppedTurn?: { turnId: string; at: Date };
+  turnInterrupt?: { turnId: string; sent: Promise<void> };
   cancelStoppedTurn?: (stoppedAt: Date) => Promise<unknown>;
   restartDetach?: Promise<void>;
 };
@@ -15442,7 +15445,8 @@ export async function closeHeldNativeTurn(runId: string): Promise<boolean> {
 }
 
 /** A person's Stop ends the live turn only: the stock turn interrupt, never cancel (seam 0233). */
-export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean; expectedTurnId?: string }): Promise<{ turnId: string } | "no_turn" | null> {
+export async function interruptNativeTurn(input: { runId: string; reason: string; timeoutMs?: number; onlyIfHeldIdle?: boolean; expectedTurnId?: string;
+  pause?: { generation: number; claim: () => Promise<boolean> } }): Promise<{ turnId: string } | "no_turn" | null> {
   const active = activeNativeSessions.get(input.runId);
   if (!active || active.cancelRequested || !active.session.interrupt) return active ? null : "no_turn";
   const activityVersion = active.holdActivityVersion;
@@ -15460,9 +15464,20 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
     if (active.holdInterruptSent) return "no_turn";
     active.holdInterruptSent = true;
   }
+  // Snapshot can wait or report a turn that has already finished. Don't
+  // call it a send until the last ownership and deadline check passes.
+  if (input.pause && (active.providerKind !== "pi_rpc" || active.claim?.generation !== input.pause.generation
+    || !await input.pause.claim() || activeNativeSessions.get(input.runId) !== active || active.cancelRequested)) return "no_turn";
+  // Stop and Pause address the same provider operation. Join it even
+  // after its acknowledgement, until this session moves to a new turn.
+  const share = input.reason === "person_stop" && !input.onlyIfHeldIdle;
+  if (share && active.turnInterrupt?.turnId === turnId) {
+    await active.turnInterrupt.sent;
+    return { turnId };
+  }
   let timeout: ReturnType<typeof setTimeout> | null = null;
   try {
-    await Promise.race([
+    const sent = Promise.race([
       Promise.resolve().then(() => active.session.interrupt!({ turnId, reason: input.reason })).catch(error => {
         if (input.onlyIfHeldIdle && active.providerKind === "pi_rpc" && rejectedTurnControl(active, error)) {
           active.holdInterruptSent = false;
@@ -15474,10 +15489,12 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
         timeout = setTimeout(() => reject(new Error("native_turn_interrupt_timeout")), input.timeoutMs ?? 10_000);
       }),
     ]);
+    if (share) active.turnInterrupt = { turnId, sent };
+    await sent;
   } finally {
     if (timeout) clearTimeout(timeout);
   }
-  if (input.reason === "person_stop" && !input.onlyIfHeldIdle) awaitStoppedTurn(input.runId, active, turnId);
+  if (share) awaitStoppedTurn(input.runId, active, turnId);
   return { turnId };
 }
 
@@ -18702,6 +18719,12 @@ async function executePaperclipNativeSessionAttempt(
           if (event.eventType === "item.completed") active.holdPendingItems?.delete(event.itemId);
         }
         if (event.eventType === "run.result.proposed") {
+          // Runnerd can synthesize a report from Pi's short final instead
+          // of asking resolveMissingResult for it.
+          if (input.execution.provider.kind === "pi_rpc" && reportsOnlyProviderMessage(event.payload)) {
+            await recordPausedReply(input.db, { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+              owner: { bootId: controller.bootId, generation: controllerGeneration } }, event.turnId);
+          }
           const at = Date.now();
           await trace.record({name:"completion.tool_accepted",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
         }
@@ -20658,7 +20681,10 @@ async function executePaperclipNativeSessionAttempt(
               // A person's Stop (seam 0233) owes no task result: its short final reply ends the turn.
               const [stopRun] = await input.db.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
                 .where(eq(heartbeatRuns.id, input.execution.binding.runId)).limit(1);
-              const isConversation = conversation?.agentId === input.execution.binding.agentId
+              const paused = await recordPausedReply(input.db, { companyId: input.execution.binding.companyId,
+                runId: input.execution.binding.runId, owner: { bootId: controller.bootId, generation: controllerGeneration } },
+                terminalEvent.turnId, stopRun?.resultJson?.pauseTurnRequest);
+              const isConversation = paused || conversation?.agentId === input.execution.binding.agentId
                 || (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true)
                 || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
                 || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined;
@@ -20684,7 +20710,7 @@ async function executePaperclipNativeSessionAttempt(
                 if (saved) completedConversationReply = record(record(saved.payload).prpEvent) as unknown as PrpEvent;
               }
               const conversationReply = nativeConversationReplyResult({
-                conversation: conversation?.agentId === input.execution.binding.agentId
+                conversation: paused || conversation?.agentId === input.execution.binding.agentId
                   || record(record(stopRun?.resultJson).personStop).requestedAt !== undefined
                   || record(record(stopRun?.resultJson).pauseTurnStop).requestedAt !== undefined,
                 terminalEvent,

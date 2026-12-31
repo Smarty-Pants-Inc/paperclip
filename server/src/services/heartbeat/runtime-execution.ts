@@ -1,4 +1,4 @@
-import { personStoppedTurn } from "../person-stop-result.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import { personStopPressedAt } from "../saved-receipt-authority.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
@@ -940,7 +940,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,
               cancelStoppedTurn: async stoppedAt => {
                 const stopped = await input.services.getRun(run.id);
-                if (stopped?.status !== "running" || !personStoppedTurn(stopped.resultJson)) return;
+                // A manual agent Pause stamps pauseStop even when the person's
+                // Stop owns the interrupt. That must not disable its timeout.
+                if (stopped?.status !== "running" || stopped.resultJson?.treeHoldTurnStop ||
+                  personStopOutcome(stopped.resultJson) !== "confirmed") return;
                 // What was written between the press and its confirmation came after the Stop.
                 const pressed = personStopPressedAt(stopped), at = pressed !== null && pressed <= stoppedAt.getTime() ? new Date(pressed) : stoppedAt;
                 await input.services.cancelRunInternal(run.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user",
