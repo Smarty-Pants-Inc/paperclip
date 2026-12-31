@@ -373,7 +373,10 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
 export async function answerStillBeingSaved(db: Db, input: { companyId: string; runId: string }) {
   const [turn] = await db.select(nativeFinalizationControllerColumns).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
-    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.status, "succeeded"),
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+      // A turn that failed or was cancelled can still save a usable answer in the seconds after its end. A person's Stop owes none.
+      sql`(${heartbeatRuns.status} = 'succeeded' or (${heartbeatRuns.status} in ('failed', 'cancelled')
+        and ${heartbeatRuns.finishedAt} > now() - interval '10 seconds' and ${heartbeatRuns.resultJson}->'personStop' is null))`,
       sql`${heartbeatRuns.finishedAt} > now() - interval '10 minutes'`, sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' is not null`,
       sql`${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'`, sql`${heartbeatRuns.resultJson}->'presentationDecision' is null`));
   return Boolean(turn) && (turn!.controllerBootId === currentControllerBootId() || await foreignNativeFinalizationControllerHeld(turn!));

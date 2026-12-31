@@ -2685,7 +2685,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return isContinuationWait(candidate, parentStatus, wait, scheduled?.scheduledRetryReason)
       ? { runId: run.runId, pending: noLongerWaiting ? null : run } : null;
   }, [liveRun, linkedRunMetaById, newestLinkedRun, terminalStatuses, statusRelevance, isUserStop, props.scheduledRetry, props.interruption]);
-  useReportContinuation(continuation?.runId ?? null);
   const continuationRun = continuation?.pending;
 
   const waitForRun = useCallback((id: string, status: string, execution: LinkedRun["execution"]) => {
@@ -6114,7 +6113,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return CONTINUATION_WAIT_LABEL;
   }, [continuationRun, currentUserId, queuedMessageQueue, openingInputsByRun, commentsById]);
   // Nothing is planned any more after a Pause or a Stop, or once the run has ended: a late read of the list may still say so.
-  const continuationOver = Boolean(composerPause) || (!!continuationRun && props.interruption?.observedRunId === continuationRun.runId &&
+  // A blocked task or a paused agent doesn't go on by itself either.
+  const continuationOver = Boolean(composerPause) || issueStatus === "blocked" || agentMap?.get(continuationRun?.agentId ?? "")?.status === "paused" || (!!continuationRun && props.interruption?.observedRunId === continuationRun.runId &&
     (props.interruption.observedRunPersonStopped || isTerminalRunStatus(props.interruption.observedRunStatus ?? "")));
   const statusLine = continuationRun && !stoppingReply ? continuationOver ? null : <TaskChatStatusLine
     clockKey={continuationRun.runId} startedAtMs={null} agent={agentMap?.get(continuationRun.agentId)} agentName={continuationRun.agentName}
@@ -6709,6 +6709,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A verified owner still reveals the saved chat immediately while other reads are held.
   const historyRevealed = !holdSavedPaint
     && (revealedHistoryKey === historyKey || revealCachedHeader || readyForImmediateReveal);
+  // Until the thread is there to say it, the banner keeps saying that the agent goes on.
+  useReportContinuation(showComposer && !historyRevealed ? null : continuation?.runId ?? null);
   // The still-loading notice reports a first load that outlived its reveal
   // budget. Once that load has finished, the short reads of a later turn (a
   // new run's first activity read, a finished run's refresh) are not a stall.
