@@ -21884,8 +21884,9 @@ async function executePaperclipNativeSessionAttempt(
           && !runBeforeWrite?.resultJson?.firstTurnDispatchCommitted && !recoveryEvidence.providerEventsExist;
         const beforeFirstTurn = unusedStart && !existingWarmSession && !remoteWarmRecovery;
         // Fork: with a Runner of the turn before still about, only this shows that the start had asked nobody for anything:
-        // the backend is the one way to a Runner, building it launches none, and it was never built.
-        const noRunnerAskedFor = unusedStart && !beforeFirstTurn && runnerdBackend === null
+        // the backend is the one way to a Runner, building it launches none, and it was never built. A start that found the old
+        // Runner's process gone did ask, and the next one in the same conversation would only find the same.
+        const noRunnerAskedFor = unusedStart && !beforeFirstTurn && runnerdBackend === null && remoteRunnerRecovery?.reason !== "process_not_running"
           && input.useRunnerd === true && input.backend === undefined && controllerGeneration === 1 && phase === "terminal_failure"
           && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
           && !input.runnerExecutionTarget.runnerTask && sourceFailureCode === "native_session_interrupted";
