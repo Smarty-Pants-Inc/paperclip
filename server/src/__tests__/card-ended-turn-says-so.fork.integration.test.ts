@@ -1,0 +1,238 @@
+// Fork: the server ends an agent's turn when its card goes up, and writes that turn's report itself. The report has to say so, and that later steps may
+// not have been done. The agent's next turns are told the same in their opening, long or short: while the card is open, and once more with its outcome.
+// Real PostgreSQL, heartbeat service, executor, card routes, answer service and run end; only the provider session is a stand-in (see the helper).
+// What the person does goes through the heartbeat service that knows the stand-in: a route has one of its own, whose run would need a real provider.
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { withdrawIssueThreadInteractionAndNotify } from "../routes/issues.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { deliverOwnedPersonStops } from "../services/native-runtime/native-person-stop-delivery.js";
+import { chatCardTurns, type Turn } from "./helpers/chat-card-turns.fork.js";
+import { describeEmbeddedPostgres, waitForCondition } from "./helpers/native-restart.js";
+
+const TITLE = "Dig the north bed?", ORDER = "Ask me whether you may dig the north bed, then tell the gardener.", PERSON = "chat-person";
+const REPORTED = "Paperclip ended this turn because a card waits for an answer. Later steps may not have been done; check them before going on.";
+const TOLD = "Paperclip ended your turn as soon as you had put up a card.", OPEN = "This is still open:", OVER = "This is over:";
+
+describeEmbeddedPostgres("a turn that the server ended at a card", () => {
+  const t = chatCardTurns();
+  type Task = Awaited<ReturnType<typeof t.chat>>;
+  /** What the run's page shows of its report: the line at the top, and the work that is left. */
+  const report = async (runId: string) => {
+    const [run] = await t.db().select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const native = run!.result!.nativeResult as { summary: string; completionClaim: { remainingWork: Array<{ description: string }> } };
+    return { summary: native.summary, left: native.completionClaim.remainingWork.map(work => work.description) };
+  };
+  const turn = async (f: Task, number: number) => {
+    await waitForCondition(`turn ${number}`, async () => t.turns().length >= number, 40_000).catch(async error => { throw new Error(`${(error as Error).message}: ${await f.dump()}`); });
+    await f.ended();
+  };
+  /** What each turn is told in its opening. */
+  const told = () => t.turns().map(({ opening }) => !opening.includes(TOLD) ? "nothing" : [opening.includes(OPEN) ? "open" : "", opening.includes(OVER) ? "over" : ""].filter(Boolean).join(" and "));
+  const taskAndCard = async (f: Task) => {
+    const [task] = await t.db().select().from(issues).where(eq(issues.id, f.issueId));
+    const [card] = await t.db().select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    return { task: task!, card: card! };
+  };
+  /** What the person presses on the card, as the card's routes do it. */
+  const press = {
+    accept: async (f: Task) => {
+      const { task, card } = await taskAndCard(f), cardOf = { issueId: f.issueId, interactionId: card.id, interactionKind: card.kind, interactionStatus: "accepted", sourceRunId: card.sourceRunId };
+      await issueThreadInteractionService(t.db()).acceptInteraction(task, card.id, {}, { userId: PERSON });
+      await t.heartbeat().wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: PERSON,
+        idempotencyKey: `interaction:${card.id}:accepted`, payload: { ...cardOf, mutation: "interaction" },
+        contextSnapshot: { ...cardOf, taskId: f.issueId, wakeReason: "issue_commented", source: "issue.interaction.accept" } });
+    },
+    withdraw: async (f: Task) => {
+      const { task, card } = await taskAndCard(f);
+      await withdrawIssueThreadInteractionAndNotify({ db: t.db(), heartbeat: t.heartbeat(), issue: task, interactionId: card.id, body: { reason: "No need." },
+        actor: { actorType: "user", actorId: PERSON, sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "local_implicit" } });
+    },
+    /** The card stays open, but nobody waits for it any more. That starts no turn. */
+    setAside: async (f: Task) => {
+      await issueThreadInteractionService(t.db()).dismissInteraction({ id: f.issueId, companyId: f.companyId }, (await taskAndCard(f)).card.id, { userId: PERSON });
+      await f.send("Go on without it.");
+    },
+  };
+  /** The agent hands in a report of its own, in which it waits for the person's next words. A short opening doesn't repeat the task's contract. */
+  const rests = async (turn: Turn, summary: string, left: string[] = []) => {
+    const contract = t.turns().map(({ opening }) => (JSON.parse(opening) as { completionContract?: { revision: string; criteria: Array<{ id: string }> } }).completionContract).findLast(Boolean)!;
+    await turn.record("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
+      criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [] })), remainingWork: left.map(description => ({ description, blocksCompletion: false })) }, evidence: [], verification: [],
+      attentionRequests: [], artifacts: [], continuation: { kind: "response_wake", summary: "Go on when the person writes.", idempotencyKey: `rests:${turn.runId}` } });
+  };
+  /** As the Runner records what it hands to the model, and that the model has it. Only then can the next opening be short. */
+  const taken = async (turn: Turn) => { await turn.record("turn.submitted", { text: turn.opening }); await turn.record("turn.accepted", { turnId: turn.runId }); };
+  /** The agent asks for permission and is cut off. `later` are its turns after that, from the second on; a turn without one of its own does what is left. */
+  const cutOff = async (later: Array<(f: Task, turn: Turn) => Promise<void>>, first = async (_turn: Turn) => undefined as void) => {
+    const f = await t.chat(false);
+    t.play(async turn => {
+      if (turn.number === 1) { await first(turn); await turn.card("confirmation", TITLE); }
+      else await (later[turn.number - 2] ?? (async (_f, turn) => rests(turn, "The gardener knows.")))(f, turn);
+    });
+    await f.send(ORDER);
+    await f.ended();
+    return f;
+  };
+  const answersSomethingElse = async (_f: Task, turn: Turn) => { await turn.final("Two spades deep."); await rests(turn, "I wait for your yes."); };
+
+  it("the turn after the decision falls: the one that takes over is told as well, and after a turn that ended well nobody is told any more", async () => {
+    const f = await cutOff([async () => { throw new Error("the provider went away"); }]);
+    await press.accept(f);
+    await turn(f, 2);
+    await f.send("Please go on.");
+    await turn(f, 3);
+    await f.send("One more thing.");
+    await turn(f, 4);
+    expect(told(), await f.dump()).toEqual(["nothing", "over", "over", "nothing"]);
+  }, 180_000);
+
+  it.each([
+    ["accepts the card after it", "after", "accept"], ["accepts the card while it works", "during", "accept"],
+    ["withdraws the card after it", "after", "withdraw"], ["withdraws the card while it works", "during", "withdraw"],
+    ["sets the card aside after it", "after", "setAside"],
+  ] as const)("the turn for something else ends well, and the person %s: the turn that is given this is told as well", async (_what, when, how) => {
+    const f = await cutOff([async (f, turn) => { if (when === "during") await press[how](f); await answersSomethingElse(f, turn); }]);
+    await f.send("How deep?");
+    await turn(f, 2);
+    if (when === "after") await press[how](f);
+    await turn(f, 3);
+    await f.send("One more thing.");
+    await turn(f, 4);
+    expect(told(), await f.dump()).toEqual(["nothing", "open", "over", "nothing"]);
+  }, 180_000);
+
+  it("in a conversation that is kept, the next turn gets only what is new: that short opening tells it as well", async () => {
+    const also = (then: (f: Task, turn: Turn) => Promise<void>) => async (f: Task, turn: Turn) => { await taken(turn); await then(f, turn); };
+    const f = await cutOff([also(answersSomethingElse), also(answersSomethingElse), also(answersSomethingElse)], taken);
+    for (const [words, number] of [["How deep?", 2], ["And how wide?", 3]] as const) { await f.send(words); await turn(f, number); }
+    await press.accept(f);
+    await turn(f, 4);
+    await f.send("One more thing.");
+    await turn(f, 5);
+    const short = t.turns().map(({ opening }) => !("completionContract" in (JSON.parse(opening) as object)));
+    expect({ told: told(), short: short[2] }, await f.dump()).toEqual({ told: ["nothing", "open", "open", "over", "nothing"], short: true });
+  }, 180_000);
+
+  it("a person's Stop holds their answer back and somebody else's turn ends well meanwhile: for that turn the card is still open, and the one that brings the answer is told", async () => {
+    const f = await t.chat(false), working = Promise.withResolvers<void>();
+    await t.db().update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", lifecycleMode: "warm", idleTimeoutMs: 60_000 } }).where(eq(agents.id, f.agentId));
+    t.play(async turn => {
+      if (turn.number === 1) {
+        // A question of the model's own program runs out of its live time. The server takes it over as a card and ends the turn at it.
+        const requestId = "colour", itemId = `${turn.runId}:colour`;
+        await turn.record("runtime_request.expired", { reason: "durable_handoff", replayAllowed: false, requestKind: "runtime", requestType: "input", requestId, adapter: "stand-in",
+          request: { schema: "paperclip.runtime_request.v2", requestKind: "runtime", requestId, type: "input", status: "pending", turnId: turn.runId, itemId, input: { schema: "paperclip.question_set.v1", title: "Which colour?",
+            questions: [{ id: "q1", prompt: "Which colour?", required: true, answerMode: "single_select", options: [{ id: "red", label: "Red" }, { id: "blue", label: "Blue" }] }] } } });
+        await turn.tool("tell-the-gardener");
+        return;
+      }
+      if (turn.number === 2) { working.resolve(); await turn.read(); return; }
+      await taken(turn);
+      await turn.final("Yes.");
+      await rests(turn, "I wait.");
+    });
+    await f.send("Ask me for the colour, then tell the gardener.");
+    await f.ended();
+    await f.send("Which colours are there?");
+    await working.promise;
+    const { card } = await taskAndCard(f);
+    await f.answer(card.id);
+    // The person stops the running turn at the page. The server that holds the turn hands the Stop to it, as its delivery worker does.
+    const { status, body } = await t.person().post(`/api/heartbeat-runs/${t.turns()[1]!.runId}/cancel`).send({});
+    expect(status, JSON.stringify(body)).toBeLessThan(300);
+    await deliverOwnedPersonStops(t.db(), [t.turns()[1]!.runId], currentControllerBootId(), new AbortController().signal);
+    await f.ended();
+    // Somebody else writes. Their turn sees only that there is an answer.
+    await t.db().insert(authUsers).values({ id: "colleague", name: "Sam Example", email: "sam@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await t.db().insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: "colleague", membershipRole: "owner", status: "active" });
+    const [message] = await t.db().insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "colleague", body: "How is it going?" }).returning();
+    await t.heartbeat().wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: "colleague",
+      payload: { issueId: f.issueId, commentId: message!.id }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId, taskKey: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
+        commentId: message!.id, wakeCommentId: message!.id } });
+    await turn(f, 3);
+    await f.send("Go on, please.");
+    await turn(f, 4);
+    await f.send("One more thing.");
+    await turn(f, 5);
+    const brings = t.turns().map(({ opening }) => opening.includes("Which colour?: Blue"));
+    expect({ brings, told: told() }, await f.dump()).toEqual({ brings: [false, false, false, true, false], told: ["nothing", "open", "open", "over", "nothing"] });
+  }, 180_000);
+
+  it("an agent that writes the report's words itself, without a card, brings nothing about: its next turn is told nothing", async () => {
+    const f = await t.chat(false);
+    t.play(async turn => rests(turn, "I looked at an old report.", [REPORTED]));
+    await f.send(`What does this line mean: ${REPORTED}`);
+    await f.ended();
+    await f.send("Thank you.");
+    await turn(f, 2);
+    expect(told(), await f.dump()).toEqual(["nothing", "nothing"]);
+  }, 120_000);
+
+  it("a session with a goal goes on past its card and ends by itself: neither the report nor the next turn says that Paperclip ended it", async () => {
+    const f = await t.chat(false);
+    const goal = (turn: Turn, status: "active" | "complete") => turn.record("session.goal.updated", { goal: { objective: "Plan the garden", status, tokenBudget: null, tokensUsed: 1, elapsedSeconds: 1, iterations: 0,
+      lastReason: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: null, workingNow: false } });
+    t.play(async turn => {
+      if (turn.number > 1) { await rests(turn, "The bed is dug."); return; }
+      await goal(turn, "active");
+      await turn.card("confirmation", TITLE);
+      await turn.tool("tell-the-gardener");
+      await goal(turn, "complete");
+      await turn.final("The gardener knows.");
+    });
+    await f.send(ORDER);
+    await f.ended();
+    const [first] = t.turns();
+    expect({ later: first!.steps.slice(1), cancelled: first!.cancelled, ...await report(first!.runId) }, await f.dump()).toEqual({
+      later: ["tell-the-gardener"], cancelled: false, summary: `Waiting for ${TITLE}.`, left: ["Resume after the durable interaction is resolved."] });
+    await press.accept(f);
+    await turn(f, 2);
+    expect(told(), await f.dump()).toEqual(["nothing", "nothing"]);
+  }, 120_000);
+
+  it.each([["a task", false], ["a chat", true]] as const)("in %s, a card that asks for permission still ends the turn at once, and the report and the next turn say so", async (_where, conversation) => {
+    const f = await t.chat(conversation);
+    let after = false;
+    t.play(async turn => {
+      if (turn.number > 1) { await turn.final("Two spades deep."); if (!conversation) await rests(turn, "I wait for your yes."); return; }
+      await turn.card("confirmation", TITLE); after = true; await turn.final("I have dug.");
+    });
+    await f.send("Dig the north bed once I say yes.");
+    await f.ended();
+    const said = await report(t.turns()[0]!.runId);
+    expect({ after, cancelled: t.turns().map(turn => turn.cancelled), cards: await f.cards(), summary: said.summary, inReport: said.left.includes(REPORTED) }, await f.dump()).toEqual({
+      after: false, cancelled: [true], cards: [{ kind: "request_confirmation", status: "pending" }], summary: `Waiting for ${TITLE}.`, inReport: true });
+    await f.send("How deep?");
+    await turn(f, 2);
+    expect(told()[1], await f.dump()).toMatch(/^(open|over)$/);
+  }, 120_000);
+
+  it("a question: the report says that Paperclip ended the turn exactly if the step after it was cut off", async () => {
+    const f = await t.chat(false);
+    let later = false;
+    t.play(async turn => { await turn.card("questions", "Which colour?"); await turn.tool("tell-the-gardener"); later = true; await turn.final("The gardener knows."); await rests(turn, "I wait for the colour."); });
+    await f.send("Ask me for the colour, and tell the gardener.");
+    await f.ended();
+    const { left } = await report(t.turns()[0]!.runId);
+    expect({ card: (await f.cards())[0], inReport: left.includes(REPORTED) }, await f.dump()).toEqual({ card: { kind: "ask_user_questions", status: "pending" }, inReport: !later });
+  }, 120_000);
+
+  it("a turn that the agent ends itself while its connection card waits: the report doesn't say that Paperclip ended it", async () => {
+    const f = await t.chat(false);
+    t.play(async turn => {
+      // As the connection tool saves it. This card lets the turn go on to its own end.
+      await t.db().insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId, createdByAgentId: f.agentId, sourceRunId: turn.runId, kind: "connection_intent", status: "pending",
+        effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee", title: "Connect the garden shop",
+        payload: { version: 1, serviceSlug: "garden-shop", serviceName: "Garden shop", requestingAgentId: f.agentId, requestingAgentName: "Helper", phase: "requested" } });
+      await turn.tool("tell-the-gardener");
+    });
+    await f.send("Connect the shop, then tell the gardener.");
+    await f.ended();
+    const [first] = t.turns();
+    expect({ steps: first!.steps, cancelled: first!.cancelled, ...await report(first!.runId) }, await f.dump()).toEqual({
+      steps: ["tell-the-gardener"], cancelled: false, summary: "Waiting for Connect the garden shop.", left: ["Resume after the durable interaction is resolved."] });
+  }, 120_000);
+});

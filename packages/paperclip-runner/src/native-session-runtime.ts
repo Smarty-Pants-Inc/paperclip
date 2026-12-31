@@ -483,6 +483,8 @@ export interface ExecuteNativeSessionOptions {
   resolveGovernedWait?: (input: {
     turnId: string | null;
     event: PrpEvent;
+    /** Fork: whether a wait found here ends the turn. A session with a goal goes on past it. */
+    endsTurn: boolean;
   }) => PrpStructuredRunResult | null;
   providerTurnWait?: ProviderTurnWaitOptions;
 }
@@ -1741,6 +1743,7 @@ async function consumeTurn(
         resultSource = "semantic_result";
         semanticResultObserved = true;
       }
+      const endsTurn = !isTurnTerminal(event) && !sessionGoalObserved;
       if (governedResult === null && resolveGovernedWait) {
         if (appendAbort.signal.aborted) {
           throw (
@@ -1751,10 +1754,11 @@ async function consumeTurn(
         governedResult = resolveGovernedWait({
           turnId: event.turnId ?? null,
           event,
+          endsTurn,
         });
         if (governedResult !== null) resultSource = "governed_wait";
       }
-      if (governedResult !== null && !isTurnTerminal(event) && !sessionGoalObserved) {
+      if (governedResult !== null && endsTurn) {
         if (resultSource === "semantic_result") {
           // A completion tool reports task disposition, not provider termination.
           // Persist the final answer and authoritative terminal before finalizing.

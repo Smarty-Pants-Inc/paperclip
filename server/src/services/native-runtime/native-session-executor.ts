@@ -161,6 +161,7 @@ import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./n
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
 import { awaitAcceptanceLeftOpen, provesNotTaken } from "../open-steering-acceptance.fork.js";
 import { asAgentCall, errorForLog, takenOverRunAttached } from "../takeover-preparation.fork.js";
+import { endedAtCard, recordTurnEndedAtCard } from "../card-ended-turn.fork.js";
 import {
   coldAdmissionTimeoutMs,
   nativeRunAttachReservedBytes,
@@ -20265,9 +20266,11 @@ async function executePaperclipNativeSessionAttempt(
             controlPlane,
             runnerInstanceId: effectiveRunnerInstanceId,
             controlPlaneInstanceId,
-            resolveGovernedWait: ({ event }) => {
+            resolveGovernedWait: ({ event, endsTurn }) => {
               assertControllerActive();
-              const result = governedWaitObservation.consume(event);
+              const waiting = governedWaitObservation.consume(event);
+              // Ours: a turn that is ended at a card says so in its report.
+              const result = waiting && endsTurn ? endedAtCard(waiting) : waiting;
               if (result) {
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 if (startup) startup.governedWait = true;
@@ -20366,6 +20369,9 @@ async function executePaperclipNativeSessionAttempt(
               if (snapshot.governedWait) {
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 if (startup) startup.governedWait = true;
+                // Ours: a note for the next turn. The turn's own end doesn't depend on it.
+                await recordTurnEndedAtCard(input.db, input.execution.binding, snapshot.governedWait)
+                  .catch(error => logger.warn({ err: error, runId: input.execution.binding.runId }, "Could not record that a card ended this turn"));
               }
               snapshot = identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot));
               if (input.runnerExecutionTarget?.kind === "remote") snapshot = redactRunnerApiPayloads(snapshot);
