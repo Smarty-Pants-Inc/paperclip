@@ -14,30 +14,53 @@ import { useShortMenus } from "./useShortMenus";
 /** `action` names what could not be read, for the error page. */
 type Answer = OwnAgentHome & { error: unknown; action?: string; retry: () => void };
 
+/** How often one question starts over at most, so that it ends in a company where something moves all the time. */
+const MOST_ROUNDS = 5;
 let questions = 0;
 
 /**
  * Asks the server for the person's main agent and its address, with requests of its own: one that is
  * already under way was sent earlier, so its answer can be older than a change made since then.
+ * The main agent comes last, and is asked again if news of it arrives while its answer is on the way.
  */
-async function askForOwnAgent(client: QueryClient, companyId: string, userId: string, signal: AbortSignal) {
+async function askForOwnAgent(client: QueryClient, companyId: string, userId: string, question: number, signal: AbortSignal) {
   const account = bindAccount(client);
   const options = { fresh: true, signal };
-  const [preference, firstRoster] = await Promise.all([primaryAgentApi.get(companyId, options), agentsApi.list(companyId, options)]);
-  const id = preference.primaryAgentId;
-  const find = (roster: typeof firstRoster) => roster.find((agent) => agent.id === id);
-  // The list can be a moment older than an agent that was only just made.
-  const roster = id && !find(firstRoster) ? await agentsApi.list(companyId, options) : firstRoster;
-  if (account.isCurrentAccount()) {
-    // The sidebar and the chat read these. An older request still under way must not put its answer over them.
-    const share = async (queryKey: readonly unknown[], data: unknown) => {
-      await client.cancelQueries({ queryKey, exact: true });
-      if (account.isCurrentAccount()) client.setQueryData(queryKey, data);
+  const home = client.getQueryCache().find({ queryKey: queryKeys.primaryAgent.home(companyId, userId, question), exact: true });
+  const mine = queryKeys.primaryAgent.mine(companyId, userId);
+  const list = queryKeys.agents.list(companyId);
+  let roster = await agentsApi.list(companyId, options);
+  let missing: string | null = null;
+  for (let round = 1; ; round += 1) {
+    home?.setState({ isInvalidated: false });
+    const knownAt = client.getQueryState(mine)?.dataUpdatedAt;
+    const preference = await primaryAgentApi.get(companyId, options);
+    const id = preference.primaryAgentId;
+    const agent = id ? roster.find((item) => item.id === id) : undefined;
+    // A live event marks this question; a choice made on this page, or a later answer, is in the shared cache.
+    const outdated = () => {
+      const known = client.getQueryState<typeof preference>(mine);
+      return !!home?.state.isInvalidated || (known?.dataUpdatedAt !== knownAt && !!known?.data && known.data.primaryAgentId !== id);
     };
-    await Promise.all([share(queryKeys.primaryAgent.mine(companyId, userId), preference), share(queryKeys.agents.list(companyId), roster)]);
+    const last = round === MOST_ROUNDS;
+    if (id && !agent && missing !== id && !last) {
+      // Made after the list was read. An agent the next list lacks as well has no address.
+      missing = id;
+      roster = await agentsApi.list(companyId, options);
+      continue;
+    }
+    if (outdated() && !last) continue;
+    if (!outdated() && account.isCurrentAccount()) {
+      // The sidebar and the chat read these. An older request still under way must not put its answer over them.
+      await Promise.all([mine, list].map((queryKey) => client.cancelQueries({ queryKey, exact: true })));
+      if (outdated() && !last) continue;
+      if (!outdated() && account.isCurrentAccount()) {
+        client.setQueryData(mine, preference);
+        client.setQueryData(list, roster);
+      }
+    }
+    return { agentRef: agent && agent.status !== "terminated" ? agentRouteRef(agent) : null };
   }
-  const agent = id ? find(roster) : undefined;
-  return { agentRef: agent && agent.status !== "terminated" ? agentRouteRef(agent) : null };
 }
 
 function useAnswer(client: QueryClient, companyIdGiven: string | null | undefined, wanted: boolean): Answer | undefined {
@@ -60,7 +83,7 @@ function useAnswer(client: QueryClient, companyIdGiven: string | null | undefine
   const question = useMemo(() => ++questions, [asked, userId, visit]);
   const home = useQuery({
     queryKey: queryKeys.primaryAgent.home(asked ?? "__none__", userId, question),
-    queryFn: ({ signal }) => askForOwnAgent(client, asked!, userId, signal),
+    queryFn: ({ signal }) => askForOwnAgent(client, asked!, userId, question, signal),
     enabled: !!asked && session.isSuccess,
     staleTime: Infinity,
     gcTime: 0,
