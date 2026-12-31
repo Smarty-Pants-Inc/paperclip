@@ -17079,7 +17079,8 @@ export function createToolGatewayService(
           // Fork: a failed call has no result to replay. Say so, never hand back an empty one.
           const slackAnswer = tool.providerType === "paperclip_slack_chat"
             ? await slackWriteNotRepeated(db, session.companyId, recorded.invocation) : null;
-          const notRepeated = slackAnswer ? null : failedCallNotRepeatedMessage(recorded.invocation);
+          const notRepeated = slackAnswer ? null
+            : failedCallNotRepeatedMessage(recorded.invocation, accessDecision.decision === "require_approval" ? accessDecision.explanation : null);
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -17096,8 +17097,12 @@ export function createToolGatewayService(
               replayed: true,
             },
           });
+          // The limit that refused it is gone, but the call is forbidden by now: that is what the agent has to know.
+          if (refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "deny") {
+            throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
+          }
           if (notRepeated) {
-            throw new ToolGatewayHttpError(refusedByOwnLimit(recorded.invocation) ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
+            throw new ToolGatewayHttpError(refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
               invocationId, tool: tool.name, earlierStatus: recorded.invocation.status, earlierReasonCode: recorded.invocation.errorCode,
             });
           }
