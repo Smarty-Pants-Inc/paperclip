@@ -8,7 +8,7 @@ import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { registerDeadlineWork } from "./deadline-work.js";
-import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { DELIVERY_QUEUES, PULL_CLOSED } from "./delivery-work-notifications.js";
 import { advanceIssueMonitors } from "./issue-monitor-wake-when.fork.js";
 import { taskAndAbove } from "./task-ancestors.fork.js";
 import type { IssueExecutionMonitorState } from "@paperclipai/shared";
@@ -142,10 +142,15 @@ async function canStart(db: Pick<Db, "execute">, { issue, agent, project }: Cand
 
 // Short, cluster-wide claim. Commit it BEFORE touching the network. A crash
 // loses at most one look; the next slot and the original date are durable.
-async function claim(db: Db, now: Date) {
+async function claim(db: Db, now: Date, notified: boolean) {
   return db.transaction(async tx => {
-    const [lock] = await tx.execute<{ held: boolean }>(sql`select pg_try_advisory_xact_lock(hashtext('github-monitor-look')) as held`);
-    if (!lock?.held) return null;
+    // A concurrent sweep may already have selected its rows before the
+    // delivery committed. Queue behind its short claim, never its network I/O.
+    if (notified) await tx.execute(sql`select pg_advisory_xact_lock(hashtext('github-monitor-look'))`);
+    else {
+      const [lock] = await tx.execute<{ held: boolean }>(sql`select pg_try_advisory_xact_lock(hashtext('github-monitor-look')) as held`);
+      if (!lock?.held) return null;
+    }
     const rows = await candidates(tx, now, sql`${watchState}->'nextPollAt' <= to_jsonb(${now.getTime()}::bigint)`);
     const selected = [];
     for (const row of rows) {
@@ -183,11 +188,12 @@ async function claim(db: Db, now: Date) {
   });
 }
 
-export async function pollGitHubWatches(db: Db, now = new Date(), signal = AbortSignal.timeout(90_000)) {
-  const rows = await claim(db, now);
+export async function pollGitHubWatches(db: Db, now = new Date(), signal = AbortSignal.timeout(90_000), notified = false) {
+  const rows = await claim(db, now, notified);
   if (!rows) return;
   const active = new Set(rows.map(row => row.state.booking));
-  pruneGitHubChecks(db, active);
+  // An early look is only a subset. Keep the other bookings' validators.
+  if (!notified) pruneGitHubChecks(db, active);
   if (!rows.length || signal.aborted) return;
 
   const slot = nextSlot(now.getTime());
@@ -260,7 +266,7 @@ export async function pollGitHubWatches(db: Db, now = new Date(), signal = Abort
     }
     if (changed) await save(row);
   }
-  pruneGitHubChecks(db, active);
+  if (!notified) pruneGitHubChecks(db, active);
 }
 
 // The next look any booked watch still needs. Without one this worker rests,
@@ -269,18 +275,26 @@ export async function pollGitHubWatches(db: Db, now = new Date(), signal = Abort
 export async function nextGitHubLookAt(db: Pick<Db, "select">, now = Date.now()) {
   const [booked] = await db.select({ at: sql<string | null>`min((${watchState}->>'nextPollAt')::bigint)` }).from(issues)
     .where(and(gt(issues.monitorNextCheckAt, new Date(now)), sql`${watchState}->>'nextPollAt' is not null`));
-  return booked?.at == null ? null : Math.max(nextSlot(now), Number(booked.at));
+  if (booked?.at == null) return null;
+  // Keep a future off-slot deadline (e.g. clock skew between servers). An
+  // overdue but ineligible row must not cause a tight loop.
+  return Number(booked.at) > now ? Number(booked.at) : nextSlot(now);
 }
 
 export function registerGitHubWatches(db: Db, coordinator: Parameters<typeof registerDeadlineWork>[0], canRun: () => boolean) {
   // A booking only sets the clock again: its own lookup has just happened, and
   // the first shared look belongs to the next slot. One read, not a claim.
-  let due = 0;
+  let due = 0, notified = false;
   return registerDeadlineWork(coordinator, DELIVERY_QUEUES.githubMonitors, {
-    canRun, retryMs: interval,
+    canRun, retryMs: interval, immediateHint: PULL_CLOSED,
+    // Latch independently of the deadline. A delivery during run() or next()
+    // must survive the older look resetting its clock to the next slot.
+    onSettled: hints => { if (hints?.has(PULL_CLOSED)) notified = true; },
     run: async signal => {
-      if (Date.now() < due) return;
-      await pollGitHubWatches(db, new Date(), AbortSignal.any([signal, AbortSignal.timeout(90_000)]));
+      if (!notified && Date.now() < due) return;
+      const early = notified;
+      notified = false;
+      await pollGitHubWatches(db, new Date(), AbortSignal.any([signal, AbortSignal.timeout(90_000)]), early);
     },
     next: async () => {
       const at = await nextGitHubLookAt(db);
