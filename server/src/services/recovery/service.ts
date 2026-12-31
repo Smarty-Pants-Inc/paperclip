@@ -4424,7 +4424,11 @@ export function recoveryService(
       }
 
       if (unreadableSaveOfAgent(action)) {
-        await recheckRefusedAssignment(db, action);
+        if (await recheckRefusedAssignment(db, action)) {
+          result.resolved += 1;
+          result.issueIds.push(issue.id);
+          continue;
+        }
         const until = action.createdAt.getTime() + UNREADABLE_SAVE_AGENT_MS;
         if (until > Date.now()) agentTimes.push(until);
       }
