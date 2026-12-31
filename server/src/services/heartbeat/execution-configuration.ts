@@ -1230,6 +1230,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
   };
   // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
   const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
+  // A skill that could not be prepared may be back a moment later: a setup without it is never kept for the next turn.
+  const missesSkill = runtimeSkillEntries.some((entry) => entry.sourceStatus === "missing");
   const canStoreWarmCache = Boolean(
     effectiveWarmEligible &&
     !prewarmSignal?.aborted &&
@@ -1237,6 +1239,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     !holdsOnePasswordValue &&
     // A turn that withheld a value is prepared again, so the next turn checks again and is told again.
     withheldSecrets.length === 0 &&
+    !missesSkill &&
     warmCacheKey &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
@@ -1396,6 +1399,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
           ? "withheld_secret"
           : hasStoredVersions
             ? "stored_skill_versions"
+            : missesSkill
+              ? "skill_missing"
             : "missing_pre_ai_snapshot";
     nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
