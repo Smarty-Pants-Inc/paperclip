@@ -81,6 +81,7 @@ export class TaskTextOwner {
   // submitted snapshot. Only permanent attachment paths may go on the wire.
   private readonly previews = new Map<string, string | null>();
   private uploads = 0;
+  /** Why a picture or file did not get in. It says nothing about the words, and goes once the person leaves the page. */
   private uploadError?: string;
   private work?: Promise<void>;
   private parked = false;
@@ -245,8 +246,8 @@ export class TaskTextOwner {
     try {
       const result = await handler(file);
       if (typeof result === "string") src = result;
-    } catch {
-      this.uploadError = "Upload failed. Try the file again.";
+    } catch (error) {
+      this.uploadError = error instanceof Error && error.message ? error.message : "Upload failed. Try the file again.";
     } finally {
       this.uploads--;
       if (preview) {
@@ -383,6 +384,9 @@ export class TaskTextOwner {
     this.refused = false; // Asked once more with each hand-in.
     this.handIn(true);
     if (this.entered) this.leave(this.entered);
+    if (this.uploadError === undefined) return;
+    this.uploadError = undefined;
+    this.publish();
   };
   cancelTitle = () => {
     delete this.data.title.edit;
@@ -628,9 +632,9 @@ export class TaskTextOwner {
   view() {
     const conflicts = fields.filter(name => this.data[name].conflict);
     const server = { ...this.server };
-    const reason = this.uploadError ?? fields.map(name => this.data[name].rejection).find(Boolean);
+    const reason = fields.map(name => this.data[name].rejection).find(Boolean);
     return {
-      upload: this.upload, previews: this.previews, uploading: this.uploads > 0, reason,
+      upload: this.upload, previews: this.previews, uploading: this.uploads > 0, uploadError: this.uploadError, reason,
       value: this.value, normalized: this.normalized, change: this.change, server, conflicts,
       leavePage: this.leavePage, cancelTitle: this.cancelTitle, enter: this.enter, leave: this.leave,
       reload: () => this.choose(conflicts, server, false),

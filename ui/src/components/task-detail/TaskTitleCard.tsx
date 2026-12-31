@@ -25,6 +25,8 @@ export interface TaskTitleCardProps extends Omit<UseTaskTextOptions, "owner">,
   agent: Agent | null;
   queued: boolean;
   queue: Parameters<typeof AgentQueueWaitChip>[0]["queue"];
+  /** What the model's provider makes it wait for, in words. */
+  modelWait: string | null;
   /** Shown under the text on the page. */
   children?: ReactNode;
 }
@@ -40,7 +42,7 @@ export function TaskTitleCard(props: TaskTitleCardProps) {
 }
 
 function OwnedTaskTitleCard({
-  status, actions, agent, queued, queue, children, mentions, externalReferences, imageUploadHandler, onDropFile, owner,
+  status, actions, agent, queued, queue, modelWait, children, mentions, externalReferences, imageUploadHandler, onDropFile, owner,
   ...options
 }: TaskTitleCardProps & { owner: string | undefined }) {
   const { issue, canEdit } = options;
@@ -86,18 +88,20 @@ function OwnedTaskTitleCard({
           </button>
         </h2>
         {/* Not until leaving the page has started its send: see the effect above. */}
-        {!open && !wasOpen.current && (text.unsent || text.failed || text.uploading) ? (
-          <button type="button" onClick={openPage} className="min-w-0 max-w-2/5 truncate text-xs" title={text.reason ?? text.status ?? undefined}>
+        {!open && !wasOpen.current && (text.unsent || text.failed || text.uploading || text.uploadError) ? (
+          <button type="button" onClick={openPage} className="min-w-0 max-w-2/5 truncate text-xs" title={text.reason ?? text.uploadError ?? text.status ?? undefined}>
             {text.failed || text.conflicts.length ? (
               <span className="text-destructive">
                 {text.unsent ? <><span>Draft</span> · </> : null}
                 {text.reason?.includes("over the limit") ? "Too long" : text.reason ?? (text.conflicts.length ? "Out of date" : "Not saved")}
               </span>
+            ) : text.uploadError ? (
+              <span className="text-destructive">{text.uploadError}</span>
             ) : <Badge variant="outline" className="text-(length:--text-nano)">{text.uploading ? "Uploading…" : "Draft"}</Badge>}
           </button>
         ) : null}
         {queued ? (
-          <span className="shrink-0" data-testid="issue-header-waiting"><AgentQueueWaitChip queue={queue} /></span>
+          <span className={cn(modelWait ? "min-w-0 max-w-2/5 truncate" : "shrink-0")} data-testid="issue-header-waiting"><AgentQueueWaitChip queue={queue} modelWait={modelWait} /></span>
         ) : agent ? (
           <span className="relative inline-flex shrink-0" role="img" aria-label={`${agent.name} is working`} title={`${agent.name} is working`} data-testid="task-title-working">
             <AgentAvatar agent={agent} size={24} />
