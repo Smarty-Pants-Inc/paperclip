@@ -116,7 +116,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     return { comment: comment!, first: first!, second, claim, owner, blocker };
   }
 
-  async function recheck(second: typeof heartbeatRuns.$inferSelect) {
+  async function recheck(second: typeof heartbeatRuns.$inferSelect, answers = false) {
     const due = new Date(Date.now() - 1_000);
     const [waiting] = await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: due })
       .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`)
@@ -127,6 +127,8 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
       await expect.poll(async () => (await t.db.select({ next: nativeRunFinalizations.nextAttemptAt }).from(nativeRunFinalizations)
         .where(eq(nativeRunFinalizations.runId, second.id)))[0]!.next, { timeout: 15_000 }).not.toEqual(due);
     }
+    // The other server's news may have started it already; the claim that lost is tried again after five seconds. Draining would cancel that timer.
+    if (answers) await expect.poll(async () => (await t.runs())[1]!.status, { timeout: 60_000, interval: 250 }).not.toBe("running");
     await t.heartbeat.drainActiveRunExecutions();
   }
 
@@ -134,7 +136,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     const { first, second, owner, claim } = await commentWaits("in_progress", false, saved);
     expect(await owner()).toMatchObject({ phase: "retryable_failure", failureCode: "completion_evidence_incomplete",
       leaseOwner: null, leaseExpiresAt: new Date(0), failureDetail: { outstanding: "evidence" } });
-    await recheck(second);
+    await recheck(second, saved === "saved");
     if (saved !== "saved") {
       expect((await t.runs())[1]).toMatchObject({ id: second.id, status: "running" });
       expect((await owner()).failureDetail).not.toHaveProperty("warmSessionClosed");
