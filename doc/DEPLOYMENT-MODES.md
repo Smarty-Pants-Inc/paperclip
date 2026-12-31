@@ -97,7 +97,9 @@ voice media transport, the public npm registry (adapter versions), and the brows
 Untrusted HTML (HTML previews, MCP app views, announcement animations) renders
 in a sandboxed frame loaded from `/_paperclip/sandboxed-frame`. The frame gets
 that document's own policy as a header, so it does not inherit the board's
-policy.
+policy. `Connection-Allowlist` holds its connections to the https origins that
+policy names. The Browser Use live viewer has a page of its own,
+`/_paperclip/live-browser-frame`; no other page may embed the viewer's origin.
 
 Operators can change the policy with two variables:
 

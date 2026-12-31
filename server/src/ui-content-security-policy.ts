@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Response } from "express";
-import { BROWSER_USE_LIVE_VIEW_ORIGIN } from "@paperclipai/shared";
 import { resolveSentryDsns } from "./sentry-dsn.js";
 
 /**
@@ -17,8 +16,8 @@ import { resolveSentryDsns } from "./sentry-dsn.js";
  * - Network: same origin, `wss:` for the voice media transport (its server
  *   address is assigned per call), and the browser error-reporting and
  *   performance-tracing endpoints.
- * - Frames: same origin (plugin pages, sandboxed previews) and the Browser
- *   Use live viewer.
+ * - Frames: same origin (plugin pages, sandboxed previews, and the page that
+ *   embeds the Browser Use live viewer).
  *
  * Operators extend the policy with `PAPERCLIP_UI_CSP_EXTRA_SOURCES`, written
  * like a policy (`connect-src https://a.example; img-src https://b.example`),
@@ -177,7 +176,7 @@ export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions
       browserTracesOrigin,
       ...(options.devConnectSources ?? []),
     ),
-    directive("frame-src", "'self'", BROWSER_USE_LIVE_VIEW_ORIGIN),
+    directive("frame-src", "'self'"),
     directive("worker-src", "'self'", "blob:"),
     "manifest-src 'self'",
     "object-src 'none'",
