@@ -1,7 +1,7 @@
 import { replacedBoxAwaitsSave } from "../native-runtime/obsolete-box-owner.fork.js";
 import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
 import { stopSandboxesOpenedInDoubt } from "../sandbox-open-in-doubt-stop.fork.js";
-import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxProtected, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { readTaskDrain } from "../task-admission.js";
@@ -2231,7 +2231,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // Fork: a replaced box can be in use again since it was handed to this cleanup.
       if (!opts?.environmentRetry && reusableSandboxRetired(lease) && await handBackReplacedSandboxInUse(db, lease, claimed)) return;
       if (environment && !opts?.environmentRetry && !hasStopOnlyCleanup(lease)
-        && reusableSandboxKeptAfterReplacement(lease) && !reusableSandboxRetired(lease)) {
+        && reusableSandboxProtected(lease) && !reusableSandboxRetired(lease)) {
         await environmentsSvc.releaseLease(row.id, "retained", { expectedPendingCleanupAttemptId: claimed, cleanupStatus: "success" });
         return;
       }

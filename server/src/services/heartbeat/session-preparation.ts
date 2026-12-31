@@ -689,6 +689,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...[wakeCommentId, readNonEmptyString(context.wakeCommentId), readNonEmptyString(context.commentId)]
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
+    lastTurnUnsaved: context.unsavedOwnerHandoffRunId === run.id,
+    lastFilesUnsaved: parseObjectValue(context.earlierTurnLeft).runId === run.id && parseObjectValue(context.earlierTurnLeft).saved === false,
+    lastTurnLeft: parseObjectValue(context.earlierTurnLeft).runId === run.id,
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??

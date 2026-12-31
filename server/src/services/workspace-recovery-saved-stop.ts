@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import type { saveRemoteWorkspace } from "./remote-workspaces.js";
 import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
@@ -33,13 +33,18 @@ export async function recordRemoteRecovery(db: Db, input: WorkspaceRecoverySourc
     sql`${workspaceOperations.metadata}->>'recoveryActionId' = ${input.actionId}`,
   )).limit(1);
   if (existing) return existing.id;
-  const [operation] = await db.insert(workspaceOperations).values({ companyId: input.companyId,
-    issueId: input.issueId, heartbeatRunId: input.runId, executionWorkspaceId: ref!.workspaceId,
-    phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: {
-      recoveryActionId: input.actionId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId,
-      snapshotId: saved.snapshotId, generation: saved.generation, sha256: saved.sha256,
-      storage: "remote_workspace", epoch: ref!.epoch,
-    } }).returning({ id: workspaceOperations.id });
+  // Fork: the insert alone locks the folder, then the run, then the task. Everybody else takes them the other way round, so it could fall in a deadlock.
+  const [operation] = await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("key share");
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("key share");
+    return tx.insert(workspaceOperations).values({ companyId: input.companyId,
+      issueId: input.issueId, heartbeatRunId: input.runId, executionWorkspaceId: ref!.workspaceId,
+      phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: {
+        recoveryActionId: input.actionId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId,
+        snapshotId: saved.snapshotId, generation: saved.generation, sha256: saved.sha256,
+        storage: "remote_workspace", epoch: ref!.epoch,
+      } }).returning({ id: workspaceOperations.id });
+  });
   return operation!.id;
 }
 

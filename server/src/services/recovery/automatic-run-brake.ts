@@ -4,6 +4,7 @@ import { logger } from "../../middleware/logger.js";
 import { PERSON_WAKE_REASONS } from "../heartbeat/queued-run-dispatch-order.js";
 import { isPersonOwnedFailureCode, isRecoveryRun, isRestartClassFailureCode } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { isPreviousTurnWaitCode } from "../previous-turn-wait.fork.js";
 
 export const AUTOMATIC_RUN_BRAKE = {
   windowMs: 10 * 60_000,
@@ -83,7 +84,8 @@ export function classifyAutomaticRunOutcome(run: AutomaticRunOutcomeFacts, rules
   if (run.status === "running") return run.executionStage === "dispatching" || run.hasOutput ? "healthy" : "neutral";
   if (!run.startedAt || run.status === "cancelled" || !["succeeded", "failed", "timed_out", "interrupted"].includes(run.status)) return "neutral";
   if (run.status === "succeeded" || isPersonOwnedFailureCode(run.errorCode)) return "healthy";
-  if (isRestartClassFailureCode(run.errorCode)) return "neutral";
+  // Fork: a start that waits for an earlier turn to end is neither a failure nor a success of the company's runs.
+  if (isRestartClassFailureCode(run.errorCode) || isPreviousTurnWaitCode(run.errorCode)) return "neutral";
   const startPhase = run.providerWorkStarted === "false" || rules.isTransientSetupCode(run.errorCode)
     || rules.hasNativePreDispatchFailureRecord({ nativePreDispatchFailure: run.nativePreDispatchFailure })
     || (run.runtimeMode === "legacy" && run.executionStage === "preparing");

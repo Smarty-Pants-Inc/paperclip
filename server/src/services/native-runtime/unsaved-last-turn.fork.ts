@@ -9,6 +9,9 @@ export const UNSAVED_LAST_TURN_REASON = "your last turn could not be saved, so t
 /** Fork: the same for the agent, so that it does not doubt what it reads. */
 export const UNSAVED_LAST_TURN_HANDOFF = "Why this conversation is new: the last turn of the one before could not be saved. The person has been told so. "
   + "The task and its files are the same; the history below is what is left of that conversation.";
+/** Fork: the same when that turn's files were left behind, too (previous-turn-gate.fork.ts). */
+export const UNSAVED_LAST_TURN_AND_FILES_HANDOFF = "Why this conversation is new: the last turn of the one before could not be saved. The person has been told so. "
+  + "The task is the same, but its files are those of the last save: what that turn changed after it is missing. The history below is what is left of that conversation.";
 /** Fork: the server tried the saved conversation, could not go on in it, and began this one (SERVER_RESET_REASON for the person). */
 export const NOT_CONTINUED_HANDOFF = "Why this conversation is new: the saved one could not be continued. The person has been told so. "
   + "The task and its files are the same; the history below is what is left of that conversation.";

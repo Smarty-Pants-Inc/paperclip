@@ -68,6 +68,9 @@ export type UpsertIssueRecoveryActionInput = {
   // one. The new failure then gets a distinct recovery identity and a fresh
   // operator notice, and the prior identity stays as a resolved record.
   supersedeOnIdentityChange?: boolean;
+  /** Fork: the active action, as the caller read it, whose words no longer fit. For the same failure it gets the new ones; for another one it
+   * makes room for a new action. Its tries stay used either way. One that somebody has taken over since then keeps its words and its owner. */
+  makesRoom?: Pick<IssueRecoveryAction, "id" | "ownerType" | "ownerAgentId" | "ownerUserId" | "evidence">;
   // When true, an existing active action is returned unchanged. A concurrent
   // writer that wins the insert keeps its owner, cause, and evidence.
   createOnly?: boolean;
@@ -162,6 +165,30 @@ type RecoveryOwner = Pick<IssueRecoveryActionRow, "ownerType" | "ownerUserId">;
 function ownerUnchanged(owner: RecoveryOwner) {
   return and(eq(issueRecoveryActions.ownerType, owner.ownerType),
     sql`${issueRecoveryActions.ownerUserId} is not distinct from ${owner.ownerUserId}`);
+}
+
+/** Fork: who an action belongs to and which runs it is about. The caller of `makesRoom` decided by these. */
+type SeenCard = NonNullable<UpsertIssueRecoveryActionInput["makesRoom"]>;
+const runOf = (card: Pick<SeenCard, "evidence">, key: "runId" | "latestRunId") => typeof card.evidence?.[key] === "string" ? card.evidence[key] : null;
+const sameCard = (one: SeenCard, other: SeenCard) => one.id === other.id && one.ownerType === other.ownerType && one.ownerAgentId === other.ownerAgentId
+  && one.ownerUserId === other.ownerUserId && runOf(one, "runId") === runOf(other, "runId") && runOf(one, "latestRunId") === runOf(other, "latestRunId");
+/** Fork: the same question to the locked row. */
+function cardUnchanged(card: SeenCard) {
+  const { evidence, ownerAgentId } = issueRecoveryActions;
+  return and(ownerUnchanged(card), sql`${ownerAgentId} is not distinct from ${card.ownerAgentId} and ${evidence}->>'runId' is not distinct from ${runOf(card, "runId")}
+    and ${evidence}->>'latestRunId' is not distinct from ${runOf(card, "latestRunId")}`);
+}
+
+/** Fork: what an action takes over from the one whose place it takes: the count and the limit, and the person who has it. */
+function takenOver(prior: IssueRecoveryActionRow, input: UpsertIssueRecoveryActionInput, now: Date) {
+  const { maxAttempts } = prior, spent = isRecoveryBudgetExhausted(prior.evidence ?? {});
+  const attemptCount = spent ? prior.attemptCount : prior.attemptCount + 1;
+  const person = prior.ownerType === "user" ? { ownerType: "user" as const, ownerAgentId: null, ownerUserId: prior.ownerUserId } : {};
+  if (!spent && (maxAttempts === null || attemptCount < maxAttempts)) return { attemptCount, maxAttempts, ...person };
+  // One whose last try is this one goes to the board, as in place.
+  return { ...(spent ? person : {}), attemptCount, maxAttempts, status: "escalated" as const, outcome: "escalated" as const, wakePolicy: null, monitorPolicy: null, timeoutAt: null,
+    evidence: { ...(input.evidence ?? {}), ...(input.evidenceOnCreate ?? {}), recoveryBudget: { state: "exhausted", attemptsUsed: attemptCount, maxAttempts,
+      exhaustedAt: now.toISOString(), ...(spent ? prior.evidence.recoveryBudget as Record<string, unknown> : {}), cause: input.cause, fingerprint: input.fingerprint } } };
 }
 
 export async function logRecoveryAssignment(
@@ -374,6 +401,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     ownerUserId: string | null,
     now: Date,
     retryCount: number,
+    seen?: SeenCard,
   ): Promise<IssueRecoveryAction> {
     try {
       const created = await db.transaction(async (tx) => {
@@ -396,6 +424,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
             and(
               eq(issueRecoveryActions.id, priorActionId),
               inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+              seen && cardUnchanged(seen),
             ),
           )
           .returning();
@@ -404,7 +433,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         if (!superseded) return null;
         const [row] = await tx
           .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, ownerUserId, now))
+          .values({ ...buildInsertValues(input, ownerType, ownerUserId, now), ...(seen ? takenOver(superseded, input, now) : {}) })
           .returning();
         if (row) await logRecoveryAssignment(tx, row);
         return row ?? null;
@@ -474,11 +503,10 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
       // A distinct failure identity must not overwrite the active action of a
       // prior identity. Resolve the prior action and insert a new one, so the
       // operator gets a new notice for the new failure.
-      if (
-        input.supersedeOnIdentityChange &&
-        (existing.cause !== input.cause || existing.fingerprint !== input.fingerprint)
-      ) {
-        return supersedePriorAndInsert(input, existing.id, ownerType, ownerUserId, now, retryCount);
+      const otherFailure = existing.cause !== input.cause || existing.fingerprint !== input.fingerprint;
+      const seen = input.makesRoom && sameCard(existing, input.makesRoom) ? input.makesRoom : undefined; // Fork
+      if ((seen || input.supersedeOnIdentityChange) && otherFailure) {
+        return supersedePriorAndInsert(input, existing.id, ownerType, ownerUserId, now, retryCount, seen);
       }
       // `maxAttempts` is an execution budget, not display metadata. Once the
       // same recovery identity consumes it, retain one inspectable board-owned
@@ -487,6 +515,15 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
       // beyond the advertised cap. A distinct identity can still supersede the
       // exhausted action through the branch above.
       if (isRecoveryBudgetExhausted(existing.evidence ?? {})) {
+        // Fork: new words change nothing else. The action stays exhausted, with its count, its limit and its owner.
+        if (seen) {
+          const [advised] = await writeExecutionControl(db, [DELIVERY_QUEUES.executionDisposition, DELIVERY_QUEUES.executionContinuation], tx =>
+            tx.update(issueRecoveryActions).set({ nextAction: input.nextAction, updatedAt: now,
+              evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(input.evidence ?? {})}::jsonb` }).where(and(eq(issueRecoveryActions.id, existing.id),
+              inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]), cardUnchanged(seen))).returning(),
+          { companyId: input.companyId, issueId: input.sourceIssueId });
+          return advised ? toReadModel(advised) : retryUpsertSourceScoped(input, retryCount);
+        }
         // Older sweeps replaced this operator-only hold with instructions to
         // start another run. Restore the exact copyback recovery instructions
         // without reopening its budget or erasing a recorded stop confirmation.
@@ -556,7 +593,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
                   fingerprint: existing.fingerprint,
                 },
               },
-              nextAction: existing.cause === "native_workspace_finalization_owner_unverified"
+              nextAction: seen || existing.cause === "native_workspace_finalization_owner_unverified"
                 ? input.nextAction
                 : `Automatic recovery exhausted after ${attemptsUsed}/${effectiveMaxAttempts} attempts. ` +
                 "Review the infrastructure failure and explicitly choose a replacement run or provider configuration.",
@@ -574,7 +611,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
             .where(
               and(
                 eq(issueRecoveryActions.id, existing.id),
-                ownerUnchanged(existing),
+                seen ? cardUnchanged(seen) : ownerUnchanged(existing),
                 inArray(issueRecoveryActions.status, [
                   ...ACTIVE_RECOVERY_ACTION_STATUSES,
                 ]),
@@ -625,7 +662,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
                 ...(input.evidence ?? {}),
               }
               : input.evidence ?? existing.evidence,
-            nextAction: input.preserveExistingOwner ? existing.nextAction : input.nextAction,
+            nextAction: input.preserveExistingOwner && !seen ? existing.nextAction : input.nextAction,
             wakePolicy: input.preserveExistingOwner
               ? existing.wakePolicy
               : input.wakePolicy ?? null,
@@ -652,7 +689,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           .where(
             and(
               eq(issueRecoveryActions.id, existing.id),
-              ownerUnchanged(existing),
+              seen ? cardUnchanged(seen) : ownerUnchanged(existing),
               inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
             ),
           )

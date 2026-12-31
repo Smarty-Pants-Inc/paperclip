@@ -35,8 +35,8 @@ export function createFreshSessionStartNotice(db: Db, binding: {
       // v6's shared writer. Both run under the caller's same issue lock/transaction.
       // Fork: the saved conversation was selected and lost only at the start of the program, so the selection named nothing.
       // Where the last turn could not be saved, that is the reason, and the person reads it here too.
-      const unsaved = !namedFresh && prior !== undefined && await lastTurnWasNotSaved(tx as unknown as Db, {
-        companyId: run.companyId, agentId: run.agentId, issueId: issue.id, before: run.createdAt });
+      const unsaved = !namedFresh && prior !== undefined && (record(run.contextSnapshot).unsavedOwnerHandoffRunId === run.id
+        || await lastTurnWasNotSaved(tx as unknown as Db, { companyId: run.companyId, agentId: run.agentId, issueId: issue.id, before: run.createdAt }));
       if (!namedFresh && !unsaved) return legacy();
         let publication: ActivityPublication | null = null;
           publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: Boolean(prior || namedFresh),

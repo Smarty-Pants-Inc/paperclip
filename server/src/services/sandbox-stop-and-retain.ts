@@ -1,5 +1,5 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
-import { cleanupLastUsedAt } from "./reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement } from "./reusable-sandbox-kept-marker.js";
 import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
@@ -244,13 +244,15 @@ function stopOnlyAttempt(lease: Lease, attemptId: string) {
 
 /** A warm sandbox kept running for reuse whose task moved to another workspace:
  * stop it through the stop-only contract so the provider confirms the stop
- * before anything destroys it. The ownership settle verifies the move. */
+ * before anything destroys it. The ownership settle verifies the move. A kept
+ * sandbox can read released and still run; its caller's condition says when. */
 export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect, recovery: Record<string, unknown>,
   /** Checked in the same atomic update as the stop intent (for example, no successor run started meanwhile). */
   condition?: SQL) {
-  if (lease.status !== "retained" || lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId
+  if ((lease.status !== "retained" && !(lease.status === "released" && condition && reusableSandboxKeptAfterReplacement(lease)))
+    || lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId
     || !lease.providerLeaseId || isPendingCleanupInFlight(lease.metadata)) return null;
-  return prepareStopAndRetain(db, lease, "retained", recovery, undefined, condition);
+  return prepareStopAndRetain(db, lease, lease.status, recovery, undefined, condition);
 }
 
 /** An ended run still owes unsaved files from this sandbox, and no stop-and-retain
@@ -260,6 +262,7 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
  * stop already in progress and a sandbox another lease holds are left alone;
  * the caller verifies that the run has ended, or that its company is on Emergency STOP (`metadata` then says so). */
 export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
+  /** Stays on the lease after the stop is confirmed. */
   metadata?: Record<string, unknown>) {
   if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId
     || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)

@@ -23,6 +23,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { readSystemRecovery } from "../system-recovery-state.js";
 import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -110,6 +111,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
+    // The clock moves by an hour below. A save under way ends before that, as it does within seconds in truth.
+    await expect.poll(async () => (await t.holds()).some(hold => readSystemRecovery(hold.evidence)?.state === "running"), { timeout: 30_000 }).toBe(false);
     if (due) {
       // Read what another server would pick up before advancing to that deadline.
       await settleUnrecoverableExecutions(t.db, new Date());
@@ -460,9 +463,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const file = shape === "upload and card" || chat;
     // Keep the unverified folder cases too: a Retry of that exact unchanged start still owes the same session.
     t.provider.reopenRecordedFolder = !shape.endsWith("Retry") && !shape.includes("unverified folder");
-    if (file) await t.writeMonthOnNextTurn();
+    const racing = shape.endsWith("may begin anew");
+    if (file || racing) await t.writeMonthOnNextTurn();
     const first = await firstTurn(chat);
-    if (file) expect(await readFile(wordPath(first), "utf8")).toBe("March");
+    if (file || racing) expect(await readFile(wordPath(first), "utf8")).toBe("March");
     const earlierCrash = shape.includes("earlier crash");
     // History before the failed upload: the earlier thread/resume crash did not publish a new writer.
     // It is not a proved unused start, so a full Retry-chain check would refuse the owner's plain comment.
@@ -522,7 +526,6 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
     const copied = shape === "upload with unverified folder copied first, without input";
-    const racing = shape.endsWith("may begin anew");
     const retry = racing || shape.endsWith("Retry");
     if (readFailed) {
       expect(failed.error).toContain("provider_state_unreadable");
@@ -646,9 +649,16 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect(notices).toHaveLength(1);
       expect(notices[0]!.body).toContain(unavailable ? "last turn couldn't be saved" : "New session");
     } else await expectSameConversation(first);
+    if (racing && completed.nativeSessionId === first.nativeSessionId) expect(await readFile(wordPath(completed), "utf8"), "the files of the turn before").toBe("March");
     if (!readFailed) {
       expect(t.boxes.has(box!)).toBe(true);
-      expect(t.boxes.size).toBe(shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId ? 1 : 2);
+      // A start that is proven unused leaves the box as it was: the same one goes on. Once that start's files were read out of the box and
+      // saved, the box stays put away, and the task goes on in a second one. When Retry is pressed during that, either can come first, and
+      // a save can also have found nothing new and be the one before: then the same box can go on as well.
+      const [saved] = await t.db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(eq(workspaceOperations.companyId, t.companyId),
+        eq(workspaceOperations.heartbeatRunId, failed.id), eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"))).limit(1);
+      const sameBox = shape.startsWith("sign-in") && completed.nativeSessionId === first.nativeSessionId;
+      expect(sameBox && racing && saved ? [1, 2] : [sameBox ? 1 : 2], saved ? "after a save" : "without a save").toContain(t.boxes.size);
     }
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
@@ -746,6 +756,54 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.answerCount()).toBe(2);
   }, 120_000);
+  // The box of a start whose Runner never signed in is held. A Retry that goes on in the saved conversation there may end that hold, with the
+  // proof that nothing changed in it. This Retry cannot go on: an earlier start of the task crashed while it opened the conversation. Then the
+  // hold stays, and the Retry begins a new conversation from the last saved files in another box.
+  boxIt("keeps the hold on an unused start's box when Retry cannot go on in the saved conversation", async () => {
+    await t.worksInFolder();
+    const first = await firstTurn(), [box] = t.boxes.keys();
+    await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId,
+      issueId: t.issueId, nativeIssueId: t.issueId, nativeSessionId: first.nativeSessionId, driverKind: "pi_rpc",
+      responsibleUserId: t.owner, runtimeMode: "native", status: "failed", nativePhase: "terminal_failure",
+      errorCode: "native_provider_process_crashed", error: "Pi exited during thread/resume", finishedAt: new Date() });
+    t.provider.answers = () => false;
+    await t.say(WORDS, { refreshTools: true });
+    const failed = (await t.drain()).at(-1)!;
+    expect(failed).toMatchObject({ status: "failed", errorCode: "runner_ingress_startup_failed" });
+    t.provider.answers = () => true;
+    const held = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, failed.id)))
+      .map(({ providerLeaseId, leasePolicy, metadata }) => ({ providerLeaseId, leasePolicy, hold: (metadata as { workspaceRestoreRecovery?: { runId?: string } }).workspaceRestoreRecovery?.runId }));
+    const request = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorSource: "session", actorId: t.owner,
+      observedRunId: failed.id, idempotencyKey: randomUUID() });
+    expect(request.accepted).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, request.requestId!);
+    const { environmentRuntimeService } = await import("../environment-runtime.js");
+    const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    for (const minute of [2, 5, 12, 18, 32]) {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      const now = new Date(Date.now() + minute * 60_000);
+      await settleUnrecoverableExecutions(t.db, now);
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) })
+        .where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+      await t.heartbeat.promoteDueScheduledRetries(now);
+      if ((await t.drain()).at(-1)?.status === "succeeded") break;
+    }
+    const last = (await t.runs()).at(-1)!, place = last.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
+    expect(last.status, last.error ?? "Retry").toBe("succeeded");
+    expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await held(), "the hold stays").toEqual([{ providerLeaseId: box, leasePolicy: "retain_on_failure", hold: failed.id }]);
+    expect(place.providerLeaseId).not.toBe(box);
+    expect(await readFile(join(t.boxes.get(place.providerLeaseId)!.outside(place.remoteCwd), "ledger.txt"), "utf8"), "from the last saved files").toBe("turn 1\nturn 1\n");
+  }, 300_000);
 
   function wordPath(run: Awaited<ReturnType<typeof firstTurn>>) {
     const path = run.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };

@@ -1,3 +1,4 @@
+import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
 import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
@@ -2714,6 +2715,10 @@ export function IssueProperties({
         ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runtime_update_wait" ? (
           <PropertyRow label="Computer">
             <span className="text-sm text-muted-foreground">Waiting for update</span>
+          </PropertyRow>
+        ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "previous_turn_wait" ? ( // Fork
+          <PropertyRow label="Agent">
+            <span className="text-sm text-muted-foreground">{PREVIOUS_TURN_WORDS.title}</span>
           </PropertyRow>
         ) : showScheduledRetryRow && scheduledRetry?.scheduledRetryReason === "runner_revision_wait" ? (
           <PropertyRow label="Runner">

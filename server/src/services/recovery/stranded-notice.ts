@@ -1,3 +1,5 @@
+import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
+import { isPreviousTurnWaitCode, PREVIOUS_TURN_WAIT_CODES } from "../previous-turn-wait.fork.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, NATIVE_TURN_START_REFUSED_ACTION, NATIVE_TURN_START_REFUSED_TITLE } from "../native-runtime/native-turn-start-refusal.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
@@ -25,6 +27,16 @@ import {
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
   "The saved work could not be put back into the sandbox, so no agent work started. The saved version was kept. "
   + "Press Retry to start again from it.";
+
+/** Fork: once starts could not open the save, the next Retry goes on without it (`saveNextRetryLeaves`). Said before the person presses.
+ * A message still tries them, which is no use when they are damaged. */
+export const remoteWorkspaceLeavesSaveNextAction = (savedAt: Date, canOpen: boolean, shared = false) => `The files saved on ${new Intl.DateTimeFormat("en-US", { dateStyle: "medium",
+  timeStyle: "short", hourCycle: "h23", timeZone: "UTC" }).format(savedAt)} UTC could not be put back into a sandbox, so no agent work started. `
+  + (shared
+    ? "Press Retry to continue without them: that begins a new conversation in a folder of its own."
+      + (canOpen ? " Or send a message to try them again." : "")
+    : `Press Retry to continue without them, in a new conversation${canOpen ? ", or send a message to try them again" : ""}.`)
+  + " That save is kept.";
 
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
@@ -104,6 +116,7 @@ export function classifiedRunFailure(run: {
     detail: "The agent's machine could not be started or resumed. No agent work started. Your message is saved." };
   if (code === "previous_session_unconfirmed") return { code, title: "Couldn't confirm the previous session stopped",
     detail: "The previous session could not be confirmed stopped, so no new agent work started. Your message is saved." };
+  if (isPreviousTurnWaitCode(code)) return { code, title: PREVIOUS_TURN_WORDS.title, detail: PREVIOUS_TURN_WORDS.run }; // Fork
   const notice = WORKSPACE_SCAN_NOTICES[code] ?? SETUP_FAILURE_NOTICES[code];
   return { code, title: STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[code]
     ?? notice?.title ?? STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE[code] ?? "The agent's run failed",
@@ -146,6 +159,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
 };
 
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
+  ...Object.fromEntries(PREVIOUS_TURN_WAIT_CODES.map(code => [code, { title: PREVIOUS_TURN_WORDS.title, body: PREVIOUS_TURN_WORDS.run,
+    nextAction: PREVIOUS_TURN_WORDS.run, tone: "warning" as const }])), // Fork
   [NATIVE_TURN_START_REFUSED]: { title: NATIVE_TURN_START_REFUSED_TITLE, body: NATIVE_TURN_START_REFUSED_ACTION,
     nextAction: "Change the task's mode or choose another agent, then press Retry.", tone: "danger" },
   runner_revision_mismatch: {
@@ -598,6 +613,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   recoveryActionId: string;
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
+  /** Fork: in place of the usual sentence for this failure. */
+  nextAction?: string | null;
   recoveryOwner: { id: string; name: string | null } | null | undefined;
   sourceRun: {
     id: string;
@@ -612,14 +629,19 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
+  // Fork: words of its own are always about a saved workspace that could not be put back, whatever ended the last start.
+  const knownNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""] ?? (input.nextAction ? WORKSPACE_SCAN_NOTICES.remote_workspace_restore_failed : undefined);
   const scanNotice = input.sourceRun?.savedFilesMissing
-    ? { title: input.sourceRun.savedFilesMissing.title, nextAction: savedFilesMissingText(input.sourceRun.savedFilesMissing) } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+    ? { title: input.sourceRun.savedFilesMissing.title, nextAction: savedFilesMissingText(input.sourceRun.savedFilesMissing) }
+    : knownNotice && input.nextAction ? { ...knownNotice, nextAction: input.nextAction } : knownNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
+  // Fork: the sandbox could not be started again, and no further start is planned.
+  const pressAgain = input.sourceRun?.errorCode === "reusable_sandbox_resume_failed" && !retriesItself && !input.nextAction;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
-    ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
+    ? { ...scanNotice, nextAction: pressAgain ? PREVIOUS_TURN_WORDS.pressAgain : scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
-  const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
+  const connectionFailure = failure && !input.nextAction && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
     ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
   const inputFailure = input.sourceRun?.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
     ? { title: nativePromptRefusalTitle(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
@@ -628,7 +650,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     : null;
   const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
     ...workspaceScan,
-    body: retriesItself
+    body: pressAgain ? workspaceScan.nextAction : retriesItself
       ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
       : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
     tone: "danger" as const,
