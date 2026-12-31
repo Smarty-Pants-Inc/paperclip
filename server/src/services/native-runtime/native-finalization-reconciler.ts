@@ -102,6 +102,7 @@ import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { answersPersonOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
+import { endStoppedNativeRetry, isStoppedNativeRetry, stoppedRetryLeaseLive, stoppedRetryNeedsRemoteRecovery } from "./stopped-retry-end.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -214,11 +215,13 @@ export async function claimNativeSessionResumptions(input: {
     let restartOnlyRouted = false;
     let ownerWaitDeferred = false;
     let waiterRefused = false;
+    let stoppedRetryEnds = false;
     let recheckAt = now.getTime() + 30_000;
     // The check that left the candidate unclaimed, named when the candidate is deferred.
     let refusedBy = "claim_failed";
     const claimed = await input.db.transaction(async (tx) => {
       waiterRefused = false;
+      stoppedRetryEnds = false;
       endedRunningRun = false;
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       // FOR UPDATE, not NO KEY UPDATE: the task update below locks this issue FOR UPDATE again, and a
@@ -243,6 +246,20 @@ export async function claimNativeSessionResumptions(input: {
       if (retiredSuperseded) {
         if (isNewTerminalRunFailure(run, retiredSuperseded)) {
           terminalRunToEmit = retiredSuperseded;
+        }
+        return false;
+      }
+      // A timer can get here before restart recovery. Do not spend or defer a remote Stop's retry.
+      if (issue.executionRunId === run.id && isStoppedNativeRetry(run, coordinator)
+        && run.processPid === null && run.processGroupId === null && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)) {
+        refusedBy = "stopped";
+        const locked = tx as unknown as Db;
+        if (await stoppedRetryLeaseLive(locked, coordinator)) leaseLiveByDatabaseClock = true;
+        else if (await stoppedRetryNeedsRemoteRecovery(locked, run)) restartOnlyRouted = true;
+        else if (await providerNeedsRestartOwner(run, coordinator.controllerHostHash, coordinator.failureDetail)) waiterRefused = true;
+        else {
+          await endStoppedNativeRetry(locked, run, coordinator);
+          stoppedRetryEnds = true;
         }
         return false;
       }
@@ -597,7 +614,7 @@ export async function claimNativeSessionResumptions(input: {
     // The run left running in the committed transaction: wake its waiters now.
     if (endedRunningRun) await wakeWorkspaceWaitersAfterRunEnded(input.db, candidate.runId);
     if (claimed) claims.push({ runId: candidate.runId, leaseOwner, attempt: claimedAttempt });
-    else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && !ownerWaitDeferred && (claimFailed || input.deferIneligible !== false || waiterRefused)) await input.db.transaction(async tx => {
+    else if (!leaseLiveByDatabaseClock && !restartOnlyRouted && !ownerWaitDeferred && !(stoppedRetryEnds && !claimFailed) && (claimFailed || input.deferIneligible !== false || waiterRefused)) await input.db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
       await notifyLiveRunRecovery(tx, { companyId: candidate.companyId, runId: candidate.runId });
       const deferredUntil = new Date(recheckAt);

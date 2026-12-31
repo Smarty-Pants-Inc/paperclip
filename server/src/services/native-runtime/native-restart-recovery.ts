@@ -1,7 +1,8 @@
 import { cameAfter } from "./native-run-order.fork.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
-import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { endStoppedNativeRetry, isStoppedNativeRetry, stoppedRetryLeaseLive } from "./stopped-retry-end.fork.js";
+import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
 import { currentControllerProcessStamp, sameProcessSpace, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
@@ -1940,7 +1941,15 @@ export async function claimNativeRestartRecoveries(input: {
         }
         return { kind: "blocked", runId: row.run.id, reason: "native_retry_superseded" } as const;
       }
-      if (row.coordinator.phase === "retryable_failure" && hasAcknowledgedNativeRunStopRequest(row.run)) {
+      // Fork: a stopped run that waits for a retry is never started again. A Stop that no session received, confirmed or not, ends it further down,
+      // once it is known what is left of its processes.
+      const stoppedRetry = row.issueExecutionRunId === row.run.id && isStoppedNativeRetry(row.run, row.coordinator);
+      if (stoppedRetry && await stoppedRetryLeaseLive(tx as unknown as Db, row.coordinator)) {
+        return { kind: "awaiting_evidence", runId: row.run.id, reason: "native_stopped_retry_leased",
+          retryAt: row.coordinator.leaseExpiresAt! } as const;
+      }
+      if (row.coordinator.phase === "retryable_failure"
+        && (stoppedRetry ? hasAcknowledgedNativeRunStopReceipt(row.run) : hasAcknowledgedNativeRunStopRequest(row.run))) {
         if (input.liveRunExecutions?.has(row.run.id)) {
           return { kind: "awaiting_evidence", runId: row.run.id, reason: "current_controller_preparing" } as const;
         }
@@ -2531,7 +2540,7 @@ export async function claimNativeRestartRecoveries(input: {
         && !(await hasNativeRunEvent(tx, row.run, PROCESS_IDENTITY_RECORDED));
       if ((remoteRunnerNeverLaunched || remoteRunnerExitedBeforeProviderWork || remoteFollowUpNeverAttached
         || remoteBootstrapRestartDeferredBeforeLaunch)
-        && row.coordinator.phase === "retryable_failure" && !admission.exhausted
+        && row.coordinator.phase === "retryable_failure" && !admission.exhausted && !stoppedRetry
         && !await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })) {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
         if (deferred) return deferred;
@@ -2662,6 +2671,15 @@ export async function claimNativeRestartRecoveries(input: {
       const interruptionExpired = now.getTime() - interruptionStartedAt >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;
+      }
+      // Fork: only a saved remote Runner may still be reached, and that claim gives it a Stop that is still pending. A confirmed one is given to
+      // nobody again, so its run ends here. A local Runner that lives is waited for.
+      if (stoppedRetry && !admission.exhausted && classification.claimKind
+        && !(classification.claimKind === "reattach_remote_runner" && await readPendingNativeRunStop(tx as unknown as Db, row.run))) {
+        if (classification.claimKind === "reattach_existing_runner") return { kind: "awaiting_evidence", runId: row.run.id,
+          reason: "native_stopped_runner_alive", retryAt: new Date(now.getTime() + 30_000) } as const;
+        await endStoppedNativeRetry(tx as unknown as Db, row.run, row.coordinator);
+        return { kind: "blocked", runId: row.run.id, reason: "native_retry_stopped", transitionUnchanged: true } as const;
       }
       // A completion review runs as the reviewer and holds the task's lock;
       // the task stays assigned to the worker. Such a run owns its task while
@@ -3156,6 +3174,9 @@ export async function claimNativeRestartRecoveries(input: {
 /** Waits that resolve on their own bounded schedule (its own executor, a locked row, or a live
  * warm predecessor whose wait is bounded by its lease or `finishedAt + idleTimeoutMs + close margin`). */
 const SELF_RESOLVING_WAITS = [
+  // A verified live Runner or unexpired lease is evidence, not a missing-evidence timeout.
+  "native_stopped_runner_alive",
+  "native_stopped_retry_leased",
   "current_controller_preparing",
   "recovery_rows_busy",
   "predecessor_warm_owner_still_alive",

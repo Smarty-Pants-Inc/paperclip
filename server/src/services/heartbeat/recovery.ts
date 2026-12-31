@@ -13,6 +13,7 @@ import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral, wakeStoppingAgentLifecycle } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
+import { hasNativeStopOnRecord } from "../native-runtime/stopped-retry-end.fork.js";
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { registerLiveRecoveryWork } from "./live-recovery-work.js";
@@ -115,6 +116,7 @@ import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
 import {
   isNativeRunnerOwnershipHeld,
+  readNativeRemoteExecutionOwnershipForRuns,
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
 } from "../native-runtime/native-runner-ownership.js";
 import { performance } from "node:perf_hooks";
@@ -2539,6 +2541,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (await providerNeedsRestartOwner(run, controllerHostHash, failureDetail)) remoteRetryRunIds.push(run.id);
       else claimableNativeRunIds.add(run.id);
     };
+    const stopped = retryableNativeProcesses.flatMap(({ run }) =>
+      run.nativeIssueId && hasNativeStopOnRecord(run) ? [{ run, issueId: run.nativeIssueId }] : []);
+    const ownership = await readNativeRemoteExecutionOwnershipForRuns(db, stopped);
+    const remoteStops = new Set(stopped.filter((_, index) => ownership[index]!.remoteProcess).map(({ run }) => run.id));
     for (const { run, nextAttemptAt, failureDetail, controllerHostHash } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       // Runs routed to restart-only while waiting on a live warm predecessor belong
@@ -2551,6 +2557,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         }
         if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
         remoteRetryRunIds.push(run.id);
+        continue;
+      }
+      // Even without a PID a saved remote session can still receive its pending Stop.
+      if (remoteStops.has(run.id)) {
+        if (nextAttemptAt && nextAttemptAt > now) {
+          scope.onDeferredDeadline?.(nextAttemptAt.getTime());
+          continue;
+        }
+        if (!activeRunExecutions.has(run.id) && !runningProcesses.has(run.id)) remoteRetryRunIds.push(run.id);
         continue;
       }
       if (!run.processPid && !run.processGroupId) {

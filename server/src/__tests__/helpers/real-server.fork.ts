@@ -74,6 +74,17 @@ child.on("exit", (code) => process.exit(code ?? 0));
   return command;
 }
 
+/** The Runner that the server starts. One that is started while the file SLOW exists writes its number into `held`, and signs in only once that file is gone. */
+function writeSlowRunner(dir: string): string {
+  const command = path.join(dir, "paperclip-runnerd");
+  writeFileSync(command, `#!/bin/sh
+if [ -e "${dir}/SLOW" ]; then echo $$ >> "${dir}/held"; while [ -e "${dir}/held" ]; do sleep 0.2; done; fi
+exec "${defaultCapabilityRunnerdBinary()}" "$@"
+`);
+  chmodSync(command, 0o755);
+  return command;
+}
+
 /** A signed-in person's own cookies. Each call names a fixed label; a failure reports only that label and the HTTP
  * status, never the path (which can hold an invite token), a cookie or the answer's body. */
 function client(base: string, name: string) {
@@ -112,7 +123,7 @@ function inviteToken(link: string | undefined, base: string): string {
 }
 
 /** One server, with its own home, database and provider; Avery's company, Blake as a member, and two agents. */
-export async function startServer() {
+export async function startServer(options: { slowRunner?: boolean } = {}) {
   const work = mkdtempSync(path.join(os.tmpdir(), "paperclip-startup-stop-server-"));
   const providerDir = path.join(work, "provider"), tmp = path.join(work, "tmp");
   const home = path.join(work, "home"), instanceId = "startup-stop-server", codexHome = path.join(work, "codex-home");
@@ -128,17 +139,31 @@ export async function startServer() {
     PAPERCLIP_BIND: "loopback", BETTER_AUTH_SECRET: secret(), PAPERCLIP_AGENT_JWT_SECRET: secret(),
     PAPERCLIP_DECISION_SIGNING_SECRET: secret(), PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(), PAPERCLIP_TELEMETRY_DISABLED: "1",
     HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", PAPERCLIP_STOP_CODEX_COMMAND: writeProviderCommand(providerDir), CODEX_HOME: codexHome,
-    OPENAI_API_KEY: "made-up-fixture-key", PAPERCLIP_RUNNER_BINARY: defaultCapabilityRunnerdBinary(),
+    OPENAI_API_KEY: "made-up-fixture-key", PAPERCLIP_RUNNER_BINARY: options.slowRunner ? writeSlowRunner(providerDir) : defaultCapabilityRunnerdBinary(),
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")}` };
   const serverLog = path.join(work, "server.log");
-  const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"],
-    { cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")], env });
-  // Recorded from the spawn on, so teardown never waits for an exit that already happened (a server that failed to start).
-  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
-  const exitedWithin = (ms: number) => new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => resolve(false), ms);
-    void exited.then(() => { clearTimeout(timer); resolve(true); });
-  });
+  const launch = (script: string, more: NodeJS.ProcessEnv = {}) => {
+    const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", script],
+      { cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")], env: { ...env, ...more } });
+    // Recorded from the spawn on, so teardown never waits for an exit that already happened (a server that failed to start).
+    const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+    const exitedWithin = (ms: number) => new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => resolve(false), ms);
+      void exited.then(() => { clearTimeout(timer); resolve(true); });
+    });
+    return { child, exitedWithin };
+  };
+  let { child, exitedWithin } = launch("tests/e2e/start-e2e-server.ts");
+  /** The server is gone from one moment to the next, without a word to its database. Another one starts on that database once `between` is done. */
+  async function restart(between: () => Promise<void>) {
+    const connectionString = JSON.parse(readFileSync(config, "utf8")).database.connectionString as string;
+    const wrapper = String(child.pid), parentOf = (pid: string) => { try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[1]; } catch { return null; } };
+    for (const pid of readdirSync("/proc").filter(entry => /^\d+$/.test(entry) && parentOf(entry) === wrapper)) process.kill(Number(pid), "SIGKILL");
+    if (!(await exitedWithin(30_000))) throw new Error("the server is still there");
+    await between();
+    ({ child, exitedWithin } = launch("server/src/index.ts", { DATABASE_URL: connectionString }));
+    await until("the next server's health route", async () => (await fetch(`${base}/api/health`)).ok, 300_000);
+  }
   async function stop() {
     try {
       await db?.$client.end().catch(() => undefined);
@@ -202,7 +227,7 @@ export async function startServer() {
     };
     const agents = { warm: await agent("Worker", "warm"), perTurn: await agent("Worker per turn", "per_turn") };
     const providerLog = () => existsSync(path.join(providerDir, "provider.log")) ? readFileSync(path.join(providerDir, "provider.log"), "utf8") : "";
-    return { avery, blake, db, companyId, agents, providerDir, providerLog, stop };
+    return { avery, blake, db, companyId, agents, providerDir, providerLog, restart, stop };
   } catch (error) {
     await stop();
     throw error;

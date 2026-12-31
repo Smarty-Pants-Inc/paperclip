@@ -11,6 +11,7 @@ import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { readStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { readBlockedTaskInput } from "./native-blocked-comment-wait.fork.js";
+import { hasNativeStopOnRecord } from "./stopped-retry-end.fork.js";
 
 export async function restoreNativeSessionExecution(db: Db, input: {
   issue: Pick<typeof issues.$inferSelect, "id" | "executionRunId">;
@@ -37,10 +38,7 @@ export async function restoreNativeSessionExecution(db: Db, input: {
 function nativeSessionResumptionStopped(run: typeof heartbeatRuns.$inferSelect,
   coordinator: typeof nativeRunFinalizations.$inferSelect) {
   const cancellation = readRunCancellation(run.resultJson);
-  const nativeCancellation = run.resultJson?.nativeCancellation as { scope?: unknown; dispatchState?: unknown } | undefined;
-  return (cancellation?.source === "operator" && cancellation.expected) ||
-    (["run", "issue"].includes(String(nativeCancellation?.scope)) &&
-      ["pending", "acknowledged"].includes(String(nativeCancellation?.dispatchState))) ||
+  return (cancellation?.source === "operator" && cancellation.expected) || hasNativeStopOnRecord(run) ||
     typeof coordinator.failureDetail?.successorRunId === "string";
 }
 

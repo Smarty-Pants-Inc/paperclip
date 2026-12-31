@@ -1,6 +1,15 @@
 // Ours (fork). A person's run-only Stop that nobody acknowledged until the 60 s control deadline ended the run. Nobody knows what the
 // start did, so the task goes to Blocked with a card, and nothing starts by itself, also not what somebody wrote in the meantime.
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
+import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
+import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "../services/native-runtime/native-restart-recovery.js";
+import { registerNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
+import { isClaimedNativeStopRecovery } from "../services/native-runtime/native-cancellation-request.js";
+import { remotePreparedWorkspace } from "./helpers/native-restart.js";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
@@ -99,6 +108,86 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
       cards: cards.map(item => ({ sourceKind: item.sourceKind, audience: item.audience })),
     };
   }
+
+  // Startup failed after Stop. No local PID, no deadline, just the same run's due retry.
+  async function stoppedRetry() {
+    const { db } = h;
+    const f = await seed({ actor: "user" });
+    const ofRun = eq(heartbeatRuns.id, f.runId), ofOwner = eq(nativeRunFinalizations.runId, f.runId);
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), executionControlDeadlineAt: null }).where(ofRun);
+    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", nextAttemptAt: new Date() }).where(ofOwner);
+    const owner = async () => (await db.select().from(nativeRunFinalizations).where(ofOwner))[0]!;
+    const run = async () => (await db.select().from(heartbeatRuns).where(ofRun))[0]!;
+    const holder = async () => (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.executionRunId;
+    const retry = async (now = new Date()) => {
+      expect(await claimNativeSessionResumptions({ db, runnerInstanceId: "successor", runIds: [f.runId], now })).toEqual([]);
+      await reconcileAbandonedExecutionControl(db, now);
+    };
+    return { ...f, ofRun, ofOwner, owner, run, holder, retry };
+  }
+
+  it("a local stopped retry releases the task once with one block and one card", async () => {
+    const f = await stoppedRetry();
+    await f.retry();
+    await f.retry();
+    expect(await f.holder()).toBeNull();
+    await settleUnrecoverableExecutions(h.db, new Date());
+    expect(await snapshot(f)).toMatchObject({ status: "blocked",
+      holds: [{ status: "resolved", outcome: "blocked", cause: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED }],
+      cards: [{ sourceKind: "blocker_attention", audience: { kind: "user", userId: f.presser } }] });
+  });
+
+  it("ordinary retry leaves a saved remote Runner for its pending Stop", async () => {
+    const { db } = h;
+    const f = await stoppedRetry();
+    const { companyId, issueId, runId } = f;
+    const sessionId = randomUUID(), controller = await currentNativeControllerIdentity();
+    const stateDirectory = await mkdtemp(join(tmpdir(), "saved-runner-"));
+    const authority = new DurablePrpControlPlane({ stateDirectory, expectedRunnerVersion: "fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`, identity: { runnerInstanceId: (await f.run()).runnerInstanceId!,
+        environmentLeaseId: "lease", runId, normalizedSessionId: sessionId, turnId: `turn-${runId}`, itemId: `item-${runId}` } });
+    try {
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId, runnerProfileJson: {
+        nativeWorkspaceSync: remotePreparedWorkspace(), sessionCheckpoint: {
+          identity: { companyId, issueId, runId, agentId: f.workerId, sessionId }, providerSessionId: "saved-session" },
+      } }).where(f.ofRun);
+      await db.update(nativeRunFinalizations).set({ controllerBootId: controller.bootId, leaseOwner: "earlier",
+        leaseExpiresAt: new Date(Date.now() + 60_000) }).where(f.ofOwner);
+      await registerNativeRunnerCheckpoint({ db, binding: { companyId, issueId, runId }, bootId: controller.bootId, authority });
+      await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(f.ofOwner);
+
+      await f.retry();
+      expect(await f.holder()).toBe(runId);
+      expect(await f.owner()).toMatchObject({ phase: "retryable_failure", controlDeadlineAt: null });
+      const [claim] = await claimNativeRestartRecoveries({ db, controller: { ...controller, bootId: randomUUID() },
+        restartKind: "hard", runIds: [runId] });
+      expect(claim).toMatchObject({ kind: "reattach_remote_runner", runId });
+      const owner = await f.owner();
+      expect(isClaimedNativeStopRecovery(await f.run(), owner, owner.leaseOwner!)).toBe(true);
+    } finally {
+      await authority.stop();
+      await rm(stateDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["retry", "deadline", "restart"])("a fast %s worker cannot end a stopped retry leased in PostgreSQL", async path => {
+    const { db } = h;
+    const f = await stoppedRetry();
+    const now = new Date(Date.now() + 120_000);
+    await db.update(nativeRunFinalizations).set({ leaseOwner: "another-controller",
+      leaseExpiresAt: sql`clock_timestamp() + interval '1 minute'`,
+      controlDeadlineAt: path === "deadline" ? new Date() : null }).where(f.ofOwner);
+    if (path === "restart") {
+      await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId], now });
+    } else if (path === "retry") {
+      await f.retry(now);
+    } else {
+      await reconcileAbandonedExecutionControl(db, now);
+    }
+    expect(await f.holder()).toBe(f.runId);
+    expect(await f.owner()).toMatchObject({ phase: "retryable_failure", leaseOwner: "another-controller" });
+    if (path === "retry") expect((await f.owner()).controlDeadlineAt).toBeNull();
+  });
 
   async function runCase(options: StopCase) {
     const f = await seed(options);

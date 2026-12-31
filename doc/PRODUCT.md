@@ -177,6 +177,12 @@ or running. When execution ends, their visible status reflects recovery
 remaining work (**Todo**). The stored lifecycle status still controls execution
 and recovery. Human-owned tasks retain their selected ownership status.
 
+If a person presses **Stop** during startup and the Runner never signs in,
+the failed start does not retry. Once the retry is due and no owner remains,
+the task shows **Blocked** and the person gets one card. Their next message
+starts a new run. For a saved remote Runner, recovery first checks whether
+it can deliver the pending Stop to that session.
+
 Tasks waiting between automatic checks show **Monitoring** with a blue clock.
 Task lists, board columns, filters, search, recent navigation and task properties
 use the same read-only display state. The task retains its execution lifecycle
