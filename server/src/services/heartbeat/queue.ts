@@ -271,6 +271,7 @@ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON,
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { RUN_SLOT_ANSWER_MS, RUN_SLOT_OPEN_STARTS, gaveSlot, joinAsks, lineUpForSlots, passOver, readRunForSlot, readRunsWaitingForSlot, runSlotMemory, runSlotShare, takeNextForSlot, usedModelSlot, type RunSlotAsks } from "./run-slot-priority.js";
+import { chooseCodingProvider, readCoders } from "./coding-provider-choice.js";
 import type { ModelSlots } from "./run-slot-settings.js";
 import { AgentRunSlotsFull, ModelRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import {
@@ -1983,7 +1984,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
     const interactionDelivery = interactionDeliveryResult.value;
-    if (interactionDelivery.run.status !== "queued") return null;
+    if (interactionDelivery.run.status !== "queued" || interactionDelivery.run.agentId !== run.agentId) return null;
     run = { ...run, contextSnapshot: interactionDelivery.run.contextSnapshot,
       resultJson: interactionDelivery.run.resultJson, updatedAt: interactionDelivery.run.updatedAt };
     if (interactionDelivery.denied) {
@@ -4111,23 +4112,50 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const waiting = (await readRunsWaitingForSlot(db, { reserved: asks.all, cutoff: await getWorktreeExecutionCutoff() }))
       .filter(run => !asks.among || asks.among.has(run.agentId));
-    const now = Date.now(), canStart = waiting.filter(run => run.agentRoom > 0
+    const companiesWithCoders = new Set(waiting.filter(run => run.codingGroup && !run.person && !run.reserved).map(run => run.companyId));
+    const coders = companiesWithCoders.size ? await readCoders(db, [...companiesWithCoders]) : null;
+    const now = Date.now(), canStart = waiting.filter(run => (run.agentRoom > 0 ||
+      (run.codingGroup && !run.person && !run.reserved && coders?.has(run.agentId)))
       && (asks.agentIds.has(run.agentId) || (memory.resting.get(run.id)?.until ?? 0) <= now));
     // Reserved runs pass a full server, so they take no turn in the line. Those of an agent that asks are on their way.
     const reserved = asks.all ? canStart.filter(run => run.reserved) : [];
     for (const id of new Set(reserved.map(run => run.agentId)))
       await offer(id, new Set(reserved.filter(run => run.agentId === id).map(run => run.id)));
     const line = lineUpForSlots(canStart.filter(run => !run.reserved), asks.agentIds);
+    // The spare-place pass may retry resting runs. Keep movable ones behind the main
+    // line, but give them the same provider choice and single-run claim even there.
+    const others = new Map<string, Set<string>>(), spare = [];
+    if (asks.all) {
+      const included = new Set(canStart);
+      for (const run of waiting) {
+        if (included.has(run)) continue;
+        if (run.codingGroup && !run.person && !run.reserved && coders?.has(run.agentId)) {
+          spare.push(run);
+          continue;
+        }
+        const ids = others.get(run.agentId) ?? new Set<string>();
+        ids.add(run.id);
+        others.set(run.agentId, ids);
+      }
+    }
+    for (const [key, rest] of memory.codingRefusals) if (rest.until < now - 120_000) memory.codingRefusals.delete(key);
     const startedByMaker: ModelSlots = {};
-    while (line.length > 0 && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
+    while ((line.length || spare.length) && !isRunAdmissionClosed() && memory.open.size < RUN_SLOT_OPEN_STARTS) {
+      if (!line.length) line.push(...lineUpForSlots(spare.splice(0), asks.agentIds));
       // After a refusal the next one is first asked whether its budget lets it start, a small part of a whole try; the more
       // of them it stops, the more are asked at once.
-      const next = refused > 0 && !line[0]!.checked ? line.slice(0, Math.min(1 + blocked, 4)) : [];
+      const next = refused > 0 && !line[0]!.checked ? line.slice(0, Math.min(1 + blocked, 4))
+        .filter(run => !run.codingGroup) : [];
       const blocks = await Promise.all(next.map(run => Promise.race([sleep(RUN_SLOT_ANSWER_MS, null, { ref: false }), budgets.getInvocationBlock(run.companyId,
         run.agentId, { issueId: run.issueId, projectId: run.projectId, runId: run.id }).catch(() => null)])));
       next.forEach((run, at) => { run.checked = true; if (blocks[at]) { blocked += 1; line.splice(line.indexOf(run), 1); passOver(memory, run); } });
       if (blocks.some(Boolean)) continue;
       const run = takeNextForSlot(line, memory, share);
+      if (run.codingGroup && !run.person && coders) {
+        const choice = await chooseCodingProvider(db, run, coders, startedByMaker, startedOf, isRunAdmissionClosed, memory.codingRefusals);
+        if (choice === "held") memory.missed = true;
+        if (choice !== "ready") continue;
+      }
       if (isRunAdmissionClosed(run.agentId) || (startedOf.get(run.agentId) ?? 0) >= run.agentRoom) continue;
       // A start that answers late has its place, too.
       const isRun = ({ id }: { id: string }) => id === run.id;
@@ -4150,9 +4178,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // persons asked for never goes behind.
       if (++refused % 20 === 0 && !run.person) line.sort((a, b) => Number(a.rank === run.rank) - Number(b.rank === run.rank));
     }
-    // Places are left: everybody else gets the ordinary pass of their agent.
-    const others = !asks.all || isRunAdmissionClosed() || memory.open.size >= RUN_SLOT_OPEN_STARTS ? [] : waiting.filter(run => !canStart.includes(run)).map(run => run.agentId);
-    for (const id of new Set(others)) if (await offer(id) === NO_PLACE) return;
+    // An unrestricted pass for a coder could also pick up a held or refused transfer.
+    if (isRunAdmissionClosed() || memory.open.size >= RUN_SLOT_OPEN_STARTS) return;
+    for (const [id, ids] of others) if (await offer(id, coders?.has(id) ? ids : undefined) === NO_PLACE) return;
   }
 
   // A 403 from claimQueuedRun comes from the run's own persisted identity
