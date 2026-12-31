@@ -14,7 +14,7 @@ import {
   startTaskDrainRequestSchema,
 } from "@paperclipai/shared";
 import { eq } from "drizzle-orm";
-import { conflict, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { logActivityAfterCommit } from "../services/activity-log.js";
 import { assertAgentsReadyForEnvironmentChange } from "../services/plugin-environment-driver.js";
@@ -240,6 +240,9 @@ export function instanceSettingsRoutes(
       if (req.actor.type === "agent") {
         const decision = await accessService(txDb).decide({ actor: req.actor, action: "run_slots:manage", resource: { type: "company", companyId } });
         if (!decision.allowed || decision.reason !== "allow_explicit_grant") throw forbidden("Instance run slot delegation required");
+        if (req.method === "PATCH" && Object.values(req.body).includes(0)) {
+          throw badRequest("Set each limit to 1 or more, or send null to remove it.");
+        }
       } else {
         assertCanManageInstanceSettings(req);
         const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
