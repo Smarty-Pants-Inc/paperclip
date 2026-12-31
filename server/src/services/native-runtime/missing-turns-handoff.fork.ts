@@ -69,7 +69,7 @@ export async function missingTurnsHandoff(db: Db, { companyId, runId }: { compan
     excludeCommentIds: messagesOf(run.context),
     // The same end as in the hand-over of a new conversation (heartbeat/session-preparation.ts).
     throughCommentId: await replayThrough(run.context ?? {}) },
-  { runIds, delivered: pin.retry ? run.delivered : null, commentIds: missing.flatMap(turn => messagesOf(turn.context)), cardIds: missing.flatMap(turn => cardsOf(turn.context)),
+  { runIds, delivered: run.delivered ?? null, commentIds: missing.flatMap(turn => messagesOf(turn.context)), cardIds: missing.flatMap(turn => cardsOf(turn.context)),
     since: new Date(Math.min(...missing.map(turn => turn.createdAt.getTime()))), answered: pin.answers > 0 }, cardsOf(run.context)) : null;
   if (run?.issueId) {
     const { tellPersonOfMissingTurns } = await import("./last-saved-turn.fork.js");

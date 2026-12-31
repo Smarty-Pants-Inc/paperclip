@@ -164,6 +164,18 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     return { ...t, fallen };
   }
 
+  boxIt("the first start behind a cut turn has its message once in the request", async () => {
+    const t = await cutTurn();
+    await t.start();
+    const next = (await t.drain()).at(-1)!;
+    expect(next, next.error ?? "the start behind the cut turn").toMatchObject({ status: "succeeded", nativeSessionId: t.saved.nativeSessionId,
+      runnerProfileJson: { lastSavedTurn: { savedRunId: t.saved.id, missingRunIds: [t.cut] } } });
+    const turns = await t.turns();
+    expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
+    expect(turns[2]!.text).toContain("Your last turn was cut off");
+    expect(turns[2]!.text!.split(CUT)).toHaveLength(2);
+  }, 300_000);
+
   boxIt.each(["the server", "the person"])("%s resumes the same two turns and delivers each message once", async who => {
     const t = await fallenOpening(), { db, saved, fallen, cut } = t;
     const current = await t.current();
