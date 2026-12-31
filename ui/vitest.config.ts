@@ -1,5 +1,6 @@
 import path from "path";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
+import unitTestsOff from "./unit-tests-off.json" with { type: "json" };
 
 export default defineConfig({
   resolve: {
@@ -10,6 +11,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // The user flows (tests/fast-flows) take their place. The files stay, so that merges from upstream stay easy.
+    exclude: [...configDefaults.exclude, ...unitTestsOff],
     css: { include: [/motion-tokens\.css/] },
     setupFiles: ["./vitest.setup.ts"],
   },
