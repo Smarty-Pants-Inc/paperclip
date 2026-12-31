@@ -242,12 +242,12 @@ test("input errors and reassignment checks before stop return public refusals", 
   }
 });
 
-test("Dot gets API input refusals and can finish its turn", async ({ instance }) => {
+async function setupDot(home: string) {
   const { send, company } = await board("dot");
   const { agentId, pairing, mcp, assignment } = await pairDot(send, company.id, ORIGIN, PROXY);
-  const sql = connect(instance.home);
+  const sql = connect(home);
   try {
-    await assertTestDatabase(sql, instance.home);
+    await assertTestDatabase(sql, home);
     const [binding] = await sql`select id, status, grant_id from dot_agent_bindings where id=${pairing.bindingId}`;
     if (binding.status === "pairing") await mcp("paperclip_dot_pair", { pairingCode: pairing.pairingCode });
     // This local client polls the inbox. Seed only the public HTTPS event
@@ -258,31 +258,142 @@ test("Dot gets API input refusals and can finish its turn", async ({ instance })
         now(), now() + interval '20 hours', now() + interval '23 hours'
       from dot_agent_bindings where id=${binding.id} and company_id=${company.id}`;
     await sql`update dot_agent_bindings set status='ready', ready_at=now() where id=${binding.id} and company_id=${company.id}`;
-    const issue = await send("POST", `/companies/${company.id}/issues`, {
-      title: "Check the arguments", description: "Verify these requests.", assigneeAgentId: agentId, status: "todo",
-    });
-    const { tool, finish } = await assignment();
-    const pathParams = { id: issue.id };
-    const cases: [string, Json, string][] = [
-      ["call_api", { operationId: "GET /api/no-such-thing" }, "Unknown API operation"],
-      ["call_api", { operationId: "PATCH /api/issues/{id}", pathParams }, "requires body"],
-      ["call_api", { operationId: "POST /api/issues/{id}/comments", pathParams, body: "hello" }, "JSON object"],
-      ["call_api", { operationId: "GET /api/companies/{companyId}/issues", pathParams: { companyId: randomUUID() } }, "another company"],
-      ["call_api", { operationId: "GET /api/issues/{id}", pathParams, body: {} }, "cannot have a body"],
-      ["call_api", { operationId: "GET /api/issues/{id}", pathParams: {} }, "missing path parameter"],
-      ["connection_request", { service: "no-such-service" }, "Connection service was not found"],
-      ["update_routine", { routineId: randomUUID(), title: "Change" }, "Routine not found"],
-    ];
-    for (const [name, args, reason] of cases) {
-      const answer = await tool(name, args);
-      expect(answer, reason).toMatchObject({ status: "completed", isError: true });
-      expect(answer.result.error).toContain(reason);
-    }
-    await finish();
-    await expect.poll(async () => (await send("GET", `/issues/${issue.id}`)).status, { timeout: 60_000 }).toBe("done");
   } finally {
     await sql.end();
   }
+  return { send, company, agentId, assignment };
+}
+
+test("Dot keeps a saved connection request open after the app is switched off", async ({ instance }) => {
+  const { send, company, agentId, assignment } = await setupDot(instance.home);
+  const sql = connect(instance.home);
+  try {
+    await assertTestDatabase(sql, instance.home);
+    await send("PATCH", "/instance/settings/experimental", { enableGoogleWorkspaceConnector: true });
+    const issue = await send("POST", `/companies/${company.id}/issues`, {
+      title: "Request access", description: "Check the connection.", assigneeAgentId: agentId, status: "todo",
+    });
+    const { submit, receipt, tool } = await assignment();
+    // The interaction commits before the activity entry. Break only the
+    // latter, then change availability while the saved card is pending.
+    await sql`create function refuse_card_log() returns trigger language plpgsql as $$
+      begin raise exception 'private activity failure'; end $$`;
+    await sql`create trigger refuse_card_log before insert on activity_log
+      for each row when (new.details->>'interactionKind'='connection_intent') execute function refuse_card_log()`;
+    const failures = async () => (await sql`select 1 from heartbeat_run_events
+      where payload->>'span'='tool.execute' and payload->>'operation'='connection_request'
+        and payload->>'outcome'='failed'`).length;
+    const cards = async () => sql`select id from issue_thread_interactions
+      where issue_id=${issue.id} and kind='connection_intent' and status='pending'
+        and payload->>'serviceSlug'='google-workspace'`;
+    const args = { service: "google-workspace" };
+    const first = await submit("connection_request", args);
+    await expect.poll(failures, { timeout: 60_000 }).toBe(1);
+    const saved = await cards();
+    expect(saved).toHaveLength(1);
+    await send("PATCH", "/instance/settings/experimental", { enableGoogleWorkspaceConnector: false });
+    const retry = await submit("connection_request", args);
+    await expect.poll(failures, { timeout: 60_000 }).toBe(2);
+    expect((await tool("list_documents", {})).isError).toBe(false);
+    expect(await cards()).toEqual(saved);
+    expect([(await receipt(first)).status, (await receipt(retry)).status]).toEqual(["admitted", "admitted"]);
+  } finally {
+    await sql.end();
+  }
+});
+
+for (const workMode of ["planning", "ask"]) {
+  test(`Dot can finish a turn in ${workMode} mode after a denied API write`, async ({ instance }) => {
+    const { send, company, agentId, assignment } = await setupDot(instance.home);
+    const issue = await send("POST", `/companies/${company.id}/issues`, {
+      title: "Read only", description: "Check permitted actions.", workMode, assigneeAgentId: agentId, status: "todo",
+    });
+    const { tool, finish } = await assignment();
+    const answer = await tool("call_api", { operationId: "POST /api/issues/{id}/comments",
+      pathParams: { id: issue.id }, body: { body: "Comment" } });
+    expect(answer).toMatchObject({ status: "completed", isError: true });
+    expect(answer.result.error).toContain("only reads");
+    // Ending the turn does not itself approve the plan or close a planning task.
+    await finish();
+    const comments = await send("GET", `/issues/${issue.id}/comments`);
+    expect(JSON.stringify(comments)).not.toContain('"body":"Comment"');
+  });
+}
+
+test("Dot gets record validation failures but not a false refusal after a record is saved", async ({ instance }) => {
+  const { send, company, agentId, assignment } = await setupDot(instance.home);
+  const sql = connect(instance.home);
+  try {
+    await assertTestDatabase(sql, instance.home);
+    await send("POST", `/companies/${company.id}/issues`, {
+      title: "Check records", description: "Maintain a list.", assigneeAgentId: agentId, status: "todo",
+    });
+    const { tool, submit, receipt } = await assignment();
+    const database = "work/items";
+    const created = await tool("create_record_database", {
+      path: database, name: "Items", naturalKeyColumns: ["name"],
+      columns: [{ key: "name", name: "Name", kind: "text" }, { key: "size", name: "Size", kind: "number" }],
+    });
+    expect(created.isError).toBe(false);
+    const item = { database, title: "Sample", properties: { name: "Sample", size: 1 } };
+    const saved = await tool("upsert_record", item);
+    expect(saved.isError).toBe(false);
+    const record = saved.result.record.id;
+    const invalid: [string, Json, string][] = [
+      ["upsert_record", { ...item, properties: { name: "Sample", colour: "red" } }, "invalid_record_properties"],
+      ["upsert_record", { ...item, properties: { name: "Sample", size: "big" } }, "invalid_record_properties"],
+      ["upsert_record", { ...item, database: "work/unknown" }, "not found"],
+      ["update_record", { record, expectedGeneration: 99, title: "Wrong" }, "record_generation_conflict"],
+      ["get_record", { record: "NOPE-1", database }, "not found"],
+      ["create_record_database", { path: "work/other", columns: [{ key: "name", name: "Name", type: "text" }] }, "columns"],
+    ];
+    for (const [name, args, reason] of invalid) {
+      const answer = await tool(name, args);
+      expect(answer.isError, reason).toBe(true);
+      expect(answer.result.error).toContain(reason);
+    }
+    // A link with a note is a separate request following the successful upsert.
+    // The missing task cannot retroactively make that write a refusal.
+    const failed = async () => (await sql`select 1 from heartbeat_run_events where payload->>'span'='tool.execute'
+      and payload->>'operation'='upsert_record' and payload->>'outcome'='failed'`).length;
+    await expect.poll(failed).toBe(3);
+    const requestId = await submit("upsert_record", { ...item, title: "Saved", tasks: [{ issueId: randomUUID(), note: "Link" }] });
+    await expect.poll(failed, { timeout: 60_000 }).toBe(4);
+    expect((await tool("get_record", { record })).result.title).toBe("Saved");
+    expect((await receipt(requestId)).status).toBe("admitted");
+  } finally {
+    await sql.end();
+  }
+});
+
+test("Dot gets API input refusals and can finish its turn", async ({ instance }) => {
+  const { send, company, agentId, assignment } = await setupDot(instance.home);
+  const issue = await send("POST", `/companies/${company.id}/issues`, {
+    title: "Check the arguments", description: "Verify these requests.", assigneeAgentId: agentId, status: "todo",
+  });
+  const { tool, finish } = await assignment();
+  const pathParams = { id: issue.id };
+  const cases: [string, Json, string][] = [
+    ["call_api", { operationId: "GET /api/no-such-thing" }, "Unknown API operation"],
+    ["call_api", { operationId: "PATCH /api/issues/{id}", pathParams }, "requires body"],
+    ["call_api", { operationId: "POST /api/issues/{id}/comments", pathParams, body: "hello" }, "JSON object"],
+    ["call_api", { operationId: "GET /api/companies/{companyId}/issues", pathParams: { companyId: randomUUID() } }, "another company"],
+    ["call_api", { operationId: "GET /api/issues/{id}", pathParams, body: {} }, "cannot have a body"],
+    ["call_api", { operationId: "GET /api/issues/{id}", pathParams: {} }, "missing path parameter"],
+    ["call_api", { operationId: "GET /api/attachments/{attachmentId}/content", pathParams: { attachmentId: randomUUID() } }, "read_task_attachment"],
+    ["call_api", { operationId: "GET /api/assets/{assetId}/content", pathParams: { assetId: randomUUID() } }, "from this run only"],
+    ["connection_request", { service: "no-such-service" }, "Connection service was not found"],
+    ["connection_request", { service: `connection:${randomUUID()}` }, "Tool connection not found"],
+    ["create_task", { title: "Task", description: "Check", projectId: "Missing", idempotencyKey: randomUUID() }, "projectId"],
+    ["update_routine", { routineId: randomUUID(), title: "Change" }, "Routine not found"],
+  ];
+  for (const [name, args, reason] of cases) {
+    const answer = await tool(name, args);
+    expect(answer, reason).toMatchObject({ status: "completed", isError: true });
+    expect(answer.result.error).toContain(reason);
+  }
+  await finish();
+  await expect.poll(async () => (await send("GET", `/issues/${issue.id}`)).status, { timeout: 60_000 }).toBe("done");
 });
 
 test("Muse gets refusals for task preflight, duplicate keys and project validation", async ({ instance }) => {

@@ -16,6 +16,7 @@ import {
 } from "@paperclipai/shared";
 import type { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
+import { checkToolInput, refused } from "./native-runtime/tool-refusal.js";
 import { fetchPaperclipApi, fetchPaperclipApiMultipart } from "./paperclip-api-loopback.js";
 import { deriveUniqueColumnKey, evaluateEffectivePermissions } from "./records/common.js";
 import {
@@ -104,11 +105,17 @@ interface RecordToolContext extends RecordToolInput {
 }
 
 function createApiCaller(
-  input: { apiUrl: string; token: string; runId?: string | null },
+  input: RecordToolInput,
   fetcher: typeof fetch,
 ): ApiCall {
   const headers = input.runId ? { "X-Paperclip-Run-Id": input.runId } : undefined;
+  // A single tool can write a record and then link tasks, or create a
+  // database and then grant permissions. Only classify the first write;
+  // later errors (even the same status and code) cannot undo earlier work.
+  let writeStarted = false;
   return async <T = unknown>(method: HttpMethod, path: string, body?: unknown): Promise<T> => {
+    const beforeWrite = !writeStarted;
+    if (method !== "GET") writeStarted = true;
     const response = await fetchPaperclipApi({
       apiUrl: input.apiUrl,
       token: input.token,
@@ -120,11 +127,27 @@ function createApiCaller(
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
-      throw new HttpError(
+      const error = new HttpError(
         response.status,
         typeof result?.error === "string" ? result.error : `Record tool request failed (${response.status})`,
         typeof result?.code === "string" ? { code: result.code } : undefined,
       );
+      if (beforeWrite) {
+        if (response.status === 404 && (method === "GET" || (input.name === "upsert_record"
+          && typeof result?.error === "string" && /^Record database .*not found$/.test(result.error)))) {
+          throw refused(input.name, error, "Record or database not found. Check the database and record identifiers.");
+        }
+        if (response.status === 409 && result?.code === "record_database_path_collision") {
+          throw refused(input.name, error, "Record database path conflicts with an existing path.");
+        }
+        if (response.status === 400 && result?.code === "invalid_record_properties") {
+          throw refused(input.name, error, "invalid_record_properties: check the column names and value types.");
+        }
+        if (response.status === 409 && result?.code === "record_generation_conflict") {
+          throw refused(input.name, error, "record_generation_conflict: read the latest record before editing.");
+        }
+      }
+      throw error;
     }
     return result as T;
   };
@@ -217,7 +240,7 @@ async function resolveRecordId(
 // ---------------------------------------------------------------------------
 
 async function listRecordDatabases(ctx: RecordToolContext) {
-  const parsed = listDatabasesToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => listDatabasesToolInput.parse(ctx.arguments ?? {}));
   const params = new URLSearchParams();
   if (parsed.prefix) params.set("prefix", parsed.prefix);
   if (parsed.search) params.set("search", parsed.search);
@@ -237,7 +260,7 @@ async function listRecordDatabases(ctx: RecordToolContext) {
 }
 
 async function getRecordDatabase(ctx: RecordToolContext) {
-  const parsed = getDatabaseToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => getDatabaseToolInput.parse(ctx.arguments ?? {}));
   const qs = parsed.includeArchivedColumns ? "?includeArchivedColumns=true" : "";
   const detail = await ctx.call<RecordDatabaseDetail>(
     "GET",
@@ -247,7 +270,7 @@ async function getRecordDatabase(ctx: RecordToolContext) {
 }
 
 async function createRecordDatabase(ctx: RecordToolContext) {
-  const parsed = createDatabaseToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => createDatabaseToolInput.parse(ctx.arguments ?? {}));
   const { permissions, ...createPayload } = parsed;
   const hasGrants = Boolean(permissions && permissions.length > 0);
   if (hasGrants && parsed.accessMode === "company_open") {
@@ -441,7 +464,7 @@ function prevalidateDatabaseUpdates(
 }
 
 async function updateRecordDatabase(ctx: RecordToolContext) {
-  const parsed = updateDatabaseToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => updateDatabaseToolInput.parse(ctx.arguments ?? {}));
   if (parsed.renameFolder) {
     if (parsed.database) {
       throw badRequest("Use renameFolder by itself, or omit renameFolder when updating a single database.");
@@ -454,7 +477,7 @@ async function updateRecordDatabase(ctx: RecordToolContext) {
     return { ...renamed, href: recordsIndexHref(ctx.companyPrefix) };
   }
   if (!parsed.database) {
-    throw badRequest("database (slash-path or UUID) is required unless renameFolder is specified.");
+    throw refused(ctx.name, badRequest("database (slash-path or UUID) is required unless renameFolder is specified."));
   }
   if (parsed.permissions && parsed.permissions.length > 0 && parsed.accessMode === "company_open") {
     throw badRequest(
@@ -636,7 +659,7 @@ async function updateRecordDatabase(ctx: RecordToolContext) {
 }
 
 async function queryRecords(ctx: RecordToolContext) {
-  const parsed = queryRecordsToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => queryRecordsToolInput.parse(ctx.arguments ?? {}));
   if (!parsed.database) {
     if (parsed.search || parsed.filters?.length || parsed.sorts?.length || parsed.cursor) {
       throw badRequest("database is required when using search, filters, sorts, or cursor pagination.");
@@ -688,7 +711,7 @@ async function queryRecords(ctx: RecordToolContext) {
 }
 
 async function getRecord(ctx: RecordToolContext) {
-  const parsed = getRecordToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => getRecordToolInput.parse(ctx.arguments ?? {}));
   const detail = await fetchRecordByRef(
     ctx.call,
     ctx.companyId,
@@ -700,7 +723,7 @@ async function getRecord(ctx: RecordToolContext) {
 }
 
 async function upsertRecord(ctx: RecordToolContext) {
-  const parsed = upsertRecordToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => upsertRecordToolInput.parse(ctx.arguments ?? {}));
   const { database, tasks, ...upsertBody } = parsed;
   // Plain task links (no relationship or note) match the upsert route's own
   // `issueIds` semantics exactly, so link them inside the upsert transaction
@@ -777,9 +800,14 @@ function foldRelationAddsIntoProperties(
 }
 
 async function updateRecord(ctx: RecordToolContext) {
-  const parsed = updateRecordToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => updateRecordToolInput.parse(ctx.arguments ?? {}));
   const restore = parsed.archived === false;
-  const recordId = await resolveRecordId(ctx.call, ctx.companyId, parsed.record, parsed.database, restore);
+  const recordId = await resolveRecordId(ctx.call, ctx.companyId, parsed.record, parsed.database, restore)
+    .catch((error: unknown) => {
+      if (error instanceof HttpError && error.status === 400) throw refused(ctx.name, error,
+        "Supply a database with a record key, or pass a record UUID.");
+      throw error;
+    });
 
   let expectedGen = parsed.expectedGeneration;
   let latest: CompanyRecordDetail | null = null;
@@ -872,11 +900,11 @@ async function updateRecord(ctx: RecordToolContext) {
 const RECORD_ATTACHMENT_UPLOAD_TIMEOUT_MS = 10 * 60_000;
 
 async function attachRecordFile(ctx: RecordToolContext) {
-  const parsed = attachRecordFileToolInput.parse(ctx.arguments ?? {});
+  const parsed = checkToolInput(ctx.name, () => attachRecordFileToolInput.parse(ctx.arguments ?? {}));
   if (Boolean(parsed.path) === Boolean(parsed.artifactId)) {
-    throw badRequest("Specify exactly one of path (workspace file) or artifactId (existing company artifact).", {
+    throw refused(ctx.name, badRequest("Specify exactly one of path (workspace file) or artifactId (existing company artifact).", {
       code: "invalid_attach_record_file_source",
-    });
+    }));
   }
   if (!ctx.openFile && !ctx.readFile) {
     throw badRequest("File uploads are not available in this execution environment.", {

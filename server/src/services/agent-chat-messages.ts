@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { refused } from "./native-runtime/tool-refusal.js";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { agentApiKeys, agents, companies, companyMemberships, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { agentApiKeyScopeSchema, isUuidLike, sendChatMessageSchema, type AgentApiKeyScope } from "@paperclipai/shared";
@@ -54,7 +55,7 @@ export async function sendAgentChatMessage(
   options: { authorizeNative?: (tx: Db) => Promise<unknown>; receiptOnly?: boolean } = {},
 ): Promise<ChatMessageReceipt | null> {
   const parsed = sendChatMessageSchema.safeParse(value);
-  if (!parsed.success) throw badRequest("Chat messages require body and idempotencyKey only", parsed.error.issues);
+  if (!parsed.success) throw refused("send_chat_message", badRequest("Chat messages require body and idempotencyKey only", parsed.error.issues));
   if (![actor.companyId, actor.agentId, actor.runId].every(isUuidLike)) throw forbidden("An authenticated task run is required");
   const credentialScope = agentApiKeyScopeSchema.safeParse(actor.keyScope ?? { kind: "standard" });
   if (!credentialScope.success) throw forbidden("The agent credential scope is invalid");

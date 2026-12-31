@@ -82,7 +82,13 @@ export async function pairDot(
       });
       expect((await settle("paperclip_dot_finish", { result: result.result.completionReport })).status).toBe("completed");
     };
-    return { tool, finish };
+    const submit = async (name: string, args: Json) => {
+      const requestId = randomUUID();
+      await mcp("paperclip_dot_tool", { assignmentId, requestId, name, arguments: args });
+      return requestId;
+    };
+    const receipt = (requestId: string) => mcp("paperclip_dot_operation_status", { assignmentId, requestId });
+    return { tool, finish, submit, receipt };
   }
   return { agentId, pairing, mcp, assignment };
 }

@@ -16,7 +16,7 @@ export function refused<T extends Error>(tool: string, error: T, message = error
 /** Only wrap synchronous validation of the caller's input, never a handler,
  * receipt read, response parser or other I/O. Zod diagnostics can include
  * supplied values, so return only a field name from the schema. */
-export function checkToolInput<T>(tool: string, parse: () => T): T {
+export function checkToolInput<T>(tool: string, parse: () => T, options?: { allowForbidden?: boolean }): T {
   try {
     return parse();
   } catch (error) {
@@ -26,7 +26,7 @@ export function checkToolInput<T>(tool: string, parse: () => T): T {
       throw refused(tool, error, `Invalid input for ${tool}${hint}.`);
     }
     if (error instanceof Error && (error instanceof HttpError
-      ? [400, 404, 422].includes(error.status)
+      ? [400, 404, 422].includes(error.status) || (error.status === 403 && options?.allowForbidden === true)
       : error.message === "paperclip_runner_tool_input_invalid")) {
       throw refused(tool, error);
     }

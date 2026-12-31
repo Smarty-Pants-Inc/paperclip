@@ -125,6 +125,12 @@ export async function callTaskWorkspaceTool(input: { name: string; arguments: Re
   if (!response.ok) {
     const error = new Error(typeof result.error === "string" ? result.error : `Workspace tool failed (${response.status})`);
     if (method === "GET" && [400, 404, 422].includes(response.status)) throw refused(input.name, error);
+    // Only the checks before scheduling selection or preparing files.
+    // Generic conflicts can also mean that a prior receipt is inaccessible.
+    if (response.status === 409 && (
+      (input.name === "select_workspace" && result.error === "Task workspace binding changed; inspect it before selecting again")
+      || (input.name === "prepare_repository" && result.error === "The task has no admitted workspace yet. Start it once before preparing a repository.")
+    )) throw refused(input.name, error);
     throw error;
   }
   if (page) {

@@ -593,9 +593,9 @@ function createConnectionIntentService(db: Db) {
   }) {
     if (!service.startsWith("connection:")) {
       const app = getAppStoreDefinition(purpose === "ai" ? aiConnectionCatalogSlug(service) : service);
-      if (!app) throw refused("connection_request", notFound("Connection service was not found"));
+      if (!app) throw notFound("Connection service was not found");
       if (app.experimentalFeatureKey && !isConnectorFeatureEnabled(app, discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
-        throw refused("connection_request", notFound("Connection service was not found"));
+        throw notFound("Connection service was not found");
       }
       if (purpose === "channel" && !getAvailableConnectionMethods(app).some(method => method.purpose === "channel")) {
         throw unprocessable("This channel connection is not available");
@@ -1256,7 +1256,9 @@ function createConnectionIntentService(db: Db) {
     const route = parseAggregatorRoute(serviceSlug);
     let upstreamService: { slug: string; name: string; selectionInteractionId?: string } | undefined;
     if (options.targetService) {
-      if (route || options.purpose || !isRemoteMcpConnectorId(serviceSlug)) throw unprocessable("An explicit target app requires a direct external-provider request");
+      if (route || options.purpose || !isRemoteMcpConnectorId(serviceSlug)) {
+        throw refused("connection_request", unprocessable("An explicit target app requires a direct external-provider request"));
+      }
       const found = await searchResults(claims, `${options.targetService} through ${serviceSlug}`, {}, new Map());
       const selected = found.results.find(item => item.aggregator?.provider === serviceSlug && (item.service === serviceSlug || Boolean(found.selectionInteractionId && !found.providerQuestion)));
       if (!selected?.aggregator) throw forbidden("The requested provider cannot connect this app without verified support and a recorded user choice or explicit user request");
@@ -1282,7 +1284,24 @@ function createConnectionIntentService(db: Db) {
     // AgentMail has one channel method. Infer it from the server-owned catalog
     // identifier instead of asking the model to invent a new tool argument.
     if (serviceSlug === "agentmail" && !options.purpose) options = { ...options, purpose: "channel" };
-    const app = await resolveService(serviceSlug, context.run.companyId, context.run.responsibleUserId!, context.agent.id, options.purpose);
+    const app = await resolveService(serviceSlug, context.run.companyId, context.run.responsibleUserId!, context.agent.id, options.purpose)
+      .catch(async (error: unknown) => {
+        // Direct lookups can fail because a previously available app was
+        // switched off or a saved connection disappeared. Card creation
+        // precedes logging; a failed log doesn't roll that card back.
+        if (route || options.targetService || options.agentSetup || options.purpose
+          || !(error instanceof HttpError) || error.status !== 404) throw error;
+        const [card] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+          eq(issueThreadInteractions.companyId, context.run.companyId),
+          eq(issueThreadInteractions.issueId, context.issue.id),
+          eq(issueThreadInteractions.sourceRunId, context.run.id),
+          eq(issueThreadInteractions.kind, "connection_intent"),
+          sql`${issueThreadInteractions.payload}->>'serviceSlug' = ${serviceSlug}`,
+        )).limit(1);
+        if (card) throw error;
+        throw refused("connection_request", error, serviceSlug.startsWith("connection:")
+          ? "Tool connection not found" : "Connection service was not found");
+      });
     if (!app.available || app.methods.length === 0) {
       throw unprocessable(`Connection service ${serviceSlug} is not available`);
     }

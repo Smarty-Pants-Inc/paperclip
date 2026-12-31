@@ -143,7 +143,8 @@ function errorMessage(error: unknown) {
 
 async function updateRoutine(call: ApiCall, companyId: string, args: unknown, prefix: string | null | undefined) {
   const input = checkToolInput("update_routine", () => updateRoutineToolInput.parse(args));
-  const schedule = input.schedule === undefined || input.schedule === null ? input.schedule : parseSchedule(input.schedule);
+  const schedule = input.schedule === undefined || input.schedule === null
+    ? input.schedule : checkToolInput("update_routine", () => parseSchedule(input.schedule));
   const id = encodeURIComponent(input.routineId);
   const hasEventTriggerMutations = Boolean(input.eventTriggers?.length || input.deleteEventTriggerIds?.length);
   // The identical GET at the end can fail after a successful PATCH.
@@ -167,7 +168,12 @@ async function updateRoutine(call: ApiCall, companyId: string, args: unknown, pr
   }
   // The fields and the schedule are one change and one revision; a change made since `before` makes it fail instead of mixing.
   if (Object.keys(patch).length > 0) {
-    await call("PATCH", `/routines/${id}`, { ...patch, baseRevisionId: before.latestRevisionId });
+    await call("PATCH", `/routines/${id}`, { ...patch, baseRevisionId: before.latestRevisionId }).catch((error: unknown) => {
+      if (error instanceof HttpError && error.status === 404 && error.message === "Assignee agent not found") {
+        throw refused("update_routine", error);
+      }
+      throw error;
+    });
   }
   // Filing is a separate change in the person's Dashboard history. If it fails after the routine changed, say what was saved.
   let filedUnder: Record<string, unknown> | null = null;
@@ -330,7 +336,7 @@ async function resolveCoordRecordId(
   const trimmed = recordRef.trim();
   if (RECORD_TOOL_UUID_RE.test(trimmed)) return trimmed;
   if (!databaseRef?.trim()) {
-    throw badRequest("Provide 'database' when referencing a record by recordKey instead of UUID");
+    throw refused("set_record_requirements", badRequest("Provide 'database' when referencing a record by recordKey instead of UUID"));
   }
   const detail = await call<CompanyRecordDetail>(
     "GET",
@@ -387,10 +393,10 @@ export async function callCoordinationTool(
 
   switch (input.name) {
     case "upsert_requirement": {
-      const parsed = upsertRequirementToolInput.parse(input.arguments ?? {});
+      const parsed = checkToolInput(input.name, () => upsertRequirementToolInput.parse(input.arguments ?? {}));
 
       if (parsed.requirementId && !parsed.key && !parsed.kind) {
-        const patchBody = updateRequirementSchema.parse({
+        const patchBody = checkToolInput(input.name, () => updateRequirementSchema.parse({
           ...(parsed.title !== undefined ? { title: parsed.title } : {}),
           ...(parsed.description !== undefined ? { description: parsed.description } : {}),
           ...(parsed.strength !== undefined ? { strength: parsed.strength } : {}),
@@ -398,7 +404,7 @@ export async function callCoordinationTool(
           ...(parsed.predicate !== undefined ? { predicate: parsed.predicate } : {}),
           ...(parsed.reviewConfig !== undefined ? { reviewConfig: parsed.reviewConfig } : {}),
           ...(parsed.archived !== undefined ? { archived: parsed.archived } : {}),
-        });
+        }));
         const res = await call<{ requirement: RequirementDto }>(
           "PATCH",
           `/companies/${encodeURIComponent(companyId)}/requirements/${encodeURIComponent(parsed.requirementId)}`,
@@ -424,7 +430,7 @@ export async function callCoordinationTool(
         autoAttach = { ...rest, databaseId: resolvedAttachDbId };
       }
 
-      const body = upsertRequirementSchema.parse({
+      const body = checkToolInput(input.name, () => upsertRequirementSchema.parse({
         ...(parsed.requirementId ? { requirementId: parsed.requirementId } : {}),
         ...(parsed.scope ? { scope: parsed.scope } : {}),
         ...(parsed.responsibilityId !== undefined
@@ -441,7 +447,7 @@ export async function callCoordinationTool(
         ...(parsed.predicate !== undefined ? { predicate: parsed.predicate } : {}),
         ...(parsed.reviewConfig !== undefined ? { reviewConfig: parsed.reviewConfig } : {}),
         ...(autoAttach !== undefined ? { autoAttach } : {}),
-      });
+      }));
 
       const res = await call<{ requirement: RequirementDto }>(
         "POST",
@@ -455,20 +461,20 @@ export async function callCoordinationTool(
     }
 
     case "set_record_requirements": {
-      const parsed = setRecordRequirementsToolInput.parse(input.arguments ?? {});
+      const parsed = checkToolInput(input.name, () => setRecordRequirementsToolInput.parse(input.arguments ?? {}));
       const recordId = await resolveCoordRecordId(call, companyId, parsed.record, parsed.database);
 
       if (!parsed.items?.length && !parsed.requestReview && !parsed.reviewDecision) {
-        throw badRequest("Specify at least one of items, requestReview, or reviewDecision");
+        throw refused(input.name, badRequest("Specify at least one of items, requestReview, or reviewDecision"));
       }
 
       let latestRequirements: RecordRequirementDto[] | undefined;
 
       if (parsed.items && parsed.items.length > 0) {
-        const body = setRecordRequirementsSchema.parse({
+        const body = checkToolInput(input.name, () => setRecordRequirementsSchema.parse({
           mode: parsed.mode ?? "merge",
           items: parsed.items,
-        });
+        }));
         const res = await call<{ requirements: RecordRequirementDto[] }>(
           "PUT",
           `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/requirements`,
@@ -536,7 +542,7 @@ export async function callCoordinationTool(
     }
 
     case "inspect_work_frontier": {
-      const query = inspectWorkFrontierQuerySchema.parse(input.arguments ?? {});
+      const query = checkToolInput(input.name, () => inspectWorkFrontierQuerySchema.parse(input.arguments ?? {}));
       const params = new URLSearchParams();
       if (query.responsibilityId) params.set("responsibilityId", query.responsibilityId);
       if (query.database) params.set("database", query.database);
@@ -550,7 +556,7 @@ export async function callCoordinationTool(
     }
 
     case "create_coordinated_tasks": {
-      const body = createCoordinatedTasksSchema.parse(input.arguments ?? {});
+      const body = checkToolInput(input.name, () => createCoordinatedTasksSchema.parse(input.arguments ?? {}));
       return call<CreateCoordinatedTasksResponse>(
         "POST",
         `/companies/${encodeURIComponent(companyId)}/coordination/tasks`,

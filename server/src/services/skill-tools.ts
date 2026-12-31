@@ -1,6 +1,6 @@
 import { parseFrontmatterMarkdown, skillFrontmatterSchema } from "@paperclipai/shared";
 import { z } from "zod";
-import { checkToolInput } from "./native-runtime/tool-refusal.js";
+import { checkToolInput, refused } from "./native-runtime/tool-refusal.js";
 
 /** A complete single-file skill. Identity and permissions come from the run. */
 export const createSkillToolInput = z.object({
@@ -90,7 +90,11 @@ export async function callUpdateSkillDetailsTool(input: {
     body: JSON.stringify(details), signal: AbortSignal.timeout(60_000),
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `Skill update failed (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(typeof result.error === "string" ? result.error : `Skill update failed (${response.status})`);
+    if (response.status === 404 && result.error === "Skill not found") throw refused("update_skill_details", error);
+    throw error;
+  }
   return { id: result.id, name: result.name, slug: result.slug, tagline: result.tagline ?? null, categories: result.categories ?? [],
     studioPath: `/skills/studio/${encodeURIComponent(result.id)}` };
 }
