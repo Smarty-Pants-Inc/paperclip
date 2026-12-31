@@ -1,6 +1,6 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { isUtf8 } from "node:buffer";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import type { StorageProvider } from "../storage/types.js";
 import type { RunLogStore, RunLogHandle, RunLogBeginInput, RunLogFinalizeSummary, RunLogPublishedSpanBatch } from "./run-log-store.js";
 import { createObjectByteJournal, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
@@ -38,9 +38,22 @@ interface PendingAppend {
   resolve: (bytes: number) => void;
   reject: (error: unknown) => void;
 }
+/**
+ * What this writer has published of a log that it began itself, so that closing the log does not download every segment
+ * again for its size, digest and excerpt. `recent` holds whole batches: at least the end an excerpt can point into and
+ * the byte before it, or the whole log.
+ */
+interface WrittenLog {
+  bytes: number;
+  hash: Hash;
+  recent: Buffer[];
+  recentBytes: number;
+}
 interface WriterState {
   journal: ReturnType<typeof createObjectByteJournal>;
   writer: ObjectJournalWriter;
+  /** Absent when the log already had bytes from an earlier writer: finalize then reads the stored log. */
+  written?: WrittenLog;
   pending: PendingAppend[];
   pendingBytes: number;
   publishingSpanBytes: number;
@@ -57,6 +70,15 @@ interface WriterState {
   sourcePrefixVerified: boolean;
   coverageEligible: boolean;
   admittedSourceCursor: number;
+}
+
+function recordWritten(written: WrittenLog, bytes: Buffer) {
+  written.bytes += bytes.length;
+  written.hash.update(bytes);
+  written.recent.push(bytes);
+  written.recentBytes += bytes.length;
+  while (written.recentBytes - written.recent[0]!.length > MAX_RUN_LOG_EXCERPT_READ_BYTES)
+    written.recentBytes -= written.recent.shift()!.length;
 }
 
 export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunLogStore {
@@ -163,6 +185,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
             state.writer.head.sourceCursor,
           ),
         );
+        if (state.written) recordWritten(state.written, bytes);
         if (state.sourcePrefixVerified) {
           try {
             state.writer = await state.journal.recordVerifiedSourcePrefix(
@@ -311,6 +334,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       writers.set(handle, {
         journal: store,
         writer,
+        ...(writer.head.end === 0 ? { written: { bytes: 0, hash: createHash("sha256"), recent: [], recentBytes: 0 } } : {}),
         pending: [],
         pendingBytes: 0,
         publishingSpanBytes: 0,
@@ -388,17 +412,30 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         const { attemptId } = handle;
         const excerpts = finalizeOptions?.excerpts;
         const tailStart = Math.max(0, bytes - MAX_RUN_LOG_EXCERPT_READ_BYTES);
-        const tail = attemptId && excerpts && (excerpts.stdoutExcerpt || excerpts.stderrExcerpt) && bytes > 0
-          ? Buffer.alloc(bytes - tailStart) : undefined;
+        const wantsTail = Boolean(attemptId && excerpts && (excerpts.stdoutExcerpt || excerpts.stderrExcerpt) && bytes > 0);
+        let tail: Buffer | undefined;
         let startsAtRecord = tailStart === 0;
-        const hash = createHash("sha256");
-        for (let start = 0; start < bytes; start += MAX_READ_BYTES) {
-          const chunk = await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, publicationSignal(state));
-          hash.update(chunk);
-          if (tail) {
-            const end = start + chunk.length;
-            if (start < tailStart && tailStart <= end) startsAtRecord = chunk[tailStart - start - 1] === 10;
-            if (end > tailStart) chunk.copy(tail, Math.max(0, start - tailStart), Math.max(0, tailStart - start));
+        // Every batch was published by a conditional write on the head this writer holds, and close() has just confirmed
+        // that head. So the stored log is exactly these bytes, unless an earlier writer had begun it.
+        const written = state.written?.bytes === bytes ? state.written : undefined;
+        const hash = written?.hash ?? createHash("sha256");
+        if (written) {
+          if (wantsTail) {
+            const recent = Buffer.concat(written.recent);
+            const from = recent.length - (bytes - tailStart);
+            tail = recent.subarray(from);
+            if (from > 0) startsAtRecord ||= recent[from - 1] === 10;
+          }
+        } else {
+          if (wantsTail) tail = Buffer.alloc(bytes - tailStart);
+          for (let start = 0; start < bytes; start += MAX_READ_BYTES) {
+            const chunk = await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, publicationSignal(state));
+            hash.update(chunk);
+            if (tail) {
+              const end = start + chunk.length;
+              if (start < tailStart && tailStart <= end) startsAtRecord = chunk[tailStart - start - 1] === 10;
+              if (end > tailStart) chunk.copy(tail, Math.max(0, start - tailStart), Math.max(0, tailStart - start));
+            }
           }
         }
         const summary: RunLogFinalizeSummary = { bytes, sha256: hash.digest("hex"), compressed: false };
