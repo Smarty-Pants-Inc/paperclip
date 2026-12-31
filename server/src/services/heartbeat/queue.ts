@@ -8074,7 +8074,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
 
             if (admission.kind === "coalesced") {
-              if (opts.agentMessageId) await tx.update(agentMessages).set({ runId: admission.run.id, reason: null })
+              if (opts.agentMessageId) await tx.update(agentMessages).set({ runId: (admission.run as typeof heartbeatRuns.$inferSelect).id, reason: null })
                 .where(and(eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.state, "waiting")));
               return {
                 kind: "coalesced" as const,

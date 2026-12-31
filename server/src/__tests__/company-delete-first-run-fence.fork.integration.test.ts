@@ -156,7 +156,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(agentWakeupRequests).values({ id:wakeId, companyId, agentId, source:"automation", status:"deferred_issue_execution", payload:{issueId} });
     const promote = (wakeId: string) => createPostgresIssueWakeAdmission(db)({ companyId, issueId }, async (_, { fresh }) => {
       const wake = await fresh.saveReceipt({ kind:"promote", wakeId, agentId, payload:{issueId} });
-      if (!wake) return { kind:"skipped" };
+      if (!wake) return { kind:"skipped", reason:"no_receipt" };
       const run = await fresh.insertQueuedRun({ agentId, scopeKind:"issue", issueId, invocationSource:"automation",
         triggerDetail:null, responsibleUserId:"fence-owner", wakeupRequestId:wake.id, retryOfRunId:null,
         contextSnapshot:{issueId}, sessionIdBefore:null, continuationAttempt:0 });
