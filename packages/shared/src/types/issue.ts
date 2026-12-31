@@ -830,6 +830,9 @@ export interface IssueExecutionMonitorState {
   github?: {
     booking: string; agentId: string; responsibleUserId: string | null;
     bookedAt: number; nextPollAt: number; seen: string[];
+    /** Per-name queue age and provider backoff survive a change of polling server. */
+    deferredSince?: Record<string, number>;
+    retryAt?: Record<string, number>;
   };
   status: IssueExecutionMonitorStateStatus;
   nextCheckAt: string | null;
