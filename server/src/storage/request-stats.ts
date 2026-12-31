@@ -40,9 +40,9 @@ const progress = new AsyncLocalStorage<() => void>();
 
 /**
  * Runs `work` calling `onProgress` each time the store answers a request,
- * takes a multipart part, or a resend starts its wait. A caller uses it to
- * tell a slow transfer from a stalled one when the provider sends a file
- * source itself and no stream chunk is visible.
+ * takes a multipart part or a block of one, or a resend starts its wait. A
+ * caller uses it to tell a slow transfer from a stalled one when the provider
+ * sends a file source itself and no stream chunk is visible.
  */
 export function observeStorageProgress<T>(onProgress: () => void, work: () => Promise<T>): Promise<T> {
   return progress.run(onProgress, work);
@@ -77,6 +77,11 @@ export function recordStoragePart(): void {
   noteProgress();
   const stats = current.getStore();
   if (stats) stats.parts += 1;
+}
+
+/** The request took a block of a file part. The answer for a large part alone comes too rarely to tell slow from stalled. */
+export function recordStorageBlock(): void {
+  noteProgress();
 }
 
 /** Records a part send the backend rate-limited (503, 429, SlowDown), including a final one. */
