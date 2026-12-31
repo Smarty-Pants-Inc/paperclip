@@ -21,7 +21,7 @@ import { SAVED_WORK_RECOVERY_START_BOUND_MS } from "../services/recovery/assigne
 import { NATIVE_TERMINAL_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
 import { adoptSystemRecovery, nextWorkspaceRecoveryAt, updateSystemRecovery } from "../services/system-recovery.js";
 import { failSystemRecovery, readStopProofRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure,
-  STOP_PROOF_MAX_REARMS, SYSTEM_RECOVERY_MAX_RETRIES } from "../services/system-recovery-state.js";
+  STOP_PROOF_MAX_REARMS, SYSTEM_RECOVERY_MAX_RETRIES, SYSTEM_RECOVERY_WINDOW_MS } from "../services/system-recovery-state.js";
 import { rearmExhaustedStopProof } from "../services/workspace-recovery-stop-proof.js";
 import { retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
 import { continueHeldExecutions, recordFreshContinuationCheck, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
@@ -403,10 +403,12 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     await checkSave(f, !overdue);
   });
 
-  it.each(["scheduled", "running", "awaiting_evidence", "between stop checks", "exhausted", "not adopted", "overdue", "complete", "ambiguous allocation"])(
+  it.each(["scheduled", "running", "awaiting_evidence", "between stop checks", "exhausted", "not adopted", "overdue", "complete", "ambiguous allocation",
+    "retry before its deadline", "retry past its deadline", "retry running past its deadline"])(
     "checks a continuation hold's own file save alongside a spent save: %s", async phase => {
-      const f = await fileRecovery("none", phase === "overdue"
-        ? { finishedAt: Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000 } : {});
+      const retried = phase.startsWith("retry");
+      const f = await fileRecovery("none", phase === "overdue" ? { finishedAt: Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000 }
+        : retried ? { finishedAt: Date.now() - SYSTEM_RECOVERY_WINDOW_MS - 5 * 60_000 } : {});
       const { companyId, issueId, runId } = f;
       const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const [lease] = await h.db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
@@ -463,7 +465,24 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
         await exhaustSave(f, await read(action.id), new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), Date.now());
         expect(await read(action.id)).toMatchObject({ status: "active", ownerType: "system", evidence: { systemRecovery: { state: "exhausted" } } });
       }
-      await checkSave(f, phase !== "overdue" && phase !== "complete");
+      if (retried) {
+        // The first try failed, and its retry came due two minutes ago. The worker starts no retry past the deadline.
+        // One that it started in time may still end.
+        const now = Date.now(), dueAt = now - 2 * 60_000, source = { companyId, issueId, runId, actionId: action.id };
+        const failedAt = now - SYSTEM_RECOVERY_WINDOW_MS + (phase === "retry before its deadline" ? 60_000 : -60_000);
+        const first = readSystemRecovery((await read(action.id)).evidence)!, trying = reserveSystemRecoveryAttempt(first, failedAt)!;
+        const retry = failSystemRecovery(trying, new SystemRecoveryFailure("provider_unavailable", "retry_transient"), { now: failedAt, retryAfterAt: dueAt });
+        expect(retry).toMatchObject({ state: "scheduled", nextAttemptAt: dueAt, deadlineAt: failedAt + SYSTEM_RECOVERY_WINDOW_MS });
+        expect(await updateSystemRecovery(h.db, source, first, trying)).toBe(true);
+        expect(await updateSystemRecovery(h.db, source, trying, retry)).toBe(true);
+        expect(reserveSystemRecoveryAttempt(retry, now) === null).toBe(phase !== "retry before its deadline");
+        if (phase === "retry running past its deadline") {
+          expect(await updateSystemRecovery(h.db, source, retry, reserveSystemRecoveryAttempt(retry, dueAt)!)).toBe(true);
+          await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+            '{systemRecoveryActiveAt}', to_jsonb(${now}::bigint))` }).where(eq(issueRecoveryActions.id, action.id));
+        }
+      }
+      await checkSave(f, !["overdue", "complete", "retry past its deadline"].includes(phase));
     });
 
   it.each(["scheduled", "running", "awaiting evidence", "complete", "different run"])(

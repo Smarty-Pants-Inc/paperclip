@@ -95,7 +95,9 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       // The save ended. Give only its due continuation the ordinary start window, measured from due time.
       return check !== null && check <= nowMs && nowMs - check < SAVED_WORK_RECOVERY_START_BOUND_MS;
     }
-    if (recovery.state === "awaiting_evidence" && (recovery.deadlineAt === null || recovery.deadlineAt <= nowMs)) return false;
+    if (recovery.state === "awaiting_evidence" && recovery.deadlineAt === null) return false;
+    // Past its deadline the worker starts no further try. One that is running may still end.
+    if (recovery.state !== "running" && recovery.deadlineAt !== null && recovery.deadlineAt <= nowMs) return false;
     // The disposition worker can keep checking an idle save. Its checks are not save progress.
     return savedWorkRecoveryPending({ ...row, state: recovery.state, nextAttemptAt: recovery.nextAttemptAt,
       activeAt: typeof row.activeAt === "number" && Number.isFinite(row.activeAt) ? row.activeAt : null }, now);
