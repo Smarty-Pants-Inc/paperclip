@@ -1,0 +1,408 @@
+// Fork: real chat requests, PostgreSQL, dispatch, runs, queue reads and replies. Only the native provider is scripted.
+import { fork, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { and, eq, inArray } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { agents, agentWakeupRequests, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companyMemberships,
+  createDb, heartbeatRuns, issueComments, issues, provisionProcessWorkClaims, type Db } from "@paperclipai/db";
+import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
+import { errorHandler } from "../middleware/index.js";
+import { reconsiderQueuedCommentSteering, registerBoardQueuedCommentSteering } from "../modules/wake-queue/index.js";
+import { registerLocalRuntimeApiServer } from "../runtime-api.js";
+import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { deliverConversationComments } from "../services/agent-conversations.js";
+import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
+import { registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
+import { crossProcessWorkEnabled, startCrossProcessWork } from "../services/cross-process-work.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import * as runs from "../services/heartbeat.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { registerNativeCommandTopics } from "../services/native-runtime/native-command-delivery.js";
+import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
+import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+
+type Backend = NonNullable<runs.HeartbeatServiceOptions["nativeSessionBackendFactory"]>;
+type Turn = { run: string; pid: number; opening: string; inbox: { id: string; text: string }[] };
+type Finish = "answer" | "fail" | "cancel" | "first-only";
+const shared = crossProcessWorkEnabled();
+const service = runs.heartbeatService;
+
+function provider(db: Db, play: (turn: Turn, ending: () => void, cancelled: Promise<void>) => Promise<Finish>): Backend {
+  return execution => {
+    let identity: NativeRunIdentity, sourceInstanceId = "", active: string | null = null;
+    let started = Promise.withResolvers<string>(), stop = Promise.withResolvers<void>(), inbox: Turn["inbox"] = [];
+    let windingDown = false;
+    const capabilities = { resume: true, typedEvents: true, steering: true, interruption: true, structuredResult: true };
+    const session: NativeSession = {
+      identity: () => identity, capabilities: async () => ({ ...capabilities, steering: !windingDown }), attachRun: async input => { identity = input.identity; },
+      startTurn: async input => {
+        windingDown = false; active = randomUUID(); inbox = []; stop = Promise.withResolvers<void>(); started.resolve(input.message.text);
+        return { turnId: active };
+      },
+      steer: async input => { inbox.push({ id: input.correlationId!, text: input.message.text }); },
+      cancel: () => { stop.resolve(); return { cleanup: Promise.resolve() }; },
+      async *events() {
+        const opening = await started.promise, turnId = active!, run = identity.runId;
+        started = Promise.withResolvers<string>();
+        let seq = 0;
+        const event = (eventType: PrpEvent["eventType"], payload: Record<string, unknown>, itemId?: string) => ({
+          schema: "paperclip.prp.event.v1", sourceKind: "runner", sourceInstanceId, sourceEventId: `${sourceInstanceId}:${run}:${++seq}`,
+          sourceSeq: seq, runId: run, normalizedSessionId: identity.sessionId, turnId, schemaVersion: 1, priority: 0,
+          emittedAt: new Date().toISOString(), eventType, ...(itemId ? { itemId } : {}), payload: itemId ? { ...payload,
+            item: { id: itemId, type: payload.kind, status: eventType === "item.started" ? "in_progress" : "completed" } } : payload,
+        }) as PrpEvent;
+        function* input(id: string) {
+          for (const phase of ["item.started", "item.completed"] as const)
+            yield event(phase, { kind: "userMessage", content: [] }, `${turnId}:input:${id}`);
+        }
+        yield event("turn.started", {});
+        yield* input("opening");
+        const finish = await play({ run, pid: process.pid, opening, inbox }, () => { windingDown = true; active = null; }, stop.promise);
+        active = null;
+        for (const message of inbox) yield* input(message.id);
+        if (finish === "fail") { yield event("turn.failed", { status: "failed", error: { message: "Report failed" } }); return; }
+        if (finish !== "cancel") {
+          const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run));
+          const answers = [row?.context?.wakeCommentId, ...inbox.map(m => m.id)].filter(Boolean);
+          yield event("item.completed", { kind: "agentMessage", channel: "final", providerPhase: "final_answer",
+            text: finish === "first-only" ? "The planter is 30 cm wide." : `Garden reply ${turnId}.`,
+            answers: finish === "first-only" ? answers.slice(0, 1) : answers }, `${turnId}:final:b1`);
+        }
+        yield event("turn.completed", { status: "completed" });
+      },
+      result: async () => null,
+      snapshot: async () => ({ backendKind: "mock", sessionId: identity.sessionId, identity, providerSessionId: `provider-${identity.sessionId}`,
+        cursor: null, activeTurnId: active, pendingRuntimeRequests: [], lineage: [] }),
+      close: async () => { stop.resolve(); },
+    };
+    return {
+      descriptor: async () => {
+        const [row] = await db.select({ source: heartbeatRuns.runnerInstanceId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, execution.binding.runId));
+        sourceInstanceId = row!.source!;
+        return { kind: "mock", name: "garden", version: "1", capabilities, runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } };
+      },
+      openSession: async input => { identity = input.identity; return session; },
+      recoverSession: async snapshot => { identity = snapshot.identity; return { recovered: true, session }; },
+    } as NativeSessionBackend;
+  };
+}
+
+async function serve(db: Db, url: string, backend: Backend) {
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: shared, canRun: () => true, onError: error => console.error(error) });
+  const forget = shared ? registerNativeCommandTopics(db) : null, stopWork = shared ? await startCrossProcessWork(db, url) : null;
+  const steering = shared ? registerBoardQueuedCommentSteering(db, coordinator) : null;
+  await steering?.ready;
+  if (shared) { registerControllerInstanceDb(db); registerControllerInstanceLeaseWork(db, coordinator, { onLost: () => undefined }); }
+  const starts = shared ? createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true }) : null;
+  registerRunStartHandover(starts);
+  await starts?.ready; await starts?.begin();
+  const heartbeat = service(db, { nativeSessionBackendFactory: backend });
+  const receipts = heartbeat.registerDeferredReceiptWork(coordinator, () => true), dispatch = heartbeat.registerRunDispatchWork(coordinator, () => true);
+  await receipts.ready; await dispatch.ready;
+  let retired = false;
+  async function retire() {
+    if (retired) return;
+    retired = true;
+    await dispatch.stop(); await starts?.stop();
+  }
+  return { heartbeat, retire, async close() {
+    await heartbeat.drainActiveRunExecutions();
+    await retire(); await receipts.stop(); registerRunStartHandover(null); await steering?.stop(); await stopWork?.(); forget?.();
+    await coordinator.stop(); resetControllerInstanceLeaseForTests(); await closeIdleWarmNativeSessionsForRestart();
+  } };
+}
+
+// Start the report on a separate controller. Retire its run dispatcher before releasing the report;
+// only the replacement can take the next run. No messages or wakeups are transferred over IPC.
+if (process.argv[2] === "--report-server") {
+  const [{ url, delivery }] = await once(process, "message");
+  const db = createDb(url, { maxConnections: 12 }), api = createServer();
+  registerLocalRuntimeApiServer(api); api.listen(0, "127.0.0.1"); await once(api, "listening");
+  const finished = Promise.withResolvers<void>();
+  const owner = await serve(db, url, provider(db, async turn => {
+    process.send!(turn);
+    const [finish] = await once(process, "message");
+    await owner.retire();
+    finished.resolve();
+    return finish;
+  }));
+  await chatCompletionDeliveryService(db, owner.heartbeat).deliver(delivery);
+  await finished.promise;
+  await owner.close(); await db.$client.end();
+  await new Promise<void>(resolve => api.close(() => resolve()));
+  process.disconnect();
+  process.exit(0);
+} else {
+  const { afterEach, beforeEach, describe, expect, it, vi } = await import("vitest");
+  const { nativeRestartFixture, waitForCondition } = await import("./helpers/native-restart.js");
+  const { issueRoutes } = await import("../routes/issues.js");
+  const { agentRoutes } = await import("../routes/agents.js");
+  const userId = "garden-owner";
+  const words = ["Planters", "Rainfall", "Sunlight", "Mulching", "Seedlings", "Irrigation"];
+  const label = (text: string) => words.filter(word => text.includes(word)).join("+");
+  const inputs = (turn: Turn) => [label(turn.opening), ...turn.inbox.map(m => label(m.text))];
+
+  describe("dispatch of waiting chat messages", () => {
+    // Server hooks run in registration order. Stop the dispatchers before the fixture closes its clients.
+    afterEach(cleanup, 60_000);
+    const environment = nativeRestartFixture();
+    let db: ReturnType<typeof createDb>, owner: Awaited<ReturnType<typeof serve>> | undefined, child: ChildProcess | undefined;
+    let app: express.Express, companyId: string, agentId: string, issueId: string, url: string, chat: string;
+    let turns: Turn[], backend: Backend, stopping: () => Promise<unknown>, closing: Set<number>;
+    let gates: Map<number, ReturnType<typeof Promise.withResolvers<Finish>>>;
+    const look = () => reconsiderQueuedCommentSteering(db, { companyId, agentId, issueId });
+    const hold = (index: number, ending = false) => {
+      const gate = Promise.withResolvers<Finish>(); gates.set(index, gate);
+      if (ending) closing.add(index);
+      return (how: Finish = "answer") => gate.resolve(how);
+    };
+    const turn = async (index: number) => {
+      await waitForCondition(`turn ${index}`, () => !!turns[index], 90_000);
+      return turns[index]!;
+    };
+    const start = async () => { owner = await serve(db, url, backend); };
+    beforeEach(async () => {
+      turns = []; gates = new Map(); closing = new Set(); stopping = async () => undefined;
+      url = environment.current.temporary.connectionString; companyId = environment.current.companyId;
+      db = createDb(url, { maxConnections: 12 });
+      await provisionProcessWorkClaims(db);
+      await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
+      backend = provider(db, async (given, ending, cancelled) => {
+        const index = turns.length;
+        if (closing.has(index)) ending();
+        turns.push(given);
+        const gate = gates.get(index);
+        if (!gate) { await look(); return "answer"; }
+        const outcome = await Promise.race([gate.promise, cancelled.then(() => "cancel" as const)]);
+        if (outcome === "cancel") await stopping();
+        return outcome;
+      });
+      // Route-created heartbeat services use the very same provider as the dispatch worker.
+      vi.spyOn(runs, "heartbeatService").mockImplementation((connection, options) => service(connection, { ...options, nativeSessionBackendFactory: backend }));
+      agentId = randomUUID(); issueId = randomUUID(); chat = `/api/issues/${issueId}`;
+      await db.insert(authUsers).values({ id: userId, name: "Robin Example", email: "robin@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" }).onConflictDoNothing();
+      await db.insert(agents).values({ id: agentId, companyId, name: `Helper ${agentId.slice(0, 6)}`, role: "engineer", status: "idle", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex", lifecycleMode: "warm", idleTimeoutMs: 60_000 }, runtimeConfig: {}, permissions: {} });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Garden", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId,
+        conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" });
+      app = express().use(express.json(), (req, _res, next) => {
+        Object.assign(req, { actor: { type: "board", userId, companyIds: [companyId], source: "local_implicit", isInstanceAdmin: true } }); next();
+      }).use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(tmpdir()))), agentRoutes(db), errorHandler);
+    }, 60_000);
+    async function cleanup() {
+      for (const gate of gates.values()) gate.resolve("answer");
+      if (child?.connected) child.send("answer");
+      if (child && child.exitCode === null && !child.signalCode) await once(child, "exit");
+      child = undefined;
+      await owner?.close(); owner = undefined; vi.restoreAllMocks(); await db.$client.end();
+    }
+
+    async function send(body: string, queueFor?: string) {
+      const result = await request(app).post(`${chat}/comments`).send({ body, clientRequestId: randomUUID(),
+        ...(queueFor ? { chatDelivery: { mode: "queue", runId: queueFor } } : {}) });
+      expect(result.status, JSON.stringify(result.body)).toBe(201);
+      return result.body.id as string;
+    }
+    const queue = async () => (await request(app).get(`${chat}/queued-comments`).expect(200)).body;
+    async function interrupt(commentId: string, runId: string) {
+      await look();
+      const { queueId, revision, entries } = await queue();
+      const { comment } = entries.find((entry: { comment: { id: string } }) => entry.comment.id === commentId);
+      const target = { commentId, revision: comment.chatDeliveryIntent?.revision ?? comment.updatedAt, targetRunId: runId };
+      const result = await request(app).post(`${chat}/queued-comments/interrupt`).send({ queueId, revision, targetRunId: runId, target });
+      expect(result.status, JSON.stringify(result.body)).toBe(200);
+    }
+    async function ending() {
+      const finish = hold(0, true);
+      await start(); await send("Prepare the garden."); await turn(0);
+      return finish;
+    }
+    async function settled() {
+      await waitForCondition("all runs and deferred requests to settle", async () => {
+        const busy = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId),
+          inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])));
+        return !busy.length && !(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")))).length;
+      }, 45_000);
+      await owner!.heartbeat.drainActiveRunExecutions();
+      const actual = turns.map(inputs);
+      console.info("Provider inputs by turn", JSON.stringify(actual));
+      expect((await queue()).entries).toHaveLength(0);
+      return actual;
+    }
+    it.each([2, 3])("ending: %i texts go to one next reply", async count => {
+      const finish = await ending(), next = hold(1);
+      for (const word of words.slice(0, count)) await send(word);
+      finish(); await turn(1);
+      const board = await queue();
+      await look(); next();
+      expect((await settled()).slice(1)).toEqual([words.slice(0, count)]);
+      expect(board.sendWouldSteer).toBe(true);
+      expect(board.entries.every((e: { automaticHold?: string }) => !e.automaticHold)).toBe(true);
+    }, 120_000);
+
+    it.each(["answer", "fail"] as const)("report: %s, then three waiting texts before two live ones", async outcome => {
+      const taskId = randomUUID(), delivery = randomUUID(), finish = hold(0), next = hold(1);
+      await db.insert(issues).values({ id: taskId, companyId, title: "Garden task", status: "done", assigneeAgentId: agentId });
+      await db.insert(chatTaskHandoffs).values({ taskId, companyId, conversationId: issueId, agentId, sessionGeneration: 0 });
+      await db.insert(chatCompletionDeliveries).values({ id: delivery, companyId, taskId, statusVersion: 1 });
+      if (shared) {
+        child = fork(new URL(import.meta.url), ["--report-server"], { execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")] });
+        child.once("message", (report: Turn) => turns.push(report));
+        child.send({ url, delivery });
+        await turn(0);
+      }
+      await start();
+      if (!shared) await chatCompletionDeliveryService(db, owner!.heartbeat).deliver(delivery);
+      const report = await turn(0);
+      for (const word of words.slice(0, 3)) await send(word);
+      expect((await queue()).sendWouldSteer).toBe(false);
+      if (child) child.send(outcome); else finish(outcome);
+      const second = await turn(1);
+      if (shared) {
+        console.info("Report and next controller PIDs", report.pid, second.pid);
+        expect(second.pid).not.toBe(report.pid);
+      }
+      for (const word of words.slice(3, 5)) await send(word);
+      await look(); next();
+      const actual = await settled();
+      const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, report.run));
+      expect(row?.contextSnapshot?.wakeReason).toBe("chat_task_completed");
+      expect(row?.status).toBe(outcome === "fail" ? "failed" : "succeeded");
+      expect(actual).toEqual([[""], words.slice(0, 5)]);
+    }, 180_000);
+
+    it.each(["first", "second", "twice"])("answer now: %s", async choice => {
+      await ending();
+      const ids = [];
+      for (const word of words.slice(0, 3)) ids.push(await send(word));
+      if (choice === "second") stopping = () => send(words[3]!);
+      if (choice === "twice") hold(1);
+      await interrupt(ids[choice === "second" ? 1 : 0]!, turns[0]!.run);
+      const picked = await turn(1);
+      if (choice === "twice") {
+        await send(words[3]!); await look();
+        await interrupt(ids[1]!, picked.run);
+      }
+      const actual = (await settled()).slice(1);
+      if (choice === "first") expect(actual).toEqual([[words[0]], words.slice(1, 3)]);
+      else if (choice === "second") expect(actual.flat()).toEqual(words.slice(0, 4));
+      else {
+        // The first pick was cut off. Its text can come back with the second as unanswered history.
+        expect(actual[0]).toEqual([words[0]]);
+        expect(actual[1]![0]).toContain(words[1]);
+        expect(actual.slice(1).flat().flatMap(s => s.split("+")).filter(s => s !== words[0])).toEqual(words.slice(1, 4));
+      }
+    }, 120_000);
+
+    it.each(["move", "edit", "Queue"])("keeps the order after %s", async change => {
+      const finish = await ending();
+      const first = await send(words[0]!, change === "Queue" ? turns[0]!.run : undefined);
+      if (change !== "Queue") {
+        const second = await send(words[1]!);
+        await look();
+        const { queueId, revision } = await queue();
+        if (change === "move") await request(app).put(`${chat}/queued-comments/order`).send({ queueId, revision, orderedCommentIds: [second, first] }).expect(200);
+        else await request(app).patch(`${chat}/queued-comments/${first}`).send({ queueId, revision, body: words[5] }).expect(200);
+      }
+      await send(words[2]!); finish(); await turn(1);
+      const actual = (await settled()).slice(1);
+      expect(actual[0]).toEqual([change === "move" ? words[1] : change === "edit" ? words[5] : words[0]]);
+      expect(actual.flat()).toEqual(change === "move" ? [words[1], words[0], words[2]]
+        : change === "edit" ? [words[5], words[1], words[2]] : [words[0], words[2]]);
+    }, 120_000);
+
+    it("a live Queue holds later text and the board predicts the hold", async () => {
+      const finish = hold(0);
+      await start(); await send("Prepare the garden."); const live = await turn(0);
+      await send(words[0]!, live.run);
+      const board = await queue();
+      await send(words[1]!); await look(); finish();
+      expect(await settled()).toEqual([[""], [words[0]], [words[1]]]);
+      expect(board.sendWouldSteer).toBe(false);
+      expect(board.entries[0].automaticHold).toBe("next_run");
+    }, 120_000);
+
+    it("Pause and Resume respect the /new session between saved messages", async () => {
+      await start();
+      const worker = configureAgentLifecycle(db, createLifecycleDriver(db, createPluginWorkerManager()));
+      await request(app).post(`/api/agents/${agentId}/pause`).send({}).expect(200);
+      await worker.process(agentId);
+      await send(words[0]!); await send("/new"); await send(words[1]!);
+      expect(turns).toHaveLength(0);
+      await request(app).post(`/api/agents/${agentId}/resume`).send({}).expect(200);
+      await worker.process(agentId); await worker.stop();
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(await deliverConversationComments(db, issue!, owner!.heartbeat.wakeup)).toBe("delivered");
+      await turn(0);
+      expect(await settled()).toEqual([[words[0]], [words[1]]]);
+      const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(after?.conversationSessionGeneration).toBe(1);
+    }, 120_000);
+
+    it("does not steer the opening a second time when a deferred receipt still names it", async () => {
+      const finish = hold(0); await start();
+      const id = await send(words[0]!); await turn(0);
+      await owner!.heartbeat.wakeup(agentId, { source: "on_demand", reason: "issue_commented", triggerDetail: "manual",
+        requestedByActorType: "user", requestedByActorId: userId, idempotencyKey: `duplicate:${id}`, allowRunCoalescing: false,
+        payload: { issueId, commentId: id }, contextSnapshot: { issueId, commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+      const deferred = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      expect(deferred).toHaveLength(1);
+      await look(); finish();
+      expect(await settled()).toEqual([[words[0]]]);
+    }, 120_000);
+
+    it("a run with no opening message uses creation time", async () => {
+      const finish = hold(0); await start();
+      const saved = new Date();
+      await owner!.heartbeat.wakeup(agentId, { source: "automation", reason: "heartbeat_timer", triggerDetail: "system",
+        payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
+      const live = await turn(0);
+      // A late outbox delivery with a pre-run timestamp, not part of the provider's opening history.
+      await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+        body: words[0]!, clientRequestId: randomUUID(), createdAt: saved, updatedAt: saved });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      await deliverConversationComments(db, issue!, owner!.heartbeat.wakeup);
+      await send(words[1]!); await look(); finish();
+      const actual = await settled();
+      expect(live.inbox.map(m => label(m.text))).toEqual([words[1]]);
+      expect(actual.slice(1)).toEqual([[words[0]]]);
+    }, 120_000);
+
+    it("keeps a different sender between the owner's messages", async () => {
+      const finish = await ending(); await send(words[0]!);
+      const id = randomUUID(), other = randomUUID();
+      await db.insert(authUsers).values({ id: other, name: "Lee Example", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: other, membershipRole: "operator", status: "active" });
+      await db.insert(issueComments).values({ id, companyId, issueId, authorUserId: other, authorType: "user", body: words[1]! });
+      await owner!.heartbeat.wakeup(agentId, { source: "on_demand", reason: "issue_commented", triggerDetail: "manual",
+        requestedByActorType: "user", requestedByActorId: other, idempotencyKey: `conversation-comment:${id}`, allowRunCoalescing: false,
+        payload: { issueId, commentId: id }, contextSnapshot: { issueId, commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+      await send(words[2]!); finish(); await turn(1);
+      expect((await settled()).slice(1)).toEqual(words.slice(0, 3).map(word => [word]));
+    }, 120_000);
+
+    it("returns just the unanswered order after a partial answer", async () => {
+      const finish = hold(0); await start();
+      await send("Planters: how wide is the planter?"); await turn(0);
+      await send("Rainfall: how much rain fell?"); await look();
+      expect(inputs(turns[0]!)).toEqual(words.slice(0, 2));
+      finish("first-only");
+      expect(await settled()).toEqual([words.slice(0, 2), [words[1]]]);
+      const replies = await db.select({ body: issueComments.body }).from(issueComments)
+        .where(eq(issueComments.createdByRunId, turns[0]!.run));
+      expect(replies).toEqual([{ body: "The planter is 30 cm wide." }]);
+    }, 120_000);
+  });
+}
