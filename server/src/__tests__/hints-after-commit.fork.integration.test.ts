@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
-import { signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { setDatabaseWorkReconnectHint, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { registerCrossProcessWorkTopic, startCrossProcessWork } from "../services/cross-process-work.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
-import { registerRunStartHandover } from "../services/run-start-handover.js";
+import { RUN_START_HANDOVER_RENEW_MS, registerRunStartHandover } from "../services/run-start-handover.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("hints to other servers after the commit", () => {
@@ -59,19 +59,22 @@ const support = await getEmbeddedPostgresTestSupport();
     await vi.waitFor(() => expect(heard).toEqual([["w"], ["x"]]));
   });
   it("reads its own queues anew when another server fell, not when one left in order", async () => {
-    const [fell, left] = [randomUUID(), randomUUID()];
-    await here.insert(controllerInstances).values([fell, left].map(bootId => ({ bootId, processSpace: "p", pid: 1, leaseExpiresAt: new Date(),
-      dispatchingAt: new Date(), dispatchLeaseExpiresAt: bootId === fell ? new Date(Date.now() - 1_000) : null })));
+    // `slow`: the database stood still, so its lease ran out for a moment; it's alive and has renewed it.
+    const [fell, left, slow] = [randomUUID(), randomUUID(), randomUUID()], until = { [fell]: new Date(Date.now() - 1_000), [left]: null, [slow]: new Date(Date.now() + 60_000) };
+    await here.insert(controllerInstances).values([fell, left, slow].map(bootId => ({ bootId, processSpace: "p", pid: 1, leaseExpiresAt: new Date(),
+      dispatchingAt: new Date(), dispatchLeaseExpiresAt: until[bootId]! })));
+    // A queue that looks only for changed rows when its own line comes back.
+    setDatabaseWorkReconnectHint(here, "thing", "{\"reload\":true}");
     const reads: string[] = [];
     subscribeDatabaseWork(here, "thing", (event, hints) => { if (event === "settled") reads.push(hints ? "hint" : "all"); });
     reads.length = 0;
-    peers = [lease(fell), lease(left)]; changed();
+    peers = [lease(fell), lease(left), lease(slow)]; changed();
     peers = [lease(fell)]; changed();
-    await new Promise(resolve => setTimeout(resolve, 200));
+    await new Promise(resolve => setTimeout(resolve, RUN_START_HANDOVER_RENEW_MS + 1_500));
     expect(reads).toEqual([]);
     peers = []; changed();
-    await vi.waitFor(() => expect(reads).toEqual(["all"]));
-  });
+    await vi.waitFor(() => expect(reads).toEqual(["all"]), { timeout: RUN_START_HANDOVER_RENEW_MS + 5_000 });
+  }, 30_000);
   it("tells the other server of a turn's events after their insert, by the task's name", async () => {
     const [companyId, agentId, issueId, runId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
     await here.insert(companies).values({ id: companyId, name: "c", issuePrefix: companyId.slice(0, 6).toUpperCase() });
