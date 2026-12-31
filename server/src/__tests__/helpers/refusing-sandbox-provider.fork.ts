@@ -263,6 +263,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
+    /** A release stops the box and says so, as the real provider does. */
+    stopsAtRelease?: boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
@@ -362,7 +364,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
-    if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentReleaseLease") {
+      if (!provider.stopsAtRelease) return undefined;
+      boxes.get(id)?.halt();
+      return { state: "stopped", providerLeaseId: id };
+    }
     if (method === "environmentStopLease") {
       boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };

@@ -11,6 +11,7 @@ import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { loadNativeRunnerCheckpointHeader, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
+import { attachmentNeverLeft } from "./undelivered-attachment.fork.js";
 import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -128,6 +129,17 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
       eq(environmentLeases.heartbeatRunId, row.id)));
     if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
     return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
+  }
+  // Fork: no Runner was ever launched for this run: the provider gave no answer before, or the server was killed. The journal
+  // shows that nothing was delivered: the conversation is still its last writer's.
+  if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.providerEventsExist === false && row.journal &&
+      checkpoint.cursor == null && record(checkpoint.identity).runId === row.id
+      && await attachmentNeverLeft(db, { companyId: row.companyId, runId: row.id })) {
+    const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
+    return saved?.providerSessionId && saved.sessionId === row.sessionId && saved.lastRunId !== row.id &&
+      saved.providerSessionId === checkpoint.providerSessionId && saved.threadId === checkpoint.sessionId &&
+      await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
+        runnerInstanceId: row.runnerInstanceId }, "attach") ? row : null;
   }
   // Fork: a retired follower can own a journal even though its Runner never
   // received the attach. Neither missing turn events nor a closed lease alone
