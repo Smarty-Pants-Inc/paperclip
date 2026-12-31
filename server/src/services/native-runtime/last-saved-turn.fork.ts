@@ -12,6 +12,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
