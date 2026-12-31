@@ -113,7 +113,7 @@ import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../issue-dependency-wakeups.js";
+import { buildIssueBlockersResolvedWakeIdempotencyKey, childCompletionSummaryFields } from "../issue-dependency-wakeups.js";
 import {
   persistActivity,
   publishActivity,
@@ -3039,9 +3039,7 @@ export async function commitNativeStatusDecision(input: {
                 completedChildIssueId: input.issueId,
                 ...childCompletionDelivery,
                 childIssueIds: parent.childIssueIds,
-                childIssueSummaries: parent.childIssueSummaries,
-                onboardingCompletion: parent.onboardingCompletion,
-                childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+                ...childCompletionSummaryFields(parent),
               }
             : null;
         const wakeId = await enqueueWake({
@@ -3100,17 +3098,13 @@ export async function commitNativeStatusDecision(input: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
           contextSnapshot: {
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
             childIssueIds: parent.childIssueIds,
-            childIssueSummaries: parent.childIssueSummaries,
-            onboardingCompletion: parent.onboardingCompletion,
-            childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+            ...childCompletionSummaryFields(parent),
           },
         });
         const reportDenial = await refusedWakePolicy(tx as unknown as Db, input.companyId, wakeId);
@@ -3123,11 +3117,7 @@ export async function commitNativeStatusDecision(input: {
             parentIssueId: parent.id,
             completedChildIssueId: input.issueId,
             ...childCompletionDelivery,
-            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : {
-              childIssueSummaries: parent.childIssueSummaries,
-              onboardingCompletion: parent.onboardingCompletion,
-              childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
-            }),
+            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : childCompletionSummaryFields(parent)),
           },
         });
       }
