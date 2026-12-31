@@ -10,7 +10,7 @@ import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "./issue-monitor
 import { EXIT_UNCONFIRMED, settleProgram } from "./sandbox-program-stop.fork.js";
 import { programDeadline, exceedsTrialHours } from "./sandbox-program-budget.fork.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { CHECK_MS, guestProgram, programLimits, programName, PROGRAM_DISABLED, PROGRAM_TAKEN, PROGRAM_LIMIT_MS, PROGRAM_SERVICE, ProgramRefusal, type Program } from "./sandbox-program.fork.js";
+import { CHECK_MS, guestProgram, programEnvironments, programLimits, programName, PROGRAM_DISABLED, PROGRAM_TAKEN, PROGRAM_LIMIT_MS, PROGRAM_SERVICE, ProgramRefusal, type Program } from "./sandbox-program.fork.js";
 
 export type ProgramBinding = { companyId: string; agentId: string; issueId: string; runId: string;
   workspaceRoot?: string; programLeaseId?: string | null; programRunner?: Pick<CommandManagedRuntimeRunner, "execute"> };
@@ -58,6 +58,7 @@ export async function reserveProgram(tx: Db, binding: ProgramBinding, task: type
       typeof m.warmSandboxIdleTimeoutMs !== "number" || m.warmSandboxIdleTimeoutMs <= 0 || m.sandboxStopAndRetain ||
       authority?.writerRunId !== runId || authority.location?.environmentId !== l.environmentId || authority.location.leaseId !== l.id || authority.location.providerLeaseId !== l.providerLeaseId ||
       authority.location.remoteCwd !== binding.workspaceRoot) throw new ProgramRefusal("A background test needs a reusable warm sandbox with a task folder");
+  if (!programEnvironments().has(l.environmentId)) throw new ProgramRefusal("Background programs are not available in this environment");
   const [held] = await tx.select({ now: sql<string>`floor(extract(epoch from clock_timestamp()) * 1000)`,
     total: sql<number>`count(distinct (${sandboxPrograms.provider}, ${sandboxPrograms.pluginId}, ${sandboxPrograms.providerLeaseId}))::int`,
     same: sql<boolean>`bool_or(${sandboxPrograms.provider} = ${l.provider} and ${sandboxPrograms.pluginId} = ${m.pluginId}

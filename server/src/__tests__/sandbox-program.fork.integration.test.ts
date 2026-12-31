@@ -278,6 +278,27 @@ describe.skipIf(process.platform !== "linux")("detached task monitor", () => {
       await expect(fs.stat(path.join(root, t.box.providerLeaseId, "scratch"))).rejects.toMatchObject({ code: "ENOENT" });
     } finally { process.env.PAPERCLIP_STILL_RUNNING = "3:32"; }
   });
+  it("starts nothing in an environment that isn't named, and lets an admitted program end", async () => {
+    const t = await startTurn(db, root), named = process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS!;
+    try {
+      const others = named.split(",").filter(id => id !== t.box.environmentId);
+      for (const [i, list] of [undefined, "", randomUUID(), others.join(","), `${named},*`, "*"].entries()) {
+        if (list === undefined) delete process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS; else process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS = list;
+        await fs.writeFile(path.join(t.workspaceRoot, `unnamed${i}.sh`), "echo unauthorized");
+        await expect(t.declare(`unnamed${i}`)).resolves.toMatchObject({ programStarted: false, message: expect.stringContaining("not available in this environment") });
+      }
+      expect(await jobs(t.box.issueId)).toHaveLength(0);
+      process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS = ` ${t.box.environmentId.toUpperCase()} , ${randomUUID()}`;
+      await fs.writeFile(path.join(t.workspaceRoot, "named.sh"), "echo authorized");
+      await expect(t.declare("named")).resolves.toMatchObject({ programStarted: true });
+      // Taken off the list afterwards: the result still comes.
+      delete process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS;
+      await t.finish(); await sweep(); await deliver();
+      const saved = await restoreSaved(db, root, t.workspaceId);
+      expect(await fs.readFile(path.join(saved.targetDir, "named.log"), "utf8")).toContain("authorized");
+      await issueService(db).update(t.box.issueId, { status: "done" }); await sweep(3);
+    } finally { process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS = named; }
+  });
   it("enforces both configured limits through the tool and saved file", async () => {
     const t = await startTurn(db, root);
     try {
@@ -543,7 +564,8 @@ describe.skipIf(process.platform !== "linux")("detached task monitor", () => {
     expect((await jobs(t.box.issueId))[0]?.outcome).toContain("exit code 0");
     const [task] = await db.select().from(issues).where(eq(issues.id, t.box.issueId));
     expect(task?.monitorNotes).toBe("another obligation");
-    await stopWarmSandboxesPastWindow(db, new Date(Date.now() + 600000));
+    // One page at a time, oldest first: the cases before this one left idle boxes behind.
+    for (let page = 0; page < 3; page++) await stopWarmSandboxesPastWindow(db, new Date(Date.now() + 600000));
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, t.leaseId));
     expect(lease?.status).toBe("pending_cleanup");
     await issueService(db).update(t.box.issueId, { status: "done" }); await sweep(3);

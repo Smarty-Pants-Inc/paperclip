@@ -78,6 +78,8 @@ export async function startTurn(db: Db, root: string, prior?: Box, warm = true, 
   runtime?: (box: Box) => EnvironmentRuntimeService) {
   const box = prior ?? { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), environmentId: randomUUID(), providerLeaseId: randomUUID() };
   const { companyId, issueId, agentId, environmentId, providerLeaseId } = box;
+  // Only a named environment may leave a program running; each made-up box is named here.
+  process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS = [...new Set([...(process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS ?? "").split(",").filter(Boolean), environmentId])].join(",");
   const prefix = `T${companyId.slice(0, 7)}`, runId = randomUUID();
   const allocation = path.join(root, providerLeaseId, "task");
   if (!prior) {

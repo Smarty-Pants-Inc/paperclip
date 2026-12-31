@@ -32,6 +32,13 @@ export function programLimits(value = process.env.PAPERCLIP_STILL_RUNNING) {
   return { count: Number(match[1]), bytes: Number(match[2]), company: Number(match[3] ?? 15), ...trial };
 }
 
+/** Which environments may leave a program running. Named, never "all but": unset, empty or malformed means none.
+ * Leave out every environment whose agents read text from outside. Asked at a start only, so a program already admitted ends as usual. */
+export function programEnvironments(value = process.env.PAPERCLIP_STILL_RUNNING_ENVIRONMENTS): ReadonlySet<string> {
+  const ids = (value ?? "").split(",").map(id => id.trim().toLowerCase());
+  return new Set(ids.every(id => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) ? ids : []);
+}
+
 // Only host-authored messages of this type may reach the model. Transport
 // errors, guest output and database details never become refusal text.
 export class ProgramRefusal extends Error {
