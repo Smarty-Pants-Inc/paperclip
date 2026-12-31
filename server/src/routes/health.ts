@@ -164,6 +164,8 @@ export function healthRoutes(
     databaseBackupHealth?: InspectDatabaseBackupHealthOptions;
     runtimeEnv?: CloudInstanceEnv;
     isWarmStandby?: () => boolean;
+    /** Keys of the enabled plugins whose worker does not run in this process. */
+    pluginKeysNotRunning?: () => Promise<string[]>;
   } = {
     deploymentMode: "local_trusted",
     deploymentExposure: "private",
@@ -483,6 +485,12 @@ export function healthRoutes(
       return;
     }
 
+    // Fork: a server can be up without an add-on it needs, for example the one that gives agents their computers. `status`
+    // keeps saying whether the server answers (pages and probes read it), so this is a warning.
+    const pluginKeysNotRunningPromise = opts.pluginKeysNotRunning?.().catch((error): string[] => {
+      logger.warn({ err: error }, "plugin health summary failed");
+      return [];
+    });
     const [
       settledBootstrap,
       settledDevServer,
@@ -511,12 +519,16 @@ export function healthRoutes(
     const interactiveDecisionViewsEnabled =
       settledExperimentalFeatures.status === "fulfilled"
       && settledExperimentalFeatures.value?.enableInteractiveDecisionViews === true;
-    const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
+    const pluginKeysNotRunning = await pluginKeysNotRunningPromise ?? [];
+    const pluginWarnings = pluginKeysNotRunning.length ? [{ code: "plugin_not_running",
+      message: exposeFullDetails ? `Enabled plugins that do not run on this server: ${pluginKeysNotRunning.join(", ")}.`
+        : "An enabled plugin does not run on this server." }] : [];
+    const warnings = [...databaseBackup?.warnings ?? [], ...pluginWarnings];
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
     if (!exposeFullDetails) {
       const redactedDatabaseBackup = databaseBackup ? redactedDatabaseBackupHealth(databaseBackup) : undefined;
-      const redactedWarnings = redactedDatabaseBackup?.warnings.length ? redactedDatabaseBackup.warnings : undefined;
+      const redactedWarnings = [...redactedDatabaseBackup?.warnings ?? [], ...pluginWarnings];
       res.json({
         status: healthStatus,
         deploymentMode: opts.deploymentMode,
@@ -527,7 +539,7 @@ export function healthRoutes(
         bootstrapStatus,
         bootstrapInviteActive,
         ...(redactedDatabaseBackup ? { databaseBackup: redactedDatabaseBackup } : {}),
-        ...(redactedWarnings ? { warnings: redactedWarnings } : {}),
+        ...(redactedWarnings.length ? { warnings: redactedWarnings } : {}),
         ...(devServer ? { devServer } : {}),
         // Token-authorized probe on an otherwise redacted response: the control
         // plane needs readiness without a board session, and nothing else about
@@ -561,7 +573,7 @@ export function healthRoutes(
       startupRecovery,
       nativeRecovery,
       ...(databaseBackup ? { databaseBackup } : {}),
-      ...(warnings ? { warnings } : {}),
+      ...(warnings.length ? { warnings } : {}),
       ...(devServer ? { devServer } : {}),
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
       ...(cloud ? { cloud } : {}),

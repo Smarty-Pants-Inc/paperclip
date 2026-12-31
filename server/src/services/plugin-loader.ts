@@ -34,8 +34,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { sql } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
+import { asc, inArray, sql } from "drizzle-orm";
+import { plugins, type Db } from "@paperclipai/db";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import type {
@@ -716,6 +716,14 @@ export interface PluginLoader {
   runtimePluginIds(): Iterable<string>;
   reconcileRuntime(pluginId: string, configCompanies?: ReadonlySet<string> | "all"): Promise<boolean>;
   /**
+   * With cross-process work: whether this process has lately tried to start the
+   * plugin's worker, which was late each time, and is still in its first series
+   * of tries. A run that needs the worker waits meanwhile instead of failing.
+   */
+  isRuntimeStartLate(pluginId: string): boolean;
+  /** Keys of the enabled plugins whose worker does not run in this process. */
+  pluginKeysNotRunning(): Promise<string[]>;
+  /**
    * With cross-process work, publish a package revision only together with its
    * plugin migrations and job declarations, because every process activates
    * the published revision without preparing it.
@@ -1266,6 +1274,8 @@ export function pluginLoader(
     activations: new Map<string, PluginLoadResult>(),
     operations: new Map<string, Promise<unknown>>(),
     reconciles: new Map<string, Promise<boolean>>(),
+    // Starts in a row whose worker missed the initialize deadline.
+    lateStarts: new Map<string, number>(),
   } : null;
   const localActivations = localRuntime?.activations;
 
@@ -1301,6 +1311,7 @@ export function pluginLoader(
       const { workerManager } = runtimeServices;
       const local = activations.get(pluginId)?.plugin;
       if (plugin?.status !== "ready") {
+        localRuntime.lateStarts.delete(pluginId);
         if (local || (plugin && workerManager.getWorker(pluginId))) {
           await teardownPluginRuntime(pluginId, (local ?? plugin)!.pluginKey, true);
         }
@@ -1337,6 +1348,24 @@ export function pluginLoader(
     });
     reconciles.set(pluginId, operation);
     return operation;
+  }
+
+  /**
+   * Start a late worker again by itself. The shared plugin row stays `ready`,
+   * because other processes may run the plugin, so nothing else would tell this
+   * process to try. It goes on at the longest delay for as long as the plugin
+   * is enabled: no other process can start this process's worker.
+   */
+  function retryLateLocalStart(pluginId: string, pluginKey: string) {
+    if (!localRuntime || shuttingDown) return;
+    const late = (localRuntime.lateStarts.get(pluginId) ?? 0) + 1;
+    localRuntime.lateStarts.set(pluginId, late);
+    const delayMs = activationTimeoutRetryDelaysMs[Math.min(late, activationTimeoutRetryDelaysMs.length) - 1];
+    if (delayMs === undefined) return;
+    log.warn({ pluginId, pluginKey, delayMs, late }, "plugin-loader: the local plugin worker started too late; trying again");
+    activationRetryScheduler.schedule(`plugin-activation:${pluginId}`, Date.now() + delayMs, () => {
+      trackActivationRecovery(() => reconcileRuntime(pluginId), "plugin-loader: starting a late plugin worker again failed", pluginId);
+    });
   }
 
   function trackActivationRecovery(work: () => Promise<unknown>, label: string, pluginId: string) {
@@ -2420,6 +2449,16 @@ export function pluginLoader(
     isRuntimeCurrent,
     runtimePluginIds: () => localRuntime ? new Set([...localRuntime.activations.keys(), ...localRuntime.operations.keys()]) : [],
     reconcileRuntime,
+    isRuntimeStartLate: (pluginId) => {
+      const late = localRuntime?.lateStarts.get(pluginId) ?? 0;
+      return late > 0 && late <= activationTimeoutRetryDelaysMs.length;
+    },
+    async pluginKeysNotRunning() {
+      if (!runtimeServices) return [];
+      const enabled = await db.select({ id: plugins.id, pluginKey: plugins.pluginKey }).from(plugins)
+        .where(inArray(plugins.status, ["ready", "error"])).orderBy(asc(plugins.installOrder));
+      return enabled.filter(plugin => !runtimeServices.workerManager.isRunning(plugin.id)).map(plugin => plugin.pluginKey);
+    },
     publishPreparedRevision: (pluginId, { manifest, packageRoot, ...options }) =>
       prepareAndPublishPluginPackage(pluginId, undefined, manifest, packageRoot, options),
     stopActivationTimeoutRecovery,
@@ -2828,6 +2867,7 @@ export function pluginLoader(
 
       const result = { plugin: activePlugin, success: true, registered };
       localActivations?.set(pluginId, result);
+      localRuntime?.lateStarts.delete(pluginId);
       return result;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
@@ -2895,6 +2935,7 @@ export function pluginLoader(
             "plugin-loader: failed to tear down partially-activated plugin runtime",
           );
         }
+        if (timedOut) retryLateLocalStart(pluginId, pluginKey);
       }
 
       return {
