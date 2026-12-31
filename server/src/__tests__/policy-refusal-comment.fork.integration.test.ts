@@ -80,6 +80,8 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     try {
       await request(app).post(`${url}/comments`).set("Authorization", `Bearer ${token}`).send({ body }).expect(201);
       await waitForCondition("person's message admitted", async () => (await wakes()).some(wake => wake.requestedByActorType === "user" && wake.runId));
+      // The run is saved before the route's own server looks for work. Let it look while starts are closed: it has no stand-in for the model.
+      await t.heartbeat.drainActiveRunExecutions();
     } finally { resetProcessRunAdmissionForTests(); }
     return t.drain();
   }
@@ -252,6 +254,8 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     try {
       await request(app).post(`${url}/comments`).set("Authorization", `Bearer ${key}`).send({ body: "Check the orange ledger" }).expect(201);
       await waitForCondition("person's message admitted", async () => (await wakes()).length > before);
+      // As in personWrites: the route's own server looks before starts open.
+      await t.heartbeat.drainActiveRunExecutions();
     } finally { resetProcessRunAdmissionForTests(); }
     const runs = await t.drain();
     expect(runs).toHaveLength(3);
