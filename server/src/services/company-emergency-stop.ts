@@ -564,7 +564,9 @@ export async function emergencyResumeCompany(
       .select({ id: companies.id, status: companies.status, pauseReason: companies.pauseReason })
       .from(companies)
       .where(eq(companies.id, companyId))
-      .for("update");
+      // Fork: the lock the update below takes anyway. FOR UPDATE would also wait for a start that is writing its sandbox down,
+      // and that one can be waiting for a task somebody else keeps locked.
+      .for("no key update");
     if (!existing) throw notFound("Company not found");
     if (existing.status === "archived") {
       throw unprocessable("Archived companies cannot be resumed via Emergency Resume; use the normal company unarchive flow.");
