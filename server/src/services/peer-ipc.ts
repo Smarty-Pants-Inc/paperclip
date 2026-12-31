@@ -25,7 +25,20 @@ export const PEER_IPC_HEADERS = {
   nonce: "x-paperclip-peer-nonce",
   bodySha256: "x-paperclip-peer-body-sha256",
   signature: "x-paperclip-peer-signature",
+  /** Only on large messages, and signed there: the length of the body, and the address it is sent to. */
+  bodyBytes: "x-paperclip-peer-body-bytes",
+  sentTo: "x-paperclip-peer-sent-to",
 } as const;
+
+/**
+ * All that a large message may carry: what our own sender sends, and what tracing adds there. Whatever else stands in it,
+ * such as X-Forwarded-For, Forwarded, X-Real-IP, Via or CF-Connecting-IP, was added by something in between.
+ */
+const LARGE_MESSAGE_HEADERS = new Set<string>([
+  ...Object.values(PEER_IPC_HEADERS),
+  "host", "connection", "content-type", "content-length", "accept", "accept-language", "accept-encoding", "sec-fetch-mode", "user-agent",
+  "traceparent", "tracestate", "baggage", "sentry-trace",
+]);
 
 export type ControllerProcessRole = "all" | "web" | "worker";
 
@@ -87,8 +100,12 @@ export type PeerBroadcastResult<TResult = unknown> = {
   results: PeerSendResult<TResult>[];
 };
 
+/** A kind of message that may be larger than the others. Both sides name it: the sender when it sends, the receiver with its handler. */
+export type LargePeerMessage = { maxBodyBytes: number };
+
 export type PeerSendOptions = {
   timeoutMs?: number;
+  large?: LargePeerMessage;
 };
 
 export type PeerIpcServiceOptions = {
@@ -437,6 +454,7 @@ function buildCanonicalSigningInput(input: {
   originBootId: string;
   topic: string;
   bodySha256: string;
+  large?: { bodyBytes: string; sentTo: string } | null;
 }): string {
   return [
     `v${PEER_IPC_PROTOCOL_VERSION}`,
@@ -447,6 +465,7 @@ function buildCanonicalSigningInput(input: {
     input.originBootId,
     input.topic,
     input.bodySha256,
+    ...(input.large ? [`bytes ${input.large.bodyBytes}`, `to ${input.large.sentTo}`] : []),
   ].join("\n");
 }
 
@@ -474,6 +493,16 @@ function singleHeaderValue(value: string | string[] | undefined): string | null 
     return value[0].trim();
   }
   return null;
+}
+
+/** It came from a private address to exactly this server's own one, just as our sender sends it. Whatever is missing or in doubt means no. */
+function cameDirectly(req: IncomingMessage, signed: { bodyBytes: string; sentTo: string }, ownUrl: string | null): boolean {
+  const from = req.socket.remoteAddress ?? "";
+  const names = req.rawHeaders.filter((_, at) => at % 2 === 0).map((name) => name.toLowerCase());
+  return ownUrl !== null && signed.sentTo === ownUrl && `http://${req.headers.host ?? ""}` === ownUrl
+    && (isIP(from) === 4 ? isAllowedIpv4(from) : isIP(from) === 6 && isAllowedIpv6(from))
+    && names.every((name) => LARGE_MESSAGE_HEADERS.has(name)) && new Set(names).size === names.length
+    && req.httpVersion === "1.1" && req.headers.connection === "keep-alive" && req.headers["content-length"] === signed.bodyBytes;
 }
 
 class BodyTooLargeError extends Error {
@@ -594,6 +623,7 @@ export interface PeerIpcService {
   registerTopicHandler<TPayload = unknown, TResult = unknown>(
     topic: string,
     handler: PeerTopicHandler<TPayload, TResult>,
+    large?: LargePeerMessage,
   ): () => void;
   sendToPeer<TResult = unknown>(
     db: Db,
@@ -636,6 +666,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
   const fetchImpl = options.fetchImpl ?? fetch;
 
   const topicHandlers = new Map<string, PeerTopicHandler<unknown, unknown>>();
+  const largeTopics = new Map<string, LargePeerMessage>();
   // Insertion-ordered bounded nonce cache; expired entries pruned lazily on insert (0 timers).
   const seenNonces = new Map<string, number>();
   let peerByBootCache = new WeakMap<Db, Map<string, CachedPeerEntry>>();
@@ -808,6 +839,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
     key: Buffer,
     localBootId: string,
     timeoutMs: number,
+    isLarge = false,
   ): Promise<PeerSendResult<TResult>> {
     const validated = parsePeerInternalUrl(peer.internalUrl, {
       env: resolveEnv(),
@@ -824,12 +856,14 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
 
     const timestamp = String(now());
     const nonce = randomBytes(16).toString("hex");
+    const large = isLarge ? { bodyBytes: String(bodyBuf.length), sentTo: validated.url } : null;
     const canonical = buildCanonicalSigningInput({
       timestamp,
       nonce,
       originBootId: localBootId,
       topic,
       bodySha256,
+      large,
     });
     const signature = computeSignature(key, canonical);
     const endpoint = `${validated.url}${PEER_IPC_MESSAGE_PATH}`;
@@ -846,6 +880,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
           [PEER_IPC_HEADERS.nonce]: nonce,
           [PEER_IPC_HEADERS.bodySha256]: bodySha256,
           [PEER_IPC_HEADERS.signature]: signature,
+          ...(large ? { [PEER_IPC_HEADERS.bodyBytes]: large.bodyBytes, [PEER_IPC_HEADERS.sentTo]: large.sentTo } : {}),
         },
         body: new Uint8Array(bodyBuf),
         redirect: "error",
@@ -919,7 +954,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       return { ok: false, bootId: targetBootId, reason: "missing_secret" };
     }
     const bodyBuf = Buffer.from(JSON.stringify(payload ?? null), "utf8");
-    if (bodyBuf.length > maxBodyBytes) {
+    if (bodyBuf.length > (sendOptions?.large?.maxBodyBytes ?? maxBodyBytes)) {
       return { ok: false, bootId: targetBootId, reason: "payload_too_large" };
     }
 
@@ -949,6 +984,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       key,
       localBootId,
       sendOptions?.timeoutMs ?? defaultTimeoutMs,
+      sendOptions?.large !== undefined,
     );
   }
 
@@ -1028,6 +1064,8 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
     const nonce = singleHeaderValue(req.headers[PEER_IPC_HEADERS.nonce]);
     const bodySha256Header = singleHeaderValue(req.headers[PEER_IPC_HEADERS.bodySha256]);
     const signatureHeader = singleHeaderValue(req.headers[PEER_IPC_HEADERS.signature]);
+    const bodyBytes = singleHeaderValue(req.headers[PEER_IPC_HEADERS.bodyBytes]);
+    const sentTo = singleHeaderValue(req.headers[PEER_IPC_HEADERS.sentTo]);
 
     if (
       version !== PEER_IPC_PROTOCOL_VERSION ||
@@ -1036,7 +1074,8 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       !timestamp || !TIMESTAMP_RE.test(timestamp) ||
       !nonce || !NONCE_RE.test(nonce) ||
       !bodySha256Header || !SHA256_HEX_RE.test(bodySha256Header) ||
-      !signatureHeader || !SHA256_HEX_RE.test(signatureHeader)
+      !signatureHeader || !SHA256_HEX_RE.test(signatureHeader) ||
+      (bodyBytes === null) !== (sentTo === null) || (bodyBytes !== null && !/^[1-9]\d{0,8}$/.test(bodyBytes))
     ) {
       sendJsonResponse(res, 401, { ok: false, error: "invalid_auth_headers" });
       return;
@@ -1057,6 +1096,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       originBootId,
       topic,
       bodySha256: bodySha256Header,
+      large: bodyBytes !== null && sentTo !== null ? { bodyBytes, sentTo } : null,
     });
     const expectedSignature = computeSignature(key, canonical);
     if (!timingSafeHexEqual(expectedSignature, signatureHeader)) {
@@ -1070,10 +1110,33 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       return;
     }
 
+    // The kind is signed, so from here on it is what the sender meant. Only a kind that this server's own handler
+    // was registered for as large gets more room, and never more than the length that was signed. A message sent as large
+    // to a server that doesn't know its kind as large is refused, so that a limit forgotten there can't drop these checks.
+    const large = largeTopics.get(topic);
+    let limit = maxBodyBytes;
+    if (large || bodyBytes !== null) {
+      const refuse = (status: number, error: string) => {
+        res.setHeader("connection", "close");
+        res.once("finish", () => req.destroy());
+        sendJsonResponse(res, status, { ok: false, error });
+      };
+      if (!large) return refuse(403, "not_a_large_kind");
+      if (bodyBytes === null || sentTo === null) return refuse(401, "length_not_signed");
+      if (!cameDirectly(req, { bodyBytes, sentTo }, resolveControllerInternalUrl(resolveEnv(), options.allowedOrigins))) return refuse(403, "not_sent_directly");
+      if (Number(bodyBytes) > large.maxBodyBytes) return refuse(413, "payload_too_large");
+      limit = Number(bodyBytes);
+    }
+
     let rawBody: Buffer;
     try {
-      rawBody = await readBoundedRawBody(req, maxBodyBytes);
+      rawBody = await readBoundedRawBody(req, limit);
+      if (large && rawBody.length !== limit) throw new Error("shorter_than_signed");
     } catch (error) {
+      if (large) {
+        res.setHeader("connection", "close");
+        res.once("finish", () => req.destroy());
+      }
       if (error instanceof BodyTooLargeError) {
         sendJsonResponse(res, 413, { ok: false, error: "payload_too_large" });
         return;
@@ -1137,15 +1200,19 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
   function registerTopicHandler<TPayload = unknown, TResult = unknown>(
     topic: string,
     handler: PeerTopicHandler<TPayload, TResult>,
+    large?: LargePeerMessage,
   ): () => void {
     if (!TOPIC_RE.test(topic)) {
       throw new Error(`Invalid peer IPC topic: ${topic}`);
     }
     const wrapped = handler as PeerTopicHandler<unknown, unknown>;
     topicHandlers.set(topic, wrapped);
+    if (large) largeTopics.set(topic, large);
+    else largeTopics.delete(topic);
     return () => {
       if (topicHandlers.get(topic) === wrapped) {
         topicHandlers.delete(topic);
+        largeTopics.delete(topic);
       }
     };
   }
@@ -1197,6 +1264,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
 
   function resetForTests(): void {
     topicHandlers.clear();
+    largeTopics.clear();
     seenNonces.clear();
     cachedSigningKey = null;
     invalidatePeerCache();
@@ -1227,8 +1295,9 @@ export function peerIpcConfigured(): boolean {
 export function registerPeerTopicHandler<TPayload = unknown, TResult = unknown>(
   topic: string,
   handler: PeerTopicHandler<TPayload, TResult>,
+  large?: LargePeerMessage,
 ): () => void {
-  return defaultPeerIpc.registerTopicHandler(topic, handler);
+  return defaultPeerIpc.registerTopicHandler(topic, handler, large);
 }
 
 export function sendToPeer<TResult = unknown>(
