@@ -13,12 +13,15 @@ type MonitorDetails = {
   nextCheckAt?: MonitorDate | null;
   attemptCount?: number | null;
   serviceName?: string | null;
+  notes?: string | null;
+  lastTriggeredAt?: MonitorDate | null;
   status?: "scheduled" | "triggered" | "cleared" | null;
 };
 
 type MonitorPolicy = {
   nextCheckAt?: MonitorDate | null;
   serviceName?: string | null;
+  notes?: string | null;
 };
 
 type ScheduledRetry = {
@@ -50,6 +53,9 @@ export interface DerivedMonitorState {
   nextCheckAt: MonitorDate | null;
   attemptCount: number;
   serviceName: string | null;
+  /** The note of the check, as it was written, and when the agent last checked back on this task, whatever for. */
+  note?: string;
+  lastCheckedAt?: MonitorDate | null;
 }
 
 export interface MonitorDateTimeFormatOptions {
@@ -208,32 +214,23 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
     (retryIsScheduled ? scheduledRetry?.scheduledRetryAttempt : null) ??
     0;
   const serviceName = runtimeMonitor?.serviceName ?? policyMonitor?.serviceName ?? null;
+  // The server writes the note of a provider's quota wait for itself. That isn't a check the agent booked.
+  const booked = serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
+  const details = {
+    source, nextCheckAt, attemptCount, serviceName,
+    note: booked ? (policyMonitor?.notes ?? runtimeMonitor?.notes)?.trim() : undefined,
+    lastCheckedAt: booked ? runtimeMonitor?.lastTriggeredAt : undefined,
+  } as const;
 
-  if (runtimeMonitor?.status === "cleared") {
-    return { state: "cleared", source, nextCheckAt, attemptCount, serviceName };
-  }
-
+  if (runtimeMonitor?.status === "cleared") return { state: "cleared", ...details };
   if (!hasMonitor && !retryIsScheduled) {
     return { state: "none", source, nextCheckAt: null, attemptCount: 0, serviceName: null };
   }
-  if (!nextCheckAt) {
-    return { state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled", source, nextCheckAt, attemptCount, serviceName };
-  }
 
-  const deltaMs = toTimestamp(nextCheckAt) - toTimestamp(now);
-  if (deltaMs <= -DUE_NOW_GRACE_MS) {
-    return { state: "overdue", source, nextCheckAt, attemptCount, serviceName };
-  }
-  if (deltaMs <= 0) {
-    return { state: "due-now", source, nextCheckAt, attemptCount, serviceName };
-  }
-  return {
-    state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled",
-    source,
-    nextCheckAt,
-    attemptCount,
-    serviceName,
-  };
+  const deltaMs = nextCheckAt ? toTimestamp(nextCheckAt) - toTimestamp(now) : null;
+  if (deltaMs !== null && deltaMs <= -DUE_NOW_GRACE_MS) return { state: "overdue", ...details };
+  if (deltaMs !== null && deltaMs <= 0) return { state: "due-now", ...details };
+  return { state: retryIsScheduled || attemptCount > 1 ? "retrying" : "scheduled", ...details };
 }
 
 function countdownCadence(nextCheckAt: MonitorDate): number {
