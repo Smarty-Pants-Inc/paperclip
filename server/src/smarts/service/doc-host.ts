@@ -1,6 +1,8 @@
 // The front thread's handle on one document thread (doc-thread.ts).
 import { Worker } from "node:worker_threads";
 
+import { kindOf } from "./kind-of.ts";
+
 export type OpenDoc = { doc: string; updates: Uint8Array<ArrayBuffer>[] };
 export type Call =
   | { op: "open"; document: string; docs: OpenDoc[] }
@@ -52,13 +54,13 @@ export class DocHost {
       for (const a of answers) {
         const w = this.open.get(a.id);
         this.open.delete(a.id);
-        if (a.error !== undefined) w?.reject(new Error(a.error));
+        if (a.error !== undefined) w?.reject(Object.assign(new Error("a document thread could not do it"), { code: a.error }));
         else w?.resolve(a.value);
       }
     });
     let code = "exit";
     this.worker.on("error", (err: NodeJS.ErrnoException) => {
-      code = err.code ?? err.message;
+      code = kindOf(err);
       this.fail();
     });
     // Its memory is free, and may be counted free, only once it has exited.

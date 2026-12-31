@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import pg from "pg";
 import * as Y from "yjs";
 
+import { kindOf } from "./kind-of.ts";
 import { LARGEST_BYTES } from "./memory.ts";
 import { metrics } from "./metrics.ts";
 import { RightLost, WriteRight } from "./write-right.ts";
@@ -89,7 +90,7 @@ export class SmartStore {
     this.right = new WriteRight(this.pool);
     // An idle client whose server went away emits here; without a listener the
     // process would exit. The next query opens a new connection.
-    this.pool.on("error", (err) => console.error("[smarts] idle database client error:", err.message));
+    this.pool.on("error", (err) => console.error("[smarts] idle database client error:", kindOf(err)));
   }
 
   async close() {
@@ -276,7 +277,7 @@ export class SmartStore {
     const client = await this.pool.connect();
     const started = performance.now();
     // Its connection may end under it. The query in progress says so as well, but without a listener the process would exit.
-    const ended = (err: Error) => console.error("[smarts] a save lost its database connection:", err.message);
+    const ended = (err: Error) => console.error("[smarts] a save lost its database connection:", kindOf(err));
     client.on("error", ended);
     let asked = false;
     try {
@@ -372,37 +373,68 @@ export class SmartStore {
     documentId: string,
     connectionId: string,
     liveConnectionIds: string[],
+    withdrawn: () => boolean,
   ): Promise<{ granted: boolean; done: boolean }> {
-    metrics.recordOtherWrite();
-    const res = await this.pool.query(
-      `update smart_documents set seed_state = 'granted', seed_connection_id = $2
-       where document_id = $1 and coalesce(seed_state, '') <> 'done'
-         and (seed_connection_id is null or seed_connection_id = $2 or not (seed_connection_id = any($3::uuid[])))
-       returning document_id`,
-      [documentId, connectionId, liveConnectionIds],
-    );
-    if (res.rowCount === 1) return { granted: true, done: false };
-    const state = await this.pool.query<{ seed_state: string | null }>("select seed_state from smart_documents where document_id = $1", [documentId]);
-    return { granted: false, done: state.rows[0]?.seed_state === "done" };
+    return this.asASave(documentId, withdrawn, async (client) => {
+      const res = await client.query(
+        `update smart_documents set seed_state = 'granted', seed_connection_id = $2
+         where document_id = $1 and coalesce(seed_state, '') <> 'done'
+           and (seed_connection_id is null or seed_connection_id = $2 or not (seed_connection_id = any($3::uuid[])))
+         returning document_id`,
+        [documentId, connectionId, liveConnectionIds],
+      );
+      if (res.rowCount === 1) return { granted: true, done: false };
+      const state = await client.query<{ seed_state: string | null }>("select seed_state from smart_documents where document_id = $1", [documentId]);
+      return { granted: false, done: state.rows[0]?.seed_state === "done" };
+    });
   }
 
   /** The holder says its seed is stored (every push acknowledged): the document is seeded for good. */
-  async markSeeded(documentId: string, connectionId: string): Promise<boolean> {
-    metrics.recordOtherWrite();
-    const res = await this.pool.query(
-      `update smart_documents set seed_state = 'done'
-       where document_id = $1 and seed_state = 'granted' and seed_connection_id = $2 returning document_id`,
-      [documentId, connectionId],
-    );
-    return res.rowCount === 1;
+  async markSeeded(documentId: string, connectionId: string, withdrawn: () => boolean): Promise<boolean> {
+    return this.asASave(documentId, withdrawn, async (client) => {
+      const res = await client.query(
+        `update smart_documents set seed_state = 'done'
+         where document_id = $1 and seed_state = 'granted' and seed_connection_id = $2 returning document_id`,
+        [documentId, connectionId],
+      );
+      return res.rowCount === 1;
+    });
   }
 
-  /** The holder left before its seed was stored: the next visitor may seed. */
+  /**
+   * One write beside the edits, on the terms of a save: the right to write, a document that is there and not locked (`mayWrite`),
+   * and `withdrawn`, asked last thing before COMMIT. If the connection ends during COMMIT, nobody is told that it was written; the
+   * page asks again, and what is stored by then answers.
+   */
+  private async asASave<T>(documentId: string, withdrawn: () => boolean, write: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    metrics.recordOtherWrite();
+    const client = await this.pool.connect();
+    const ended = (err: Error) => console.error("[smarts] a write lost its database connection:", kindOf(err));
+    client.on("error", ended);
+    try {
+      await client.query("begin");
+      await this.mayWrite(client, documentId);
+      const written = await write(client);
+      if (withdrawn()) throw new CommitWithdrawn("withdrawn before it was committed");
+      await client.query("commit");
+      return written;
+    } catch (err) {
+      await client.query("rollback").catch(() => undefined);
+      if (err instanceof RightLost) this.right.lost(err.message);
+      throw err;
+    } finally {
+      client.off("error", ended);
+      client.release();
+    }
+  }
+
+  /** The holder left before its seed was stored: the next visitor may seed. Also in a document that was locked meanwhile, but only while this process may write. */
   async releaseSeed(documentId: string, connectionId: string): Promise<boolean> {
     const res = await this.pool.query(
       `update smart_documents set seed_state = null, seed_connection_id = null
-       where document_id = $1 and seed_state = 'granted' and seed_connection_id = $2 returning document_id`,
-      [documentId, connectionId],
+       where document_id = $1 and seed_state = 'granted' and seed_connection_id = $2
+         and exists (select 1 from smart_writer where id = 1 and fence = $3 and expires_at > clock_timestamp()) returning document_id`,
+      [documentId, connectionId, this.right.number()],
     );
     if (res.rowCount === 1) metrics.recordOtherWrite();
     return res.rowCount === 1;

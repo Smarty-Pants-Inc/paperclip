@@ -16,6 +16,8 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 
+import { kindOf } from "./kind-of.ts";
+
 export const LASTS_S = 15;
 const RENEW_MS = 5_000;
 /** Asked for at the latest this long after somebody else's was to run out. */
@@ -107,7 +109,7 @@ export class WriteRight {
       if (res.rowCount === 0 && this.fence === fence) this.lost("it ran out, or another process has it");
     } catch (err) {
       // The database is away. Saves fail by themselves, and the row decides when it is back.
-      console.error("[smarts] the right to write wasn't renewed:", err instanceof Error ? err.message : err);
+      console.error("[smarts] the right to write wasn't renewed:", kindOf(err));
     }
   }
 
