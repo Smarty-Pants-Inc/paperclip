@@ -3,7 +3,7 @@
 // its own network namespace, files and runnerd. The provider can refuse one named file transfer, as it does with 429.
 import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
@@ -26,6 +26,7 @@ import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../
 import { resolveManagedInstructionsRoot } from "../../services/agent-instructions.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
+import { crossProcessServer } from "./cross-process-server.fork.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
 
 const sha = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -70,12 +71,33 @@ const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transc
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+const endless = existsSync(shared + "/hold-reply"); if (endless) renameSync(shared + "/hold-reply", shared + "/reply-held");
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
-  "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+  ...(endless ? ["--hold-turn"] : ["--terminal-result-file", shared + "/result.json"]), "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id;
+let thread = lines()[0]?.id, cut = false, atWork = false, stopping = false;
+// Who is at work leaves a trace, as a program does that writes into the folder.
+setInterval(() => { if (atWork) appendFileSync(shared + "/at-work", Date.now() + "\\n"); }, 250).unref();
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (cut && frame.method === "item/tool/call") {
+    child.stdin.write(JSON.stringify({ id: frame.id, result: { success: false, contentItems: [] } }) + "\\n");
+    return;
+  }
+  if (cut && frame.method === "turn/completed") {
+    cut = false;
+    frame.params.turn.status = "interrupted";
+    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+    return;
+  }
+  // An endless turn says nothing more after its start, until it is told to stop.
+  if (stopping && frame.method === "turn/completed") {
+    atWork = stopping = false;
+    frame.params.turn.status = "interrupted";
+    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+    return;
+  }
+  if (atWork && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -86,6 +108,10 @@ createInterface({ input: child.stdout }).on("line", line => {
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "thread/start") {
+    if (existsSync(shared + "/hold-next-start")) {
+      renameSync(shared + "/hold-next-start", shared + "/start-held");
+      return;
+    }
     thread = "talk-" + randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
@@ -107,16 +133,22 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    atWork = existsSync(shared + "/endless");
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
       if (!process.cwd().startsWith("/box/")) throw new Error("not in a disposable box");
       appendFileSync("month.txt", "March");
+    }
+    if (existsSync(shared + "/cut-next-turn")) {
+      renameSync(shared + "/cut-next-turn", shared + "/turn-cut");
+      cut = true;
     }
     if (existsSync(shared + "/hold-next-turn")) {
       renameSync(shared + "/hold-next-turn", shared + "/turn-held");
       return;
     }
   }
+  if (method === "turn/interrupt" && atWork) stopping = true;
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
 process.stdin.on("end", () => child.stdin.end());
@@ -155,17 +187,29 @@ function killAll(pid: number) {
   }
 }
 
-/** The Runners alive on the network of this box. */
+/** As a provider that keeps the memory: nothing runs, and everything goes on when the box wakes. */
+function freezeAll(pid: number, freeze: boolean) {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return;
+  for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && network(id) === own) {
+    try { process.kill(Number(id), freeze ? "SIGSTOP" : "SIGCONT"); } catch { /* already gone */ }
+  }
+}
+
+/** The Runners alive on the network of this box. A frozen one does nothing. */
 function runnersOf(pid: number): number {
   const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
   const own = network(pid);
   return !own || own === network(process.pid) ? 0 : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
-    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd")
+      && !/^State:\tT/m.test(readFileSync(`/proc/${id}/status`, "utf8")); } catch { return false; } })()).length;
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
-  const files = join(root, "files");
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean, cutOff: () => boolean, bootsAnew: () => boolean) {
+  const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
   await mkdir(files, { recursive: true });
+  await writeFile(bootId, readFileSync(kernelBootId));
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
@@ -175,7 +219,7 @@ createServer(outer => {
   outer.pipe(inner).pipe(outer);
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
 `);
-  const init = spawn("bwrap", [...boxArguments(files), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const init = spawn("bwrap", [...boxArguments(files), "--ro-bind", bootId, kernelBootId, "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
   const pid = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
     init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
@@ -194,13 +238,15 @@ createServer(outer => {
       end.on("error", () => { outer.destroy(); inner.destroy(); });
     }
     outer.pipe(inner).pipe(outer);
+    // What the Runner says still arrives. Once cut off, nothing more reaches it.
+    inner.on("data", () => { if (cutOff()) outer.unpipe(inner).resume(); });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, freeze: (on: boolean) => freezeAll(pid, on), runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -263,6 +309,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
+    /** A destroy only stops the box and says so, as Boat's plug-in does. */
+    destroyOnlyStops?: boolean;
+    /** True: the provider answers a destroy with an error, and the box runs on. */
+    destroyRefused?: () => boolean;
+    /** Asked at each word of a Runner. True: from then on nothing of the server reaches it. */
+    cutOff?: () => boolean;
+    /** A stopped box comes back with a new boot, as a real one does. */
+    bootsAnew?: boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
     refusePack?: (phase: "extract" | "reuse") => boolean | number;
@@ -270,6 +324,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** A stop keeps the programs in the box, asleep, and a wake lets them go on. */
+    freezes?: boolean;
+    /** Hears of each call, from every server, and can hold it. */
+    before?: (method: string, providerLeaseId: string | undefined) => void | Promise<void>;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
@@ -349,10 +407,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   const call = async (_plugin: string, method: string, params: any): Promise<unknown> => {
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
+    await provider.before?.(method, id);
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId), () => provider.cutOff?.() === true, () => provider.bootsAnew === true));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
@@ -363,12 +422,17 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       // File recovery exercises the provider's recorded folder. The other cases follow in build 18.
+      if (provider.freezes) boxOf(id).freeze(false);
       const remoteCwd = provider.reopenRecordedFolder ? params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME : HOME;
       return { providerLeaseId: id, metadata: { remoteCwd } };
     }
     if (method === "environmentReleaseLease") return undefined;
-    if (method === "environmentStopLease") {
-      boxOf(id).halt();
+    if (method === "environmentDestroyLease" && provider.destroyRefused?.()) {
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "destroy refused" });
+    }
+    if (method === "environmentStopLease" || method === "environmentDestroyLease" && provider.destroyOnlyStops) {
+      if (provider.freezes) boxOf(id).freeze(true);
+      else boxOf(id).halt();
       return { state: "stopped", providerLeaseId: id };
     }
     if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
@@ -419,16 +483,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
   registerAssignedMcpGateway(db, createToolGatewayService(db));
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
+  const endServer = await crossProcessServer(db, temporary.connectionString, heartbeat);
 
   const others: ChildProcess[] = [];
-  /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
-  async function otherServer() {
+  /** Another server on the same database, storage and provider: a process of its own, with its own disk. `sameDisk`: with this one's, as after a restart. */
+  async function otherServer(options: { sameDisk?: boolean } = {}) {
     const own = join(root, `server${others.length}`);
     await mkdir(join(own, "home"), { recursive: true });
     const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
       serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
-      env: { ...process.env, PAPERCLIP_HOME: join(own, "home"),
-        PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller"), NODE_EXTRA_CA_CERTS: join(root, "c"),
+      env: { ...process.env, ...(options.sameDisk ? {} : { PAPERCLIP_HOME: join(own, "home"), PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller") }), NODE_EXTRA_CA_CERTS: join(root, "c"),
         SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
     others.push(child);
     const asked = new Map<number, (error?: string) => void>();
@@ -438,7 +502,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       child.on("message", (message: any) => {
         if (message.ready) return resolve();
         if (message.asked) return asked.get(message.asked)?.(message.error);
-        void call(message.plugin, message.method, message.params).then(value => ({ value }),
+        void pluginWorkerManager.call(message.plugin, message.method, message.params).then(value => ({ value }),
           error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
           .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
       });
@@ -485,8 +549,18 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    /** The model's program takes the next request to open a conversation and gives no answer. */
+    holdNextStart: () => writeFile(join(shared, "hold-next-start"), ""),
+    startIsHeld: () => existsSync(join(shared, "start-held")),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    /** The provider ends the next turn by itself, before its answer. Nobody asked it to stop. */
+    cutNextTurn: () => writeFile(join(shared, "cut-next-turn"), ""),
+    /** The next program's reply has no end but a Stop. */ holdReply: () => writeFile(join(shared, "hold-reply"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    /** Every turn from now on works until it is told to stop, or answers as before. */
+    endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
+    /** When an endless turn was at work, every quarter of a second. */
+    atWork: async () => existsSync(join(shared, "at-work")) ? (await readFile(join(shared, "at-work"), "utf8")).trim().split("\n").map(Number) : [],
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
@@ -508,6 +582,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       }
       await heartbeat.drainActiveRunExecutions();
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup", forceStopUnsettled: true } as never).catch(() => undefined);
+      await endServer();
       for (const box of boxes.values()) await box.stop();
       https.globalAgent.destroy(); https.globalAgent = agent; setDefaultCACertificates(authorities);
       for (const item of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {

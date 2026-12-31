@@ -16,6 +16,7 @@ import type { OAuthCredentialStore } from "./credential-store.js";
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { connectionRemovedOrSignInCancelled, lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { savedConnectionAccess } from "../profiles/taken-away-access.fork.js";
 
 type Dependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
@@ -381,7 +382,12 @@ async function finalizeOAuthAccess(
     // access-finalization step of the same gallery setup flow (Apps and inline
     // task cards both reach it), hence `gallery`.
     emitConnectionUpdated(connection, preFinalizeLifecycle, "gallery");
-    const catalog = await db
+    // Fork: the sign-in that came before has already set the actions, or left them as a person saved them. A task's
+    // request then only adds who may use the app; it never turns back on what was taken away.
+    const savedAccess = requestingAgentId ? await savedConnectionAccess(db, connection) : "never_saved";
+    if (savedAccess === "taken_away")
+      throw conflict("Access to this app was taken away. Give it back on the app's Permissions page before using it for the task.");
+    const catalog = savedAccess === "in_force" ? [] : await db
       .select()
       .from(toolCatalogEntries)
       .where(
