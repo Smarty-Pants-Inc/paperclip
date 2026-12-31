@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFin
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { answerStartsNoRun } from "./question-interaction-answers.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
@@ -385,11 +386,22 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+      noted: sql<boolean>`${heartbeatRuns.resultJson} ? 'steeredWakeReleasePending'`,
       contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "conversationSessionGeneration"]) })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
     if (!run) return [];
+    if (run.noted) {
+      // A blocked wake must not occupy the recovery worker indefinitely. Keep a shorter site timeout.
+      await tx.execute(sql`select set_config('lock_timeout', '500ms', true)
+        where current_setting('lock_timeout')::interval not between interval '1 ms' and interval '500 ms'`);
+      // Invisible until this entire transaction commits, including the no-op paths (Stop, already
+      // answered, deleted). A failed attempt rolls back the removal along with all its wake writes.
+      await notifyQueuedRunDispatch(tx, { companyId: run.companyId, agentId: run.agentId });
+      await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - 'steeredWakeReleasePending'` })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId)));
+    }
     const context = record(run.contextSnapshot);
     const chatId = typeof context.issueId === "string" ? context.issueId : null;
     // Input an earlier turn of this chat held on its own card comes back once if that card has since closed unanswered.
@@ -440,6 +452,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const covered = await tx.execute(sql`select ${steeredReplyCoversSql({ companyId: sql`${input.companyId}::uuid`, issueId: sql`${message.issueId}::uuid`, runId: sql`${run.id}::uuid`,
         agentId: sql`${run.agentId}::uuid`, commentId: sql`${ack.commentId}::text`, ackAt: sql`${ack.acknowledgedAt.toISOString()}::timestamptz` })} as covered`);
       if (covered[0]?.covered === true) continue;
+      // A later answer or Stop retires the original debt too. Check even if a competing pass
+      // already cleared the note while we waited for the run lock.
+      if (generation != null && chatId && !(await unansweredHandedInputs(tx, input.companyId, chatId, [ack.commentId])).length) continue;
       // The run's own card was asked after the model read this message (ownCardTakingUpSql). An answered card took the
       // message up, and its answer is the reply (as for a first-turn join, queued-comment-delivery.ts firstTurnJoinAnsweredSql):
       // sent again, it would be done twice. A card that still waits holds the message: no run starts for it before the

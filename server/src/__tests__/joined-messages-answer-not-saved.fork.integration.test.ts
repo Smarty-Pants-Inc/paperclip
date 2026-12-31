@@ -2,10 +2,15 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
+import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { settleNativeTerminalWake } from "../services/native-runtime/native-run-projection.js";
+import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { releaseUncoveredSteeredWakes } from "../services/steered-wake-release.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -20,16 +25,17 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     temporary = await startEmbeddedPostgresTestDatabase("answer-not-saved-");
     db = createDb(temporary.connectionString); other = createDb(temporary.connectionString);
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true"); registerControllerInstanceDb(other);
+    await db.insert(authUsers).values({ id: "person", name: "Owner", email: "garden@example.test", createdAt: new Date(), updatedAt: new Date() });
   }, 120_000);
   afterAll(async () => { resetControllerInstanceLeaseForTests(); vi.unstubAllEnvs(); for (const pool of [db, other]) await pool?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
 
-  async function turnEnded(status: "succeeded" | "failed" = "succeeded") {
+  async function turnEnded(status: "succeeded" | "failed" = "succeeded", options: { unread?: boolean; noWaiter?: boolean } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "person", runId = randomUUID(), server = randomUUID(), began = Date.now() - 300_000, names = new Map<string, string>();
     const at = (seconds: number) => new Date(began + seconds * 1_000);
     await db.insert(companies).values({ id: companyId, name: "Garden", issuePrefix: companyId.slice(0, 8) });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Gardener", status: "running", adapterType: "process" });
+    const [agent] = await db.insert(agents).values({ id: agentId, companyId, name: "Gardener", status: "running", adapterType: "process" }).returning();
     const [issue] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId,
-      conversationState: "active" }).returning();
+      responsibleUserId: userId, conversationState: "active" }).returning();
     const issueId = issue!.id;
     const say = async (name: string, second: number, wakeStatus?: string) => {
       const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: name, createdAt: at(second), updatedAt: at(second) }).returning();
@@ -46,6 +52,7 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
       for (const [index, [name, queueId]] of Object.entries(wakes).entries()) {
         const id = names.get(name)!;
         acks[id] = { status: "acknowledged", queueId, turnId: "turn-1", acknowledgedAt: at(60 + index).toISOString(), afterEventSeq: 10 };
+        if (options.unread && name === "leeks" && run === runId) continue; // ACK cancelled its wake, but it never entered.
         await db.insert(heartbeatRunEvents).values({ companyId, runId: run, agentId, seq: 11 + index, eventType: "item.started", sourceEventId: `${run}:${11 + index}`,
           payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${id}`, payload: { kind: "userMessage" } } } });
       }
@@ -80,8 +87,31 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await joins(runId, { peas: await say("peas", 30, "cancelled"), leeks: await say("leeks", 40, "cancelled") });
     // The opening has an answer of its own from before; these cases are about the messages that joined.
     await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body: "Beans go north.", createdAt: at(20) });
-    await say("roses", 110, "deferred_issue_execution");
+    if (!options.noWaiter) await say("roses", 110, "deferred_issue_execution");
+    const deps = createHeartbeatQueueTestDependencies(other);
+    deps.getAgent.mockResolvedValue(agent!);
+    deps.instanceSettings.getExperimental.mockResolvedValue({ enableAgentChat: true } as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    deps.isRunAdmissionClosed = () => true; // Hold provider dispatch, not admission or recovery.
+    deps.releaseIssueExecutionAndPromote.mockImplementation((source, input) => release(other, source.id, input));
+    const queue = createHeartbeatQueue(other, deps);
     return { companyId, agentId, issueId, runId, names, joins, savesIn: saves, release, saves: (...answers: string[][]) => saves(runId, ...answers), ownEnd: () => release(db, runId),
+      pass: () => queue.resumeDeferredExecutionReceipts({ companyId, onError: err => { throw err; } }),
+      queue,
+      async send() {
+        await say("garlic", 200);
+        const commentId = names.get("garlic")!;
+        return queue.enqueueWakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user",
+          requestedByActorId: userId, idempotencyKey: `conversation-comment:${commentId}`, payload: { issueId, commentId } });
+      },
+      async result() {
+        const [row] = await other.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        return row!.resultJson!;
+      },
+      async leeks() {
+        const [wake] = await other.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${names.get("leeks")}`)));
+        return wake!;
+      },
       serverDies: () => db.update(controllerInstances).set({ stoppedAt: new Date() }).where(eq(controllerInstances.bootId, server)),
       async otherServerPasses() {
         await recoveryService(other, { enqueueWakeup: vi.fn(), liveRunExecutions: new Set<string>() }).sweepStaleIssueLocks({ companyId, issueId });
@@ -132,6 +162,122 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     await turn.otherServerPasses();
     if (why.includes("died")) { await turn.serverDies(); await turn.otherServerPasses(); } else await turn.ownEnd();
     expect(await turn.done()).toEqual(["peas", "leeks", "roses"]);
+  }, 60_000);
+
+  it("fault: a locked unread wake keeps its place even after local retries run out", async () => {
+    const turn = await turnEnded("succeeded", { unread: true });
+    await turn.otherServerPasses(); await turn.saves(["peas"]);
+    const wake = await turn.leeks();
+    const owner = createDb(temporary.connectionString, { maxConnections: 1 });
+    try {
+      await owner.execute(sql`set lock_timeout = '50ms'`);
+      await other.transaction(async tx => {
+        await tx.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)).for("update");
+        await turn.release(owner, turn.runId);
+        expect(await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, turn.companyId)), "roses must wait").toHaveLength(1);
+        expect((await turn.result()).steeredWakeReleasePending).toBe(true);
+      });
+    } finally { await owner.$client.end(); }
+    expect((await turn.leeks()).status).toBe("cancelled");
+    await turn.pass(); await turn.pass();
+    expect(await turn.done()).toEqual(["leeks", "roses"]);
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+  }, 60_000);
+
+  it("restarts the whole release on deadlock and lock timeout, succeeding on the fourth try", async () => {
+    const turn = await turnEnded();
+    await turn.saves(["peas"]);
+    // A sequence survives rollback. Fail three writes in PostgreSQL, with no race against a timer.
+    await db.execute(sql`create sequence release_attempt`);
+    await db.execute(sql`create function busy_wake() returns trigger language plpgsql as $$
+      declare attempt bigint := nextval('release_attempt'); begin
+        if attempt = 1 then raise deadlock_detected; end if;
+        if attempt < 4 then raise lock_not_available; end if;
+        return new; end $$`);
+    await db.execute(sql`create trigger busy_wake before update on agent_wakeup_requests for each row
+      when (old.status = 'cancelled' and new.status = 'deferred_issue_execution') execute function busy_wake()`);
+    try {
+      await turn.ownEnd();
+      expect(Number((await db.execute(sql`select last_value from release_attempt`))[0]!.last_value)).toBe(4);
+    } finally { await db.execute(sql`drop trigger busy_wake on agent_wakeup_requests`); }
+    expect(await turn.done()).toEqual(["leeks", "roses"]);
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+  }, 60_000);
+
+  it("gap: sending again during the save cannot start even the earlier waiter when the owner never releases", async () => {
+    const turn = await turnEnded("succeeded", { unread: true });
+    await turn.otherServerPasses();
+    await turn.send();
+    expect(await turn.done(), "no fresh admission or recursive promotion").toEqual([]);
+    expect((await turn.result()).steeredWakeReleasePending).toBe(true);
+    await turn.saves(["peas"]); // No ownEnd, and no second call naming the original run.
+    await turn.pass();
+    expect(await turn.done()).toEqual(["leeks", "roses", "garlic"]);
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+  }, 60_000);
+
+  it("recovers on worker restart when the owner dies before any pass and there is no deferred wake", async () => {
+    const turn = await turnEnded("succeeded", { unread: true, noWaiter: true });
+    await db.transaction(async tx => {
+      const [ended] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, turn.runId)).for("update");
+      await settleNativeTerminalWake(tx as unknown as typeof db, ended!);
+    });
+    await turn.serverDies();
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: other, canRun: () => true, canReconcile: () => true, onError: err => { errors.push(err); } });
+    try {
+      const worker = registerDeferredReceiptWork(other, coordinator, {
+        schedulingSuppressed: async () => false, settleTaskChat: async () => {}, createNativeBatch: () => async () => {},
+        resume: scope => turn.queue.resumeDeferredExecutionReceipts(scope),
+      }, () => true);
+      await worker.ready;
+      await vi.waitFor(async () => expect((await turn.leeks()).status).not.toBe("cancelled"), { timeout: 5_000 });
+    } finally { await coordinator.stop(); }
+    expect(errors).toEqual([]);
+    expect(await turn.done()).toEqual(["peas", "leeks"]);
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+  }, 60_000);
+
+  it("clears a skipped release after the answer arrives without giving either wake back", async () => {
+    const turn = await turnEnded();
+    await turn.otherServerPasses(); await turn.saves(["peas", "leeks"]);
+    expect((await turn.result()).steeredWakeReleasePending).toBe(true);
+    await turn.pass();
+    expect(await turn.done()).toEqual(["roses"]);
+    expect((await turn.leeks()).status).toBe("cancelled");
+    const result = await turn.result();
+    expect(result).not.toHaveProperty("steeredWakeReleasePending");
+    expect(result).not.toHaveProperty("steeredWakeReleases");
+    expect(result).toHaveProperty("presentationDecision");
+  }, 60_000);
+
+  it.each([false, true])("an older server ignored the note and finished a newer turn (answered meanwhile: %s)", async answered => {
+    const turn = await turnEnded("succeeded", { unread: true }), { companyId, agentId, issueId } = turn;
+    await turn.otherServerPasses(); await turn.saves(["peas"]);
+    // Old writer: no mark or new release code. Its newer terminal row hides the original from latest-run recovery.
+    const [later] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+      startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId, conversationSessionGeneration: 0 } }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: later!.id, phase: "committed" });
+    if (answered) { await turn.joins(later!.id, { leeks: null }); await turn.savesIn(later!.id, ["leeks"]); }
+    await turn.release(other, later!.id);
+    expect(await turn.done(), "another run's drain cannot pass the mark").toEqual([]);
+    await turn.pass();
+    expect(await turn.done()).toEqual(answered ? ["roses"] : ["leeks", "roses"]);
+    if (answered) expect((await turn.leeks()).status).toBe("cancelled");
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+  }, 60_000);
+
+  it("an old note stops holding admission but is still checked and cleared", async () => {
+    const turn = await turnEnded("succeeded", { noWaiter: true });
+    await turn.otherServerPasses(); await turn.saves(["peas", "leeks"]);
+    await db.update(heartbeatRuns).set({ finishedAt: sql`now() - interval '16 minutes'`,
+      resultJson: sql`${heartbeatRuns.resultJson} || '{"steeredWakeReleasePending":true}'::jsonb` }).where(eq(heartbeatRuns.id, turn.runId));
+    await turn.send();
+    expect(await turn.done()).toEqual(["garlic"]);
+    expect((await turn.result()).steeredWakeReleasePending).toBe(true);
+    await turn.pass();
+    expect(await turn.result()).not.toHaveProperty("steeredWakeReleasePending");
+    expect(await turn.done()).toEqual([]);
   }, 60_000);
 
   it("don't start when they were given back too early and he has answered them since, unless the person changed one", async () => {
