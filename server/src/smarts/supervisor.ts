@@ -21,6 +21,8 @@ export type SmartsAddress = { port: number; secret: string };
 const MEMORY_MB = 512;
 /** The process saves and closes everything within 5 seconds of being told to stop; then it is ended. */
 const STOP_MS = 5_000;
+/** Whoever locks a document waits this long for its draft to be finished. */
+const FINISH_MS = 3_000;
 /** After it ended by itself: again after this long, then twice as long, up to the last. */
 const AGAIN_MS = 1_000;
 const AGAIN_MAX_MS = 30_000;
@@ -53,6 +55,9 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
   let failures = 0;
   let again: NodeJS.Timeout | null = null;
   let turn: Promise<void> = Promise.resolve();
+  let saveVersions: () => Promise<void> = async () => undefined;
+  const asked = new Map<number, () => void>();
+  let lastAsked = 0;
 
   function launch() {
     if (child || ended || !wanted) return;
@@ -89,6 +94,8 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
     started.on("message", (msg: FromService) => {
       if (child !== started) return;
       if (msg.t === "listening") address = { port: msg.port, secret };
+      if (msg.t === "version" || msg.t === "ready") void saveVersions();
+      if (msg.t === "finished") asked.get(msg.id)?.();
       if (msg.t === "failed") log.error({ why: msg.why }, "Smarts could not start");
       if (msg.t !== "ready") return;
       ready = true;
@@ -103,6 +110,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       if (child === started) {
         child = null;
         address = null;
+        for (const go of asked.values()) go();
       }
       if (ended || !wanted) return;
       failures = ready ? 0 : failures + 1;
@@ -148,6 +156,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       state = "off";
       failures = 0;
       await shut({ t: "switched-off" });
+      await saveVersions();
     }).catch((err) => log.error({ err }, "the switch for Smarts could not be read"));
     return turn;
   }
@@ -156,11 +165,29 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
     look,
     state: () => state,
     address: () => address,
-    /** Everything that has arrived is saved; then the process ends. At most 5 seconds. */
+    /** How the finished versions that the process has made are saved (versions.ts). */
+    saveVersionsBy(save: () => Promise<void>) {
+      saveVersions = save;
+    },
+    /** What is in this document's draft now is its last finished version when this returns: at most FINISH_MS later, or without it if the process doesn't answer. */
+    async finish(documentId: string) {
+      const running = child;
+      if (!running?.connected || state !== "ready") return;
+      const id = ++lastAsked;
+      await new Promise<void>((resolve) => {
+        const patience = setTimeout(resolve, FINISH_MS);
+        asked.set(id, () => (clearTimeout(patience), resolve()));
+        running.send({ t: "finish", id, documentId } satisfies ToService, () => undefined);
+      });
+      asked.delete(id);
+      await saveVersions();
+    },
+    /** Everything that has arrived is saved; then the process ends, after at most 5 seconds. What it has finished is saved too, with all that follows. */
     async stop() {
       ended = true;
       await shut({ t: "stop" });
       state = "off";
+      await saveVersions();
     },
   };
 }

@@ -571,11 +571,11 @@ export class Room implements memory.Tenant {
     for (const c of [...this.conns]) this.cut(c, close);
   }
 
-  /** Once everything that has arrived so far is saved or refused. */
+  /** Once everything that has arrived so far is saved or refused. It only looks on: two who wait here at once would else wait for each other, for ever. */
   async settled() {
     while (this.arriving.size || this.jobs > 0 || this.pending.length) {
       await Promise.all(this.arriving);
-      await this.run(async () => undefined);
+      await this.chain;
     }
   }
 

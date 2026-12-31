@@ -365,7 +365,7 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
-    }, options: { initialTaskCreation?: boolean } = {}) => {
+    }, options: { initialTaskCreation?: boolean; /** The finished version of a Smart that this text is (smarts/not-smart.ts). */ finishedSmart?: string } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
         .select({
@@ -437,7 +437,7 @@ export function documentService(db: Db) {
           });
 
           if (existing) {
-            await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId));
+            await assertNotSmart(tx, existing.id, Boolean(input.createdByAgentId), options.finishedSmart ? { versionId: options.finishedSmart, text: input } : undefined);
             if (existing.lockedAt) {
               if (input.lockedDocumentStrategy === "create_new_document") {
                 const issueDocumentKeys = await tx

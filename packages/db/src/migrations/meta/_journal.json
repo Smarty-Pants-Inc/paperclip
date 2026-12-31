@@ -4278,6 +4278,13 @@
       "when": 1798675200024,
       "tag": "0654_smarts",
       "breakpoints": true
+    },
+    {
+      "idx": 659,
+      "version": "7",
+      "when": 1798675200029,
+      "tag": "0659_smart_versions",
+      "breakpoints": true
     }
   ]
 }

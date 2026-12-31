@@ -21,6 +21,7 @@ import { WebSocketServer } from "ws";
 import { type FromService, SECRET_HEADER, type ToService } from "../messages.ts";
 import { Access } from "./access.ts";
 import { Door, type SignIn } from "./door.ts";
+import { Finisher } from "./finish.ts";
 import { History } from "./history.ts";
 import * as memory from "./memory.ts";
 import { metrics } from "./metrics.ts";
@@ -57,13 +58,18 @@ const fail = (why: string, code = 1): never => {
   process.exit(code);
 };
 
+/** How a page says that its person went back or opened something else; a closed tab says 1001. Anything else is a lost connection. */
+const LEFT = (code: number, reason: string) => code === 1000 || code === 1001 || code === 1005 || (code === 4000 && reason === "left") || code === CLOSE.noAccess.code;
+
 let stop: ((close: { code: number; say: string }) => Promise<void>) | null = null;
+let finish: ((documentId: string) => Promise<unknown>) | null = null;
 process.on("message", (msg: ToService) => {
   if (msg.t === "start") void start(msg).catch((err) => {
     const why = err instanceof Error ? err.message : String(err);
     tell({ t: "failed", why });
     fail(`could not start: ${why}`);
   });
+  if (msg.t === "finish") void Promise.resolve(finish?.(msg.documentId)).finally(() => tell({ t: "finished", id: msg.id }));
   if (msg.t === "stop") void stop?.(CLOSE.restarting);
   if (msg.t === "switched-off") void stop?.(CLOSE.switchedOff);
 });
@@ -118,6 +124,25 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     }
     return room;
   };
+
+  const finisher = new Finisher({
+    store,
+    page: PAGE,
+    settled: async (documentId) => rooms.get(documentId)?.settled(),
+    withRight: async (work) => {
+      opening += 1;
+      try {
+        await store.right.take();
+        return await work();
+      } finally {
+        opening -= 1;
+        if (rooms.size === 0) letGoOfRight();
+      }
+    },
+    tell: () => tell({ t: "version" }),
+  });
+  store.onSaved = (documentId, docId) => finisher.saved(documentId, docId);
+  finish = (documentId) => finisher.finish(documentId);
 
   const expected = Buffer.from(secret);
   const isServer = (req: http.IncomingMessage) => {
@@ -208,7 +233,11 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
         if (!msg || typeof msg !== "object") return conn.send({ t: "error", error: "bad json" });
         room.handle(conn, msg);
       });
-      ws.on("close", () => room.leave(conn));
+      finisher.came(documentId, you.id);
+      ws.on("close", (code, reason) => {
+        room.leave(conn);
+        if (!stopping) void finisher.went(documentId, you.id, { left: LEFT(code, reason.toString()), typed: conn.editedAt > 0, empty: () => !rooms.get(documentId)?.conns.size });
+      });
       ws.on("error", () => ws.terminate());
     });
   }
@@ -236,6 +265,9 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     // What was on its way comes before their end of the connection. It is saved too, though nobody is left to confirm it to.
     await Promise.race([gone, new Promise((go) => setTimeout(go, FAREWELL_MS))]);
     await Promise.all([...rooms.values()].map((r) => r.settled()));
+    // Switched off, everybody sees the last finished version, so that has to be what is there now. A restart is no reason to finish anything.
+    if (close.code === CLOSE.switchedOff.code) await finisher.all();
+    finisher.end();
     await store.right.end();
     await store.close();
     process.exit(0);
@@ -249,6 +281,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
   const newest = await store.pool.query<{ id: string }>("select document_id as id from smart_updates order by seq desc limit 1");
   if (newest.rows[0]) await store.load(newest.rows[0].id, PAGE);
   opening -= 1;
+  await finisher.catchUp();
   if (rooms.size === 0) letGoOfRight();
   tell({ t: "ready" });
 }
