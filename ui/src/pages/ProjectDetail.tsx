@@ -309,7 +309,7 @@ function ProjectIssuesList({ projectId, companyId, tasks }: {
         issues={issues}
         wholeCollection={wholeCollection}
         isLoading={!hasRows}
-        isLoadingMoreIssues={loadingMore || (issuesQuery.isError && issuesQuery.isFetching)}
+        isLoadingMoreIssues={loadingMore || (issuesQuery.isError && issuesQuery.isFetching)} // query-error-ok: loaded rows are drawn first; this only marks a running retry
         hasMoreIssues={issuesQuery.hasNextPage && !issuesQuery.isError}
         onLoadMoreIssues={loadMoreIssues}
         loadMoreIssuesError={issuesQuery.error}
