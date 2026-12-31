@@ -1806,6 +1806,7 @@ describe("issue comment reopen routes", () => {
         authorType: "user",
         authorizationReason: "allow_board_actor",
         clientRequestId: undefined,
+        message: { commentOnly: false, held: false, note: undefined, reopen: undefined, request: false },
         mirrorToSlack: true,
         presentation: {
           kind: "system_notice",
