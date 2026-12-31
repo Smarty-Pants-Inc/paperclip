@@ -44,6 +44,7 @@ export type PreResolvedSandboxTargetConfig = {
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { getEnvironmentDriverTraits } from "./environment-driver-traits.js";
 import { markOwnSandboxStop } from "./own-sandbox-stop.fork.js";
+import { sendRepeatableCommand } from "./repeatable-sandbox-command.fork.js";
 
 export const DEFAULT_SANDBOX_REMOTE_CWD = "/tmp";
 
@@ -567,7 +568,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
                 };
                 let result;
                 try {
-                  result = await input.environmentRuntime!.execute({
+                  const send = (timeoutMs: number | undefined) => input.environmentRuntime!.execute({
                     environment: input.environment as Environment,
                     lease: input.lease!,
                     command: commandInput.command,
@@ -575,7 +576,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
                     cwd: commandInput.cwd ?? remoteCwd,
                     env: commandInput.env,
                     stdin: commandInput.stdin,
-                    timeoutMs: commandInput.timeoutMs,
+                    timeoutMs,
                     commandTimeoutMs: commandInput.commandTimeoutMs,
                     onLog: commandInput.onLog ? onIncrementalLog : undefined,
                     // The ACP process session bridge sets `useSession` so its
@@ -591,6 +592,10 @@ export async function resolveEnvironmentExecutionTarget(input: {
                     // over `forceSession` and over the active-step selection.
                     bypassSession: commandInput.bypassSession,
                   });
+                  const label = commandInput.args?.[2];
+                  result = commandInput.repeatAfterMs === undefined ? await send(commandInput.timeoutMs) : await sendRepeatableCommand({
+                    runId: input.lease!.heartbeatRunId, label: label && /^paperclip-[a-z-]{1,60}$/.test(label) ? label : null,
+                    repeatAfterMs: commandInput.repeatAfterMs, timeoutMs: commandInput.timeoutMs }, send);
                 } catch (error) {
                   // The provider execution threw. Mark the span failed with the
                   // measured wall time, then rethrow the original error unchanged.
