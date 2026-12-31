@@ -298,9 +298,9 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
  * queued comment waits for the company's Resume, as after any other pause. A chat receipt and an Interrupt's queue keep
  * their own way back. Call it in the STOP's transaction, before it cancels, and leave out what keptByCompanyStopSql names.
  */
-export async function saveCompanyStopMessages(tx: Db, companyId: string) {
+export async function saveCompanyStopMessages(tx: Db, companyId: string, requestIds?: string[]) {
   const rows = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-    personWaitingCommentSql, sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+    requestIds ? inArray(agentWakeupRequests.id, requestIds) : undefined, personWaitingCommentSql, sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId' and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`))
     .orderBy(asc(agentWakeupRequests.id)).for("update");
   if (!rows.length) return;
