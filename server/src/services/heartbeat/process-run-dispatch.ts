@@ -1,9 +1,11 @@
-import { and, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentTaskSessions, controllerInstances, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
-import { currentControllerBootId } from "../controller-process-identity.js";
+import { currentControllerBootId, sameProcessSpace } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { liveWarmSessionOwnerRetryAt } from "../native-runtime/native-restart-recovery.js";
+import { boundRunIssueId, boundRunIssueIdSql } from "../run-task-binding.js";
 import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
@@ -274,8 +276,10 @@ function createProcessRunDispatch(db: Db) {
         shouldResetTaskSessionForWake(run.contextSnapshot)) return false;
       const taskKey = deriveTaskKey(run.contextSnapshot, null);
       if (!taskKey) return false;
-      const [prior] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt, owner: controllerInstances.bootId,
-        dispatchUntil: controllerInstances.dispatchLeaseExpiresAt,
+      const [prior] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+        controllerBootId: controllerInstances.bootId, dispatchUntil: controllerInstances.dispatchLeaseExpiresAt,
+        controllerPid: nativeRunFinalizations.controllerPid, controllerHostHash: nativeRunFinalizations.controllerHostHash,
+        controllerProcessStartedAt: nativeRunFinalizations.controllerProcessStartedAt, updatedAt: nativeRunFinalizations.updatedAt,
         idleMs: sql<unknown>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,session,lifecyclePolicy,idleTimeoutMs}'` })
         .from(agentTaskSessions)
         .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentTaskSessions.lastRunId),
@@ -296,31 +300,50 @@ function createProcessRunDispatch(db: Db) {
       if (!prior?.finishedAt || !prior.dispatchUntil) return false;
       const finished = prior.finishedAt.getTime();
       const since = Math.max(run.createdAt.getTime(), finished);
-      // Fork: the owner refuses this turn until its execution of the last one has quite ended, and marks that end in the run's
-      // events. Its time to take the turn begins there: a peer that took it earlier would have to wait for the session's save.
-      // Only after a turn that ended as succeeded, also one a person stopped: its session goes on. Behind a cancelled or
-      // failed one that end can take many minutes.
-      let until = since + WARM_RUN_DISPATCH_AFFINITY_MS;
-      if (prior.status === "succeeded" && Date.now() < finished + OWNER_TIDYING_LIMIT_MS) {
-        const latest = db.select({ message: heartbeatRunEvents.message, createdAt: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents)
-          .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, prior.id)))
-          .orderBy(desc(heartbeatRunEvents.seq)).limit(50).as("latest");
-        const [tidied] = await db.select({ at: latest.createdAt }).from(latest).where(eq(latest.message, "task.run.measured")).limit(1);
-        until = Math.max(until, tidied ? tidied.at.getTime() + WARM_RUN_DISPATCH_AFFINITY_MS
-          : Math.min(Date.now() + OWNER_TIDYING_RECHECK_MS, finished + OWNER_TIDYING_LIMIT_MS));
-      }
-      let at = Math.min(until,
-        finished + (typeof prior.idleMs === "number" ? prior.idleMs : PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS),
-        prior.dispatchUntil.getTime());
+      const originalDeadline = since + WARM_RUN_DISPATCH_AFFINITY_MS;
+      const idleTimeoutMs = typeof prior.idleMs === "number" ? prior.idleMs : PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS;
+      let at = Math.min(finished + idleTimeoutMs, prior.dispatchUntil.getTime());
+      if (prior.status !== "succeeded") at = Math.min(at, originalDeadline);
       if (at <= Date.now()) return false;
       // Peers share the configured owned-run limit. This is a placement hint only: the owner still checks
       // its own slots when it claims. A member's agent or personal chat can claim even on a full peer.
-      if (cap !== null && await atCapacity(cap, prior.owner) && !(await readReservedRunIds(db, [run.id])).has(run.id)) {
+      if (cap !== null && await atCapacity(cap, prior.controllerBootId) && !(await readReservedRunIds(db, [run.id])).has(run.id)) {
         // A different run can fill the freed slot before environment release. Preserve the original grace:
         // the peer cannot see the owner's in-process settling guard.
         at = Math.min(at, since + FULL_OWNER_GRACE_MS);
       }
-      if (deadlineListeners.size === 0 || at <= Date.now()) return false;
+      const now = Date.now();
+      if (deadlineListeners.size === 0 || at <= now) return false;
+      if (now < originalDeadline) {
+        // Fork: always revisit the original deadline. The owner may have closed, stopped or lost its lease by then.
+        at = Math.min(at, originalDeadline);
+      } else {
+        // A failed or cancelled turn can leave the saved session pointing to an older success. Only extend
+        // for the last finished turn of this task, including a person's Stop that ended as succeeded.
+        const mark = db.select({ runId: heartbeatRunEvents.runId, at: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, prior.id),
+            eq(heartbeatRunEvents.eventType, "lifecycle"), eq(heartbeatRunEvents.stream, "system"),
+            isNull(heartbeatRunEvents.sourceEventId), eq(heartbeatRunEvents.message, "task.run.measured")))
+          .orderBy(desc(heartbeatRunEvents.seq)).limit(1).as("mark");
+        const [last] = await db.select({ id: heartbeatRuns.id, measuredAt: mark.at }).from(heartbeatRuns)
+          .leftJoin(mark, eq(mark.runId, heartbeatRuns.id))
+          .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+            eq(boundRunIssueIdSql(), boundRunIssueId(run) ?? taskKey), gte(heartbeatRuns.finishedAt, prior.finishedAt)))
+          .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt)).limit(1);
+        if (last?.id !== prior.id) return false;
+        // Only a missing mark times out at 30s. Recheck the holder even after seeing the mark: a close
+        // need not wake the dispatch worker, and this extra grace is useful only while the session is open.
+        const until = last.measuredAt ? last.measuredAt.getTime() + WARM_RUN_DISPATCH_AFFINITY_MS
+          : finished + OWNER_TIDYING_LIMIT_MS;
+        if (until <= Date.now()) return false;
+        // A crashed sibling can still have a fresh lease. In our own PID space use the same identity
+        // check as warm hand-over; for remote boots the dispatch lease and fence above are authoritative.
+        if (sameProcessSpace(prior.controllerHostHash) &&
+            !await liveWarmSessionOwnerRetryAt({ owner: prior, finishedAt: prior.finishedAt, idleTimeoutMs })) return false;
+        const checkedAt = Date.now();
+        at = Math.min(at, until, checkedAt + OWNER_TIDYING_RECHECK_MS);
+        if (deadlineListeners.size === 0 || at <= checkedAt) return false;
+      }
       if ((affinityDeadlines.get(run.id)?.at ?? Infinity) > at) {
         affinityDeadlines.set(run.id, { at, hint: JSON.stringify({ companyId: run.companyId, runId: run.id }) });
         for (const listener of deadlineListeners) listener();
