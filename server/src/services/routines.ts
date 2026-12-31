@@ -2928,7 +2928,7 @@ export function routineService(
           });
       // Fork: an agent binds into a routine's env only a secret its own agent holds (agent-held-secrets.ts).
       if (actor.agentId) {
-        await assertAgentHoldsAddedEnvSecretRefs(db, actor.agentId, { companyId, nextEnv: env, previousEnv: null, target: "routine" });
+        await assertAgentHoldsAddedEnvSecretRefs(db, actor, { companyId, nextEnv: env, previousEnv: null, target: "routine" });
       }
       const variables = syncRoutineVariablesWithTemplate(
         [input.title, input.description],
@@ -3039,7 +3039,7 @@ export function routineService(
               fieldPath: "env",
             });
       if (actor.agentId && nextEnv) {
-        await assertAgentHoldsAddedEnvSecretRefs(db, actor.agentId, {
+        await assertAgentHoldsAddedEnvSecretRefs(db, actor, {
           companyId: existing.companyId, nextEnv, previousEnv: existing.env, target: "routine",
         });
       }
@@ -3820,7 +3820,7 @@ export function routineService(
         }
         await options.assertMayRestoreAssignee?.(routineSnapshot.assigneeAgentId ?? null, txDb);
         if (actor.agentId) {
-          await assertAgentHoldsAddedEnvSecretRefs(txDb, actor.agentId, {
+          await assertAgentHoldsAddedEnvSecretRefs(txDb, actor, {
             companyId: locked.companyId, nextEnv: routineSnapshot.env, previousEnv: locked.env, target: "routine",
           });
         }
