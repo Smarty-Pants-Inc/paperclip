@@ -1382,9 +1382,15 @@ export async function taskInterruptionPresentations(
     projectionInputs.set(issue.id, projectionInput);
     result.set(issue.id, finishPresentation(issue, projectTaskInterruption(issue, projectionInput, now)));
   }
-  const offered = [...result].flatMap(([issueId, presentation]) =>
-    (presentation?.canRetry || presentation?.canRetryWithModel)
-      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(runMap.get(issueId)?.resultJson)) ? [issueId] : []);
+  // A saved message normally means delivery is under way. After a hard Pause it can instead be parked behind
+  // the cancelled turn's no-replay hold. Ask the existing restore check whether the chat owner can continue it.
+  const offered = [...result].flatMap(([issueId, presentation]) => {
+    const input = projectionInputs.get(issueId);
+    const parked = presentation?.state === "working" && !presentation.retryRefusal && input?.run?.status === "cancelled"
+      && input.owedInput && input.wait?.queuedComment && !input.retryWait && !input.freshContinuation && !input.run.nativeResumeAt;
+    return (presentation?.canRetry || presentation?.canRetryWithModel || parked)
+      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(input?.run?.resultJson)) ? [issueId] : [];
+  });
   const disclosures = [...result.entries()].flatMap(([issueId, presentation]) =>
     (presentation?.providerFailure || presentation?.workspaceFailure || presentation?.setupFailure) && presentation.observedRunId
       ? [{ issueId, id: presentation.observedRunId, providerFailureRunId: runMap.get(issueId)?.providerFailureRunId ?? presentation.observedRunId,
@@ -1414,7 +1420,14 @@ export async function taskInterruptionPresentations(
               }
               continue;
             }
-            if (blocker.canRetry) continue;
+            if (blocker.canRetry) {
+              if (!presentation.canRetry && presentation.state === "working" && blocker.runStatus === "cancelled"
+                  && blocker.runId === presentation.observedRunId) {
+                presentation.state = "failed";
+                presentation.canRetry = true;
+              }
+              continue;
+            }
             presentation.canRetry = false;
             delete presentation.canRetryWithModel;
             delete presentation.retryAction;

@@ -229,6 +229,7 @@ import {
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
+  NO_RUNNING_EXECUTION_NOTICE_TITLE,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -5087,7 +5088,8 @@ export function recoveryService(
             },
             tx,
           );
-        } else {
+        } else if (!deliveryOwned || escalationNotice.presentation.title !== NO_RUNNING_EXECUTION_NOTICE_TITLE) {
+          // A committed start contradicts the generic Retry note, not a more specific failure that replaced it.
           await transactionIssuesSvc.addComment(
             input.issue.id,
             escalationNotice.body,

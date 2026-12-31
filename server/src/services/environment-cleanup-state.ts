@@ -4,8 +4,10 @@ import { hasDeferredEnvironmentCleanup } from "./environment-cleanup-notificatio
 import { nextAbandonedWorkspaceFileHoldExpiryAt } from "./remote-workspace-abandoned-files-hold.js";
 import { nextReplacedSandboxCleanupAt } from "./replaced-sandbox-cleanup.js";
 import { nextWarmSandboxStopAt } from "./warm-sandbox-expiry.js";
+import { STOPPED_FOR_HOLDER_KEY } from "./sandbox-stop-and-retain.js";
 
 export const ENVIRONMENT_CLEANUP_RETRY_MS = 5 * 60_000;
+const EMERGENCY_STOP_RETRY_MS = 30_000;
 
 // Escalate and slow cleanup after this many attempts; never abandon a live lease.
 export const PENDING_CLEANUP_SWEEP_ATTEMPT_CAP = 5;
@@ -83,6 +85,7 @@ export function recoveredCleanupFirstAttemptSql() {
   return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
+    or ${environmentLeases.metadata}->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = ${environmentLeases.id}::text
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0'
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`;
@@ -100,10 +103,24 @@ export function pendingCleanupDeadlineSql(now = Date.now()) {
     else 0 end`;
 }
 
+// Use the lease's own company at each read and write: a sweep can span a Resume.
+export function pendingCleanupBackoffMsSql(backoffMs: number) {
+  if (backoffMs <= EMERGENCY_STOP_RETRY_MS) return sql`${backoffMs}::bigint`;
+  return sql`case when exists (
+    select 1 from companies c where c.id = ${environmentLeases.companyId}
+      and c.status = 'paused' and c.pause_reason = 'emergency_stop'
+  ) then ${EMERGENCY_STOP_RETRY_MS}::bigint else ${backoffMs}::bigint end`;
+}
+
+// The worker must wake when the sweep can take the row, even if there is no other work.
+export function pendingCleanupBackoffUntilSql(backoffMs: number) {
+  return sql`extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${pendingCleanupBackoffMsSql(backoffMs)}`;
+}
+
 export async function nextEnvironmentCleanupAt(db: Db, backoffMs = ENVIRONMENT_CLEANUP_RETRY_MS): Promise<number | null> {
   const [row] = await db.select({ next: sql<string | null>`min(case when ${recoveredCleanupFirstAttemptSql()}
     then ${pendingCleanupDeadlineSql()} else greatest(
-    extract(epoch from ${environmentLeases.updatedAt}) * 1000 + ${backoffMs},
+    ${pendingCleanupBackoffUntilSql(backoffMs)},
     ${pendingCleanupDeadlineSql()}) end)` }).from(environmentLeases).where(sql`${environmentLeases.status} = 'pending_cleanup'`);
   const [creation] = await db.select({ next: sql<string | null>`min(extract(epoch from ${sandboxCreationOperations.nextAttemptAt}) * 1000)` })
     .from(sandboxCreationOperations).where(recoverableSandboxCreationCondition());

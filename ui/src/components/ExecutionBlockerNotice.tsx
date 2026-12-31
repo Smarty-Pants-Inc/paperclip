@@ -22,6 +22,7 @@ import {
   isObservedPersonStop,
   isObservedRunRefused,
   isStoppedAcceptedConfirmation,
+  isSupersededChatCompletion,
 } from "./execution-blocker-policy";
 
 export { isConversationRecovery, isExecutionRetryRefused, isObservedRunRefused, isPersonStoppedRun } from "./execution-blocker-policy";
@@ -421,6 +422,10 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
     access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
     canRetry={canRetry && presentation.canRetry && !retainingSlowStatus} onRetry={onRetry} className={className} />;
   if (recovery && presentation) {
+    // A discarded delivery is not a failed reply. Keep independent recovery instructions and saved input.
+    if (conversationMode && isSupersededChatCompletion(observedStatus, observedErrorCode)
+      && presentation.state === "failed" && !presentation.retryWait && !presentation.providerFailure
+      && !blocker?.nextAction?.trim() && !heldMessageCount && !queuedMessageWait) return null;
     // Keep this branch and all of its existing continuation facts. A named
     // server fact adds detail; it must never replace nextAction or saved input.
     const specificReason = [presentation.retryWait?.message, presentation.providerFailure
