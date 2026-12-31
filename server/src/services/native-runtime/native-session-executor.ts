@@ -2690,9 +2690,12 @@ async function warmSandboxTerminated(db: Db, entry: GivenUpWarmOwner): Promise<b
 async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession): Promise<boolean> {
   if (!entry.providerLeaseId || !entry.environmentId) return false;
   const [owner] = await db.select({ finishedAt: heartbeatRuns.finishedAt,
+    // Group by run so PostgreSQL doesn't seek the max backwards through the company's entire history.
+    // Sequence is allocated under the run lock, but created_at is the transaction start time.
     lastRunnerEventAt: sql<string | null>`(select max(owner_event.created_at)::text from ${heartbeatRunEvents} owner_event
       where owner_event.company_id = ${entry.companyId} and owner_event.run_id = ${entry.runId}
-        and owner_event.source_event_id is not null)` }).from(heartbeatRuns)
+        and owner_event.source_event_id is not null
+      group by owner_event.run_id)` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, entry.runId), eq(heartbeatRuns.companyId, entry.companyId)));
   if (!owner?.finishedAt || !owner.lastRunnerEventAt) return false;
   const ownerLastRunnerEventAt = owner.lastRunnerEventAt;
