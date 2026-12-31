@@ -130,6 +130,10 @@ describe("a saved remote workspace waiting only for its stop", () => {
       error: expect.stringContaining("Waiting for confirmation that the computer stopped") });
     await f.pass();
     expect(await f.state()).toMatchObject({ state: "complete", attempts: 1, retriesUsed: 0 });
+    // The rescue is over. The hold now lasts until the turn's saved result has gone through the finalizer: a start before that would overtake it.
+    expect(await f.finalizer()).toMatchObject({ phase: "workspace_finalizing" });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ runId: f.runId });
+    await db.update(nativeRunFinalizations).set({ phase: "committed", nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
     expect(f.downloads).toHaveLength(1);
   }, 30_000);

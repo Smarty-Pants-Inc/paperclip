@@ -3393,6 +3393,8 @@
     "server/src/services/native-runtime/waiting-run-leaves-sandbox.fork.integration.test.ts": 91363,
     "server/src/services/native-runtime/waiting-run-retry.fork.integration.test.ts": 10155,
     "server/src/services/native-runtime/waits-for-another-task.fork.integration.test.ts": 492136,
+    "server/src/services/native-runtime/wake-during-file-recovery.fork.integration.test.ts": 3600000,
+    "server/src/services/native-runtime/wake-during-file-recovery.part-2.fork.integration.test.ts": 3600000,
     "server/src/services/native-runtime/warm-app-catalog-reuse.test.ts": 9496,
     "server/src/services/native-runtime/warm-close-admission.fork.integration.test.ts": 104741,
     "server/src/services/native-runtime/warm-controller-journal.test.ts": 790,

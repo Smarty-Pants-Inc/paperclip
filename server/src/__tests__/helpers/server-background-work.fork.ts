@@ -1,13 +1,16 @@
 // Fork: a server's own background work beside a test of refusingSandboxTask: every pass that index.ts registers for a task whose
 // last run failed. Without it a test stands still where a real server goes on by itself.
+import type { Db } from "@paperclipai/db";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../services/delivery-work-notifications.js";
 import { registerEnvironmentCleanupWork } from "../../services/environment-cleanup-work.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
 import { executionControlSchedule, registerExecutionControlWork } from "../../services/execution-control-work.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
+import type { heartbeatService } from "../../services/heartbeat.js";
 import { reconcileSafeNativeReplacements } from "../../services/native-runtime/native-safe-replacement.js";
 import { verifyStoppedNativeSessionForAutomaticReplacement } from "../../services/native-runtime/native-session-executor.js";
+import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { registerWorkspaceRecoveryWork } from "../../services/workspace-recovery-work.js";
 import type { refusingSandboxTask } from "./refusing-sandbox-provider.fork.js";
 
@@ -39,4 +42,24 @@ export async function serverWorksUntil({ db, heartbeat, pluginWorkerManager, dra
     }
   } finally { await work.stop(); }
   await drain();
+}
+
+/** For a test that drives the rest itself, and for a server of its own process: the workers that take part in a file recovery, its
+ * result and a waiting message, with their real waits. Returns how to end them. Without its file worker, nobody takes up a new save hold. */
+export async function startBackgroundWork(db: Db, heartbeat: ReturnType<typeof heartbeatService>, pluginWorkerManager: PluginWorkerManager,
+  { fileWorker = true } = {}): Promise<() => Promise<void>> {
+  const work = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: () => undefined });
+  const run = () => true;
+  const passes = [registerEnvironmentCleanupWork(db, work, { canRun: run, minimumSpacingMs: 1_000,
+    sweepPending: async backoffMs => { await heartbeat.sweepPendingCleanupLeases({ backoffMs }); } }),
+    ...(fileWorker ? [registerWorkspaceRecoveryWork(db, work, environmentRuntimeService(db, { pluginWorkerManager }),
+      heartbeat.resumeRemoteStopComments, run)] : []),
+    heartbeat.registerResidualRecoveryWork(work, run), heartbeat.registerIssueStateRecoveryWork(work, run),
+    heartbeat.registerDeferredReceiptWork(work, run), heartbeat.registerRunDispatchWork(work, run),
+    heartbeat.registerScheduledRetryCancellationWork(work, run), heartbeat.registerNativeWorkspaceFinalizationWork(work, run),
+    heartbeat.registerNativeEnvironmentSettlementWork(work, run), heartbeat.registerNativeResultCommitWork(work, run),
+    heartbeat.registerNativeRunProjectionWork(work, run), heartbeat.registerNativeRecoveryNoticeWork(work, run),
+    heartbeat.registerUnsafeWorkspaceExportWork(work, run), heartbeat.registerCancelledWorkspacePreservationWork(work, run)];
+  await Promise.all(passes.map(pass => pass.ready));
+  return () => work.stop();
 }
