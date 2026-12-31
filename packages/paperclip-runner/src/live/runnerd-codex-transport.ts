@@ -143,8 +143,13 @@ import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } 
 // misclassified as an external provider pack by a string-only comparison.
 const packageRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
-const MAX_NOTIFICATION_COUNT = 2_048;
-const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
+// A server that takes over a turn gets the turn's events again at once and holds them until it has saved the conversation.
+// A turn of some hours has several thousand.
+const MAX_NOTIFICATION_COUNT = 32_768;
+const MAX_NOTIFICATION_BYTES = 32 * 1024 * 1024;
+// Requests of the provider's own that wait for an answer: nobody replays these.
+const MAX_CONTROL_COUNT = 2_048;
+const MAX_CONTROL_BYTES = 4 * 1024 * 1024;
 // How often the event pump retries events that it is holding back itself.
 const PUMP_HELD_RETRY_MS = 5;
 export const ADOPTED_RUNNER_POLL_MS = (() => {
@@ -2491,6 +2496,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   }
   #waiters: Array<() => void> = [];
   #bytes = 0;
+  #controls = { count: 0, bytes: 0 };
   #closed = false;
   #error: Error | null = null;
 
@@ -2508,11 +2514,14 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
 
   #push(entry: NotificationQueueEntry): void {
     if (this.#closed) return;
-    if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES) {
+    const control = entry.kind === "control";
+    if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES
+      || (control && (this.#controls.count >= MAX_CONTROL_COUNT || this.#controls.bytes + entry.bytes > MAX_CONTROL_BYTES))) {
       throw new Error("PRP provider notification queue bound exceeded");
     }
     this.#values.push(entry);
     this.#bytes += entry.bytes;
+    if (control) this.#controls = { count: this.#controls.count + 1, bytes: this.#controls.bytes + entry.bytes };
     this.#waiters.shift()?.();
   }
 
@@ -2536,6 +2545,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
           if (queued !== undefined) {
             this.#bytes -= queued.bytes;
             if (queued.kind === "control") {
+              this.#controls = { count: this.#controls.count - 1, bytes: this.#controls.bytes - queued.bytes };
               // The consumer asks for next only after mapping the previous
               // notification. Start the request here without awaiting the
               // human response, so subsequent provider activity keeps flowing.
@@ -5461,7 +5471,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
     let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
     while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
-      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
+      && this.#deferredTurnStartEvents.length < 1_024) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
       const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
