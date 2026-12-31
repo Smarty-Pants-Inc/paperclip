@@ -152,6 +152,12 @@ describe.skipIf(process.platform === "win32")("the Git checks of a save", () => 
   }
   const only = async (folder: string, ending: string) => path.join(folder, (await fs.readdir(folder)).find(name => name.endsWith(ending))!);
   const loosePath = (root: string, object: string) => path.join(root, ".git/objects", object.slice(0, 2), object.slice(2));
+  /** The last bytes of an old file in the pack: no history check and no command reads them, only the pack check does. */
+  async function oldFileInPack(root: string) {
+    const pack = await only(path.join(root, ".git/objects/pack"), ".pack"), old = await git(root, "rev-parse", "HEAD~4:work.txt");
+    const [, , , size, offset] = (await git(root, "verify-pack", "-v", pack)).split("\n").find(line => line.startsWith(old))!.split(/ +/u);
+    return { pack, at: Number(offset) + Number(size) - 2 };
+  }
   /** Changes one byte, and puts the file's old times back. */
   async function damage(file: string, at: (size: number) => number = size => size >> 1) {
     const { atime, mtime, mode } = await fs.stat(file), bytes = await fs.readFile(file);
@@ -325,9 +331,10 @@ describe.skipIf(process.platform === "win32")("the Git checks of a save", () => 
   it("refuse a folder whose saved archive was damaged after its checks", async () => {
     const first = await nextRun();
     await repository(first.root);
+    const { pack, at } = await oldFileInPack(first.root);
     // The archive gets other bytes than the ones that were checked, with a matching list, and keeps the good record.
     afterCapture = async archivePath => {
-      await damage(await only(path.join(first.root, ".git/objects/pack"), ".pack"));
+      await damage(pack, () => at);
       await fs.rm(archivePath);
       return await workspaceArchive({ kind: "capture", cwd: first.root, archivePath, singlePass: true });
     };
@@ -370,9 +377,7 @@ exec "${realGit}" "$@"
     const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
     await fs.mkdir(root); await fs.mkdir(scratch); await repository(root);
     await fs.writeFile(helper, remoteWorkspaceArchiveScript());
-    // The last bytes of an old file in the pack. The history check doesn't read them, only the pack check does.
-    const pack = await only(path.join(root, ".git/objects/pack"), ".pack"), old = await git(root, "rev-parse", "HEAD~4:work.txt");
-    const [, , , size, offset] = (await git(root, "verify-pack", "-v", pack)).split("\n").find(line => line.startsWith(old))!.split(/ +/u);
+    const { at } = await oldFileInPack(root);
     // Real Git, and beside it something that writes to the copy: right before the capture first reads it, until the archive
     // has it; the same, and once more after the pack check; or after the capture has recognized the copy as known.
     const realGit = (await exec("which", ["git"])).stdout.trim();
@@ -404,7 +409,7 @@ require("node:module").syncBuiltinESMExports();
     const capture = async (when: string, checked?: unknown) => {
       const archive = path.join(directory, `${randomUUID()}.pcws`), state = await fs.mkdtemp(path.join(directory, "state-"));
       const outcome = await exec(process.execPath, ["--require", wait, helper, "capture", root, archive, ...(checked ? ["0", "0", JSON.stringify(checked)] : [])], {
-        env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch, ARCHIVE: archive, STATE: state, WHEN: when, AT: String(Number(offset) + Number(size) - 2) },
+        env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch, ARCHIVE: archive, STATE: state, WHEN: when, AT: String(at) },
       }).then(({ stdout }) => JSON.parse(stdout), (error: { stderr: string }) => error.stderr);
       return { outcome, archived: await fs.access(archive).then(() => true, () => false), scratch: await fs.readdir(scratch),
         wrote: await fs.access(path.join(state, "bad")).then(() => true, () => false) };
