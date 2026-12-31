@@ -15397,6 +15397,27 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         startupUnsettled = !(await startup.executionContext.drain());
         startup.executionContext.finish();
       }
+      // A failed preparation can leave the previous turn idle on the borrowed box. File recovery
+      // books a stop directly, bypassing the normal close before lease release. Finish that turn's
+      // close here, while we still hold the scope and any fresh claim can fence the save.
+      const target = input.runnerExecutionTarget, policy = input.execution.session?.lifecyclePolicy;
+      if (executionFailure !== undefined && ownsSessionScope && sessionScopeId && policy?.mode === "warm"
+        && executingRunnerdSessionScopes.get(sessionScopeId) === runId && !input.restartRecovery && !input.leaseOwner
+        && (!startup.leaseOwner || startup.unstartedClaim?.attempt === 1) && !startupUnsettled && !startup.stopRequested
+        && !nativeRunsDetachingForRestart.has(runId) && !(executionFailure instanceof NativeControllerDetachedForRestartError)
+        && !(executionFailure instanceof NativeControllerRecoveryWaitingError) && !(executionFailure instanceof NativeCancellationPendingRecoveryError)
+        && target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask
+        && target.sandboxLeaseAcquisition?.outcome === "resumed") {
+        const prior = warmNativeSessions.get(sessionScopeId);
+        if (prior && prior.ownerScope === ownerScope && prior.runId !== runId && prior.providerLeaseId
+          && prior.providerLeaseId === target.sandboxLeaseAcquisition.providerLeaseId && prior.sandboxRunner?.remoteCwd === target.remoteCwd
+          && !prior.busy && !prior.preparingRunId && !prior.instructionPreparationRunId && !prior.closeOnReleaseReason
+          && !prior.released && !prior.controllerDetachedForRestart) {
+          await releaseWarmNativeSession(sessionScopeId, prior.ownerToken, policy.idleTimeoutMs, true).catch(error => {
+            logger.warn({ ...boundedErrorFields(error), runId, ownerRunId: prior.runId }, "could not finish the warm close after preparation failed");
+          });
+        }
+      }
       // Join preparation cleanup before release; keep cancellation reachable
       // until the exact retained owner has finished the handover.
       await startup.executionLeaseRenewal?.stop().catch(() => undefined);

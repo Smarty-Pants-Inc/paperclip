@@ -2,13 +2,15 @@
 // falls for real and goes through the real end of its run. Only the model and the provider's edge are stand-ins.
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
-import { resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { keptPredecessorStop } from "../environment-run-orchestrator.js";
+import { FRESH_CONTINUATION_SAVED_WORK_BOUND_MS, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import * as wakeComments from "./current-wake-comments.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import * as leases from "./native-execution-lease.js";
@@ -27,12 +29,15 @@ describeEmbeddedPostgres("a start that falls before it has asked for a Runner", 
   objectStorage(fixture);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => { if (boxSupported) resetBacklogContinuationPacingForTests((t = await refusingSandboxTask(fixture)).db); });
-  afterEach(async () => { vi.restoreAllMocks(); await t?.close(); });
+  const usualWait = keptPredecessorStop.waitMs;
+  afterEach(async () => { keptPredecessorStop.waitMs = usualWait; vi.restoreAllMocks(); await t?.close(); });
 
   async function fallen(fall: () => unknown) {
     const [first] = await t.wake();
+    expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
       .map(row => row.status), { timeout: 15_000, message: first!.error ?? "first turn" }).toContain("current");
+    expect([...t.boxes.values()].map(box => box.runners()), "saved but still warm").toEqual([1]);
     // The save reopens the allocation at the folder recorded by the writer.
     t.provider.reopenRecordedFolder = true;
     fall();
@@ -43,11 +48,13 @@ describeEmbeddedPostgres("a start that falls before it has asked for a Runner", 
   async function answered(words: string) {
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
     const [owner] = await t.runs();
-    for (let n = 0, end = Date.now() + 90_000; Date.now() < end && !((await t.runs()).at(-1)!.status === "succeeded" && await t.heard(words)); n++) {
-      const later = new Date(Date.now() + n * 20_000);
+    const start = Date.now();
+    for (let elapsed = 0; elapsed <= FRESH_CONTINUATION_SAVED_WORK_BOUND_MS; elapsed += 20_000) {
+      if ((await t.runs()).at(-1)!.status === "succeeded" && await t.heard(words)) break;
+      const later = new Date(start + elapsed);
       // The disposition clock doesn't drive the file worker, lease cleanup or
       // the first turn's ten-minute idle timer. Never close the receiver.
-      if (n * 20_000 === 600_000) await closeWarmNativeSessionsForEnvironment({ db: t.db,
+      if (elapsed === 600_000) await closeWarmNativeSessionsForEnvironment({ db: t.db,
         environmentId: t.environmentId, ownerRunId: owner!.id, reason: "idle expiry" });
       await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
       await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
@@ -67,20 +74,56 @@ describeEmbeddedPostgres("a start that falls before it has asked for a Runner", 
     process.stdout.write(`CONVERSATION ${seen}\n`);
     expect.soft(runs.at(-1)!.status, seen).toBe("succeeded");
     expect.soft(await t.heard(WORDS), "her first words reach him once").toBe(1);
-    expect.soft(alive.reduce((sum, runners) => sum + runners, 0), "never two at work").toBeLessThanOrEqual(1);
+    if (words === AGAIN) expect.soft(await t.heard(AGAIN), "her next words reach him once").toBe(1);
+    expect.soft(alive.reduce((sum, runners) => sum + runners, 0), "at most one Runner left").toBeLessThanOrEqual(1);
     return { runs, seen };
   }
 
   boxIt.each(Object.keys(falls).flatMap(when => ["she writes again", "the server goes on", "no stop is ever confirmed"].map(how => [when, how] as const)))(
     "falls %s: %s", async (when, how) => {
-    const provider = t.pluginWorkerManager, call = provider.call, stops = how !== "no stop is ever confirmed";
-    if (!stops) provider.call = ((...ask: Parameters<typeof call>) => ask[1] === "environmentStopLease"
-      ? Promise.reject(new Error("boat_stop_unconfirmed")) : call(...ask)) as typeof call;
+    const stops = how !== "no stop is ever confirmed";
+    // Acquisition waits on a monotonic clock, not the disposition clock above. Shorten only
+    // that wait, as in start-asks-for-open-stop; never manufacture a stop or kill the old Runner.
+    if (!stops) keptPredecessorStop.waitMs = 5_000;
+    const aliveAtLaunch: number[] = [];
+    t.provider.needs = command => {
+      if (command.includes("paperclip-runner-launch")) {
+        aliveAtLaunch.push([...t.boxes.values()].reduce((sum, box) => sum + box.runners(), 0));
+      }
+      return 0;
+    };
+    let atStop: number | undefined;
+    t.provider.before = (method, id) => {
+      if (method !== "environmentStopLease") return;
+      if (id) atStop ??= t.boxes.get(id)?.runners();
+      if (!stops) throw new Error("boat_stop_unconfirmed");
+    };
     const { first, source } = await fallen(falls[when]!);
+    expect.soft(atStop, "the previous Runner exited before the first request to stop its box").toBe(0);
     expect.soft(await preTurn.preTurnRetrySession(t.db, source), "kept, and the fallen start isn't the last writer").toMatchObject({ lastRunId: first.id });
     if (how === "she writes again") await t.say(AGAIN);
-    const { runs, seen } = await answered(how === "she writes again" ? AGAIN : WORDS), known = (await t.turns()).map(turn => turn.before);
-    if (stops) expect([runs.at(-1)!.nativeSessionId, known], seen).toEqual([first.nativeSessionId, known.map((_, n) => n)]);
+    const { runs, seen } = await answered(how === "she writes again" ? AGAIN : WORDS);
+    const turns = await t.turns(), last = runs.at(-1)!;
+    expect(runs[1], seen).toMatchObject({ status: "failed", error: gone.message });
+    expect(aliveAtLaunch.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(aliveAtLaunch), "no new Runner beside the old one").toEqual(new Set([0]));
+    if (!stops) {
+      const [held] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, source.runId));
+      expect(held?.status, seen).toBe("pending_cleanup");
+      expect(hasRemoteTerminationReceipt(held!)).toBe(false);
+      expect(t.boxes.get(held!.providerLeaseId!)?.runners(), "the unconfirmed box stays out of use").toBe(0);
+      // An idle reusable source can be superseded. A file recovery hold cannot authorize
+      // restoring this backup elsewhere without its stop receipt (native-retired-backup-source).
+      if (held!.leasePolicy === "retain_on_failure") {
+        expect(last.nativeSessionId, seen).not.toBe(first.nativeSessionId);
+        expect(turns.map(turn => turn.before), seen).toEqual([0, 0]);
+        expect(turns[1]!.thread).not.toBe(turns[0]!.thread);
+        return;
+      }
+    }
+    expect(runs[2], seen).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect(last.nativeSessionId, seen).toBe(first.nativeSessionId);
+    expect(turns.map(turn => [turn.thread, turn.before]), seen).toEqual(turns.map((_, n) => [turns[0]!.thread, n]));
   }, 240_000);
 
   boxIt.each(["falls, too", "cannot open it"])("begins anew by itself when the start that got the conversation %s", async how => {
