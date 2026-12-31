@@ -127,6 +127,7 @@ export function normalizeIssueQueuedCommentQueue(
               // The server's one readable line for the receipt ("Answered: <card title>").
               ...(typeof response.summary === "string" && response.summary.trim() ? { summary: response.summary } : {}),
             } } : {}),
+          ...(entry?.displayOnly === true ? { displayOnly: true as const } : {}),
           canEdit: entry?.canEdit === true,
           canDiscard: entry?.canDiscard === true,
           ...(entry?.steeringPending === true ? { steeringPending: true as const } : {}),

@@ -734,7 +734,7 @@
     "packages/shared/src/types/index.ts": "0730ea8d979343d2b83b75864a961de406a76f0b",
     "packages/shared/src/types/instance.ts": "92965601434ac462f43d61317c26731f6f204f5c",
     "packages/shared/src/types/issue-tree-control.ts": "75489fffd491b8350b05caf57d7796419797d9df",
-    "packages/shared/src/types/issue.ts": "8e15445d87c8fdc86d5e9417ae68777bce001866",
+    "packages/shared/src/types/issue.ts": "961f2809fc2788484de8ec84ea082a7117fbbd3f",
     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
     "packages/shared/src/types/native-finalization.ts": "c026a73003ae232fea4f7624d561493b383df358",
     "packages/shared/src/types/plugin.ts": "e3ebb49ea95c003d560f44af3282dd6be9646223",

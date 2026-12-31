@@ -3035,9 +3035,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // their place; the person reorders only the rest.
         const firstTurnIds = new Set(authoritativeQueuedCommentQueue?.firstTurnCommentIds ?? []);
         const hidden = (id: string) => startingCommentIds.has(id) || firstTurnIds.has(id);
-        const serverEntries = authoritativeQueuedCommentQueue?.queueId === queueId
+        const serverEntries = (authoritativeQueuedCommentQueue?.queueId === queueId
           ? authoritativeQueuedCommentQueue.entries
-          : effectiveQueuedCommentQueue.entries;
+          : effectiveQueuedCommentQueue.entries).filter(entry => !entry.displayOnly);
         let nextPosition = 0;
         const fullOrder = serverEntries.map(entry =>
           hidden(entry.comment.id) ? entry.comment.id : orderedCommentIds[nextPosition++]!);

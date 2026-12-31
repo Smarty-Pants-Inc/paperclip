@@ -83,8 +83,15 @@ export function reorderQueuedMessageEntries(
   const from = entries.findIndex((entry) => entry.comment.id === activeId);
   const to = entries.findIndex((entry) => entry.comment.id === overId);
   if (from < 0 || to < 0 || from === to) return null;
-  return arrayMove(entries, from, to).map((entry, position) => ({
-    ...entry,
+  if (entries[from]?.displayOnly || entries[to]?.displayOnly) return null;
+  const movable = entries.filter((entry) => !entry.displayOnly);
+  const fromMovable = movable.findIndex((entry) => entry.comment.id === activeId);
+  const toMovable = movable.findIndex((entry) => entry.comment.id === overId);
+  if (fromMovable < 0 || toMovable < 0 || fromMovable === toMovable) return null;
+  const reordered = arrayMove(movable, fromMovable, toMovable);
+  let movableIndex = 0;
+  return entries.map((entry, position) => ({
+    ...(entry.displayOnly ? entry : reordered[movableIndex++]!),
     position,
   }));
 }
@@ -366,7 +373,7 @@ function SortableQueuedMessage({
   // Control names and the tooltip stay one short line.
   const oneLine = plain ? preview.replace(/\s+/g, " ").trim() : label;
   const name = oneLine.length > 100 ? `${oneLine.slice(0, 100)}…` : oneLine;
-  const reorderDisabled = queueMutationDisabled || immutableResponse || !hasReorderPeer;
+  const reorderDisabled = queueMutationDisabled || immutableResponse || entry.displayOnly === true || !hasReorderPeer;
   const sortable = useSortable({ id: entry.comment.id, disabled: reorderDisabled });
   const style = {
     transform: CSS.Transform.toString(sortable.transform),
@@ -714,6 +721,10 @@ function TaskChatQueuedMessageQueue({
     () => entries.map((entry) => entry.comment.id),
     [entries],
   );
+  const reorderPeerCount = useMemo(
+    () => entries.filter((entry) => !entry.displayOnly).length,
+    [entries],
+  );
 
   // Send decisions read the current queue snapshot, not the local copy that a
   // sync effect updates one render later: a saved edit must get its new
@@ -786,20 +797,23 @@ function TaskChatQueuedMessageQueue({
       String(over.id),
     );
     if (!next) return;
-    const orderedIds = next.map((entry) => entry.comment.id);
+    const reorderable = next.filter((entry) => !entry.displayOnly);
+    const orderedIds = reorderable.map((entry) => entry.comment.id);
     const activeCommentId = String(active.id);
-    const to = next.findIndex((entry) => entry.comment.id === activeCommentId);
+    const to = reorderable.findIndex((entry) => entry.comment.id === activeCommentId);
     setEntries(next);
     setReordering(true);
     setVisibleError(null);
     setAnnouncement(
-      `Moved queued message to position ${to + 1} of ${next.length}.`,
+      `Moved queued message to position ${to + 1} of ${reorderable.length}.`,
     );
     try {
       const visibleIds = new Set(orderedIds);
       let position = 0;
-      await onReorder(queue.entries.map(entry => visibleIds.has(entry.comment.id)
-        ? orderedIds[position++]! : entry.comment.id), queue.revision);
+      await onReorder(queue.entries
+        .filter((entry) => !entry.displayOnly)
+        .map(entry => visibleIds.has(entry.comment.id)
+          ? orderedIds[position++]! : entry.comment.id), queue.revision);
     } catch (error) {
       setEntries(
         latestQueue.current.entries.filter(
@@ -836,14 +850,16 @@ function TaskChatQueuedMessageQueue({
   /** Fork: what dragging a row up by one does, for a message in the log. */
   async function moveRowUp(commentId: string): Promise<string | null> {
     const { queueId, revision, entries: current } = latestQueue.current;
-    const above = current[current.findIndex(entry => entry.comment.id === commentId) - 1];
+    const movable = current.filter(entry => !entry.displayOnly);
+    const above = movable[movable.findIndex(entry => entry.comment.id === commentId) - 1];
     const next = above && reorderQueuedMessageEntries(current, commentId, above.comment.id);
     if (!queueId || !next || reordering || pending) return "Not possible right now. The order is as before.";
     setReordering(true);
     setVisibleError(null);
     try {
-      await onReorder(next.map(entry => entry.comment.id), revision);
-      setAnnouncement(`Moved queued message to position ${next.findIndex(entry => entry.comment.id === commentId) + 1} of ${next.length}.`);
+      const ids = next.filter(entry => !entry.displayOnly).map(entry => entry.comment.id);
+      await onReorder(ids, revision);
+      setAnnouncement(`Moved queued message to position ${ids.indexOf(commentId) + 1} of ${ids.length}.`);
       return null;
     } catch (error) {
       return queueActionErrorCode(error) === "queued_comment_revision_conflict"
@@ -999,7 +1015,8 @@ function TaskChatQueuedMessageQueue({
         countingDown: autoSteerDeadlines.has(commentId), canInterrupt }) : null;
     },
     moveUp: commentId => {
-      const above = queue.entries[queue.entries.findIndex(({ comment }) => comment.id === commentId) - 1];
+      const movable = queue.entries.filter(entry => !entry.displayOnly);
+      const above = movable[movable.findIndex(({ comment }) => comment.id === commentId) - 1];
       return queue.queueId && above && reorderQueuedMessageEntries(queue.entries, commentId, above.comment.id) ? () => moveRowUpRef.current(commentId) : null;
     },
     countdown: commentId => {
@@ -1095,7 +1112,7 @@ function TaskChatQueuedMessageQueue({
                 sender={sender}
                 busy={busy}
                 queueMutationDisabled={queueMutationDisabled}
-                hasReorderPeer={ids.length > 1}
+                hasReorderPeer={reorderPeerCount > 1}
                 action={action}
                 messageItem={conversationMessages.get(entry.comment.id)}
                 attachments={attachments}

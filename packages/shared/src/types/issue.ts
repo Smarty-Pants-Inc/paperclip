@@ -1256,6 +1256,12 @@ export interface IssueQueuedCommentEntry {
   position: number;
   canEdit: boolean;
   canDiscard: boolean;
+  /**
+   * Shown with the queue but not owned by its wake (for example a chat message
+   * held by the agent's daily limit), so the board keeps it out of reorder and
+   * queue mutations. Display only.
+   */
+  displayOnly?: true;
   /** An explicit Steer was recorded for this revision and is waiting for a safe send. */
   steeringPending?: true;
   /**
