@@ -89,6 +89,7 @@ import {
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
+import { readableTaskIds, withoutUnreadableToolCalls } from "./task-reader-gate.fork.js";
 import { badRequest, forbidden, HttpError, notFound, tooManyRequests, unprocessable } from "../errors.js";
 import { createInviteRateLimiter, type InviteRateLimiter } from "../services/invite-rate-limit.js";
 import { buildStandaloneHtmlContentSecurityPolicy } from "../ui-content-security-policy.js";
@@ -2222,7 +2223,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const status = (TOOL_ACTION_REQUEST_STATUSES as readonly string[]).includes(statusRaw)
       ? (statusRaw as (typeof TOOL_ACTION_REQUEST_STATUSES)[number])
       : "pending";
-    res.json({ actionRequests: await filterConnectionManagementRows(db, req, "connections:read", await svc.listActionRequests(companyId, status), row => ({ connectionId: row.connectionId, issueId: row.request.issueId })) });
+    const actionRequests = await filterConnectionManagementRows(db, req, "connections:read", await svc.listActionRequests(companyId, status), row => ({ connectionId: row.connectionId, issueId: row.request.issueId }));
+    res.json({ actionRequests: await withoutUnreadableToolCalls(db, req, actionRequests) }); // Fork: for those who may open the task.
   });
 
   router.post("/companies/:companyId/tools/examples/:id/install", managementGuard("connections:configure", "POST /companies/:companyId/tools/examples/:id/install", { personal: true }), async (req, res) => {
@@ -3214,7 +3216,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
     if (!existing) return;
     const limitRaw = Number(req.query.limit ?? 20);
     const limit = Number.isFinite(limitRaw) ? limitRaw : 20;
-    res.json(await svc.listConnectionActivity(existing.id, existing.companyId, limit, connectionRequestContext(req)));
+    const activity = await svc.listConnectionActivity(existing.id, existing.companyId, limit, connectionRequestContext(req));
+    const readable = await readableTaskIds(db, req, Object.keys(activity.issues ?? {})); // Fork: a task's title is for its readers.
+    res.json({ ...activity, issues: Object.fromEntries(Object.entries(activity.issues ?? {}).filter(([id]) => readable.has(id))) });
   });
 
   router.get("/companies/:companyId/tools/profiles", managementGuard("connections:profiles", "GET /companies/:companyId/tools/profiles", { personal: true }), async (req, res) => {

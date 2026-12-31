@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { admitIssueWake, createIssueWakePreflight, type IssueWakeAdmissionEffects, type IssueWakeAdmissionOutcome } from "./issue-wake-admission.js";
 
 const queuedRun = { id: "run", companyId: "company", agentId: "agent", status: "queued",
@@ -92,8 +92,9 @@ describe("issue wake admission handoff", () => {
     { outcome: { kind: "durable", receipt: { runId: "run" } }, returned: runningRun, handoff: ["read run"] },
     { outcome: { kind: "durable", receipt: { runId: null } }, returned: null, handoff: [] },
     { outcome: { kind: "deferred", admitted: true }, returned: null, handoff: [] },
-    { outcome: { kind: "skipped" }, returned: null, handoff: [] },
+    { outcome: { kind: "skipped", reason: "issue_dependencies_blocked" }, returned: null, handoff: [] },
   ])("hands off $outcome.kind with the persisted run or receipt", async ({ outcome, returned, handoff }) => {
+    if (outcome.kind === "skipped") expectTypeOf(outcome.reason).toEqualTypeOf<string>();
     const trace: string[] = [];
     await expect(admitIssueWake(async () => outcome, recordEffects(trace))).resolves.toBe(returned);
     const saved = outcome.kind === "deferred" || outcome.kind === "skipped" ? [] : ["saved"];

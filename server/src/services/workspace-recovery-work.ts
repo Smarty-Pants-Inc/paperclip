@@ -16,6 +16,9 @@ export function registerWorkspaceRecoveryWork(db: Db, coordinator: ReturnType<ty
   const schedule = executionControlSchedule(db);
   const worker = registerExecutionControlWork(coordinator, [{
     queue: DELIVERY_QUEUES.workspaceRecovery,
+    // A stop receipt can arrive just after a scan. Coalesce wakes, but don't
+    // hold that receipt for the full reconciliation interval. No idle timer.
+    spacingMs: 2_000,
     onSettled: () => {
       passiveSweep.restart = true;
       passiveSweep.settledGeneration = (passiveSweep.settledGeneration ?? 0) + 1;

@@ -1,7 +1,9 @@
 import { Router } from "express";
+import { lockAgentChange } from "../lib/agent-start-gate.js";
 import { agents, companyMemberships, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { updateAgentPermissionGrantSchema, isUuidLike } from "@paperclipai/shared";
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
+import { agentPermissionsAreLowTrust } from "../services/trust-preset-resolver.js";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
@@ -22,9 +24,19 @@ export function agentPermissionGrantRoutes(db: Db) {
     const id = req.params.id as string;
     if (!isUuidLike(id)) throw badRequest("Agent ID must be a UUID");
     const { permissionKey, enabled } = req.body;
+    const slots = permissionKey === "run_slots:manage";
+    if (slots && (req.actor.type !== "board" || req.actor.source === "mcp_oauth" ||
+        (req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin))) {
+      throw forbidden("Only an instance admin can delegate instance run slots");
+    }
+    const scope = slots && enabled ? { instanceWide: true } : null;
     const publications: ActivityPublication[] = [];
     const result = await db.transaction(async (tx) => {
-      const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status, reportsTo: agents.reportsTo })
+      // Take the instance lock before either agent row: granting to a manager and report concurrently
+      // can otherwise leave the first transaction waiting on a row held by the second.
+      if (slots) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:run-slots:delegate', 0))`);
+      await lockAgentChange(tx, id);
+      const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status, reportsTo: agents.reportsTo, permissions: agents.permissions })
         .from(agents).where(eq(agents.id, id)).for("update").then(rows => rows[0]);
       if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
       assertCompanyAccess(req, agent.companyId);
@@ -62,6 +74,14 @@ export function agentPermissionGrantRoutes(db: Db) {
         if (!membership || membership.status !== "active") {
           throw conflict("Agent company membership is not active");
         }
+        if (slots) {
+          if (agentPermissionsAreLowTrust(agent.companyId, agent.permissions)) throw forbidden("A low-trust agent cannot manage run slots");
+          // Only one company may hold grants. Do not reveal the identity or company of any delegate.
+          const g = principalPermissionGrants;
+          const [other] = await tx.select({ id: g.id }).from(g).where(and(eq(g.principalType, "agent"), eq(g.permissionKey, permissionKey),
+            ne(g.companyId, agent.companyId))).limit(1);
+          if (other) throw conflict("Revoke the existing run slot delegation before granting another");
+        }
         if (permissionKey === INBOX_READ_PERMISSION) {
           // This route writes an unscoped grant. Never widen an existing one: a scoped (or unreadable) grant stays
           // as it is until a person revokes it.
@@ -77,12 +97,12 @@ export function agentPermissionGrantRoutes(db: Db) {
         }
         await tx.insert(principalPermissionGrants).values({
           companyId: agent.companyId, principalType: "agent", principalId: agent.id,
-          permissionKey, scope: null, grantedByUserId: req.actor.userId ?? null,
+          permissionKey, scope, grantedByUserId: req.actor.userId ?? null,
         }).onConflictDoUpdate({
           target: [principalPermissionGrants.companyId, principalPermissionGrants.principalType,
             principalPermissionGrants.principalId, principalPermissionGrants.permissionKey],
           // A manager keeps the person who saved an existing grant on record.
-          set: { scope: null, ...(manager ? {} : { grantedByUserId: req.actor.userId ?? null }), updatedAt: new Date() },
+          set: { scope, ...(manager ? {} : { grantedByUserId: req.actor.userId ?? null }), updatedAt: new Date() },
         });
       } else {
         await tx.delete(principalPermissionGrants).where(and(
@@ -98,7 +118,7 @@ export function agentPermissionGrantRoutes(db: Db) {
           ? { actorType: "agent", actorId: manager.actorId, agentId: manager.agentId, runId: manager.runId, agentApiKeyId: manager.agentApiKeyId }
           : { actorType: "user", actorId: req.actor.userId ?? "board" }),
         action: "agent.permission_grant_updated", entityType: "agent", entityId: agent.id,
-        details: { permissionKey, enabled },
+        details: { permissionKey, enabled, ...(slots ? { scope } : {}) },
       }, publications);
       return { agentId: agent.id, companyId: agent.companyId, permissionKey, enabled };
     });

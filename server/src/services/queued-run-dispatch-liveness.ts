@@ -1,6 +1,7 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
+import { modelSlotWatchSql, type ModelSlotWatch } from "./heartbeat/run-slot-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 import type { QueuedRunAgentScope } from "./run-dispatch-notifications.js";
 
@@ -13,6 +14,7 @@ const NOT_READY_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
 const UNDISPATCHED_PAGE_SIZE = 500;
 
 export type UndispatchedQueuedRun = {
+  modelWatch?: ModelSlotWatch | null;
   runId: string;
   companyId: string;
   agentId: string;
@@ -25,7 +27,7 @@ type PageCursor = UndispatchedQueuedRunCursor;
 
 /** One page of undispatched queued runs. Live runs are counted once per agent. */
 export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number, agentId?: string) {
+  after: PageCursor | null, limit: number, agentId?: string, checkModels = false) {
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
     .where(and(inArray(heartbeatRuns.status, ["running", "scheduled_retry"]),
@@ -33,6 +35,7 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       agentId ? eq(heartbeatRuns.agentId, agentId) : undefined))
     .groupBy(heartbeatRuns.companyId, heartbeatRuns.agentId).as("agent_live_runs");
   return db.select({
+    ...(checkModels ? { modelWatch: modelSlotWatchSql() } : {}),
     runId: heartbeatRuns.id,
     companyId: heartbeatRuns.companyId,
     agentId: heartbeatRuns.agentId,
@@ -53,14 +56,18 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       notInArray(agents.status, NOT_READY_AGENT_STATUSES),
       after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.at}::timestamptz, ${after.runId}::uuid)` : undefined,
       sql`coalesce(${liveRuns.count}, 0) < ${maxConcurrentRunsSql()}`,
-      // Fork: the tasks at work are read once, not once for each waiting run. `materialized` keeps the database from
-      // folding the list back in: after an unlucky count of the table it then unpacks the whole context of every run at
-      // work again for each waiting one.
-      sql`not exists (with task_live as materialized (
-          select work.company_id, work.context_snapshot->>'issueId' as issue_id from ${heartbeatRuns} work
-          where work.status in ('running', 'scheduled_retry')${companyId ? sql` and work.company_id = ${companyId}` : sql``})
-        select 1 from task_live where task_live.company_id = ${heartbeatRuns.companyId}
-          and task_live.issue_id = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId'))`,
+      // Probe the live context index first. OFFSET 0 prevents a stale estimate of zero
+      // workers turning this into a scan of all running contexts per waiting run.
+      // A queued row or a legacy taskId alone must not block dispatch.
+      sql`not exists (select 1 from (
+          select work.status, work.context_snapshot from ${heartbeatRuns} work
+          where work.company_id = ${heartbeatRuns.companyId}
+            and work.status in ('queued', 'running', 'scheduled_retry')
+            and coalesce(work.context_snapshot->>'issueId', work.context_snapshot->>'taskId') =
+              coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')
+          offset 0
+        ) matching where matching.status in ('running', 'scheduled_retry')
+          and matching.context_snapshot->>'issueId' = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId'))`,
     ))
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id))
     .limit(limit);
@@ -78,7 +85,7 @@ export async function listUndispatchedQueuedRuns(db: Db,
 /** Reads from `after` until the set ends or `maxRuns` rows were read. `next`
  * is where a later read continues, or null when the set was read to its end. */
 export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: string; agentId?: string; createdAfter?: Date | null;
-  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number } = {}):
+  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number; checkModels?: boolean } = {}):
   Promise<{ runs: UndispatchedQueuedRun[]; next: UndispatchedQueuedRunCursor | null }> {
   const pageSize = options.pageSize ?? UNDISPATCHED_PAGE_SIZE;
   const maxRuns = options.maxRuns ?? Number.POSITIVE_INFINITY;
@@ -86,7 +93,7 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
   let after: PageCursor | null = options.after ?? null;
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
-    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, options.agentId);
+    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, options.agentId, options.checkModels);
     runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;

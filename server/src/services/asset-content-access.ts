@@ -85,7 +85,15 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       ? db.select({ id: issues.id }).from(issues)
           .where(and(eq(issues.id, sourceIssueId!), eq(issues.companyId, asset.companyId))).limit(1)
       : Promise.resolve<Array<{ id: string }>>([]),
-    db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
+    // A turn's whole row can be megabytes, so only what the checks below and canActorReadHeartbeatRun read. The left join
+    // gives a null run for a turn that's gone, told by the first column: that one must be a column that's never null.
+    db.select({ run: {
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      scopeKind: heartbeatRuns.scopeKind,
+      issueId: heartbeatRuns.issueId,
+    } }).from(runnerApiResponseReservations)
       .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
       .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))),
     db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)

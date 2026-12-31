@@ -16,7 +16,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
-  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
+  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
@@ -26,7 +26,7 @@ import {
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
-import { loadSupersededSnapshotGraceMs } from "../storage/config.js";
+import { loadRemoteWorkspaceSnapshotCompression, loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
@@ -56,6 +56,7 @@ import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachment
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
+import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./native-runtime/provider-attempt-outcome.js";
 import { readUnchangedBaseline, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA,
   type UnchangedBaseline } from "./remote-workspace-unchanged-proof.js";
 import {
@@ -1193,14 +1194,29 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
     savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
+/** Whether the server recorded that a turn of this run began. A run can also end without one, such as one that only pauses a goal. */
+async function runBeganTurn(db: Db, companyId: string, runId: string) {
+  const [turn] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+    inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]))).limit(1);
+  return turn !== undefined;
+}
+
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
+  /** The repair's proof applies only to a capture begun under this owner. */
+  recoveryCapture?: boolean;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
   /** Check physical exit outside the transaction, then the exact Stop binding under the publication locks. */
   stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
+  /**
+   * Passed only where a run ends in the ordinary way: that save may be compressed. Without it a save has the first
+   * format, as a recovery's and a stopped writer's always do.
+   */
+  ordinaryRunEnd?: boolean;
 }) {
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
@@ -1230,7 +1246,7 @@ export async function saveRemoteWorkspace(input: {
     await input.stoppedWriter?.assertBinding(tx as unknown as Db);
     // A writer that ended without changing its files keeps its saved version.
     // A stopped SSH writer that reached the provider always needs the full capture.
-    if (boundary === "final" && !input.stoppedWriter) {
+    if (boundary === "final" && !input.stoppedWriter && !input.recoveryCapture) {
       const baseline = readUnchangedBaseline(workspace.metadata);
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
@@ -1244,6 +1260,21 @@ export async function saveRemoteWorkspace(input: {
         return { kind: "unchanged" as const, saved: { snapshotId: snapshot.id, generation: snapshot.generation, sha256: snapshot.sha256,
           savedAt: snapshot.updatedAt.toISOString(), unchanged: true as const } };
       }
+    }
+    // A failed finalizer can leave both an immutable sandbox archive and an
+    // uploaded snapshot. Neither proves what was on disk after the stop. Move
+    // the unfinished boundary aside under the writer lock; normal retirement
+    // still owns its staging, and even an older server will take a fresh final.
+    if (input.recoveryCapture) {
+      if (!current.dirty || current.writerRunId !== input.runId || !sameExportLocation(current.location, expected.location!))
+        throw new Error("remote_workspace_authority_changed");
+      await tx.update(workspaceOperations).set({ metadata: sql`jsonb_set(${workspaceOperations.metadata}, '{boundary}',
+        to_jsonb('interrupted:' || ${workspaceOperations.id}::text))` }).where(and(
+        eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+        eq(workspaceOperations.heartbeatRunId, input.runId), eq(workspaceOperations.phase, "remote_workspace_snapshot"),
+        inArray(workspaceOperations.status, ["running", "pending", "failed"]),
+        sql`${workspaceOperations.metadata}->>'boundary' in ('final', 'recovery_before_stop')`,
+        sql`${workspaceOperations.metadata}->>'epoch' = ${String(current.epoch)}`));
     }
     const [previous] = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.companyId, workspace.companyId),
       eq(workspaceOperations.executionWorkspaceId, workspace.id), eq(workspaceOperations.heartbeatRunId, input.runId),
@@ -1379,7 +1410,10 @@ export async function saveRemoteWorkspace(input: {
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+      operationId: operation.id, timing,
+      compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
+        && await runBeganTurn(input.db, input.workspace.companyId, input.runId),
+      ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
     if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
@@ -1629,6 +1663,10 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       }
       if (error instanceof Error && ["remote_workspace_archive_entry_limit", "remote_workspace_archive_manifest_too_large"].includes(error.message)) {
         throw unprocessable("Saved workspace manifest exceeds Files extraction limits", { code: "too_large" });
+      }
+      // The restore leaves more of the disk free than the check above, so it can still refuse.
+      if (error instanceof Error && error.message === "remote_workspace_archive_no_room_to_expand") {
+        throw unprocessable("Insufficient temporary disk space for saved workspace Files", { code: "workspace_unavailable" });
       }
       throw error;
     }

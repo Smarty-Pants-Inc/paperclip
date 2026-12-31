@@ -4,6 +4,9 @@ import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js
 
 type Lease = typeof environmentLeases.$inferSelect;
 
+/** On a lease whose sandbox is held for set-aside files. Nothing resumes such a sandbox. */
+export const ABANDONED_WORKSPACE_FILES_PARKED_KEY = "abandonedWorkspaceFilesParked";
+
 type LeaseIdentity = {
   id: string; companyId: string; heartbeatRunId: string | null;
   provider: string | null; providerLeaseId: string | null;
@@ -74,13 +77,16 @@ function remoteLeaseExecutionStopped(lease: ReceiptLease): boolean {
 
 /** Workspace recovery saved this run's files, re-stopped its sandbox, and then
  * queued the stopped sandbox for destroy. The destroy is resource cleanup: the
- * stop receipt it carried forward still proves no provider can run there. */
+ * stop receipt it carried forward still proves no provider can run there. The
+ * same holds when the sandbox was taken back out of that queue, because it holds
+ * set-aside files: it is parked, still stopped, and nothing resumes it. */
 export function hasRecoveredCleanupStopReceipt(lease: LeaseIdentity & {
   releasedAt: unknown; status: string; metadata: Record<string, unknown> | null;
 }): boolean {
   const cleanup = lease.metadata?.workspaceRecoveryCleanup as Record<string, unknown> | undefined;
+  const parked = lease.status === "retained" && lease.metadata?.[ABANDONED_WORKSPACE_FILES_PARKED_KEY] != null;
   if (!cleanup || cleanup.runId !== lease.heartbeatRunId || !lease.releasedAt ||
-      !["pending_cleanup", "released", "expired", "failed"].includes(lease.status)) return false;
+      !(parked || ["pending_cleanup", "released", "expired", "failed"].includes(lease.status))) return false;
   return hasRemoteTerminationReceipt({ ...lease, status: "released", cleanupStatus: "success",
     metadata: { remoteExecutionTermination: cleanup.stopReceipt } });
 }

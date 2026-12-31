@@ -8,8 +8,7 @@ import { boundedErrorFields } from "../lib/bounded-log.js";
 import { logger } from "../middleware/logger.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
-import { ABANDONED_WORKSPACE_FILES_RETENTION_MS } from "./remote-workspace-epoch-abandonment.js";
-import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareOwedWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { KEPT_SANDBOX_MS, ORPHANED_SANDBOX_RECOVERY_KEY, prepareOwedWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import type { HomeLeftOut } from "./native-runtime/native-home-limit.fork.js";
 
 export const HOME_LEFT_OUT_KEY = "nativeHomeLeftOut";
@@ -35,7 +34,7 @@ export async function homeLeftOutHeld(db: Pick<Db, "select">, lease: { id: strin
 /** A save that will leave folders out has begun: from here on they are only in the sandbox, and a removal that is under way sees that when it
  * asks for the last time. It names no folders yet: the stamp of the finished save does. When the save fails, the sandbox is kept all the same. */
 export async function holdSandboxForHome(db: Pick<Db, "update">, lease: { id: string; companyId: string }, session: string): Promise<void> {
-  const until = new Date(Date.now() + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString();
+  const until = new Date(Date.now() + KEPT_SANDBOX_MS).toISOString();
   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || jsonb_build_object(${HOME_LEFT_OUT_KEY}::text,
     ${JSON.stringify({ saving: session })}::jsonb || coalesce(${environmentLeases.metadata}->${HOME_LEFT_OUT_KEY}, '{}'::jsonb) || ${JSON.stringify({ until })}::jsonb)` })
     .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
@@ -48,7 +47,7 @@ export async function homeLeftOutMark(db: Pick<Db, "select">, box: Box, save: Sa
   const [before] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases).where(onBox(box, session)).orderBy(desc(field("savedAt"))).limit(1);
   const last = before?.metadata?.[HOME_LEFT_OUT_KEY] as Mark | undefined, names = (list: HomeLeftOut) => JSON.stringify(list.map(({ path }) => path));
   return { [HOME_LEFT_OUT_KEY]: { session, paths, savedAt, since: last && names(last.paths) === names(paths) ? last.since : savedAt,
-    until: new Date(Date.parse(savedAt) + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() } };
+    until: new Date(Date.parse(savedAt) + KEPT_SANDBOX_MS).toISOString() } };
 }
 
 /** After the stamp of a whole save from this sandbox: nothing of this session is only in it any more. Another session's folders are.

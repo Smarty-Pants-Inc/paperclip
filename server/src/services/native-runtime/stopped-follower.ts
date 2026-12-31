@@ -5,6 +5,7 @@ import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { runnerdStateSuspendedBeforeTurn } from "./native-bootstrap-proof.js";
+import { claimedOnlyForRetry } from "./same-run-resume-disposition.js";
 
 export { PROVIDER_WORK_EVENT_TYPES };
 
@@ -116,7 +117,7 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * first turn only after it commits `firstTurnDispatchCommitted` while no startup cancellation is recorded, and a
  * startup Stop is recorded only before that commit. It has no provider-session or turn event and no result, its
  * checkpoint names it without a turn, and no Runner work command of it is known: its journal holds none, or it
- * has no journal and no executor ever claimed it. A remote Runner's controller writes each command to the journal
+ * has no journal and no executor ever claimed it (the server's own retry may have). A remote Runner's controller writes each command to the journal
  * before it sends it; a local Runner keeps no journal, and the executor starts or attaches a Runner only after its
  * claim. Or the executor itself recorded that this Stop ended the provider's start before there was a session (`providerStartEndedByStop`):
  * then the commands known are the start's own. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
@@ -142,10 +143,11 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
     // The loader refuses an incomplete journal.
     const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
     if (journal) return journal.workCommandIds.length === 0;
-    const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, bootId: nativeRunFinalizations.controllerBootId })
+    const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, controllerBootId: nativeRunFinalizations.controllerBootId,
+      controllerGeneration: nativeRunFinalizations.controllerGeneration, recoveryHistory: nativeRunFinalizations.recoveryHistory })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
         eq(nativeRunFinalizations.runId, run.id))).limit(1);
-    if (coordinator?.attempt === 0 && coordinator.bootId == null) return true;
+    if (coordinator?.attempt === 0 && (coordinator.controllerBootId == null || claimedOnlyForRetry(coordinator))) return true;
     // Fork: the start was claimed, and the Stop came before any Runner of it was heard from. One that was asked for may still come up, so its
     // sandbox has to be on record as stopped. The next start looks into it before it opens anything there. It also waits for the server that ran
     // this one to let go of it, so a run that is still held is no reason against it here, just as it is none above when there is a journal.

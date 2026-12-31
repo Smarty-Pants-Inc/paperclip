@@ -9,15 +9,19 @@ import { badRequest, HttpError } from "../../errors.js";
 
 export const MAX_REMOTE_DELIVERABLE_BYTES = MAX_ATTACHMENT_BYTES;
 export const REMOTE_FILE_STREAM_CHUNK_BYTES = 2 * 1024 * 1024;
-const REMOTE_CHUNK_HEADER_OVERHEAD_BYTES = 1024;
+export const REMOTE_CHUNK_HEADER_OVERHEAD_BYTES = 1024;
 const PREFIX = "paperclip_runner_file_handoff_";
 const READ_TIMEOUT_MS = 10_000;
+// The whole verified read: 30 seconds for up to five pieces (the default 10 MiB
+// limit). A raised attachment limit adds 6 seconds for each further piece.
+const WHOLE_READ_TIMEOUT_MS = 30_000;
+const WHOLE_READ_TIMEOUT_PER_PIECE_MS = 6_000;
 const CHUNK_READ_TIMEOUT_MS = 30_000;
 
 /**
- * Computes a chunk size that fits inside `createNativeSshCommandRunner`'s
- * stdout limit (`4 * Math.ceil(MAX_REMOTE_DELIVERABLE_BYTES / 3)`), leaving
- * headroom for base64 expansion and the JSON metadata header line.
+ * Size streamed uploads conservatively within the base64 budget, including
+ * their JSON metadata. The SSH runner also reserves room for the header of
+ * a full-sized deliverable piece at small attachment limits.
  */
 export function defaultRemoteStreamChunkBytes(
   maxBytes: number,
@@ -39,15 +43,18 @@ export interface StreamedWorkspaceFile {
   cleanup: () => Promise<void>;
 }
 
-// Runs only in the server-bound remote workspace. No file is opened on the
-// controller and no bytes are emitted until confinement and identity pass.
+// Runs only in the server-bound remote workspace, once for each piece. No file
+// is opened on the controller and no bytes are emitted until confinement and
+// identity pass. Each reply starts with its byte offset and file
+// identity. Every later command must find that same file.
 const READ_REMOTE_FILE = String.raw`
 const fs = require('node:fs/promises');
 const { constants } = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const fail = code => { throw new Error('paperclip_runner_file_handoff_' + code); };
-const same = (a, b) => ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(key => a[key] === b[key]);
+const identity = stat => ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].map(key => stat[key]).join(':');
+const same = (a, b) => identity(a) === identity(b);
 const within = (root, file) => {
   const relative = path.relative(root, file);
   return relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative);
@@ -79,25 +86,29 @@ async function noSymlinks(root, relative, missingCode) {
   try {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(input.byteSize) || !same(before, pathBefore)) fail('file_changed');
+    if (input.identity !== null && identity(before) !== input.identity) fail('file_changed');
     const descriptor = await fs.realpath('/proc/self/fd/' + handle.fd);
     if (!within(root, descriptor) || descriptor !== canonical) fail('path_denied');
-    const body = Buffer.allocUnsafe(input.byteSize);
+    // The first piece checks the whole file's hash, so a wrong hash sends no bytes.
+    const first = input.identity === null;
+    const body = Buffer.allocUnsafe(first ? input.byteSize : input.length);
     let offset = 0;
     while (offset < body.length) {
-      const { bytesRead } = await handle.read(body, offset, body.length - offset, offset);
+      const { bytesRead } = await handle.read(body, offset, body.length - offset, input.offset + offset);
       if (!bytesRead) break;
       offset += bytesRead;
     }
-    const overflow = await handle.read(Buffer.allocUnsafe(1), 0, 1, body.length);
+    const overflow = await handle.read(Buffer.allocUnsafe(1), 0, 1, input.byteSize);
     const after = await handle.stat({ bigint: true });
     const pathAfter = await fs.lstat(canonical, { bigint: true });
     const reopened = await fs.realpath(candidate);
     const rootAfter = await fs.realpath(input.workspaceRoot);
     await noSymlinks(root, relative);
     if (rootAfter !== root || descriptor !== reopened || after.nlink !== 1n || !same(before, after) ||
-        pathAfter.isSymbolicLink() || !same(after, pathAfter) || offset !== input.byteSize || overflow.bytesRead) fail('file_changed');
-    if (createHash('sha256').update(body).digest('hex') !== input.sha256) fail('hash_mismatch');
-    await new Promise((resolve, reject) => process.stdout.write(body.toString('base64'), error => error ? reject(error) : resolve()));
+        pathAfter.isSymbolicLink() || !same(after, pathAfter) || offset !== body.length || overflow.bytesRead) fail('file_changed');
+    if (first && createHash('sha256').update(body).digest('hex') !== input.sha256) fail('hash_mismatch');
+    const header = input.offset + ':' + identity(before) + '\n';
+    await new Promise((resolve, reject) => process.stdout.write(header + body.subarray(0, input.length).toString('base64'), error => error ? reject(error) : resolve()));
   } finally { await handle.close(); }
 })().catch(error => {
   const allowed = /^paperclip_runner_file_handoff_(path_denied|symlink_denied|file_changed|hash_mismatch|workspace_file_missing)$/;
@@ -106,7 +117,12 @@ async function noSymlinks(root, relative, missingCode) {
 });
 `;
 
-/** The caller supplies the authorized lease runner and remote workspace root. */
+/**
+ * The caller supplies the authorized lease runner and remote workspace root.
+ * Execution hosts bound the output of one command, so the file arrives in
+ * pieces, one command each. Bytes are returned only when every piece came from
+ * the same unchanged file and the whole matches the declared size and SHA-256.
+ */
 export async function readVerifiedRemoteWorkspaceFile(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute">;
   workspaceRoot: string;
@@ -128,28 +144,69 @@ export async function readVerifiedRemoteWorkspaceFile(input: {
   }
   const sha256 = typeof input.sha256 === "string" ? input.sha256.trim().toLowerCase() : "";
   if (!/^[a-f0-9]{64}$/u.test(sha256)) throw new Error(`${PREFIX}invalid_sha256`);
-  const result = await input.runner.execute({
-    command: "node",
-    args: ["--input-type=commonjs", "-e", READ_REMOTE_FILE, JSON.stringify({ workspaceRoot, contentRef: relative, byteSize, sha256 })],
-    cwd: workspaceRoot,
-    env: { NODE_OPTIONS: "", NODE_PATH: "" },
-    timeoutMs: READ_TIMEOUT_MS,
-    bypassSession: true,
-  }).catch(() => { throw new Error(`${PREFIX}remote_read_failed`); });
-  if (result.timedOut) throw new Error(`${PREFIX}remote_read_timeout`);
-  if (result.exitCode !== 0) {
-    const code = [result.stderr.trim(), result.stdout.trim()].find((output) =>
-      /^paperclip_runner_file_handoff_(path_denied|symlink_denied|file_changed|hash_mismatch|workspace_file_missing)$/u.test(output));
-    if (code === `${PREFIX}workspace_file_missing`) {
-      throw new Error(`${code}: Create or copy the file into get_workspace.cwd, then retry with a workspace-relative contentRef. AGENT_HOME is for personal instructions and memory.`);
+  const pieceBytes = REMOTE_FILE_STREAM_CHUNK_BYTES;
+  const pieceCount = Math.ceil(byteSize / pieceBytes);
+  const deadline = performance.now() + Math.max(WHOLE_READ_TIMEOUT_MS, pieceCount * WHOLE_READ_TIMEOUT_PER_PIECE_MS);
+  const body = Buffer.allocUnsafe(byteSize);
+  let identity: string | null = null;
+  for (let index = 0; index < pieceCount; index++) {
+    const offset = index * pieceBytes;
+    const length = Math.min(pieceBytes, byteSize - offset);
+    const part = `part ${index + 1} of ${pieceCount}`;
+    const failure = (code: string, reason: string) =>
+      new Error(pieceCount > 1 ? `${PREFIX}${code}: ${reason} Retry the call.` : `${PREFIX}${code}`);
+    const timeout = () => failure("remote_read_timeout", `The execution host did not send ${part} of the file in time.`);
+    const now = performance.now();
+    const pieceDeadline = Math.min(deadline, now + READ_TIMEOUT_MS);
+    const timeoutMs = Math.ceil(pieceDeadline - now);
+    if (timeoutMs <= 0) throw timeout();
+
+    // The command timeout need not cover host setup or delivery of its reply.
+    // Bound that wait here too, and reject late results even if the timer has not run.
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); });
+    let result: Awaited<ReturnType<typeof input.runner.execute>> | null;
+    try {
+      result = await Promise.race([expired, input.runner.execute({
+        command: "node",
+        args: ["--input-type=commonjs", "-e", READ_REMOTE_FILE, JSON.stringify({ workspaceRoot, contentRef: relative, byteSize, sha256, offset, length, identity })],
+        cwd: workspaceRoot,
+        env: { NODE_OPTIONS: "", NODE_PATH: "" },
+        timeoutMs,
+        bypassSession: true,
+      })]);
+    } catch {
+      if (performance.now() >= pieceDeadline) throw timeout();
+      throw failure("remote_read_failed", `The execution host could not send ${part} of the file.`);
+    } finally {
+      clearTimeout(timer);
     }
-    throw new Error(code ?? `${PREFIX}remote_read_failed`);
+    if (!result || result.timedOut || performance.now() >= pieceDeadline) throw timeout();
+    if (result.exitCode !== 0) {
+      const code = [result.stderr.trim(), result.stdout.trim()].find((output) =>
+        /^paperclip_runner_file_handoff_(path_denied|symlink_denied|file_changed|hash_mismatch|workspace_file_missing)$/u.test(output));
+      if (code === `${PREFIX}workspace_file_missing`) {
+        throw new Error(`${code}: Create or copy the file into get_workspace.cwd, then retry with a workspace-relative contentRef. AGENT_HOME is for personal instructions and memory.`);
+      }
+      throw code ? new Error(code) : failure("remote_read_failed", `The execution host could not read ${part} of the file.`);
+    }
+    const damaged = () => new Error(`${PREFIX}remote_read_failed: The execution host sent ${part} of the file incomplete or damaged. Retry the call.`);
+    const header = /^(?<offset>\d+):(?<identity>\d+:\d+:(?<size>\d+):-?\d+:-?\d+)\n/u.exec(result.stdout);
+    if (!header?.groups || header.groups.offset !== String(offset) || header.groups.size !== String(byteSize) ||
+        (identity !== null && header.groups.identity !== identity)) throw damaged();
+    const encoded = result.stdout.slice(header[0].length);
+    if (encoded.length !== 4 * Math.ceil(length / 3)) throw damaged();
+    const piece = Buffer.from(encoded, "base64");
+    if (piece.length !== length || piece.toString("base64") !== encoded) throw damaged();
+    if (performance.now() >= pieceDeadline) throw timeout();
+    identity ??= header.groups.identity;
+    piece.copy(body, offset);
+    if (index === pieceCount - 1) {
+      const digest = createHash("sha256").update(body).digest("hex");
+      if (performance.now() >= pieceDeadline) throw timeout();
+      if (digest !== sha256) throw new Error(`${PREFIX}hash_mismatch`);
+    }
   }
-  const encoded = result.stdout;
-  if (encoded.length !== 4 * Math.ceil(byteSize / 3)) throw new Error(`${PREFIX}size_denied`);
-  const body = Buffer.from(encoded, "base64");
-  if (body.length !== byteSize || body.toString("base64") !== encoded) throw new Error(`${PREFIX}size_denied`);
-  if (createHash("sha256").update(body).digest("hex") !== sha256) throw new Error(`${PREFIX}hash_mismatch`);
   return body;
 }
 

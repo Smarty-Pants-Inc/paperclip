@@ -120,6 +120,12 @@ get the run's GitHub credential for these fetches through the managed launcher
 (see `doc/execution-github-identity.md`). Snapshots keep the promisor remote. A local path or `file://`
 origin is cloned in full, because a snapshot cannot keep a machine-local promisor.
 
+A repository in the workspace that was fetched only in part is saved with the files, refs, index and objects it
+has, also when its source was removed or exists only on that machine. Such a source is left out of the snapshot;
+Git still reports the objects that were never fetched as missing after a restore. An object that the repository
+had and lost, or a repository that Git cannot read, refuses the save on the first try, and the refusal names the
+repository.
+
 After enrollment, roll back only to binaries that understand the same remote
 workspace authority and saved-version format. Older local-only binaries are
 unsupported rollback targets.
@@ -511,25 +517,76 @@ take about 0.03% more than its own size. `server/src/services/remote-workspace-a
 the layout. Both formats hold the same list with the same `manifest_digest`: it
 covers each path, type, mode, link, and the size and hash of the expanded file.
 
-**This build reads the second format and does not write it.** The capture has an
-option for it, `compressFiles`, which nothing in the product passes and no
-setting turns on. Do not enable writes until every server, controller and
-cleanup worker runs both this reader and the cleanup that restores the
-replacement when either save is compressed (below). After the first such save,
-do not go back to a build without this reader: it refuses the save with
-`remote_workspace_archive_invalid_header`.
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION` controls the saves made at the end of a run.
+Set it in the server environment on every controller (or combined server) and
+restart. Unset or `off` keeps the first format. Only `on` enables compression;
+any other value stops startup.
+
+**Before enabling writes:**
+
+- Deploy the reader to every server, controller and cleanup worker first.
+  **From the first compressed save onward, no build without the reader may
+  serve.** It would refuse the save with `remote_workspace_archive_invalid_header`.
+  Turning compression off changes future writes, not the saves already stored.
+- Keep `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION=off` on every controller
+  serving a store where compressed saves are written. The servers' cleanup of
+  replaced saves can read a damaged compressed replacement again at every startup.
+
+With `on`, only the save at the ordinary end of a run can use the second format,
+and only if the server recorded that a turn of that run began (a `turn.accepted`
+or `turn.started` event). This holds in a sandbox and in an SSH environment, and
+also when the server takes up the end of a finished run again after a restart.
+Local adapters that run over SSH record no such event, so their saves stay in
+the first format.
+
+The machine that holds the workspace counts **the header, manifest and
+uncompressed file contents**, just as the upload does. It compresses from 64 MiB
+through 32 GiB inclusive. Smaller folders save too little transfer time, and
+larger ones would exceed the compressed upload limit. Both use the first format.
+
+Every other save uses the first format:
+
+- saves before a first turn: initial, repository and checkout saves;
+- the save of a run that ended without a turn;
+- a recovery's save of a run that broke off, also after a turn, and the save
+  after a stopped SSH writer;
+- seeds, imports and the server's fallback copy when the sandbox disk is full.
+
+A new Runner task on a project's checkout in a sandbox can begin its first turn
+before anything is saved, and its first save can then be the one at the end of
+that run: with `on`, that save is compressed like any other run's, with no save
+in the first format behind it.
+
+A retry, a recovery's too, reuses an archive that an earlier try of the same save
+already captured, in its original format. An unchanged workspace may be saved
+once more when the format changes.
 
 Before writing anything, a restore expands each compressed file up to its
-listed size and checks its hash. It expands the files again as it writes them.
+listed size and checks its size and its hash. It expands the files again as it writes them.
 A compressed file that fails these checks gives
 `remote_workspace_archive_file_size_exceeded` or
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
 archive of an unknown format is `remote_workspace_archive_invalid_header`. The
-limits of Files and the time budget of a restore count the expanded size. On the
-server's own disk, restore checks free space once before expanding a compressed
-archive. If the listed file sizes would leave less than 256 MiB free, it refuses
-the restore (`remote_workspace_archive_no_room_to_expand`). It does not reserve
-space: other writers, directories and block rounding can use that margin.
+limits of Files and the time budget of a restore count the expanded size.
+
+Two limits bound what a compressed archive can put on the server's disk:
+
+- **At the upload.** The server stores no compressed archive whose expanded
+  size, the size the same save has in the first format, is above 32 GiB. It
+  refuses the save before anything is encrypted or sent
+  (`remote_workspace_snapshot_expanded_too_large`), and the workspace's last save
+  stays. The upload reads the total that the archive records; a restore checks
+  that total against the list. The first format has no such limit, and the
+  machine that holds the workspace counts the same size before it chooses the format.
+- **At a restore.** On the server's own disk, restore checks free space once
+  before expanding a compressed archive. If the listed file sizes would leave
+  less than 5% of the disk's whole size free, or less than 256 MiB if that is
+  more, it refuses the restore (`remote_workspace_archive_no_room_to_expand`).
+  So a disk with less than that free restores no compressed save. Files then
+  still lists folders and opens files, which reads only parts of the archive, and
+  answers `changed_unavailable` for its list of changed files. The check does not
+  reserve space: other writers, directories and block rounding can use that
+  margin. A restore in a sandbox does not check.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.

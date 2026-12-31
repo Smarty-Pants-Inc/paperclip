@@ -5,6 +5,13 @@ import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent }
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import type { HeartbeatServiceOptions } from "../../services/heartbeat.js";
 
+// Tests outside this folder are checked without Promise.withResolvers.
+function deferred() {
+  let resolve!: (value: string) => void;
+  const promise = new Promise<string>(settle => { resolve = settle; });
+  return { promise, resolve };
+}
+
 export function completingBackend(db: ReturnType<typeof createDb>, options: { finishesTask?: boolean } = {}): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;
@@ -14,7 +21,7 @@ export function completingBackend(db: ReturnType<typeof createDb>, options: { fi
     const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim,
       contractRevision: execution.completionContract.contract.revision,
       criteria: criteria.map((criterion) => ({ criterionId: criterion.id, status: "satisfied" as const, evidenceRefs: ["event:2"] })) } };
-    let turn = Promise.withResolvers<string>();
+    let turn = deferred();
     const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
     const session: NativeSession = {
       identity: () => identity,
@@ -35,7 +42,7 @@ export function completingBackend(db: ReturnType<typeof createDb>, options: { fi
         });
         yield event(1, "turn.started", {});
         yield event(2, "item.completed", { kind: "agentMessage", channel: "final", text: "Done." });
-        turn = Promise.withResolvers<string>();
+        turn = deferred();
         yield event(3, "turn.completed", { status: "completed" });
       },
       result: async () => options.finishesTask ? { result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId } : null,

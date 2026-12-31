@@ -449,7 +449,9 @@ const queuedRunCommentIds = (run: Run, wakes: Wake[]) => [...new Set([...comment
 /** Another writer can hold the task while the claim waits for it. After a longer wait the senders are asked about again. */
 const SENDER_ANSWER_LOCK_WAIT_MS = 1_000;
 
-export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = true): Promise<{
+/** With `patient: false` it decides nothing and fails (55P03) when somebody holds a row it needs, for example the row of the
+ * agent that sent the work, for longer than a moment. What it decides, and on what, is the same either way. */
+export async function recheckQueuedRunInteractions(db: Db, run: Run, { patient = true, askAgain = true }: { patient?: boolean; askAgain?: boolean } = {}): Promise<{
   run: Run; denied: boolean; denials: Record<string, unknown>;
 }> {
   if (run.status !== "queued") return { run, denied: false, denials: {} };
@@ -461,6 +463,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
   const askedAt = performance.now();
   let latest = run;
   const checked = await db.transaction(async tx => {
+    if (!patient) await tx.execute(sql`select set_config('lock_timeout', '50ms', true)`);
     const [issue] = issueId ? await tx.select({ status: issues.status }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update") : [];
     const [wakes, currentRows] = await Promise.all([
@@ -527,7 +530,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run, askAgain = 
     return { run: updated ?? current, denied, denials };
   });
   // Once more only, so that a busy task cannot hold up its run's start.
-  return checked ?? recheckQueuedRunInteractions(db, latest, false);
+  return checked ?? recheckQueuedRunInteractions(db, latest, { patient, askAgain: false });
 }
 
 export async function assertQueuedCommentInteractionDelivery(db: Executor, input: {

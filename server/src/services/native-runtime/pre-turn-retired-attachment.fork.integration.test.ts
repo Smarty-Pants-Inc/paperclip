@@ -427,6 +427,60 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect((await readFile(join(t.root, "cut-turn"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
   }, 90_000);
 
+  realProcessIt.each(["one second late", "never"])("waits for the failed start's stop receipt: %s", async arrival => {
+    const task = await open(undefined, true);
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(task.root, "controller"));
+    const restore = await saveConversation(task);
+    const runId = await refuseFollower(task, true, true);
+    await restore();
+    const { db, companyId, issueId } = task;
+    const { ensureFreshContinuation, FRESH_CONTINUATION_PENDING_BOUND_MS } = await import("../fresh-continuation-fallback.js");
+    const { settleUnrecoverableExecutions, deliverReconciledExecutions } = await import("../execution-recovery-resolution.js");
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId));
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
+      .where(eq(environmentLeases.id, lease!.id));
+    const source = (await task.runs()).find(run => run.id === runId)!;
+    const ended = source.finishedAt!.getTime(), deadline = ended + FRESH_CONTINUATION_PENDING_BOUND_MS;
+    const hold = async () => (await task.holds()).find(h => h.evidence.runId === runId)!;
+    const decide = (at: number) => ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused", now: new Date(at) });
+
+    // Drive the disposition clock, not a sleep: the first check must commit before the receipt can exist.
+    const start = ended + 60_000;
+    await settleUnrecoverableExecutions(db, new Date(start));
+    const { evidence } = await hold();
+    expect(evidence.freshContinuationCheck).toMatchObject({ kind: "exact_recovery_pending", reason: "pre_turn_release_pending" });
+    expect(evidence.freshContinuation).toBeUndefined();
+    expect(await preTurnFailure(db, { companyId, issueId, runId })).toBeNull();
+    expect(await decide(start + 999)).toMatchObject({ kind: "exact_recovery_pending", reason: "pre_turn_release_pending" });
+    const waiting = await task.runs();
+    expect(waiting).toHaveLength(2);
+    expect(waiting[1]?.resultJson?.freshContinuationSupersededAt).toBeUndefined();
+    if (arrival === "one second late") {
+      const arrived = new Date(start + 1_000);
+      await db.update(environmentLeases).set({ releasedAt: arrived,
+        metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(lease!.metadata)}::jsonb` }).where(eq(environmentLeases.id, lease!.id));
+      const { nextCheckAt } = evidence.freshContinuationCheck as { nextCheckAt: number };
+      expect(nextCheckAt).toBeGreaterThanOrEqual(arrived.getTime());
+      expect(nextCheckAt).toBeLessThanOrEqual(start + 15_000);
+      await settleUnrecoverableExecutions(db, new Date(nextCheckAt));
+      expect((await hold()).evidence.freshContinuation).toMatchObject({ session: "kept", preTurnWriter: { lastRunId: task.first.id } });
+      await deliverReconciledExecutions(db, task.heartbeat.wakeup);
+      const runs = await task.drain();
+      expect(runs).toHaveLength(3);
+      expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: task.first.nativeSessionId });
+      expect(await task.opens()).toEqual(["thread/start:-", task.resume]);
+      expect((await readFile(join(task.root, "deliveries"), "utf8")).trim().split("\n")).toEqual(["0", "1"]);
+    } else {
+      expect(await decide(deadline - 1)).toMatchObject({ kind: "exact_recovery_pending", retryAt: new Date(deadline) });
+      expect(await decide(deadline)).toMatchObject({ kind: "continued", isolation: "fresh_isolated_workspace" });
+      expect((await hold()).evidence.freshContinuation).not.toHaveProperty("session");
+      expect(await decide(deadline + 1)).toMatchObject({ kind: "already_continued" });
+      const notices = await db.select().from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, issueId), sql`${issueComments.presentation}->>'kind' = 'system_notice'`));
+      expect(notices.filter(n => n.body.includes("couldn't confirm that the previous computer stopped"))).toHaveLength(1);
+    }
+  }, 90_000);
+
   realProcessIt.each(["other person", "late work"] as const)("a published quarantine follower cannot pass over %s", async change => {
     const task = await open(undefined, true);
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(task.root, "controller"));
@@ -452,8 +506,8 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       expect(continued?.status).toBe("succeeded");
       expect(continued?.nativeSessionId).not.toBe(task.first.nativeSessionId);
       expect(await task.opens()).toEqual(["thread/start:-", "thread/start:-"]);
-      // The fresh opening includes task history. Count turns that carried the note.
-      expect((await readFile(join(task.root, "edited"), "utf8")).trim().split("\n").map(n => Number(n) > 0)).toEqual([false, true]);
+      // Somebody else wrote the note, so it waits for a turn on its author's own access and this start opens without it.
+      expect((await readFile(join(task.root, "edited"), "utf8")).trim().split("\n").map(n => Number(n) > 0)).toEqual([false, false]);
     } else {
       expect(continued).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
       expect(await task.opens()).toEqual(["thread/start:-"]);

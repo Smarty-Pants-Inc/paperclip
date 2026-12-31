@@ -72,6 +72,7 @@ import {
   readGitHubAppWebhookConfig,
   requestGitHubAppWebhookRedelivery,
   getGitHubRecoveryComment,
+  sameGitHubTime,
   type GitHubAppWebhookDelivery,
   type GitHubAppWebhookDeliveryDetail,
 } from "../../chat-github-webhook-config.js";
@@ -1413,7 +1414,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           detail.redelivery ||
           detail.url !== webhookUrl ||
           detail.event !== original.event ||
-          detail.deliveredAt !== original.deliveredAt ||
+          !sameGitHubTime(detail.deliveredAt, original.deliveredAt) ||
           detail.statusCode !== original.statusCode ||
           detail.installationId !== original.installationId ||
           detail.repositoryId !== original.repositoryId ||

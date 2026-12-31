@@ -125,14 +125,16 @@ import type { StorageService } from "../../storage/types.js";
 import { assetService } from "../assets.js";
 import { canActorReadAssetContent } from "../asset-content-access.js";
 import { getSecretProvider } from "../../secrets/provider-registry.js";
+import { dispatchAssignmentWake, heldCreateReceipt } from "./assignment-wake-receipt.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
-import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
+import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes, releaseStaleRunnerApiCaptureReservations } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RUNNER_COMPLETED_RESULT_UPLOAD_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { remeasureRunnerApiCaptures, runnerApiCaptureCertainlyFits } from "./runner-api-capture-room.fork.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -2787,17 +2789,28 @@ export class PaperclipRunnerToolAuthority {
             || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
             throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
           }
+          // Fork: with room to spare, only the newest reservations are read. Every refusal and eviction follows the full sum.
+          if (attempt === 0 && await runnerApiCaptureCertainlyFits(tx as unknown as Db, this.binding.companyId, RUNNER_API_RESPONSE_MAX_BYTES, runnerApiCompanyCaptureMaxBytes())) {
+            return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+          }
           const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
           const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
           if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
             // Even with new evictions disabled, finish previously marked deletes before rechecking usage.
-            if (process.env.PAPERCLIP_RUNNER_API_CAPTURE_EVICTION === "off") return undefined;
+            // Fork: a stored response is deleted only where an operator has said so. Saying nothing keeps it.
+            if (process.env.PAPERCLIP_RUNNER_API_CAPTURE_EVICTION !== "on") {
+              return await releaseStaleRunnerApiCaptureReservations(tx as unknown as Db, this.binding.companyId) >= overBy
+                ? this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used) : undefined;
+            }
             const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
             if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
             return undefined;
           }
           if (cleanupFailing && overBy > 0) {
             throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company cannot be stored right now because file storage keeps failing to delete old ones. Paperclip keeps retrying the cleanup automatically. Read a saved response you already have, ask for less data, or try again later.");
+          }
+          if (Number.isSafeInteger(companyBytes) && overBy > 0 && process.env.PAPERCLIP_RUNNER_API_CAPTURE_EVICTION !== "on") {
+            throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and this installation deletes none of them by itself. Read a saved response you already have, or ask for less data. Somebody who runs the server can raise the limit.");
           }
           if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
             throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
@@ -2810,6 +2823,7 @@ export class PaperclipRunnerToolAuthority {
         }
       }
     } catch (error) { release(); throw error; }
+    remeasureRunnerApiCaptures(this.db, this.binding.companyId);
     const reservationId = id;
     let settled = false;
     return { id: reservationId, settle: async (completedBytes?: number, cleaned?: boolean, storageAttempted?: boolean) => {
@@ -3929,6 +3943,10 @@ export class PaperclipRunnerToolAuthority {
         if (existingChild.originFingerprint !== inputFingerprint) {
           throw new Error("paperclip_runner_tool_idempotency_conflict");
         }
+        if (assigneeAgentId) {
+          const held = await heldCreateReceipt(tx, this.binding, existingChild, assigneeAgentId, idempotencyKey);
+          if (held) return held;
+        }
         const { accessiblePaths } = await resolveAccessibleTaskChannelPaths(
           tx,
           this.binding.companyId,
@@ -4110,8 +4128,11 @@ export class PaperclipRunnerToolAuthority {
     const assignedAgentId = typeof task.assigneeActorId === "string"
       ? task.assigneeActorId
       : null;
-    if (this.binding.enqueueWakeup && assignedAgentId && scheduledWakeIds.length > 0) {
-      await this.binding.enqueueWakeup(assignedAgentId, {
+    const wakeId = scheduledWakeIds[0];
+    if (assignedAgentId && wakeId) {
+      const wake = await dispatchAssignmentWake(this.db, {
+        companyId: this.binding.companyId, issueId: childId, agentId: assignedAgentId, wakeId, replay: !publication,
+      }, () => this.binding.enqueueWakeup?.(assignedAgentId, {
         source: "assignment",
         triggerDetail: "system",
         reason: "issue_assigned",
@@ -4120,7 +4141,7 @@ export class PaperclipRunnerToolAuthority {
           mutation: "create_child",
           parentIssueId: task.parentId ?? null,
         },
-        idempotencyKey: scheduledWakeIds[0]!,
+        idempotencyKey: wakeId,
         requestedByActorType: "agent",
         requestedByActorId: this.binding.agentId,
         contextSnapshot: {
@@ -4128,7 +4149,8 @@ export class PaperclipRunnerToolAuthority {
           source: "paperclip_runner.create_task",
           parentIssueId: task.parentId ?? null,
         },
-      });
+      }));
+      if (wake) return { ...result, scheduledWakeIds: [], wake };
     }
     return result;
   }
@@ -4152,6 +4174,9 @@ export class PaperclipRunnerToolAuthority {
     }
     const durableKey = `reassign:${this.binding.issueId}:${key}`;
     const fingerprint = createHash("sha256").update(canonicalJson(input)).digest("hex");
+    // Keep the interruption with the assignment activity, not in the public tool result.
+    // A replay repairing dispatch no longer sees the old execution lock.
+    const interruption: { interruptedRunId?: string } = {};
     const priorReceipt = async (tx: Db): Promise<Record<string, unknown> | null> => {
       const [prior] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
         eq(activityLog.companyId, this.binding.companyId), eq(activityLog.action, "issue.reassigned"),
@@ -4159,6 +4184,7 @@ export class PaperclipRunnerToolAuthority {
       )).limit(1);
       if (!prior) return null;
       if (prior.details?.inputFingerprint !== fingerprint) throw new Error("paperclip_runner_tool_idempotency_conflict");
+      if (typeof prior.details?.interruptedRunId === "string") interruption.interruptedRunId = prior.details.interruptedRunId;
       return record(prior.details?.receipt);
     };
     const authorize = async (tx: Db, run: LockedMutationRun) => {
@@ -4264,7 +4290,8 @@ export class PaperclipRunnerToolAuthority {
           payload: { issueId: taskId, mutation: "reassign_task_rollback", interruptedRunId: prepared.executionRunId },
           idempotencyKey: `${durableKey}:restore:${prepared.executionRunId}:${current.statusVersion}`,
           requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
-          contextSnapshot: { issueId: taskId, source: "paperclip_runner.reassign_task_rollback", forceFreshSession: true },
+          contextSnapshot: { issueId: taskId, source: "paperclip_runner.reassign_task_rollback", forceFreshSession: true,
+            interruptedRunId: prepared.executionRunId },
           issueStateGuard: { statuses: ["todo", "in_progress"], assigneeAgentId: current.assigneeAgentId, statusVersion: current.statusVersion },
         });
       } catch (restoreError) {
@@ -4300,9 +4327,11 @@ export class PaperclipRunnerToolAuthority {
       if (target.executionRunId && target.executionRunId !== prepared?.executionRunId) {
         throw new Error("paperclip_runner_reassignment_conflict: a new execution started; refresh before retrying");
       }
-      if (target.executionRunId && target.assigneeAgentId !== assigneeAgentId) {
-        const [run] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, target.executionRunId));
+      if (prepared?.executionRunId && target.assigneeAgentId !== assigneeAgentId) {
+        const [run] = await tx.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, target.companyId), eq(heartbeatRuns.id, prepared.executionRunId)));
         if (run && ["running", "queued", "scheduled_retry"].includes(run.status)) throw new Error("paperclip_runner_reassignment_stop_unconfirmed");
+        if (run?.status === "cancelled" && run.errorCode === "issue_reassigned") interruption.interruptedRunId = prepared.executionRunId;
       }
       const changed = target.assigneeAgentId !== assigneeAgentId || target.assigneeUserId !== assigneeUserId;
       // Recheck before the write: the new holder's settings and the pinned policy are still the ones checked.
@@ -4327,7 +4356,7 @@ export class PaperclipRunnerToolAuthority {
         companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId,
         agentId: this.binding.agentId, runId: this.binding.runId, issueId: taskId,
         action: "issue.reassigned", entityType: "issue", entityId: taskId,
-        details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint,
+        details: { source: "paperclip_runner_protocol", reassignmentKey: durableKey, inputFingerprint: fingerprint, ...interruption,
           previousAssigneeAgentId: target.assigneeAgentId, previousAssigneeUserId: target.assigneeUserId,
           // Fork: the history says who chose the task's model, as for an edit of the task.
           ...(changed && assigneeAgentId && reassignOverrides ? { assigneeAdapterOverrides: reassignOverrides } : {}),
@@ -4335,7 +4364,10 @@ export class PaperclipRunnerToolAuthority {
       });
       publication = activity.publication;
       return receipt;
-    }, { receiptOnly, beforeReceiptReplay: async (tx, context) => { await authorize(tx, context.run); } }).catch(async (error: unknown) => {
+    }, { receiptOnly, beforeReceiptReplay: async (tx, context) => {
+      await authorize(tx, context.run);
+      await priorReceipt(tx);
+    } }).catch(async (error: unknown) => {
       await restoreInterruptedWork(error);
       throw error;
     }) as {
@@ -4345,14 +4377,18 @@ export class PaperclipRunnerToolAuthority {
     if (publication) publishActivity(publication);
     // Replay repairs a failed dispatch. The durable wake key and state/version guard
     // prevent duplicate successors and prevent waking a later, unrelated assignment.
-    if (assigneeAgentId && result.scheduledWakeIds.length && this.binding.enqueueWakeup) {
-      await this.binding.enqueueWakeup(assigneeAgentId, {
+    const wakeId = result.scheduledWakeIds[0];
+    if (assigneeAgentId && wakeId) {
+      const wake = await dispatchAssignmentWake(this.db, {
+        companyId: this.binding.companyId, issueId: taskId, agentId: assigneeAgentId, wakeId, replay: !publication,
+      }, () => this.binding.enqueueWakeup?.(assigneeAgentId, {
         source: "assignment", triggerDetail: "system", reason: "issue_assigned",
-        payload: { issueId: taskId, mutation: "reassign_task", reason },
-        idempotencyKey: result.scheduledWakeIds[0]!, requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
-        contextSnapshot: { issueId: taskId, source: "paperclip_runner.reassign_task", reassignmentReason: reason },
+        payload: { issueId: taskId, mutation: "reassign_task", reason, ...interruption },
+        idempotencyKey: wakeId, requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
+        contextSnapshot: { issueId: taskId, source: "paperclip_runner.reassign_task", reassignmentReason: reason, ...interruption },
         issueStateGuard: { statuses: ["todo"], assigneeAgentId, statusVersion: result.stateRevision },
-      });
+      }));
+      if (wake) return { ...result, scheduledWakeIds: [], task: { id: taskId, assigneeActorId: assigneeAgentId }, wake };
     }
     return result;
   }

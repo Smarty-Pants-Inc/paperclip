@@ -3,6 +3,7 @@ import { wakeWithHomeNotice } from "../home-left-out.fork.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import type { NativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -262,7 +263,7 @@ export interface HeartbeatRuntimeSelectionInput {
       skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
     }>;
     isFailedChatRunRetry: boolean;
-    getFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+    getFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   };
   workspace: {
     persistedExecutionWorkspace: Pick<typeof executionWorkspaces.$inferSelect,
@@ -276,6 +277,7 @@ export interface HeartbeatRuntimeSelectionInput {
     projectRepositoryPaths: string[];
     /** Fork: the provider's own look at the sandbox of an earlier lease. */
     inspectLease?: Parameters<typeof import("../native-runtime/last-saved-turn.fork.js")["goBackToLastSavedTurn"]>[1]["inspect"];
+    /** Fork: the start was stopped. */ signal?: AbortSignal;
     onCheckpoint?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onCheckpoint"];
     onPhase?: Parameters<typeof prepareNativeWorkspaceSync>[0]["onPhase"];
   };
@@ -325,7 +327,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
-  getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  getNativeFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
   /** Fork: the checkpoint selection's authorization for any change of settings. */
   allowPiSettingsChange?: boolean;
@@ -610,7 +612,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let allowPiInstructionRecovery: boolean | undefined;
   let allowPiSkillRecovery: boolean | undefined;
   let allowPiSettingsRecovery: boolean | undefined;
-  let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
+  let getNativeFreshSessionHandoff: NativeSessionHandoffLoader | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let brandNewNativeSession = false;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -987,7 +989,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     if (savedSessionId && !isDotRun && !persistedNativeExecutionInput && context.forceFreshSession !== true && isUnusedNativeSessionBootstrap(run, false)) {
       const { goBackToLastSavedTurn } = await import("../native-runtime/last-saved-turn.fork.js");
       await goBackToLastSavedTurn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: savedSessionId, runId: run.id, context,
-        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise });
+        createdAt: run.createdAt, target: executionTarget, inspect: input.workspace.inspectLease, prepared: input.config.preparedInstructionsPromise, signal: input.workspace.signal });
     }
     const resumeStatePromise = loadResumeState();
     const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();

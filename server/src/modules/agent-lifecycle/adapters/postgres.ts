@@ -5,6 +5,7 @@ import type { AgentLifecycleOperation } from "@paperclipai/shared";
 import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
+import { lockAgentChange } from "../../../lib/agent-start-gate.js";
 
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
@@ -260,6 +261,8 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       const existing = await get(id);
       if (!existing) return null;
       return effects.transaction(db, existing.companyId, async tx => {
+        // Reconciliation skips busy agents; it must not line up ahead of starts.
+        if (command !== "reconcile") await lockAgentChange(tx, id);
         const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update", command === "reconcile" ? { skipLocked: true } : undefined);
         if (!agent) return null;
         return changeLockedAgent(tx, effects, agent, command, options);

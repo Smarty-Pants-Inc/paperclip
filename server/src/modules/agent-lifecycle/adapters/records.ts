@@ -1,4 +1,5 @@
 import { preserveAgentInteractionPermissions } from "../../../lib/agent-interaction-permissions.js";
+import { lockAgentChange } from "../../../lib/agent-start-gate.js";
 import type { LifecycleEffects } from "./effects.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, notInArray, sql } from "drizzle-orm";
@@ -115,6 +116,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       }
 
       const updated = await effects.transaction(db, existing.companyId, async tx => {
+        await lockAgentChange(tx, id);
         const [current] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState })
           .from(agents).where(and(eq(agents.id, id), eq(agents.companyId, existing.companyId))).for("no key update");
         if (current?.status !== "error" || current.lifecycleState !== "ready") {

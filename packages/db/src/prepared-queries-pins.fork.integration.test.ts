@@ -111,6 +111,53 @@ describe.skipIf(!support.supported)("pinned and long prepared texts beside the f
     });
   });
 
+  it("distinguishes a lost statement from a taken name when demoting the same mark", async () => {
+    const warn = vi.spyOn(console, "warn");
+    try {
+      await withState({}, async ({ run, first, held, state }) => {
+        const read = pin("lost", "saved");
+        await first(read);
+        expect(await held()).toEqual(["saved"]);
+        await run("deallocate all", []);
+        expect(await first(read)).toEqual([{ saved: 1 }]);
+        expect(await first(read)).toEqual([{ saved: 1 }]);
+        expect(await held()).toEqual([]);
+        // A second text with the same mark meets a real duplicate PREPARE, even on retry.
+        await run("prepare taken as select 1", []);
+        await run("create function pg_temp.take_name() returns int language plpgsql as $$ begin prepare taken as select 2; return 2; end $$", []);
+        await expect(run(`select ${hint("lost")} pg_temp.take_name() + $1::integer`)).rejects.toMatchObject({ code: "42P05" });
+        expect(preparedQueryStats(state)).toMatchObject({ demoted: 2, restartedTransactions: 1, retried: 1 });
+        expect(warn.mock.calls.map(([line]) => line)).toEqual([
+          expect.stringMatching(/mark "lost".*statement is gone.*26000/),
+          expect.stringMatching(/mark "lost".*name is taken.*42P05/),
+        ]);
+      });
+    } finally { warn.mockRestore(); }
+  });
+
+  it("reports length and exhausted slots separately, once each for the same mark", async () => {
+    const warn = vi.spyOn(console, "warn");
+    try {
+      const oversized = `${pin("mixed", "oversized")} /* ${"x".repeat(MARKED_PREPARED_QUERY_TEXT_MAX_LENGTH)} */`;
+      await withState({ limit: 0 }, async ({ run, held }) => {
+        for (let n = 0; n < 2; n++) await run(oversized);
+        for (let n = 1; n <= 10; n++) await run(pin("mixed", `item_${n}`));
+        expect(await held()).toHaveLength(8);
+      });
+      // A new client has fresh slots, but should not repeat an earlier warning.
+      await withState({ pinLimit: 0 }, async ({ run, held }) => {
+        await run(oversized);
+        await run(pin("mixed", "ordinary"));
+        expect(await held()).toEqual(["ordinary"]);
+      });
+      expect(warn.mock.calls.map(([line]) => line)).toEqual([
+        expect.stringMatching(/mark "mixed".*characters \(limit 40960\)/),
+        expect.stringMatching(/mark "mixed".*no slot left for this name.*8 of 8/),
+        expect.stringMatching(/mark "mixed".*no pin slots left/),
+      ]);
+    } finally { warn.mockRestore(); }
+  });
+
   it("does not give a demoted pin's slot to another pin", async () => {
     const read = `select ${hint("demoted")} value as pinned_read from prepared_pin_fixture where id = $1`;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

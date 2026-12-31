@@ -56,7 +56,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, retiredOpeningReset, savedConversationUntouched, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
@@ -103,6 +103,7 @@ import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorks
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { giveBackClaimOfStoppedStart, nativeRunAskedForNoRunner } from "./native-runtime/stopped-before-runner.fork.js";
 import { withdrawnStartLetGo } from "./native-runtime/cap-start.fork.js";
+import { firstPreparedSandboxLease, preserveRemoteWorkspacePreparationFailure } from "./native-runtime/native-workspace-finalization-state.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { prepareAndSelectHeartbeatRuntime, resumeAuthorizationsFor, type ResumeAuthorizations } from "./heartbeat/runtime-selection.js";
@@ -2573,7 +2574,8 @@ export function heartbeatService(
         if (preparationFailure && runOptions.nativeResumeClaim && !runOptions.nativeRestartRecovery
           && !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered) {
           const outcome = await handBackFailedResumeClaim(preparationFailure.error, runOptions.nativeResumeClaim);
-          if (outcome === "handed_back" || outcome === "not_owned") {
+          // Fork: a Stop ended the run meanwhile. Then there is nothing to hand back, and no other owner to leave it to.
+          if (outcome === "handed_back" || (outcome === "not_owned" && (await getRun(run.id))?.status !== "cancelled")) {
             nativeOwnershipHeld = true;
             return false;
           }
@@ -3536,14 +3538,26 @@ export function heartbeatService(
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
-          // Fork: the same stopped-start limit governs an owner's reply or Retry.
-          if (retained.spentSignIn && !context.requireSameSession && !run.nativeSessionId) {
+          // Fork: the same stopped-start limit governs an owner's reply or Retry. Another person's message keeps the folder only.
+          if ((retained.spentSignIn || retained.anotherPerson) && !context.requireSameSession && !run.nativeSessionId) {
             delete context.preTurnRetrySession;
             context.forceFreshSession = true;
           }
           freshWorkspace = retained;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
+        }
+      }
+      // The queue has carried the unanswered words forward. If the save still needs the old
+      // folder, start a new conversation here rather than demand its checkpoint in an empty one.
+      if (issueId && freshWorkspace?.mode === "fresh_isolated_workspace" && context.preTurnRetrySession &&
+          !context.requireSameSession && !run.nativeSessionId) {
+        const pin = parseObject(context.preTurnRetrySession);
+        const failedStart = pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId;
+        if (!pin.refused && pin.receivingRunId === run.id && failedStart === freshWorkspace.sourceRunId &&
+            await savedConversationUntouched(db, run.companyId, issueId, freshWorkspace.sourceRunId)) {
+          delete context.preTurnRetrySession;
+          context.forceFreshSession = true;
         }
       }
       run = {
@@ -4093,7 +4107,7 @@ export function heartbeatService(
       // Fork: a new conversation was asked for only because the turn before never ended. When its sandbox is this one and started
       // again in the middle of it, the conversation goes on from its last saved turn. Every check of the session is made again.
       const cutSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
-      const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig && !context.requireSameSession
+      const lastSaved = acquired && !run.nativeSessionId && issueId && cutSessionId && selectedEnvironmentForConfig
         ? await import("./native-runtime/last-saved-turn.fork.js") : null;
       if (lastSaved && acquired && issueId && cutSessionId && selectedEnvironmentForConfig && (context.forceFreshSession === true || context.previousRunId || run.retryOfRunId
           || await lastSaved.turnBeforeWantsALook(db, { companyId: agent.companyId, agentId: agent.id, issueId, runId: run.id, providerLeaseId: acquired.providerLeaseId }))) {
@@ -4106,7 +4120,11 @@ export function heartbeatService(
           logger.warn({ ...boundedErrorFields(err), runId: run.id }, "could not tell whether the last turn's sandbox stopped in the middle of it");
           return null;
         });
-        if (back) {
+        if (context.requireSameSession) {
+          // The server's own start after a crash keeps its exact session. When the start that fell had gone back, this one goes back to the same place.
+          if (back && typeof back !== "string" && preparedSession.taskResumeSessionId === cutSessionId && !context.preTurnRetrySession)
+            await goOnFromCrashedTurn(db, session, back);
+        } else if (back) {
           delete context.preTurnRetrySession;
           delete context.forceFreshSession;
           const { unsavedOwnerHandoffRunId } = context;
@@ -4926,6 +4944,7 @@ export function heartbeatService(
               isDotRun,
               projectRepositoryPaths,
               inspectLease: environmentRuntime.inspectRunLeaseAllocation?.bind(environmentRuntime),
+              signal: executionControl.controller.signal,
               onCheckpoint: async (metrics) => {
                 await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
                   message: "workspace_checkpoint", payload: { phase: "workspace_checkpoint", ...metrics } });
@@ -5999,6 +6018,17 @@ export function heartbeatService(
         return;
       }
       if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
+      // A Stop before runtime selection leaves no native finalizer. Now that the preparation
+      // fence is down, settle its first remote folder even if the sandbox was already stopped.
+      if (latestRun?.status === "cancelled" && latestRun.runtimeMode === "legacy" && !latestRun.runtimeModeResolvedAt
+        && !legacyAdapterEntered && !nativeDispatchStarted) {
+        try {
+          const lease = await firstPreparedSandboxLease(db, latestRun);
+          if (lease) await preserveRemoteWorkspacePreparationFailure(db, lease);
+        } catch (error) {
+          logger.warn({ err: error, runId: run.id }, "Stopped preparation still holds its remote workspace");
+        }
+      }
       // Scratch preparation is optional. Its removal cannot be the only proof
       // that a local legacy adapter's closed-stdio descendants stopped.
       if (legacyCleanupSettled && latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {

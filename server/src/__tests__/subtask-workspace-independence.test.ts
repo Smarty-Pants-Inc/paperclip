@@ -22,6 +22,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { logActivity } from "../services/activity-log.ts";
+import { externalObjectService } from "../services/external-objects.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { issueService } from "../services/issues.ts";
 import { executionWorkspaceService } from "../services/execution-workspaces.ts";
@@ -168,6 +170,62 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
       expectIndependentChild(child, fixture);
     },
   );
+
+  it("reads the child settings once on its connection and keeps them for links and activity after commit", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const pool = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    const settings = instanceSettingsService(pool);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const sent: string[] = [];
+      pool.$client.options.debug = (_connection, query) => { sent.push(query); };
+      const { issue } = await issueService(pool).createChild(fixture.parentIssueId, { title: "Child" });
+      expectIndependentChild(issue, fixture);
+      await externalObjectService(pool, {
+        enabled: async () => (await settings.getExperimental()).enableExternalObjects === true,
+      }).syncIssueSafely(issue.id);
+      await logActivity(pool, { companyId: fixture.companyId, actorType: "system", actorId: "system",
+        action: "issue.child_created", entityType: "issue", entityId: issue.id, details: { title: issue.title } });
+      const reads = sent.filter(query => query.includes('from "instance_settings"'));
+      expect(reads).toHaveLength(1);
+      const read = sent.indexOf(reads[0]!);
+      const begin = sent.findIndex(query => /^begin/i.test(query));
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(read).toBeGreaterThan(begin);
+      expect(read).toBeLessThan(sent.findIndex(query => /^commit/i.test(query)));
+    } finally {
+      vi.useRealTimers();
+      await pool.$client.end({ timeout: 0 });
+    }
+  });
+
+  it("uses the workspace choice enabled while a full pool of child requests waits to start", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const settings = instanceSettingsService(db);
+    await settings.updateExperimental({ enableIsolatedWorkspaces: false });
+    const pool = createDb(tempDb!.connectionString, { maxConnections: 2 });
+    try {
+      // A pre-transaction settings read can hit the cache even when both slots are held.
+      expect((await instanceSettingsService(pool).getExperimental()).enableIsolatedWorkspaces).toBe(false);
+      const slots = await Promise.all([pool.$client.reserve(), pool.$client.reserve()]);
+      const tasks = issueService(pool);
+      const children = Promise.all(slots.map((_, i) => tasks.createChild(fixture.parentIssueId, {
+        title: `Child ${i}`,
+        executionWorkspaceSettings: { mode: "shared_workspace" },
+      })));
+      try {
+        await settings.updateExperimental({ enableIsolatedWorkspaces: true });
+      } finally {
+        for (const slot of slots) slot.release();
+      }
+      for (const { issue } of await children) {
+        expectIndependentChild(issue, fixture);
+        expect(issue.executionWorkspaceSettings).toEqual({ mode: "shared_workspace" });
+      }
+    } finally {
+      await pool.$client.end({ timeout: 0 });
+    }
+  });
 
   it("createChild into another project does not carry the parent's strategy across the project boundary", async () => {
     const fixture = await seedParentWithRealizedWorkspace();

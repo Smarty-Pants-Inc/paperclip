@@ -30,6 +30,7 @@ import {
 } from "@paperclipai/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { issueStatusProjectionFields } from "./issue-display-status.js";
+import { issueService } from "./issues.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
@@ -772,13 +773,26 @@ export async function blockingIssueMap(
   readCondition: SQL<boolean> = sql<boolean>`true`,
 ) {
   const ids = [...new Set(blockedIssueIds.filter((value): value is string => Boolean(value)))];
-  if (ids.length === 0) return new Map<string, BlockingIssueSummary>();
+  const byTask = new Map<string, BlockingIssueSummary[]>();
+  const result = {
+    get: (id: string) => byTask.get(id)?.[0],
+    additional: (id: string) => byTask.get(id)?.slice(1),
+  };
+  if (ids.length === 0) return result;
+
+  // Use the same page-wide decision as dependency wakes, including pending saves.
+  const readiness = await issueService(db).listDependencyReadiness(companyId, ids);
+  const unresolved = new Set([...readiness.values()].flatMap(state => state.unresolvedBlockerIssueIds));
+  if (!unresolved.size) return result;
+
   const rows = await db
     .selectDistinctOn([issueRelations.relatedIssueId], {
       blockedIssueId: issueRelations.relatedIssueId,
-      id: issues.id,
-      identifier: issues.identifier,
-      title: issues.title,
+      // Keep one row per card with the earliest blocker first, as on older clients.
+      blockers: sql<BlockingIssueSummary[]>`json_agg(json_build_object(
+        'id', ${issues.id}, 'identifier', ${issues.identifier}, 'title', ${issues.title}
+      )) over (partition by ${issueRelations.relatedIssueId} order by ${issueRelations.createdAt}, ${issueRelations.id}
+        rows between unbounded preceding and unbounded following)`,
     })
     .from(issueRelations)
     .innerJoin(issues, eq(issueRelations.issueId, issues.id))
@@ -788,12 +802,11 @@ export async function blockingIssueMap(
       eq(issueRelations.type, "blocks"),
       inUuidArray(issueRelations.relatedIssueId, ids),
       isNull(issues.hiddenAt),
-      // A finished blocker holds nothing back. A cancelled one still does.
-      ne(issues.status, "done"),
+      ne(issues.id, issueRelations.relatedIssueId),
+      inUuidArray(issues.id, [...unresolved]),
       readCondition,
     ))
     .orderBy(asc(issueRelations.relatedIssueId), asc(issueRelations.createdAt), asc(issueRelations.id));
-  return new Map<string, BlockingIssueSummary>(
-    rows.map((row) => [row.blockedIssueId, { id: row.id, identifier: row.identifier, title: row.title }]),
-  );
+  for (const row of rows) byTask.set(row.blockedIssueId, row.blockers);
+  return result;
 }
