@@ -144,10 +144,35 @@ function checkResult(watch: Watch, raw: unknown): Observation {
   return { kind: "done", conclusion: other ? `${primary} (another run of it: ${other})` : primary };
 }
 
+// The combined status endpoint returns only the latest state per context.
+// Retain no URLs, descriptions, or commit metadata alongside its validator.
+const statusPage = z.object({
+  total_count: z.number().int().nonnegative(),
+  statuses: z.array(z.object({ context: z.string(), state: z.enum(["pending", "success", "failure", "error"]) })),
+});
+type CommitResult = Observation | {
+  kind: "statuses"; complete: boolean; states: Map<string, string>;
+};
+
+function readStatuses(raw: unknown): CommitResult {
+  const page = statusPage.safeParse(raw);
+  if (!page.success) return retry;
+  const { total_count, statuses } = page.data;
+  const states = new Map(statuses.map(s => [s.context, s.state]));
+  return { kind: "statuses", states, complete: total_count <= 100 && states.size === total_count };
+}
+
+function forName(result: CommitResult, watch: Watch): Observation {
+  if (result.kind !== "statuses") return result;
+  const state = result.states.get(watch.check!);
+  if (!state) return result.complete ? { kind: "absent" } : retry;
+  return state === "pending" ? { kind: "running" } : { kind: "done", conclusion: state };
+}
+
 // A server may be restarted or the next slot claimed by a peer. A validator
 // is useful only together with its answer, for a still-live booking on this
 // login. Never persist either, a credential, or a GitHub response body.
-type Cached = { etag: string; answer: Observation };
+type Cached = { etag: string; answer: CommitResult };
 const caches = new WeakMap<Db, Map<string, Map<string, Cached>>>();
 function cacheFor(db: Db) {
   let cache = caches.get(db);
@@ -173,7 +198,8 @@ async function paused(db: Db, companyId: string, counterKey: string, now: number
   return rows.length > 0;
 }
 
-async function check(db: Db, q: Question, signal: AbortSignal, now: number): Promise<Observation> {
+async function readCommit(db: Db, q: Question, endpoint: "check-runs" | "status",
+  signal: AbortSignal, now: number): Promise<CommitResult> {
   const { login, waits, watch, key } = q;
   const { companyId } = waits[0]!.issue;
   const counterKey = "github-monitor:" + login.budget;
@@ -181,9 +207,10 @@ async function check(db: Db, q: Question, signal: AbortSignal, now: number): Pro
   signal.throwIfAborted();
   const cache = cacheFor(db);
   const previous = waits.map(w => cache.get(w.booking)?.get(key)).find(c => c !== undefined);
-  const params = new URLSearchParams({ check_name: watch.check!, filter: "latest", per_page: "100" });
-  const url = `https://api.github.com/repos/${login.repository}/commits/${watch.sha}/check-runs?${params}`;
-  for (const wait of waits) wait.started = true;
+  const params = endpoint === "status" ? "per_page=100"
+    : new URLSearchParams({ check_name: watch.check!, filter: "latest", per_page: "100" });
+  const url = `https://api.github.com/repos/${login.repository}/commits/${watch.sha}/${endpoint}?${params}`;
+  if (endpoint === "check-runs") for (const wait of waits) wait.started = true;
   const response = await fetch(url, {
     method: "GET", redirect: "error", signal,
     headers: { authorization: `Bearer ${login.token}`, accept: "application/vnd.github+json",
@@ -208,11 +235,12 @@ async function check(db: Db, q: Question, signal: AbortSignal, now: number): Pro
     if (delay) return { kind: "retry", after: delay };
     return after > now || response.status === 429 || response.status >= 500 ? retry : unreadable;
   }
-  const answer = checkResult(watch, await response.json());
+  const body = await response.json();
+  const answer = endpoint === "status" ? readStatuses(body) : checkResult(watch, body);
   signal.throwIfAborted();
   const etag = response.headers.get("etag");
   for (const { booking } of waits) {
-    if (etag && (answer.kind === "running" || answer.kind === "absent")) {
+    if (etag && (answer.kind === "running" || answer.kind === "absent" || answer.kind === "statuses")) {
       let entries = cache.get(booking);
       if (!entries) cache.set(booking, entries = new Map());
       entries.set(key, { etag, answer });
@@ -324,11 +352,28 @@ export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, sig
     if (results) await report(batch, results);
   });
   // Attach both handlers immediately, even while resolving check logins.
-  const readingChecks = questions(waits.filter(w => !w.watch.number)).then(checks =>
-    mapWithConcurrency(checks, limit, async q => {
+  const readingChecks = questions(waits.filter(w => !w.watch.number)).then(checks => {
+    // Share a single conditional read for the commit, not its conclusion.
+    // An empty check page (including a validated 304) alone starts the read.
+    const pages = new Map<string, Question & { read?: Promise<CommitResult> }>();
+    const named = checks.map(q => {
+      const key = JSON.stringify([q.login.grantId, q.login.repository, q.watch.sha]);
+      let page = pages.get(key);
+      if (!page) pages.set(key, page = { ...q, key, waits: [] });
+      page.waits.push(...q.waits);
+      return { q, page };
+    });
+    return mapWithConcurrency(named, limit, async ({ q, page }) => {
       if (signal.aborted) return;
-      const answer = await request(signal, s => check(db, q, s, now)).catch(() => retry);
-      await report([q], [answer]);
-    }));
+      let answer = await request(signal, s => readCommit(db, q, "check-runs", s, now)).catch(() => retry);
+      if (answer.kind === "absent") {
+        page.read ??= request(signal, s => readCommit(db, page, "status", s, now)).catch(() => retry);
+        // A login may read checks but not statuses. It still waits for a check that hasn't begun.
+        const marks = await page.read;
+        if (marks.kind !== "unreadable") answer = marks;
+      }
+      await report([q], [forName(answer, q.watch)]);
+    });
+  });
   await Promise.all([readingPulls, readingChecks]);
 }

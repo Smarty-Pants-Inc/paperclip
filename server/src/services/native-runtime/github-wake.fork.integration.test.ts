@@ -1,10 +1,11 @@
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, connectionGrants, createDb,
-  heartbeatRuns, issues, toolApplications, toolConnectionInstalls, toolConnections,
+  agents, agentWakeupRequests, authUsers, chatActions, chatEndpointResources, chatEndpoints, companies, companyMemberships, companySecretBindings, connectionGrants, createDb,
+  heartbeatRuns, issues, issueTreeHolds, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
+import { DATABASE_WORK_CHANNEL, enableRegisteredDatabaseWorkNotifications, receiveDatabaseWorkNotification } from "@paperclipai/db/work-signals";
 import type { IssueExecutionMonitorState } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRemoteMcpToolFixture } from "../../__tests__/helpers/tool-gateway-service-harness.js";
@@ -12,10 +13,17 @@ import { secretService } from "../secrets.js";
 import { heartbeatService } from "../heartbeat.js";
 import { issueService } from "../issues.js";
 import { startMonitorWorker } from "../../__tests__/helpers/monitor-process.fork.js";
+import { chatChannelService } from "../chat-channels.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { registerScheduledWork } from "../scheduled-work.js";
+import { routineService } from "../routines.js";
+import { registerGitHubWatches } from "../github-wake.fork.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 const sha = "1a2b3c4" + "0".repeat(33);
 const check = `widget@${sha}:agent-tests abc`;
+const count = `widget@${sha}:ci-count`;
 const minute = 60_000;
 
 describe("GitHub events on native one-shot monitors", () => {
@@ -27,6 +35,11 @@ describe("GitHub events on native one-shot monitors", () => {
   let run: CheckRun | null, otherRun: CheckRun | null;
   type Request = { url: URL; headers: Headers };
   let checks: Request[], answer: ((signal: AbortSignal, request: Request) => Promise<Response>) | undefined;
+  let statuses: Request[], statusAnswer: typeof answer;
+  function marks(states: Record<string, string>, headers?: HeadersInit) {
+    const statuses = Object.entries(states).map(([context, state]) => ({ context, state }));
+    return Response.json({ total_count: statuses.length, statuses }, { headers });
+  }
   const completed = { status: "completed", conclusion: "success" };
   const running = { status: "in_progress" };
 
@@ -59,7 +72,7 @@ describe("GitHub events on native one-shot monitors", () => {
       sourceTemplateKey: "github", connectionMethodKey: "app-installation",
       methodConfig: { appId: "1234", installationId: installation,
         repositories: `${owner}/widget`, permissionProfile: "custom",
-        customPermissions: JSON.stringify({ contents: "read", checks: "read", pull_requests: "read" }) },
+        customPermissions: JSON.stringify({ contents: "read", checks: "read", statuses: "read", pull_requests: "read" }) },
     } }).where(eq(toolConnections.id, connection.id));
     await db.update(connectionGrants).set({
       credentialSecretRefs: [{ secretId: secret.id, configPath: "credentials.privateKey" }],
@@ -77,6 +90,7 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "active" });
     connectionId = await install("acme");
     calls = 0; requests = []; pulls = new Map(); run = null; otherRun = null; checks = []; answer = undefined;
+    statuses = []; statusAnswer = undefined;
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       calls++;
       const path = new URL(url).pathname;
@@ -87,6 +101,14 @@ describe("GitHub events on native one-shot monitors", () => {
       if (path.startsWith("/app/installations/")) return Response.json({ account: { login: owner }, repository_selection: "selected" });
       const request = { url: new URL(url), headers: new Headers(init.headers) };
       const auth = request.headers.get("authorization");
+      if (path.endsWith("/status")) {
+        requests.push(url); statuses.push(request);
+        if ((init.method ?? "GET") !== "GET" || !/^\/repos\/acme\/widget\/commits\/[0-9a-f]{40}\/status$/.test(path)
+          || request.url.search !== "?per_page=100" || !["Bearer fixture-acme", "Bearer fixture-other"].includes(auth ?? "")) {
+          return new Response(null, { status: 400 });
+        }
+        return statusAnswer ? statusAnswer(init.signal!, request) : marks({});
+      }
       if (path.endsWith("/check-runs")) {
         const { searchParams } = request.url;
         const name = searchParams.get("check_name");
@@ -115,13 +137,13 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
   });
 
-  async function waiter(worker = agentId) {
+  async function waiter(worker = agentId, client = db) {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Check CI", status: "in_progress", assigneeAgentId: worker });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: worker, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", contextSnapshot: { issueId } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
-    const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId: worker, runId });
+    const authority = new PaperclipRunnerToolAuthority(client, { companyId, issueId, agentId: worker, runId });
     const date = new Date(now + 120 * minute);
     const book = (wakeWhen: string[], idempotencyKey = randomUUID()) => authority.execute({
       tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey,
@@ -416,7 +438,155 @@ describe("GitHub events on native one-shot monitors", () => {
     expect(checks.at(-1)?.headers.has("if-none-match")).toBe(false);
   });
 
-  it("shares one read per login, never its validator or answer with the other login for the same test", async () => {
+  it("remembers a pending commit status through disappearance, then reports success, failure and error", async () => {
+    const w = await waiter();
+    statusAnswer = async () => marks({ "ci-count": "pending" });
+    await w.book([count]); await w.release();
+    statusAnswer = async () => marks({});
+    await tick(32, peer);
+    expect(event(await w.read())).toBeUndefined();
+    statusAnswer = async () => marks({ "ci-count": "success" });
+    await tick(34);
+    expect(event(await w.read())).toBe("ci-count on 1a2b3c4 is done: success");
+    for (const state of ["failure", "error"]) {
+      statusAnswer = async () => marks({ "ci-count": state });
+      expect(await (await waiter()).book([count])).toMatchObject({
+        notices: ["ci-count on 1a2b3c4 is done: " + state, "Nothing was booked."],
+      });
+    }
+  });
+
+  it("prefers even an unfinished check to a commit status and reads only for missing checks", async () => {
+    const w = await waiter();
+    statusAnswer = async () => marks({ "agent-tests abc": "failure", review: "pending" });
+    run = running;
+    await w.book([check]);
+    expect(statuses).toHaveLength(0);
+    await w.book([check, `widget@${sha}:review`]); await w.release();
+    expect(statuses).toHaveLength(1);
+    run = completed;
+    await tick();
+    expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
+  });
+
+  it.each([403, 404])("still waits for a check that hasn't begun if the login may not read statuses (%i)", async status => {
+    statusAnswer = async () => new Response(null, { status });
+    const w = await waiter(), named = await waiter();
+    expect(await w.book([check])).not.toHaveProperty("notices");
+    await named.book([count]);
+    await w.release(); await named.release();
+    await tick(28);
+    run = completed;
+    await tick(30);
+    expect(event(await w.read())).toBe("agent-tests abc on 1a2b3c4 is done: success");
+    expect(event(await named.read())).toBe("GitHub doesn't show ci-count on 1a2b3c4 after 30 minutes");
+  });
+
+  it("shares one commit status page across three names and keeps each answer on 304", async () => {
+    const names = [count, `acme/widget@${sha}:review`, `widget@${sha}:Review`];
+    const jobs = [await waiter(), await waiter(), await waiter()];
+    answer = async (_, r) => result(r.url.searchParams.get("check_name")!, [], { etag: '"checks"' });
+    statusAnswer = async () => marks({ "ci-count": "pending", review: "pending" }, { etag: '"marks"' });
+    for (const [i, w] of jobs.entries()) { await w.book([names[i]!]); await w.release(); }
+    statuses = []; checks = [];
+    answer = async () => new Response(null, { status: 304 });
+    statusAnswer = async () => new Response(null, { status: 304 });
+    await tick(28);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]?.headers.get("if-none-match")).toBe('"marks"');
+    expect(checks.map(r => r.headers.get("if-none-match"))).toEqual(Array(3).fill('"checks"'));
+    await tick(30);
+    expect(event(await jobs[2]!.read())).toBe("GitHub doesn't show Review on 1a2b3c4 after 30 minutes");
+    expect(event(await jobs[0]!.read())).toBeUndefined();
+    expect(event(await jobs[1]!.read())).toBeUndefined();
+    statusAnswer = async () => marks({ "ci-count": "success", review: "error" });
+    await tick(32);
+    expect(statuses).toHaveLength(3);
+    expect(event(await jobs[0]!.read())).toBe("ci-count on 1a2b3c4 is done: success");
+    expect(event(await jobs[1]!.read())).toBe("review on 1a2b3c4 is done: error");
+  });
+
+  it("never calls an incomplete commit status page, an outage or a cold 304 a missing name", async () => {
+    const w = await waiter();
+    await w.book([count]); await w.release();
+    statusAnswer = async () => Response.json({ total_count: 101,
+      statuses: Array.from({ length: 100 }, (_, i) => ({ context: "other-" + i, state: "success" })) });
+    await tick(32);
+    expect(event(await w.read())).toBeUndefined();
+    statusAnswer = async () => new Response(null, { status: 304 });
+    await tick(34, peer);
+    expect(event(await w.read())).toBeUndefined();
+    statusAnswer = async () => new Response(null, { status: 503 });
+    await tick(36);
+    expect(event(await w.read())).toBeUndefined();
+    statusAnswer = async () => marks({});
+    await tick(38);
+    expect(event(await w.read())).toBe("GitHub doesn't show ci-count on 1a2b3c4 after 30 minutes");
+  });
+
+  it("respects the shared REST reserve before and after the commit status request", async () => {
+    const w = await waiter();
+    const reserve = (minutes: number) => ({ "x-ratelimit-remaining": "2999",
+      "x-ratelimit-reset": String(Math.floor((now + minutes * minute) / 1000)) });
+    answer = async () => result("ci-count", [], reserve(10));
+    await w.book([count]); await w.release();
+    expect(statuses).toHaveLength(0);
+    answer = undefined;
+    statusAnswer = async () => marks({ "ci-count": "pending" }, reserve(20));
+    await tick(10);
+    expect(statuses).toHaveLength(1);
+    await tick(12, peer);
+    expect(checks).toHaveLength(2);
+    statusAnswer = async () => marks({ "ci-count": "success" });
+    await tick(20, peer);
+    expect(event(await w.read())).toBe("ci-count on 1a2b3c4 is done: success");
+  });
+
+  it.each([[1, 10], [30, 10], [30, 24]])("leaves room during thirty bookings by %i agents on a pool of %i", async (agentCount, pool) => {
+    const workers = Array.from({ length: agentCount }, () => randomUUID());
+    await db.insert(agents).values(workers.map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner", status: "idle" })));
+    const client = createDb(database.connectionString, { maxConnections: pool });
+    const jobs = await Promise.all(Array.from({ length: 30 }, (_, i) => waiter(workers[i % agentCount], client)));
+    function gate() {
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+      return { resolve, promise };
+    }
+    const looking = gate(), twenty = gate(), release = gate();
+    let booked = 0;
+    answer = async signal => {
+      looking.resolve();
+      await Promise.race([release.promise, stall(signal)]);
+      return result("ci-count", []);
+    };
+    const start = performance.now();
+    const all = Promise.all(jobs.map(async w => {
+      await w.book([count]);
+      if (++booked === 20) twenty.resolve();
+    }));
+    try {
+      // At least twenty bookings and an unrelated transaction finish while
+      // GitHub hasn't answered even the first request. Don't rely on sleeps.
+      await Promise.race([Promise.all([looking.promise, twenty.promise]), all]);
+      await client.transaction(tx => tx.execute(sql`select 1`));
+      const elapsed = performance.now() - start;
+      console.info("GitHub monitor: 30 bookings", { agentCount, pool, booked, elapsed, reads: checks.length });
+      expect(elapsed).toBeLessThan(4_500);
+      if (agentCount === 30) expect(checks.length).toBeGreaterThan(0);
+    } finally {
+      release.resolve();
+      await all.finally(() => client.$client.end());
+    }
+    expect(checks.length).toBeLessThanOrEqual(10);
+    for (const w of jobs) await w.release();
+    statusAnswer = async () => marks({ "ci-count": "success" });
+    statuses = [];
+    await tick();
+    expect(statuses).toHaveLength(1);
+    for (const w of jobs) expect(event(await w.read())).toBe("ci-count on 1a2b3c4 is done: success");
+  }, 45_000);
+
+  it.each(["check", "commit status"])("shares one %s read per login, never its validator or answer with the other login", async kind => {
     const other = randomUUID(), shared = randomUUID();
     await db.insert(agents).values([other, shared].map(id => ({ id, companyId, name: id, adapterType: "paperclip_runner", status: "idle" })));
     const second = await install("acme", "999");
@@ -425,14 +595,18 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: shared });
     const a = await waiter(), b = await waiter(shared), c = await waiter(other);
     const secondLogin = (r: Request) => r.headers.get("authorization") === "Bearer fixture-other";
-    answer = async (_, r) => result("agent-tests abc", [running], { etag: secondLogin(r) ? '"two"' : '"one"' });
+    const headers = (r: Request) => ({ etag: secondLogin(r) ? '"two"' : '"one"' });
+    if (kind === "check") answer = async (_, r) => result("agent-tests abc", [running], headers(r));
+    else statusAnswer = async (_, r) => marks({ "agent-tests abc": "pending" }, headers(r));
     for (const w of [a, b, c]) { await w.book([check]); await w.release(); }
-    checks = [];
-    answer = async (_, r) => secondLogin(r) ? new Response(null, { status: 304 }) : result("agent-tests abc", [completed]);
+    checks = []; statuses = [];
+    if (kind === "check") answer = async (_, r) => secondLogin(r) ? new Response(null, { status: 304 }) : result("agent-tests abc", [completed]);
+    else statusAnswer = async (_, r) => secondLogin(r) ? new Response(null, { status: 304 }) : marks({ "agent-tests abc": "success" });
     await tick();
-    expect(checks).toHaveLength(2);
-    expect(checks.find(secondLogin)?.headers.get("if-none-match")).toBe('"two"');
-    expect(checks.find(r => !secondLogin(r))?.headers.get("if-none-match")).toBe('"one"');
+    const reads = kind === "check" ? checks : statuses;
+    expect(reads).toHaveLength(2);
+    expect(reads.find(secondLogin)?.headers.get("if-none-match")).toBe('"two"');
+    expect(reads.find(r => !secondLogin(r))?.headers.get("if-none-match")).toBe('"one"');
     expect(event(await a.read())).toContain("is done: success");
     expect(event(await b.read())).toBe(event(await a.read()));
     expect(event(await c.read())).toBeUndefined();
@@ -488,6 +662,7 @@ describe("GitHub events on native one-shot monitors", () => {
     const w = await waiter();
     const tool = w.authority.definitions().find(t => t.name === "set_task_monitor")!;
     expect(tool.inputSchema).toMatchObject({ properties: { monitor: { properties: { wakeWhen: { maxItems: 10 } } } } });
+    expect(JSON.stringify(tool.inputSchema)).toContain("check or commit status");
     await expect(w.book(["widget@abc:job"])).rejects.toThrow();
     await expect(w.book(Array(11).fill("widget#1"))).rejects.toThrow();
     expect(calls).toBe(0);
@@ -723,6 +898,272 @@ describe("GitHub events on native one-shot monitors", () => {
       processWorker.close();
     }
   }, 30_000);
+
+  describe("signed pull request deliveries", () => {
+    let chat: ReturnType<typeof chatChannelService>;
+    let secret: string, publicId: string;
+    const coordinators: ReturnType<typeof createDeliveryWorkCoordinator>[] = [];
+    const errors: unknown[] = [];
+    const slot = () => now + 100;
+
+    beforeEach(async () => {
+      secret = randomUUID();
+      publicId = randomUUID();
+      const signing = await secretService(db).create(companyId, { name: randomUUID(), provider: "local_encrypted", value: secret });
+      const [app] = await db.insert(toolApplications).values({ companyId, name: "Reviews", type: "chat" }).returning();
+      const [channel] = await db.insert(toolConnections).values({ companyId, applicationId: app!.id, name: "Reviews",
+        uid: randomUUID(), transport: "chat_sdk", connectionPurpose: "channel",
+        credentialSecretRefs: [{ secretId: signing.id, configPath: "credentials.webhookSecret" }] }).returning();
+      await db.insert(companySecretBindings).values({ companyId, secretId: signing.id, targetType: "tool_connection",
+        targetId: channel!.id, configPath: "credentials.webhookSecret", versionSelector: "latest", required: true });
+      const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: channel!.id,
+        assignedAgentId: agentId, publicId, provider: "github", status: "active" }).returning();
+      await db.insert(chatEndpointResources).values({ companyId, endpointId: endpoint!.id,
+        type: "repository", providerResourceId: "acme/widget", label: "Acme/Widget", enabled: true });
+      // Stop at the durable receipt. Chat processing is independent of the watch.
+      chat = chatChannelService(db, { heartbeat: heartbeatService(db), deferWebhookProcessing: true, scheduleDeferredWork() {} });
+    });
+
+    afterEach(async () => {
+      for (const coordinator of coordinators.splice(0)) await coordinator.stop();
+      await chat.shutdown();
+      expect(errors.splice(0)).toEqual([]);
+    });
+
+    function deliver({ delivery = randomUUID(), action = "closed", number = 7, key = secret, type = "pull_request" } = {}) {
+      const body = JSON.stringify({ action, number, repository: { id: 42, full_name: "Acme/Widget" },
+        pull_request: { number, merged: false } });
+      return chat.handleWebhook(publicId, "github", new Request("https://example.test/hook", { method: "POST", body,
+        headers: { "content-type": "application/json", "x-github-event": type, "x-github-delivery": delivery,
+          "x-hub-signature-256": "sha256=" + createHmac("sha256", key).update(body).digest("hex") } }));
+    }
+
+    function server(owner = db) {
+      const work = createDeliveryWorkCoordinator({ owner, crossProcessQueues: true, canRun: () => true, onError: error => errors.push(error) });
+      coordinators.push(work);
+      return work;
+    }
+
+    it("wakes the agent within seconds of a signed close just after a look, using the agent's answer", async () => {
+      const w = await waiter();
+      await w.book(["WiDgEt#7"]);
+      await w.release();
+      const worker = await startMonitorWorker(db);
+      const disconnect = [db, peer].map(owner => enableRegisteredDatabaseWorkNotifications(owner, () => "controller"));
+      const listener = await db.$client.listen(DATABASE_WORK_CHANNEL, payload => {
+        for (const owner of [db, peer]) receiveDatabaseWorkNotification(owner, payload);
+      });
+      let remoteSignals = 0;
+      const stop = subscribeDeliveryWork(peer, DELIVERY_QUEUES.githubMonitors, () => { remoteSignals++; });
+      try {
+        const userId = randomUUID();
+        await db.insert(authUsers).values({ id: userId, name: "Owner", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
+        await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+        await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", worker.worker], cwd: process.cwd() },
+          runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).where(eq(agents.id, agentId));
+        const scheduler = heartbeatService(db);
+        const work = server();
+        vi.setSystemTime(slot());
+        await registerGitHubWatches(db, work, () => true, new AbortController().signal).ready;
+        expect(requests).toHaveLength(2); // booking and the shared look
+        expect(work.nextWakeAt()).toBe(slot() + 120_000);
+        await registerGitHubWatches(peer, server(peer), () => true, new AbortController().signal).ready;
+        const routines = routineService(db);
+        const scheduled = registerScheduledWork(work, {
+          canRun: () => true, retryMs: 30_000,
+          tickIssueMonitors: () => scheduler.tickIssueMonitors(new Date()),
+          nextIssueMonitorAt: () => scheduler.nextIssueMonitorAt(),
+          tickAgentTimers: () => scheduler.tickAgentTimers(new Date()),
+          nextAgentTimerAt: () => scheduler.nextAgentTimerAt(),
+          tickRoutines: () => routines.tickScheduledTriggers(new Date()),
+          nextRoutineRunAt: () => routines.nextScheduledTriggerAt(),
+        });
+        await scheduled.monitors.ready;
+        vi.setSystemTime(slot() + 1_000);
+        pulls.set(7, "MERGED"); // The delivery itself says not merged.
+        const delivery = randomUUID();
+        expect((await deliver({ delivery })).status).toBe(202);
+        expect((await deliver({ delivery })).status).toBe(202);
+        await expect.poll(async () => (await w.read()).status, { timeout: 5_000 }).toBe("done");
+        await scheduler.drainActiveRunExecutions();
+        expect(remoteSignals).toBe(1);
+        expect(requests).toHaveLength(3);
+        const wakes = await db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_monitor_due")));
+        expect(wakes).toHaveLength(1);
+        expect(wakes[0]?.payload).toMatchObject({ monitorEvent: "WiDgEt#7 was merged", monitorBookedFor: w.date.toISOString() });
+      } finally {
+        stop();
+        await listener.unlisten();
+        for (const close of disconnect) close();
+        worker.close();
+      }
+    }, 20_000);
+
+    it("only advances exact names in the receiving company, and leaves agent access and task holds in force", async () => {
+      const short = await waiter(), full = await waiter(), other = await waiter(), held = await waiter();
+      for (const [w, name] of [[short, "widget#7"], [full, "ACME/WiDgEt#7"], [other, "widget#70"], [held, "widget#7"]] as const) {
+        await w.book([name]); await w.release();
+      }
+      await db.insert(issueTreeHolds).values({ companyId, rootIssueId: held.issueId, mode: "pause", status: "active" });
+      const foreign = randomUUID();
+      await db.insert(companies).values({ id: foreign, name: "Other", issuePrefix: "F" + foreign.slice(0, 7) });
+      const timer = await short.read();
+      const [copy] = await db.insert(issues).values({ companyId: foreign, title: "Other", status: "in_progress",
+        executionPolicy: timer.executionPolicy, executionState: timer.executionState, monitorNextCheckAt: short.date }).returning();
+      const pollAt = (row: typeof issues.$inferSelect) => (row.executionState?.monitor as IssueExecutionMonitorState).github!.nextPollAt;
+      const before = calls;
+      expect((await deliver({ key: randomUUID() })).status).toBe(401);
+      expect((await deliver({ type: "issues" })).status).toBe(202);
+      expect((await deliver({ action: "opened" })).status).toBe(202);
+      expect((await deliver({ number: 77 })).status).toBe(202);
+      expect(pollAt(await short.read())).toBe(slot());
+      const delivery = randomUUID();
+      expect((await deliver({ delivery })).status).toBe(202);
+      expect(calls).toBe(before); // No worker yet. Ingress never asked GitHub.
+      expect(pollAt(await short.read())).toBe(now);
+      expect(pollAt(await full.read())).toBe(now);
+      expect(pollAt(await other.read())).toBe(slot());
+      expect(pollAt((await db.select().from(issues).where(eq(issues.id, copy!.id)))[0]!)).toBe(slot());
+
+      requests = [];
+      const work = server();
+      await registerGitHubWatches(db, work, () => true, new AbortController().signal).ready;
+      expect(requests).toHaveLength(1);
+      expect(event(await short.read())).toBeUndefined(); // GitHub still says open.
+      expect((await deliver({ delivery })).status).toBe(202);
+      expect(pollAt(await short.read())).toBe(slot()); // no re-arm on replay
+      pulls.set(7, "CLOSED");
+      expect((await deliver()).status).toBe(202);
+      await expect.poll(async () => event(await full.read())).toBe("ACME/WiDgEt#7 was closed");
+      await expect.poll(async () => event(await short.read())).toBe("widget#7 was closed");
+      expect((await held.read()).monitorNextCheckAt).toEqual(held.date);
+      expect((await other.read()).monitorNextCheckAt).toEqual(other.date);
+    });
+
+    it("does not wake on a signed close after the waiting agent loses access", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.connectionId, connectionId));
+      pulls.set(7, "MERGED");
+      const before = calls;
+      expect((await deliver()).status).toBe(202);
+      await registerGitHubWatches(db, server(), () => true, new AbortController().signal).ready;
+      expect(calls).toBe(before);
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+    });
+
+    it("takes another look when the delivery commits during a running look on the same server", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      vi.setSystemTime(slot());
+      let accepted = 0;
+      answer = async () => {
+        answer = undefined;
+        pulls.set(7, "CLOSED");
+        accepted = (await deliver()).status;
+        return Response.json({ data: { w0: { pullRequest: { state: "OPEN" } } } });
+      };
+      await registerGitHubWatches(db, server(), () => true, new AbortController().signal).ready;
+      expect(accepted).toBe(202);
+      await expect.poll(async () => event(await w.read())).toBe("widget#7 was closed");
+      expect(requests).toHaveLength(3);
+    });
+
+    it("rejects a stale reply even when another server has reserved the very same slot", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      vi.setSystemTime(slot());
+      let reply!: (value: Response) => void;
+      answer = () => new Promise<Response>(resolve => { reply = resolve; });
+      const first = registerGitHubWatches(peer, server(peer), () => true, new AbortController().signal);
+      try {
+        await expect.poll(() => requests.length).toBe(2);
+        answer = undefined;
+        await registerGitHubWatches(db, server(), () => true, new AbortController().signal).ready;
+        expect((await deliver()).status).toBe(202);
+        await expect.poll(() => requests.length).toBe(3); // the second server reads OPEN
+      } finally {
+        reply?.(Response.json({ data: { w0: { pullRequest: { state: "CLOSED" } } } }));
+        await first.ready;
+      }
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+      pulls.set(7, "MERGED");
+      await tick(4);
+      expect(event(await w.read())).toBe("widget#7 was merged");
+    });
+
+    it("keeps the signed receipt and the fallback look when the optional update fails", async () => {
+      const w = await waiter();
+      await w.book(["widget#7"]); await w.release();
+      const delivery = randomUUID();
+      await refuseWrite(w.issueId, async () => {
+        expect((await deliver({ delivery })).status).toBe(202);
+      }, "claim");
+      const [receipt] = await db.select().from(chatActions)
+        .where(eq(chatActions.providerActionId, "github_webhook_ingress:" + delivery));
+      expect(receipt?.status).toBe("received");
+      pulls.set(7, "MERGED");
+      const work = server();
+      await registerGitHubWatches(db, work, () => true, new AbortController().signal).ready;
+      expect(work.nextWakeAt()).toBe(slot());
+      expect(event(await w.read())).toBeUndefined();
+      vi.setSystemTime(slot());
+      await expect.poll(async () => event(await w.read())).toBe("widget#7 was merged");
+    });
+  });
+
+  it.each([true, false])("wakes the resting reader on every server for the next slot (immediate lookup: %s)", async immediate => {
+    type Work = { run: (signal: AbortSignal) => Promise<unknown>; nextRunAt: () => number | null };
+    const server = (own: typeof db) => {
+      let work!: Work;
+      registerGitHubWatches(own, { register: (_queue: string, task: Work) => {
+        work = task;
+        return { wake() {}, ready: Promise.resolve() };
+      } } as never, () => true, new AbortController().signal);
+      return { get at() { return work.nextRunAt(); }, run: () => work.run(new AbortController().signal) };
+    };
+    const first = server(db), second = server(peer);
+    // An active turn, a stopped task and a past date need no look; only a booked watch does.
+    await db.update(issues).set({ monitorNextCheckAt: null });
+    await first.run(); await second.run();
+    expect([first.at, second.at]).toEqual([null, null]);
+
+    let wakes = 0;
+    // A one-connection pool has room for the booking, but not an immediate look.
+    const client = immediate ? db : createDb(database.connectionString, { maxConnections: 1 });
+    const stop = subscribeDeliveryWork(client, DELIVERY_QUEUES.githubMonitors, () => { wakes++; });
+    const task = await waiter(agentId, client);
+    try {
+      await task.authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
+        idempotencyKey: randomUUID(), monitor: { nextCheckAt: task.date.toISOString(), notes: "Only a date." } } });
+      expect(wakes).toBe(0);
+      const start = performance.now();
+      await task.book(["acme/widget#7"]);
+      if (!immediate) expect(performance.now() - start).toBeLessThan(4_500);
+      expect(wakes).toBe(1);
+      expect(requests).toHaveLength(immediate ? 1 : 0);
+      if (!immediate) expect(calls).toBe(0);
+    } finally {
+      stop();
+      if (!immediate) await client.$client.end();
+    }
+
+    // The turn still runs: nothing is due, but the clock is set for when it ends.
+    const slot = Math.floor(now / (2 * minute)) * 2 * minute + 2 * minute, before = calls;
+    await first.run(); await second.run();
+    expect([first.at, second.at]).toEqual([slot, slot]);
+    expect(calls).toBe(before);
+
+    await task.release();
+    pulls.set(7, "MERGED");
+    vi.setSystemTime(slot);
+    await first.run();
+    expect((await task.read()).monitorNextCheckAt!.getTime()).toBeLessThanOrEqual(slot);
+    await second.run();
+    expect([first.at, second.at]).toEqual([null, null]);
+  });
 
   it("separates installations and does not guess an ambiguous owner", async () => {
     await install("second");
