@@ -4,7 +4,7 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { logger } from "../../middleware/logger.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
-import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
+import { packedNodeProgram, readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
 // The check's quick questions take well under a second in most workspaces; whether an
 // object is missing takes one `git rev-list --objects` per repository, seconds for a
@@ -136,8 +136,10 @@ export async function nativeWorkspaceSaveCheck(input: {
       .then(rows => rows[0]);
     const location = workspace ? readRemoteWorkspaceAuthority(workspace.metadata)?.location : null;
     if (!location?.remoteCwd || location.leaseId !== input.leaseId) return { outcome: "skipped", reason: "other_sandbox" };
+    // The program travels packed, like the save's own (installArchiveHelper): Linux takes at most 131,071 bytes in one
+    // argument, and past that the check would only be skipped, without a word to anybody.
     // The command may outlive the wait: nothing here can end it in the sandbox.
-    const running = input.runner.execute({ command: "node", args: ["-e", remoteWorkspaceCheckScript(), location.remoteCwd],
+    const running = input.runner.execute({ command: "node", args: ["-e", packedNodeProgram(remoteWorkspaceCheckScript()), location.remoteCwd],
       cwd: location.remoteCwd, timeoutMs: SAVE_CHECK_TIMEOUT_MS, bypassSession: true,
       env: { NODE_OPTIONS: "", NODE_PATH: "", NODE_NO_WARNINGS: "1", PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS: String(SAVE_CHECK_TIMEOUT_MS - 5_000) } });
     running.catch(() => undefined);
