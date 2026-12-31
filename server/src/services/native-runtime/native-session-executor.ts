@@ -19,6 +19,7 @@ import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCaptur
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
 import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
+import { agentProgramEndedMessage, createAgentProgramEndObservation } from "./agent-program-ended.fork.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -16777,6 +16778,7 @@ async function executePaperclipNativeSessionAttempt(
   const ownRunDiagnosticLease = ownDiagnosticLease;
   // Fork: a Runner lost in the middle of the turn is named, with its open tool call, in the failed turn and its continuation.
   const runnerLoss = createNativeRunnerLossObservation();
+  const programEnd = createAgentProgramEndObservation();
   ownDiagnosticLease = lease => {
     attemptDiagnosticLeases.push(lease);
     lease.onRunnerReplaced(runnerLoss.runnerReplaced);
@@ -18418,6 +18420,7 @@ async function executePaperclipNativeSessionAttempt(
           });
         }
         runnerLoss.observe(event);
+        programEnd.observe(event);
         await observeAccountingEvent(event);
         await toolTrace.observe(event);
         if (event.eventType === "item.completed" &&
@@ -18696,6 +18699,7 @@ async function executePaperclipNativeSessionAttempt(
         await input.onPersistedNativeLog?.(cursor, formatNativeRunLogEvent(event));
         if (!firstTokenRecorded) observeDeliverableText(event);
         runnerLoss.observe(event);
+        programEnd.observe(event);
         await observeAccountingEvent(event);
         await liveQuestions.observe(event);
         await projectSessionGoalEvent(event);
@@ -22454,12 +22458,15 @@ async function executePaperclipNativeSessionAttempt(
     && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
   const runnerLost = !sandboxDiskFull && terminalFailureOutcome.errorMessage !== null && !terminalFailureOutcome.errorCode
     ? runnerLoss.evidence() : null;
+  // Fork: the turn failed and names no cause, but the agent's program had ended in it. Any cause that is known keeps the word.
+  const programEnded = !runnerLost && !sandboxDiskFull && terminal.runTerminalState === "failed" && !terminalFailureOutcome.errorCode
+    && !providerExplanation && !explainNativeTurnFailure(unclassifiedTurnFailure) ? programEnd.evidence() : null;
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
     timedOut: false,
     errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE
-      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : terminalFailureOutcome.errorMessage,
+      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : programEnded ? agentProgramEndedMessage(programEnded) : terminalFailureOutcome.errorMessage,
     ...(terminalFailureOutcome.errorCode ? { errorCode: terminalFailureOutcome.errorCode } : {}),
     // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
     // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
@@ -22470,6 +22477,7 @@ async function executePaperclipNativeSessionAttempt(
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
       ...(runnerLost ? { nativeRunnerLost: runnerLost } : {}),
+      ...(programEnded ? { agentProgramEnded: programEnded } : {}),
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
       ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
       ...(acceptedOutcome ? { providerFailureAfterAcceptedResult: {
