@@ -936,9 +936,9 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
     // Fork: a refused read can precede registration. The stopped lease
     // proves the old box is not a writer; it grants no right to reuse it.
     if (!retired) {
-      // Setup that failed before any Runner existed has only its box to prove stopped.
-      // That box may be this one again: the folder decides below.
-      const setup = source.mode === "legacy" && !pin.refused;
+      // Setup that failed before any Runner existed has only its box to prove stopped, and so has a start whose
+      // only order never left the server. That box may be this one again: the folder decides below.
+      const setup = (source.mode === "legacy" || "undelivered" in source) && !pin.refused;
       if (!setup && (source.journal || source.phase !== "terminal_failure" || source.errorCode !== "native_session_interrupted" ||
           source.detail?.beforeFirstTurn !== true || source.detail.providerEventsExist !== false)) return false;
       const [old, other] = await tx.select().from(environmentLeases).where(and(

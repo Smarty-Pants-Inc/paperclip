@@ -153,7 +153,7 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
     return saved?.providerSessionId && saved.sessionId === row.sessionId && saved.lastRunId !== row.id &&
       saved.providerSessionId === checkpoint.providerSessionId && saved.threadId === checkpoint.sessionId &&
       await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
-        runnerInstanceId: row.runnerInstanceId }, "attach") ? row : null;
+        runnerInstanceId: row.runnerInstanceId }, "attach") ? { ...row, undelivered: true as const } : null;
   }
   // Fork: a retired follower can own a journal even though its Runner never
   // received the attach. Neither missing turn events nor a closed lease alone
