@@ -84,6 +84,8 @@ export const AGENT_ROLE_LABELS: Record<AgentRole, string> = {
 };
 
 export const AGENT_DEFAULT_MAX_CONCURRENT_RUNS = 20;
+/** Fork: the most places one agent can have beyond the server's run limit (runtimeConfig.heartbeat.reservedRuns). */
+export const AGENT_MAX_RESERVED_RUNS = 10;
 export const WORKSPACE_BRANCH_ROUTINE_VARIABLE = "workspaceBranch";
 
 // Config keys owned by Paperclip/company state rather than one concrete adapter.
@@ -240,6 +242,12 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  * users are not limited, and existing deeper trees stay valid.
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
+/**
+ * Parent links to follow from a target when checking whether a comment or
+ * update falls under the run's source task. This covers agent-created children
+ * and leaves room for deeper trees created on the board.
+ */
+export const CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT = 3;
 
 export const SUMMARY_SLOT_SCOPE_KINDS = [
   "project",
@@ -434,6 +442,8 @@ export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
 export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
+/** The private thread of one person's primary agent link half: its origin id is the half's id. */
+export const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link" as const;
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
@@ -451,6 +461,7 @@ export const ISSUE_ORIGIN_KINDS = [
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -903,6 +914,7 @@ export const SECRET_PROVIDERS = [
   "aws_secrets_manager",
   "gcp_secret_manager",
   "vault",
+  "onepassword",
 ] as const;
 export type SecretProvider = (typeof SECRET_PROVIDERS)[number];
 
@@ -1163,6 +1175,10 @@ export const RUN_STARTUP_STAGES = [
   "getting_ready",
   "starting_environment",
   "preparing_workspace",
+  // Fork: not a step of its own. It covers the current one while the run waits until the turn before it is saved.
+  "saving_last_turn",
+  // Fork: the same, while the run waits for a computer that holds the only copy of the last answer and doesn't respond.
+  "computer_not_responding",
   "restoring_session",
   "connecting_tools",
   "starting_agent",
@@ -1190,6 +1206,7 @@ export const LIVE_EVENT_TYPES = [
   "plugin.worker.crashed",
   "plugin.worker.restarted",
   "agent_setup_progress.updated",
+  "ai_provider.budget_exhausted",
   "cloud_trial.status.updated",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
@@ -1641,6 +1658,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1655,15 +1673,32 @@ export const PLUGIN_CAPABILITIES = [
   "events.emit",
   "jobs.schedule",
   "webhooks.receive",
+  /**
+   * Provide an untrusted transport/crypto broker for outbound webhook bindings,
+   * leased event batches, acknowledgements, and channel broker operations.
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  "webhooks.broker.provide",
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
   // Connectors
   "connectors.provide",
+  "oauth.broker.provide",
+  /**
+   * Provide a transport/crypto broker for hosted MCP control-plane operations
+   * (client mirror sync, revocation index sync, subscription authority
+   * verification, and broker instance identity). Core validates all receipts,
+   * digests, and authority bindings locally and restricts selection strictly
+   * to operator-trusted plugins.
+   */
+  "mcp.broker.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1674,6 +1709,15 @@ export const PLUGIN_CAPABILITIES = [
   "ui.action.register",
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** Generic channel identifiers supported by `webhooks.broker.provide` plugins. */
+export const WEBHOOK_BROKER_CHANNELS = [
+  "slack-events",
+  "slack-forms",
+  "github-app",
+  "photon-receiver",
+] as const;
+export type WebhookBrokerChannel = (typeof WEBHOOK_BROKER_CHANNELS)[number];
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;
 export type PluginDatabaseNamespaceMode = (typeof PLUGIN_DATABASE_NAMESPACE_MODES)[number];
@@ -1741,6 +1785,9 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "companyMembersHeaderAction",
   "sidebarFooterAction",
   "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
+  "onboardingStepBanner",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
@@ -1992,5 +2039,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "UNKNOWN",
   /** The person may not do this: Core refused a host call the action or data handler made for them. */
   "ACCESS_DENIED",
+  /** A hidden operator setting refused the action. */
+  "settings_operator_managed",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

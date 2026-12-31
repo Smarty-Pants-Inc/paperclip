@@ -11,10 +11,12 @@ import {
 } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
+import { nativeRunSavedSucceeded } from "./native-accepted-outcome.js";
 
 export const READ_CURRENT_WAKE_COMMENTS_TOOL_NAME =
   "read_current_wake_comments";
@@ -79,7 +81,7 @@ type CurrentWakeAttachmentOmission = {
 export const READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION = Object.freeze({
   name: READ_CURRENT_WAKE_COMMENTS_TOOL_NAME,
   description:
-    "Read only the complete, server-bound comments accepted for this external-chat turn. Start without a cursor, then pass each returned nextCursor until complete is true before answering.",
+    "Read only the complete, server-bound comments accepted for this external-chat turn. Start without a cursor, then pass each returned nextCursor until complete is true before answering. If this turn has no bound external-chat comments (an ordinary run, or a chat message already given in full in the wake), the call fails; use the current request or get_task_history for the conversation.",
   inputSchema: {
     type: "object",
     properties: {
@@ -286,10 +288,30 @@ export async function resolveCurrentWakeCommentsBinding(
     runId: string;
     agentId: string;
   },
+  /** The caller proved that a cancel released the task's lock after this run answered. Only the lock is excused. */
+  lockReleased = false,
 ): Promise<CurrentWakeCommentsBinding | null> {
   const bound = await db
     .select({
-      run: heartbeatRuns,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      status: heartbeatRuns.status,
+      // Every key read below; the wake's comments and continuation stay behind.
+      contextSnapshot: heartbeatRunJsonKeys(
+        heartbeatRuns.contextSnapshot,
+        ["paperclipExternalChatExecutionBound", "paperclipWake"],
+        {
+          paperclipWake: [
+            "externalChatProvider",
+            "commentIds",
+            "attachmentOmissions",
+            "commentWindow",
+            "checkedOutByHarness",
+            "externalChatExecutionBound",
+            "fallbackFetchNeeded",
+            "latestCommentId",
+          ],
+        },
+      ),
       issueAssigneeAgentId: issues.assigneeAgentId,
       issueExecutionRunId: issues.executionRunId,
     })
@@ -310,15 +332,15 @@ export async function resolveCurrentWakeCommentsBinding(
     .then((rows) => rows[0] ?? null);
   if (
     !bound ||
-    bound.run.runtimeMode !== "native" ||
-    bound.run.status !== "running" ||
+    bound.runtimeMode !== "native" ||
+    bound.status !== "running" ||
     bound.issueAssigneeAgentId !== input.agentId ||
-    bound.issueExecutionRunId !== input.runId
+    bound.issueExecutionRunId !== (lockReleased ? null : input.runId)
   ) {
     return null;
   }
 
-  const wake = record(record(bound.run.contextSnapshot).paperclipWake);
+  const wake = record(record(bound.contextSnapshot).paperclipWake);
   const provider = nonEmptyString(wake.externalChatProvider);
   const commentIds = commentIdsFromWakePayload(wake);
   const attachmentOmissions = attachmentOmissionsFromWakePayload(
@@ -332,7 +354,7 @@ export async function resolveCurrentWakeCommentsBinding(
     (wake.checkedOutByHarness !== true &&
       !(
         wake.externalChatExecutionBound === true &&
-        record(bound.run.contextSnapshot)
+        record(bound.contextSnapshot)
           .paperclipExternalChatExecutionBound === true
       )) ||
     wake.fallbackFetchNeeded !== true ||
@@ -791,6 +813,7 @@ export async function assertCurrentWakeCommentsRead(
         issueAssigneeAgentId: issues.assigneeAgentId,
         issueAssigneeUserId: issues.assigneeUserId,
         issueExecutionRunId: issues.executionRunId,
+        issueStatus: issues.status,
       })
       .from(heartbeatRuns)
       .innerJoin(
@@ -817,6 +840,10 @@ export async function assertCurrentWakeCommentsRead(
     // task authority. Its finalizer preserves the person's task.
     const handedOff = nativeRunHandedOffTask(locked.resultJson, { id: input.issueId,
       assigneeAgentId: locked.issueAssigneeAgentId, assigneeUserId: locked.issueAssigneeUserId });
+    // The task was cancelled after this run's answer was accepted. The cancel released the task's lock and leaves the
+    // run alone, so only the lock is excused below. Its finalizer keeps the task cancelled.
+    const cancelledAfterAnswer = locked.issueStatus === "cancelled" && locked.issueExecutionRunId === null &&
+      locked.issueAssigneeAgentId === input.agentId && nativeRunSavedSucceeded(locked.resultJson);
     if (readNativeReviewAssignmentContext(locked.contextSnapshot)) {
       // Accepting a review can release the child's execution lock. The exact
       // resolving run may still finish; it does not regain task write access.
@@ -826,7 +853,7 @@ export async function assertCurrentWakeCommentsRead(
       if (!review || (review.interaction.status === "pending" && locked.issueExecutionRunId !== input.runId)) {
         throw new CurrentWakeCommentsFenceError("review_binding_changed");
       }
-    } else if (!handedOff && (locked.issueAssigneeAgentId !== input.agentId || locked.issueExecutionRunId !== input.runId)) {
+    } else if (!handedOff && !cancelledAfterAnswer && (locked.issueAssigneeAgentId !== input.agentId || locked.issueExecutionRunId !== input.runId)) {
       throw new CurrentWakeCommentsFenceError(locked.issueAssigneeAgentId !== input.agentId
         ? "issue_assignee_mismatch" : "execution_run_id_mismatch");
     }
@@ -840,6 +867,7 @@ export async function assertCurrentWakeCommentsRead(
         runId: input.runId,
         agentId: input.agentId,
       },
+      cancelledAfterAnswer,
     );
     if (expectedBinding !== undefined) {
       const matchesExpected =

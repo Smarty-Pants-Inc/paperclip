@@ -10,7 +10,8 @@ import { withSlackCloudAcceptedAt, SlackCloudReceiptError } from "./chat-channel
 import { currentSlackFormOwnerBinding, withSlackFormSubmissionEvidence } from "./chat-channels/slack/cloud-forms.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
-import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { createSlackCloudEnrollment, resolveSlackEventsConnectorIdentity, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { isLeasedChatEndpoint, leasedChatProvider, receiverEligibleWhere } from "./chat-channels/runtime/receiver-policy.js";
 import { chatReceiverSchedule } from "./chat-channels/runtime/receiver-schedule.js";
 import { registerChatReceiverWork } from "./chat-channels/runtime/receiver-work.js";
@@ -43,6 +44,7 @@ import { createChatPublicationRequests } from "./chat-channels/publications/requ
 import { createTeamsBoardSendPreparation } from "./chat-channels/microsoft-teams/board-send-preparation.js";
 import { createInboundWakeAuthority, inboundWakeScope } from "./chat-channels/inbound/wakeup-authorization.js";
 import { createInboundWakeups } from "./chat-channels/inbound/wakeups.js";
+import { registerInboundChatSenderAuthority } from "./durable-chat-wakeup.js";
 import { assertGitHubWakePullHead } from "./chat-channels/github/wake-authority.js";
 import { createInboundWakeNotices } from "./chat-channels/inbound/wakeup-notices.js";
 import { createDiscordRuntimeReconciliation } from "./chat-channels/discord/runtime-reconciliation.js";
@@ -52,6 +54,7 @@ import { createGitHubWebhookScope, githubWebhookCanRecoverRevokedInstallation } 
 import { createGitHubWebhookAuthentication, retryableGitHubWebhookResponse } from "./chat-channels/github/webhook-authentication.js";
 import { createSlackWebhookCallbacks } from "./chat-channels/slack/webhook-callbacks.js";
 import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events.js";
+import { githubReviewSweep } from "./chat-channels/github/review-sweep.js";
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
@@ -194,7 +197,6 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { githubReleaseService } from "./chat-channels/github/release-service.js";
 
 import {
   recordChatWebhookReceipt,
@@ -959,29 +961,33 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   const withCredentialMutationLease = chatCredentialMutationLease(db, options);
-  const slackForms = createSlackFormConnectorAccess();
+  const slackForms = createSlackFormConnectorAccess(db);
   const handleSlackFormReceipt = createSlackFormDeliveryOwner(db, {
     connector: slackForms.connector, protocol: slackForms.protocol, withCredentialMutationLease, resolveCredentials,
     webhookUrl: publicId => `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${publicId}/slack`,
     handleWebhook: (publicId, request, generation, acceptedAt) => withSlackCloudAcceptedAt(request, acceptedAt,
       () => handleWebhook(publicId, "slack", request, { slackCloudGeneration: generation })),
   });
-  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, now => reconcilePendingSlackFormWork(db, {
-    identity: slackForms.identity(), protocol: slackForms.protocol, connector: slackForms.connector,
-    resolveBotToken: async endpointId => {
-      const record = await endpointRecord(endpointId);
-      if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
-      return withCredentialMutationLease(record.endpoint, async lease => {
-        const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
-        await lease.assertOwned();
-        if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
-        return credentials.botToken;
-      });
-    },
-    report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
-  }, now));
+  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, async now => {
+    return reconcilePendingSlackFormWork(db, {
+      identity: companyId => slackForms.identity(companyId),
+      identitiesForCompanies: companyIds => slackForms.identitiesForCompanies(companyIds),
+      protocol: slackForms.protocol, connector: slackForms.connector,
+      resolveBotToken: async endpointId => {
+        const record = await endpointRecord(endpointId);
+        if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
+        return withCredentialMutationLease(record.endpoint, async lease => {
+          const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
+          await lease.assertOwned();
+          if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
+          return credentials.botToken;
+        });
+      },
+      report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
+    }, now);
+  });
   const unregisterSlackCloudIngress = createSlackCloudEventIngress(db, {
-    connectorIdentity: () => slackForms.identity() ?? undefined,
+    connectorIdentity: async (companyId?: string) => (await resolveSlackEventsConnectorIdentity(db, companyId)) ?? undefined,
     handleFormReceipt: handleSlackFormReceipt,
     withCredentialMutationLease, resolveCredentials, runtimeGeneration: endpoint => runtimeGeneration(endpoint.setup),
     handleWebhook: (publicId, provider, request, generation) => handleWebhook(publicId, provider, request, { slackCloudGeneration: generation }),
@@ -1003,7 +1009,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { lockTelegramCallbackNoticeAuthority } = createTelegramCallbackNoticeAuthority({ nonDirectDestinationAllowed, lockCurrentPrincipalAuthorization });
   const { stageProviderEffect, processProviderEffect, processPendingProviderEffects } = createProviderEffects(db, { endpointRecord, runtimeCallbackEndpoint, withCredentialMutationLease, runtimeFor, invalidateRuntime, lockCurrentPrincipalAuthorization, redactError, MAX_ERROR_TEXT, nonDirectDestinationAllowed, lockTelegramCallbackNoticeAuthority });
   const { publicationFiles } = createOutboundAttachments(db, { get storage() { return options.storage; } });
-  const { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, authorizeFastResponse } = createInboundWakeAuthority(db, { runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization });
+  const { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, inboundSenderMayStart, authorizeFastResponse } = createInboundWakeAuthority(db, { runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization });
+  const unregisterInboundSenderAuthority = registerInboundChatSenderAuthority(db, inboundSenderMayStart);
   const { ingestAttachments, attachmentOmissionDetail } = createInboundAttachments(db, { authorizeInboundWakeup, lifecycleRuntimeFence, sanitizeFilename, issuesSvc, isExternalActionAuthorizationChange, redactError, resolveCredentials, fetchImpl, get storage() { return options.storage; } });
   const { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner } = createInboundWakeups(db, { authorizeInboundWakeup, authorizeInboundWorkStart, attachmentOmissionDetail, isExternalActionAuthorizationChange, redactError, fetchImpl, get heartbeat() { return options.heartbeat; }, assertGitHubPullHead: options.githubPullHeadCheck ? (context) => assertGitHubWakePullHead(db, fetchImpl, context) : undefined });
   const { settleTelegramAttachmentOnlyFailure } = createTelegramAttachmentFailure(db, {
@@ -1014,7 +1021,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { admitDiscordRootMention, discordRootThreadPending, reconcileDiscordRootThread, promoteDiscordRootReceipt } = createDiscordRootThreads(db, { ensureDiscordGatewayRuntimeIsCurrent, withCredentialMutationLease, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, processMessage, redactError, scheduleConversationDrain, lifecycleRuntimeFence, runtimeFor, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS, discordRootThreadTransportBarrier: () => options.discordRootThreadTransportBarrier?.() ?? Promise.resolve() });
   const { handleDiscordGatewayEvent } = createDiscordGatewayEvents(db, { ensureDiscordGatewayRuntimeIsCurrent, discordGatewayRuntimeIsCurrent, runtimeCallbackRecord, runtimeCallbackEndpoint, applyProviderLifecycleEffect, runtimeGeneration, discordGatewayEventBarrier: (event) => options.discordGatewayEventBarrier?.(event) ?? Promise.resolve() });
   const { handlePhotonFailure, handlePhotonEvent, retiredLocalFailure } = createPhotonEvents(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, invalidateRuntime, ownsRetiringRuntime: (id, context) => context.endpointRuntime !== undefined && runtimeContexts.get(context.endpointRuntime) === context && runtime.isRetiringEndpoint(id, context.endpointRuntime), ensurePrincipal, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications, questionResponses, redactError, renewDiscordGatewayOwnershipForMessageAdmission, handleSdkMessage, handleReaction, get heartbeat() { return options.heartbeat; } });
-  const photonConnector = createPhotonConnectorAccess();
+  const photonConnector = createPhotonConnectorAccess(db);
   const photonExternalRuntimeOwner = createPhotonExternalRuntimeOwner(db, {
     broker: photonConnector,
     withReceiverLease: (record, work) => withReceiverLease(record.endpoint, runtimeContextForRecord(record), ownership => work({ token: ownership.token })),
@@ -1067,7 +1074,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     normalizedLifecycleWithRuntimeFence, MAX_ERROR_TEXT,
   });
 
-  const { handleGitHubWebhookEvent } = createGitHubWebhookEvents(db, { processMessage, recordLifecycleDelivery: (...args) => recordLifecycleDelivery(...args), githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint });
+  const { handleGitHubWebhookEvent, startGitHubAutomaticReview } = createGitHubWebhookEvents(db, { processMessage, recordLifecycleDelivery: (...args) => recordLifecycleDelivery(...args), githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint });
+  // The review sweep starts a missed review on the path a pull_request delivery takes.
+  const githubReviewSweeper = githubReviewSweep(db, { fetchImpl, start: async (endpoint, event) => {
+    const endpointRuntime = await runtimeFor(endpoint);
+    const runtimeContext = runtimeContexts.get(endpointRuntime as object);
+    return runtimeContext ? startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext) : false;
+  } });
 
   const { authenticateGitHubWebhook } = createGitHubWebhookAuthentication(db, { endpointRecord, runtimeContextForRecord, withCredentialMutationLease, resolveCredentials, reconcileGitHubWebhookRepository, stageGitHubWebhookIngress, processGitHubWebhookIngress, githubIngressAcceptedResponse, scheduleMessageProcessing, backgroundMessageTasks, redactError, get githubWebhookAuthenticationBarrier() { return options.githubWebhookAuthenticationBarrier; }, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { inspectSlackWebhookScope, recordSlackWebhookCallback } = createSlackWebhookCallbacks(db, { resolveCredentials, runtimeCallbackEndpoint, getWebhookPublicBaseUrl, scheduleMessageProcessing, slackRegistration: { notifyVerified: (endpointId) => slackRegistration.notifyVerified(endpointId) } });
@@ -1401,7 +1414,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const record = await endpointRecord(id);
       if (!record) return "owned";
       try {
-        if (record.endpoint.provider === "imessage-photon" && photonConnector()) {
+        if (record.endpoint.provider === "imessage-photon" && await photonConnector(record.endpoint.companyId)) {
           await photonExternalRuntimeOwner.reconcile(id);
           // A retained inactive owner may have just finished retirement. It is
           // settled work, not authority to construct another receiver runtime.
@@ -2415,11 +2428,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         return;
       }
 
+      const endpointNeedsTaskMutationWrite = (candidate: EndpointRow) =>
+        candidate.status !== "active" ||
+        candidate.healthMessage !== "Connected" ||
+        candidate.activatedAt === null;
       const inboundActivityPublications: ActivityPublication[] = [];
       const persistTaskMutation = async (
         taskTx: DbOrTransaction,
         taskEndpoint: EndpointRow,
         taskUserId: string | null,
+        writeEndpointRow: boolean,
       ) => {
         let conversation = existingConversation;
         if (conversation) {
@@ -2547,24 +2565,26 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               ? "Started a conversation by mentioning the agent."
               : "Sent an empty message.");
         let comment!: Awaited<ReturnType<typeof issuesSvc.addComment>>;
-        await notifyChatEndpointConfiguration(taskTx, taskEndpoint);
-        await taskTx
-          .update(chatEndpoints)
-          .set({
-            status: taskEndpoint.status,
-            setup: taskEndpoint.setup,
-            healthMessage:
-              taskEndpoint.status === "verifying"
-                ? "Test conversation received"
-                : "Connected",
-            lastEventAt: new Date(),
-            activatedAt:
-              taskEndpoint.status === "active"
-                ? taskEndpoint.activatedAt
-                : null,
-            updatedAt: new Date(),
-          })
-          .where(eq(chatEndpoints.id, taskEndpoint.id));
+        if (writeEndpointRow) {
+          await notifyChatEndpointConfiguration(taskTx, taskEndpoint);
+          await taskTx
+            .update(chatEndpoints)
+            .set({
+              status: taskEndpoint.status,
+              setup: taskEndpoint.setup,
+              healthMessage:
+                taskEndpoint.status === "verifying"
+                  ? "Test conversation received"
+                  : "Connected",
+              lastEventAt: new Date(),
+              activatedAt:
+                taskEndpoint.status === "active"
+                  ? taskEndpoint.activatedAt
+                  : null,
+              updatedAt: new Date(),
+            })
+            .where(eq(chatEndpoints.id, taskEndpoint.id));
+        }
         comment = await issuesSvc.addComment(
           conversation!.issueId,
           body.slice(0, MAX_INBOUND_TEXT),
@@ -2715,21 +2735,40 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         return { actorUserId: taskUserId, comment, conversation, issue, receiptActionId };
       };
-      const taskMutation = await db.transaction(async (tx) => {
+      const runTaskMutation = async (
+        endpointLockMode: "share" | "no key update",
+      ) => db.transaction(async (tx) => {
         // Admission and durable task mutation are separate so the provider
         // webhook can return inside its response budget. Take the endpoint and
         // destination locks again at the authoritative mutation boundary for
         // every provider: either a reach revocation commits first and this
         // event is redacted, or this task/comment commits first and the
         // revocation waits. There is no stale-snapshot middle.
+        // FOR SHARE serializes against reach revocation, pause, archive, and
+        // close completion (which update chat_endpoints / chat_endpoint_resources)
+        // without serializing concurrent steady-state inbound messages and
+        // outbound publications on the same endpoint/channel.
         await options.reachAuthorizationBarrier?.();
+        // Acquire the shared principal identity lock before endpoint/resource
+        // row locks to match the canonical lock order used by identity-links,
+        // slash commands, and wake-notice reconciliation (chat-identity ->
+        // chat_endpoints -> chat_endpoint_resources).
+        await tx.execute(
+          sql`select pg_advisory_xact_lock_shared(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalResolution.principal.id}`}, 0))`,
+        );
         const currentEndpoint = await tx
           .select()
           .from(chatEndpoints)
           .where(eq(chatEndpoints.id, endpoint.id))
-          .for("update")
+          .for(endpointLockMode)
           .then((rows) => rows[0] ?? null);
         if (!currentEndpoint) throw notFound("Chat endpoint not found");
+        if (
+          endpointLockMode === "share" &&
+          endpointNeedsTaskMutationWrite(currentEndpoint)
+        ) {
+          return { retryWithWriteLock: true as const };
+        }
         const currentResource = thread.isDM
           ? resource
           : await tx
@@ -2741,7 +2780,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   eq(chatEndpointResources.endpointId, endpoint.id),
                 ),
               )
-              .for("update")
+              .for("share")
               .then((rows) => rows[0] ?? null);
         const currentPrincipalAuthorization =
           await lockCurrentPrincipalAuthorization(
@@ -2846,13 +2885,55 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // Recheck after the lock: an old input held between precheck and task
         // mutation must not create work after that control commits.
         if (await filterPreControlSource(tx)) return null;
-        return persistTaskMutation(
+        const result = await persistTaskMutation(
           tx,
           currentPrincipalAuthorization.sponsorUserId ? { ...currentEndpoint, sponsorUserId: currentPrincipalAuthorization.sponsorUserId } : currentEndpoint,
           currentPrincipalAuthorization.userId,
+          endpointLockMode !== "share",
         );
+        return {
+          ...result,
+          touchEndpointLastEventAt: endpointLockMode === "share",
+        };
       });
-      if (!taskMutation) return;
+      const initialLockMode = endpointNeedsTaskMutationWrite(endpoint)
+        ? "no key update"
+        : "share";
+      const rawTaskMutation = await runTaskMutation(initialLockMode);
+      const taskMutation =
+        rawTaskMutation && "retryWithWriteLock" in rawTaskMutation
+          ? await runTaskMutation("no key update")
+          : rawTaskMutation;
+      if (!taskMutation || "retryWithWriteLock" in taskMutation) return;
+      if (taskMutation.touchEndpointLastEventAt) {
+        // Touch lastEventAt outside the FOR SHARE transaction when stale,
+        // avoiding FOR SHARE -> FOR NO KEY UPDATE lock upgrades and redundant
+        // chat_endpoints writes on every steady-state inbound message.
+        const touchedAt = new Date();
+        const touchedAtIso = touchedAt.toISOString();
+        const staleBefore = new Date(touchedAt.getTime() - 30_000);
+        await db
+          .update(chatEndpoints)
+          .set({
+            lastEventAt: sql`greatest(coalesce(${chatEndpoints.lastEventAt}, ${touchedAtIso}::timestamptz), ${touchedAtIso}::timestamptz)`,
+            updatedAt: touchedAt,
+          })
+          .where(
+            and(
+              eq(chatEndpoints.id, endpoint.id),
+              or(
+                isNull(chatEndpoints.lastEventAt),
+                lte(chatEndpoints.lastEventAt, staleBefore),
+              ),
+            ),
+          )
+          .catch((error) => {
+            logger.warn(
+              { endpointId: endpoint.id, error: redactError(error) },
+              "chat endpoint lastEventAt touch failed",
+            );
+          });
+      }
       // Slack's eyes mean the authorized message has been durably received.
       // Dispatch immediately after commit, independently of file downloads,
       // subscriptions and scheduler admission. The durable action owns retry;
@@ -3779,9 +3860,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { configure, configureWithCredentialLease, runtimeConfig } = createChatConfiguration(db, {
     stageConfigurationEffects: async (tx, endpointId, actorUserId) => {
-      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId);
+      const workerManager = getRegisteredPluginWorkerManager(db);
+      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId, { workerManager });
       await stagePhotonExternalConfiguration(tx, endpointId, actorUserId);
-      const identity = slackForms.identity();
+      const [endpointRow] = await tx.select({ companyId: chatEndpoints.companyId }).from(chatEndpoints).where(eq(chatEndpoints.id, endpointId)).limit(1);
+      const identity = await slackForms.identity(endpointRow?.companyId);
       if (identity) await stageSlackFormOwnerConfiguration(tx, endpointId, false, actorUserId ?? "", identity);
     },
     endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime,
@@ -3926,7 +4009,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
-    registerGitHubReleaseWork: githubReleaseService(db, fetchImpl).register,
+    registerGitHubReviewSweepWork: githubReviewSweeper.register,
+    processGitHubReviewSweep: (now?: number) => githubReviewSweeper.tick(now),
     registerGitHubTerminalResponseWork: githubResponseCommentService(db, fetchImpl).registerTerminalResponseWork,
     registerGitHubAcknowledgementWork: githubResponseCommentService(db, fetchImpl).registerAcknowledgementWork,
     registerTerminalConfirmationWork,
@@ -4031,6 +4115,7 @@ return {
       await Promise.allSettled(pendingFailedRetries());
       unregisterDeferredWakeOwner();
       unregisterFailedRetryAuthority();
+      unregisterInboundSenderAuthority();
       unregisterSlackTaskAuthority();
       voice.unregisterAgentTools();
       unregisterGitHubCloudIngress();

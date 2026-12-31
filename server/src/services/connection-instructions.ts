@@ -41,6 +41,19 @@ export function connectionInstructionBlock({ connection, grantId }: InstructionS
   return `${CONNECTION_INSTRUCTION_BLOCK_PREFIX}${provenance}\n\n${parsed.data.text}`;
 }
 
+/** Fork: the connections whose guidance a snapshot holds, by name, each with its whole block. For a notice of what changed; it
+ * decides nothing. */
+export function connectionInstructionNames(text: string | null | undefined): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const block of (text ?? "").split(CONNECTION_INSTRUCTION_BLOCK_PREFIX).slice(1)) {
+    try {
+      const name: unknown = JSON.parse(block.split("\n", 1)[0]!).connectionName;
+      if (typeof name === "string" && name) names.set(name, block.replace(/\n\n---\n\n$/, ""));
+    } catch { /* a block an administrator wrote to look like one */ }
+  }
+  return names;
+}
+
 /** Standing guidance identifies the session; availability and health notices belong only to this turn. */
 export function composeConnectionInstructions(sources: InstructionSource[]): ConnectionInstructionsSnapshot | null {
   const blocks = sources.toSorted((a, b) => a.connection.id.localeCompare(b.connection.id))

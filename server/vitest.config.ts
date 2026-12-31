@@ -64,6 +64,8 @@ export default defineConfig({
     // connection-content-deletion-default-off.fork.integration.test.ts and
     // connection-content-deletion-off.fork.integration.test.ts cover it explicitly.
     env: {
+      // Exercise the opt-in retention worker; the policy suite also tests an unset setting.
+      PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION: process.env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION ?? "on",
       PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT: process.env.PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT ?? "true",
       PAPERCLIP_CONNECTION_CONTENT_DELETION: process.env.PAPERCLIP_CONNECTION_CONTENT_DELETION ?? "on",
     },

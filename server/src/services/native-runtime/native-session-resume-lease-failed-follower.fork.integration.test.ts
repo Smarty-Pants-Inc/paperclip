@@ -93,6 +93,29 @@ describe("resuming a native session past a later run that failed only on a contr
       expect(buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId, buildExecution }))
         .toMatchObject({ normalizedSessionId, checkpoint: { sessionId: "provider-thread-123", identity: { runId: currentRunId } } });
 
+      // Fork: a copied, empty checkpoint does not settle its owner's recovery.
+      for (const failure of [
+        { errorCode: "native_continuation_requires_reconciliation", error: "native_remote_recovery_lease_mismatch: stage=runner_verification field=identity_run_id" },
+        { errorCode: "native_session_interrupted", error: "Boat signed upload failed: the transfer was refused" },
+      ]) {
+        const rollback = new Error("next failure");
+        await expect(db.transaction(async tx => {
+          await tx.update(heartbeatRuns).set({ ...failure, runnerProfileJson: { nativeExecutionInput: execution(leaseRunId),
+            sessionCheckpoint: { ...staged, cursor: null } } }).where(eq(heartbeatRuns.id, leaseRunId));
+          for (const [phase, leaseOwner] of [["terminal_failure", randomUUID()], ["retryable_failure", null], ["terminal_failure", null]] as const) {
+            await tx.update(nativeRunFinalizations).set({ phase, leaseOwner, failureCode: failure.errorCode })
+              .where(eq(nativeRunFinalizations.runId, leaseRunId));
+            const settled = !leaseOwner && phase === "terminal_failure";
+            expect.soft((await findNativeSessionResumeRun(tx as unknown as typeof db, selection))?.id, `${failure.errorCode} ${phase} ${!!leaseOwner}`)
+              .toBe(settled ? previousRunId : leaseRunId);
+          }
+          // Fork: a recorded resume outweighs an inherited, empty checkpoint.
+          await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 9, eventType: "session.resumed" });
+          expect.soft((await findNativeSessionResumeRun(tx as unknown as typeof db, selection))?.id, failure.errorCode).toBe(leaseRunId);
+          throw rollback;
+        })).rejects.toBe(rollback);
+      }
+
       // Not a lease failure: the run stays the barrier.
       await db.update(heartbeatRuns).set({ error: "native session interrupted" }).where(eq(heartbeatRuns.id, leaseRunId));
       expect((await findNativeSessionResumeRun(db, selection))?.id).toBe(leaseRunId);

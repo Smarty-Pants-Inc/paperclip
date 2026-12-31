@@ -1,5 +1,5 @@
-import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, approvals, chatActions, chatConversations, chatDeliveries, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, statusDecisions,
   type Db } from "@paperclipai/db";
 import { preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
@@ -7,6 +7,8 @@ import { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES } from "./sys
 import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutomaticallySql,
   recoveryRunSql } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { noProviderTurnWork } from "./execution-blocker.js";
+import { FAILED_BEFORE_PROVIDER_TURN_SCHEMA, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE } from "./native-runtime/failed-before-provider-turn.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -57,20 +59,74 @@ export const runOfTask = (alias: "newer" | "held", issueId: SQL) => sql`(${sql.r
 
 const sqlList = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
 
-export function interruptionEligibility(input: { now: Date; companyId: SQL; issueId: SQL; sourceRunId: SQL }) {
+// Fork: the push that stopped the review necessarily arrived BEFORE its finish.
+// Select the independent inbound receipt, not just any later message on the task.
+// The inbound owner still checks live permissions before admitting the new run.
+export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
+  // Fork: only a pre-Stop delivery can witness Stop. Count even withdrawn
+  // witnesses for older servers, but keep later pushes in the live snapshot.
+  // Fork: a repeated old head and a steer without an acknowledgement can
+  // still dispatch. Include them in the batch but never use them to start it.
+  const candidates = sql`select wake.id, newer.created_at, wake.requested_at <= source.finished_at as witness,
+      newer.normalized_event#>>'{githubAutomatic,context,headSha}' as head,
+      not (wake.payload ? 'githubSteering') and newer.normalized_event#>>'{githubAutomatic,context,headSha}'
+        <> prior.normalized_event#>>'{githubAutomatic,context,headSha}' as independent,
+      wake.status = 'deferred_issue_execution' and wake.run_id is null
+      and replacement.status = 'processed' and newer.state = 'processed' as live
+    from ${agentWakeupRequests} wake
+    join ${chatActions} replacement on replacement.company_id = wake.company_id and replacement.id = wake.id
+    join ${chatConversations} conversation on conversation.company_id = wake.company_id and conversation.id = replacement.conversation_id
+    join ${chatActions} original on original.company_id = wake.company_id and original.conversation_id = conversation.id
+      and original.endpoint_id = replacement.endpoint_id
+    join ${chatDeliveries} newer on newer.company_id = wake.company_id and newer.id = replacement.delivery_id
+      and newer.conversation_id = conversation.id and newer.endpoint_id = conversation.endpoint_id
+    join ${chatDeliveries} prior on prior.company_id = wake.company_id and prior.id = original.delivery_id
+      and prior.conversation_id = conversation.id and prior.endpoint_id = conversation.endpoint_id
+    where source.status = 'cancelled' and source.error_code = 'github_review_superseded'
+      and source.runtime_mode = 'native' and source.native_issue_id = ${issueId}::uuid
+      and source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'
+      and source.result_json->'cancellation' @> '{"expected":true,"source":"control_plane","initiator":{"type":"system"}}'::jsonb
+      and original.id = source.wakeup_request_id and original.kind = 'inbound_wakeup' and original.status = 'processed'
+      and wake.company_id = source.company_id and wake.agent_id = source.agent_id and wake.requested_by_actor_type = 'user'
+      and wake.requested_by_actor_id = replacement.payload->>'requestedByActorId'
+      and wake.payload->>'issueId' = ${issueId}::text
+      and replacement.kind = 'inbound_wakeup'
+      and replacement.payload->>'agentId' = source.agent_id::text and replacement.payload->>'issueId' = ${issueId}::text
+      and replacement.payload->>'commentId' = wake.payload->>'wakeCommentId'
+      and conversation.issue_id = ${issueId}::uuid and conversation.endpoint_id = replacement.endpoint_id
+      and replacement.payload->>'sessionGeneration' = conversation.session_generation::text
+      and original.payload->>'sessionGeneration' = conversation.session_generation::text
+      and newer.created_at > prior.created_at
+      and newer.normalized_event#>>'{githubAutomatic,context,repositoryId}' = prior.normalized_event#>>'{githubAutomatic,context,repositoryId}'
+      and newer.normalized_event#>>'{githubAutomatic,context,pullNumber}' = prior.normalized_event#>>'{githubAutomatic,context,pullNumber}'
+    ${lock ? sql`order by wake.id for update of wake` : sql``}`;
+  return sql`select id, siblings from (
+      select candidates.*, count(*) filter (where witness) over () as choices,
+        jsonb_agg(jsonb_build_object('id', id, 'head', head, 'independent', independent)) filter (where live)
+          over (order by created_at, id rows between unbounded preceding and unbounded following) as siblings
+      from (${candidates}) candidates
+    ) reviews where witness and live and independent and case when source.result_json ? 'supersedingReviewWakeId'
+      then id::text = source.result_json->>'supersedingReviewWakeId' else choices = 1 end`;
+}
+
+export function interruptionEligibility(input: { now: Date; companyId: SQL; issueId: SQL; sourceRunId: SQL; heldReview?: boolean }) {
   const since = sql`${new Date(input.now.getTime() - BACKLOG_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz`;
   const source = (condition: SQL) => sql`exists (select 1 from ${heartbeatRuns} source where source.company_id = ${input.companyId}
     and source.id = ${sourceRunKey(input.sourceRunId)} and ${condition})`;
   const refusedLater = sql`held.company_id = source.company_id and held.id <> source.id and ${runOfTask("held", input.issueId)}
     and (held.created_at, held.id) > (source.created_at, source.id) and ${cancelledAtDispatch("held")}`;
+  // Fork: a Retry bound to a saved chat request asks for that request, which has its own admission and stop proof. It is
+  // no order to continue beside a run that may still be alive.
   const personAsked = source(sql`(exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = source.company_id
       and retry.status = 'deferred_issue_execution' and retry.reason = 'task_retry' and retry.requested_by_actor_type = 'user'
+      and not (coalesce(retry.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
       and retry.run_id is null and retry.payload->>'issueId' = ${input.issueId}::text and retry.requested_at > source.finished_at)
     or exists (select 1 from ${heartbeatRuns} held where ${refusedLater}
       and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since})
     or exists (select 1 from ${agentWakeupRequests} person_wake where person_wake.company_id = source.company_id
       and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
       and person_wake.requested_at > source.finished_at
+      and not (coalesce(person_wake.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
       and ${isPersonOwnWakeSql({ id: sql`person_wake.id`, companyId: sql`person_wake.company_id`,
         requestedByActorType: sql`person_wake.requested_by_actor_type`, payload: sql`person_wake.payload`,
         idempotencyKey: sql`person_wake.idempotency_key` })}))`);
@@ -95,18 +151,149 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
       and (saved.evidence->>'runId' = source.id::text or (saved.evidence->>'runId' is null and saved.evidence->>'sourceRunId' = source.id::text))
       and saved.evidence ?| array['workspaceRestoreRecovery', 'workspaceRestoreFailure', 'systemRecovery']
       and coalesce(saved.evidence#>>'{systemRecovery,state}', '') <> 'exhausted'))`;
+  // Fork: only the held worker revalidates the superseding receipt under lock.
+  const heldReview = input.heldReview
+    ? sql`or (source.error_code = 'github_review_superseded' and exists (${supersedingReviewWakeSql(input.issueId)}))` : sql``;
   const recent = source(sql`(${continuesAutomaticallySql("source")} or ${systemRetriedSource}
-      or (${continuationCauseIsSystemOwnedSql("source")} and (${savedFilesLost} or ${setupFailedAfterWork})))
+      or (${continuationCauseIsSystemOwnedSql("source")} and (${savedFilesLost} or ${setupFailedAfterWork} ${heldReview})))
     and greatest(source.finished_at, (select max(held.finished_at) from ${heartbeatRuns} held where ${refusedLater})) > ${since}`);
   return { recent, personAsked };
+}
+
+// Fork: the end of a dependency can resume only the applied, agent-owned
+// dependency decision. A trip through Backlog leaves the old id but changes
+// the projected version. An edge alone is never authority to clear Blocked.
+export async function dependencyOwnsBlock(tx: Db, issue: typeof issues.$inferSelect) {
+  if (!issue.lastStatusDecisionId || !issue.blockedTransitionAt ||
+      object(issue.unblockDescriptor?.owner).agentId !== issue.assigneeAgentId) return false;
+  const [decision] = await tx.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
+    eq(statusDecisions.companyId, issue.companyId), eq(statusDecisions.issueId, issue.id),
+    eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.applicationState, "applied"),
+    eq(statusDecisions.reasonCode, "durable_dependency_blocker_bound"), eq(statusDecisions.toStatus, "blocked"),
+    sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${String(issue.statusVersion)}`));
+  return Boolean(decision);
+}
+
+// Fork: the indexed listing and the locked decision use the same boundary.
+// A delayed sweep, a stale receipt, or a later edit to a closed blocker is not input.
+function blockerEndedAfterHold() {
+  return sql<boolean>`exists (select 1 from ${issueRelations} edge
+    join ${issues} blocker on blocker.company_id = edge.company_id and blocker.id = edge.issue_id
+    where edge.company_id = ${issues.companyId} and edge.related_issue_id = ${issues.id} and edge.type = 'blocks'
+      and blocker.status = 'done' and blocker.completed_at
+        > greatest(${issueRecoveryActions.resolvedAt}, ${issues.blockedTransitionAt}, edge.created_at)
+      and not exists (select 1 from ${issueRelations} pending join ${issues} other
+        on other.id = pending.issue_id and other.company_id = pending.company_id
+        where pending.company_id = edge.company_id and pending.related_issue_id = edge.related_issue_id
+          and pending.type = 'blocks' and other.status <> 'done'))`;
+}
+
+function savedHoldWake(at: SQL, kind: "comment" | "answer") {
+  const own = isPersonOwnWakeSql({ id: sql`${agentWakeupRequests.id}`, companyId: sql`${agentWakeupRequests.companyId}`,
+    requestedByActorType: sql`${agentWakeupRequests.requestedByActorType}`, payload: sql`${agentWakeupRequests.payload}`,
+    idempotencyKey: sql`${agentWakeupRequests.idempotencyKey}` });
+  const start = sql`(select coalesce(failed.started_at, failed.created_at) from ${heartbeatRuns} failed
+    where failed.company_id = ${issues.companyId} and failed.id = ${sourceRunKey(heldRunIdSql())})`;
+  return and(eq(agentWakeupRequests.companyId, issues.companyId), eq(agentWakeupRequests.agentId, issues.assigneeAgentId),
+    sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issues.id}::text`,
+    sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${issueRecoveryActions.id}::text`,
+    // Both the person's act and its receipt must be newer than the failed start.
+    // Agent comments and rewritten messages retain the resolution boundary.
+    kind === "answer" ? own : undefined,
+    sql`least(${agentWakeupRequests.requestedAt}, ${at}) >
+      ${kind === "answer" ? start : sql`case when ${own} then ${start} else ${issueRecoveryActions.resolvedAt} end`}`,
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
+    sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+    sql`${agentWakeupRequests.payload}->>'preDispatchInputOnly' is distinct from 'true'`,
+    sql`${agentWakeupRequests.reason} = 'issue_commented'`);
+}
+
+function savedHoldComment() {
+  return and(savedHoldWake(sql`${issueComments.createdAt}`, "comment"),
+    sql`(${agentWakeupRequests.requestedByActorType} <> 'agent'
+      or ${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery')`,
+    eq(issueComments.companyId, issues.companyId), eq(issueComments.issueId, issues.id),
+    eq(issueComments.id, canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'commentId'`)),
+    isNull(issueComments.deletedAt),
+    sql`((${agentWakeupRequests.requestedByActorType} = 'user' and ${issueComments.authorType} = 'user'
+      and ${issueComments.authorUserId} = ${agentWakeupRequests.requestedByActorId})
+      or (${agentWakeupRequests.requestedByActorType} = 'agent' and ${issueComments.authorType} = 'agent'
+      and ${issueComments.authorAgentId}::text = ${agentWakeupRequests.requestedByActorId}))`)!;
+}
+
+// The durable response and its wake must agree, both here and when pinning a writer.
+export function matchesSavedAnswer() {
+  return and(eq(issueThreadInteractions.resolvedByUserId, agentWakeupRequests.requestedByActorId),
+    or(isNull(issueThreadInteractions.addresseeUserId), eq(issueThreadInteractions.addresseeUserId, agentWakeupRequests.requestedByActorId)),
+    sql`${issueThreadInteractions.id}::text = ${agentWakeupRequests.payload}->>'interactionId'
+      and ${issueThreadInteractions.kind} = ${agentWakeupRequests.payload}->>'interactionKind'
+      and ${issueThreadInteractions.status} = ${agentWakeupRequests.payload}->>'interactionStatus'`);
+}
+
+function savedHoldAnswer() {
+  return and(savedHoldWake(sql`${issueThreadInteractions.resolvedAt}`, "answer"), matchesSavedAnswer(),
+    eq(issueThreadInteractions.companyId, issues.companyId), eq(issueThreadInteractions.issueId, issues.id),
+    eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.status, "answered"),
+    isNotNull(issueThreadInteractions.resolvedAt),
+    sql`${agentWakeupRequests.idempotencyKey} = 'question-response:' || ${issueThreadInteractions.id}::text`)!;
+}
+
+// Fork: repeat the listing's checks under the issue and action locks.
+export async function readSetupHoldInput(tx: Db, hold: typeof issueRecoveryActions.$inferSelect) {
+  const scope = and(eq(issueRecoveryActions.companyId, hold.companyId), eq(issueRecoveryActions.id, hold.id),
+    eq(issues.id, hold.sourceIssueId), eq(issues.companyId, hold.companyId));
+  const [end] = await tx.select({ ended: blockerEndedAfterHold() }).from(issueRecoveryActions)
+    .innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId)).where(scope);
+  const messages = await tx.select({ wakeId: agentWakeupRequests.id, id: issueComments.id,
+    actor: issueComments.authorType, author: issueComments.authorUserId, createdAt: issueComments.createdAt,
+    payload: agentWakeupRequests.payload })
+    .from(issueRecoveryActions).innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
+    .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.companyId, issues.companyId))
+    .innerJoin(issueComments, savedHoldComment()).where(scope)
+    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).for("update", { of: agentWakeupRequests });
+  const answers = await tx.select({ wakeId: agentWakeupRequests.id, at: issueThreadInteractions.resolvedAt })
+    .from(issueRecoveryActions).innerJoin(issues, eq(issues.id, issueRecoveryActions.sourceIssueId))
+    .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.companyId, issues.companyId))
+    .innerJoin(issueThreadInteractions, savedHoldAnswer()).where(scope).for("update", { of: agentWakeupRequests });
+  return { messages, answers, blockerEnded: end?.ended === true };
+}
+
+function resolvedSetupHoldSql() {
+  return sql`(${issueRecoveryActions.cause} = 'native_continuation_requires_reconciliation'
+    and ${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.outcome} = 'blocked'
+    and ${issueRecoveryActions.resolvedAt} is not null
+    and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
+    and exists (select 1 from ${heartbeatRuns} source where source.company_id = ${issues.companyId}
+      and source.id = ${sourceRunKey(heldRunIdSql())} and source.runtime_mode = 'native'
+      and (source.error_code = ${NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE}
+        or (source.runner_profile_json#>>'{failedBeforeProviderTurn,schema}' = ${FAILED_BEFORE_PROVIDER_TURN_SCHEMA}
+          and source.runner_profile_json#>>'{failedBeforeProviderTurn,cause}' = ${NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE}
+          and source.runner_profile_json#>>'{failedBeforeProviderTurn,proof,source}' = 'runner_ledger'
+          and source.runner_profile_json#>'{failedBeforeProviderTurn,proof,noProviderTurn}' = 'true'::jsonb
+          and jsonb_typeof(source.runner_profile_json#>'{failedBeforeProviderTurn,proof,provenAt}') = 'string'))
+      and ${noProviderTurnWork(sql`source.company_id`, sql`source.id`)}))`;
 }
 
 /** The backlog pass's eligibility: the one predicate its listing and its deadline query share. */
 export function recentInterruptionSourceSql(now: Date) {
   const { recent, personAsked } = interruptionEligibility({ now, companyId: sql`${issueRecoveryActions.companyId}`,
     issueId: sql`${issueRecoveryActions.sourceIssueId}`,
-    sourceRunId: heldRunIdSql() });
-  return sql`(${recent} or ${personAsked})`;
+    sourceRunId: heldRunIdSql(), heldReview: true });
+  // An explicit Retry still has to follow resolution.
+  return sql`(case when ${resolvedSetupHoldSql()} then (
+    ${blockerEndedAfterHold()}
+    or exists (select 1 from ${agentWakeupRequests}, ${issueThreadInteractions} where ${savedHoldAnswer()})
+    or exists (select 1 from ${agentWakeupRequests}, ${issueComments} where ${savedHoldComment()}
+      and (${issues.status} <> 'blocked' or ${issues.blockedTransitionAt} < ${issueRecoveryActions.resolvedAt}
+        or ${agentWakeupRequests.requestedByActorType} = 'user'))
+    or exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = ${issues.companyId}
+      and retry.agent_id = ${issues.assigneeAgentId} and retry.payload->>'issueId' = ${issues.id}::text
+      and retry.status = 'deferred_issue_execution' and retry.run_id is null and retry.reason = 'task_retry'
+      and retry.requested_by_actor_type = 'user' and retry.requested_at > ${issueRecoveryActions.resolvedAt}
+      and retry.payload#>>'{taskRetry,sourceRunId}' = ${heldRunIdSql()}
+      and retry.payload#>>'{taskRetry,initiatedBy}' is null))
+    else ${recent} or ${personAsked} end)`;
 }
 
 export async function runsAwaitingSystemContinuation(db: Db, companyId: string, issueIds: string[], runIds: string[],
@@ -155,7 +342,7 @@ export function gitStateRetryHoldSql() {
   return and(eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = 'user_action_required'`,
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'unsupported_git_setting')`,
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'git_object_missing', 'unsupported_git_setting')`,
     sql`exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = ${issueRecoveryActions.companyId}
       and retry.reason = 'task_retry' and retry.status = 'deferred_issue_execution' and retry.requested_by_actor_type = 'user'
       and retry.run_id is null and retry.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
@@ -163,11 +350,21 @@ export function gitStateRetryHoldSql() {
 }
 
 export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
+  const noNewerRunFor = (issueMatch: SQL) => sql`not exists (select 1 from ${heartbeatRuns} newer
+    where newer.company_id = source.company_id and newer.id <> source.id
+      and ${issueMatch}
+      and not ${endedBeforeStartingWorkSql("newer")}
+      and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id)))`;
   return and(
       or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), gitStateRetryHoldSql()),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
       sql`${issueRecoveryActions.evidence}->'freshContinuation' is null`,
       sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') is not null`,
+      // Explicit predicate matching issue_recovery_actions_held_fresh_continuation_idx
+      // so PostgreSQL always proves partial-index eligibility before joining issues.
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+        or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))`,
       or(
         sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
         and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
@@ -181,15 +378,16 @@ export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
       isNull(issueRecoveryActions.ownerUserId),
       sql`${issues.status} not in ('done', 'cancelled')`,
       sql`${issues.assigneeAgentId} is not null`,
-      // Only the task's latest run, unfinished and still its assignee's: other
+      // Only the task's latest run, unfinished and still its assignee's: split
+      // the cross-column OR into separate NOT EXISTS arms so each hits its own
+      // (company_id, issue_id / native_issue_id / context_snapshot->>'issueId') index.
       sql`exists (select 1 from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
         and source.id = ${sourceRunKey(heldRunIdSql())}
         and source.status in ('failed', 'timed_out', 'interrupted', 'cancelled') and source.finished_at is not null
         and source.agent_id = ${issues.assigneeAgentId}
-        and not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = source.company_id and newer.id <> source.id
-          and (newer.native_issue_id = ${issues.id} or newer.issue_id = ${issues.id} or newer.context_snapshot->>'issueId' = ${issues.id}::text)
-          and not ${endedBeforeStartingWorkSql("newer")}
-          and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id))))`,
+        and ${noNewerRunFor(sql`newer.native_issue_id = ${issues.id}`)}
+        and ${noNewerRunFor(sql`newer.issue_id = ${issues.id}`)}
+        and ${noNewerRunFor(sql`newer.context_snapshot->>'issueId' = ${issues.id}::text`)})`,
   )!;
 }
 

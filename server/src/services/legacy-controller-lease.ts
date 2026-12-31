@@ -163,7 +163,9 @@ async function flushRenewals(db: Db, batch: RenewalBatch) {
   }
 }
 
-export async function liveLegacyControllerExpiresAt(db: Db, run: Run): Promise<Date | null> {
+export async function liveLegacyControllerExpiresAt(
+  db: Db, run: Pick<Run, "id" | "companyId" | "runtimeMode" | "controllerBootId">,
+): Promise<Date | null> {
   if (run.runtimeMode === "native" || !run.controllerBootId) return null;
   const [owner] = await db.select({ expiresAt: heartbeatRuns.controllerLeaseExpiresAt }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),

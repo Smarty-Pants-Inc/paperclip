@@ -4,10 +4,10 @@ Instances configured for S3-compatible file storage automatically use the
 `s3_segments` backend for new run logs and opted-in provider traces. Postgres
 retains the existing run/trace references and lifecycle rows.
 It adds no payload table, per-record SQL, or database-to-object compactor.
-Structured events default to the existing `heartbeat_run_events` database path.
-Native events committed there before a Runner ACK still provide the recovery
-source for an interrupted canonical native log export. That path adds no event
-copy or payload write.
+Structured `heartbeat_run_events` retain their existing database path. Native
+events already committed there before a Runner ACK also provide the recovery
+source for an interrupted canonical native log export. No additional event copy
+or payload write is introduced.
 When native object logging uses runtime observability credentials, their log
 redaction values are registered once in the existing encrypted run-secret
 registry. This is bounded redaction metadata, not a transcript copy or a
@@ -20,22 +20,6 @@ No additional storage configuration is required. The existing instance
 The same config-file S3 fields and `PAPERCLIP_STORAGE_S3_*` overrides select the
 bucket, endpoint, region, prefix, and path style used by product files. Credentials
 use the same AWS SDK chain. Local-disk instances keep `local_file` logs and traces.
-
-`PAPERCLIP_RUN_LOG_SPANS_IN_S3=true` opts in to storing regular native run spans
-with outcome `ok` in `s3_segments` logs only. Failed spans and physical launcher
-spans stay in SQL, as do all spans when the flag is off or the run uses another
-backend. Spans are separate diagnostic records, not stdout/stderr or OpenTelemetry
-exports. The option does not change existing log handling, run lifecycle, or
-retention.
-
-`PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3=true` opts in to serving the two run output
-excerpts from the sealed `s3_segments` log of a successful run. Finalization
-compares the existing sanitized excerpts with the result of replaying a
-record-aligned tail of at most 256 KiB for the finishing attempt. Only an exact
-match replaces the database copies with a reference. Local logs, failed runs,
-and runs without a matching sealed tail keep their database excerpts. Turning
-this setting off stops new references; it does not disable reads of existing
-ones or change deletion or retention.
 
 The instance's existing S3 prefix is preserved. The folders underneath it are:
 
@@ -98,15 +82,6 @@ owner's published history. An uncertain response is reconciled against the exact
 head before returning a durability receipt. Committed reads use immutable roots,
 so publication cannot change the bytes behind an already selected snapshot.
 
-For each published object batch containing span diagnostics, Postgres allocates
-one contiguous event sequence range and records the byte ranges in the run's
-index. Object publication failures allocate no event sequences. If a process stops
-after object publication but before it records the ranges, those bytes are not
-listed as events. Readers merge indexed spans with SQL events in sequence order,
-including in feedback bundles and their event counts. Cross-run support search
-and inspection still use SQL only. Turning the flag off affects new writes only;
-indexed history remains readable.
-
 An individual store `append` resolves only after publication. Heartbeat's
 `onLog` diagnostic callback waits for bounded admission without serially
 waiting for each network batch. At capacity it waits for space; admission beyond
@@ -148,10 +123,7 @@ concurrent runs, and control/API latency to size a deployment. The local S3
 qualification is a synthetic workload, not a production cost forecast.
 
 Finalization streams the committed bytes once to compute the existing complete
-file SHA-256. It does not re-upload the entire log or make an extra request to
-compare excerpts. An excerpt read verifies the saved range against a seal and
-digest. If the archived excerpts are unavailable, the run detail returns a
-retryable error rather than displaying them as empty. Range indexes avoid loading
+file SHA-256. It does not re-upload the entire log. Range indexes avoid loading
 all segment descriptors to read a tail. Historical consumers, UTF-8/NDJSON record
 alignment, issue previews, feedback, and customer-success inspection dispatch
 through the persisted backend. Logical reads retain the existing authorization.
@@ -177,6 +149,65 @@ cannot append the same source record again. This is a canonical native export;
 generic stdout, stderr, and raw provider traces are not reconstructed from event
 rows. The control ACK and sparse checkpoint formats remain unchanged.
 
+The end of a native run compares the log's last event with the run's newest exportable
+row before it closes the log, and writes missing events first. This final comparison
+and replay have a 30-second timeout. The run can wait longer, for earlier recovery or
+for writes that the log has already accepted. If the comparison or replay fails or
+times out, the log stays open, and the run tries once to save a
+`native_log_short_at_run_end` lifecycle event. Otherwise the run closes the log in
+three steps, and each can fail. The first step finishes any pending batch. It can
+fail, for example, while saving the last log bytes, writing an index node or
+publishing the new end in the head. If this step fails, the log stays open. An attempt
+tries once, at the first log failure it reports, to save an
+`object_log_persistence_failed` event. The second step marks the log as closed. If the
+store refuses that write, the log stays open. If neither its reply nor a check of the
+head confirms it, the log may already be closed. The third step reads the log back for
+its digest. If only that fails, the log is closed. A failure in the second or third
+step adds no event to the run. A failure in any of the three gives a process warning.
+After every failure described here, the end of the run records no size and no digest.
+The next eligible read tries to complete the log from the rows. If it succeeds, it
+records the size, but no digest.
+
+An event can still commit while the log closes, or after it. An earlier release could
+also close a log that lacked everything since a controller change. So a read that
+reaches the end of a closed native log compares the source cursor in the log's head
+with the run's newest exportable row. Only a closed head at the recorded size with
+an earlier cursor can reopen the log. A missing or mismatched head leaves the size
+and digest intact. The transaction that clears them records the old seal and the
+comparison in a lifecycle event. Recovery adds missing events at the end and
+records the new size without a digest. An older head can lack a cursor even when
+the log is whole. If verification adds no bytes, recovery restores the old digest.
+The restored seal and reopening event together cover that source row across
+restarts. A newer source row still triggers comparison on the next end read.
+No stored byte or existing event row changes.
+Before any event rows are removed, every log must have been compared with its rows.
+
+Closed-log comparison is on by default. To stop it without a new build, set
+`PAPERCLIP_REPAIR_CLOSED_RUN_LOGS=false` on each API process and restart it.
+This does not disable open-log recovery, live export retries or the comparison at
+run end.
+
+A read waits at most eight seconds for its log to be completed, because a run page
+gives up after 15. The work goes on for up to two minutes, also when the reader has
+left, and the next read has its result. A browser that already holds the end of an
+ended run's log asks again only after a reload. After a failed write, readers serve
+the published prefix for 30 seconds. The pause doubles on further failures up to
+600 seconds. Unproven coverage, corrupt source rows and timeouts pause repair for
+600 seconds; a writer conflict pauses it for 60. The pause travels with the open
+log across processes. A successful close never delays comparison of a late event,
+even when the log contained only diagnostics. An `interrupted` run is not completed.
+
+To repair a known short log, read its last page through
+`GET /api/heartbeat-runs/{id}/log`, and read it again after two minutes if it is large.
+
+While a run goes on, an export that failed to start is tried again at a later event.
+The wait is one second and doubles, for at most six tries, because each try can read
+the whole saved log.
+
+A saved record is proved by comparing the complete record with its redacted source
+row. It need not pass the event schema itself, because a redaction mark can be
+longer than the value it replaces.
+
 Recovery runs before native execution reconnects. If the run settled before its
 archive finished, the normal log API, issue preview, or feedback reader can repair
 it after the native controller lease expires. Concurrent requests share recovery;
@@ -188,9 +219,10 @@ reads and one final metadata update, with no new per-record SQL on the normal
 contiguous output path. Raw optional capture can still be incomplete after a crash.
 Credential-update, retained-cleanup, and trace-reprojection records have separate
 source namespaces and do not enter this log export. Corrupt canonical records
-fail integrity validation. Shared on-demand repair has a 30-second lifetime;
-cancellation removes a waiting reader and aborts storage work when no readers
-remain. It preserves already published cursors so a later request can resume.
+fail integrity validation. A repair started by feedback or a comment lookup has a
+30-second lifetime. Cancellation aborts that work only if no readers remain. A log
+page keeps the repair alive even after its reader leaves. Published cursors survive
+so a later request can resume.
 Live export and recovery both redact the existing agent identity and known run
 secrets before publication. Recovery reads existing identity material without
 provisioning a key. If best-effort repair loses ownership or fails, ordinary log

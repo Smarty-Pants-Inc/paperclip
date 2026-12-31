@@ -22,13 +22,17 @@ export interface FileDigestRequest {
   algorithm: "sha256" | "md5";
   /** Also writes exactly the digested bytes to this new private file. */
   copyTo?: string;
+  /** Also digest each run of this many bytes on its own, in the same read. */
+  partBytes?: number;
 }
-export interface FileDigest { hex: string; bytes: number }
+export interface FileDigest { hex: string; bytes: number; /** Present when `partBytes` was given. */ parts?: string[] }
 
 export interface FileEncryptRequest {
   source: string;
   /** Created here, owner-only: `prefix`, then the ciphertext, then the 16-byte tag. */
   target: string;
+  /** Leave the tag out of `target` and return it as `authTag`, for a format that keeps it elsewhere. */
+  detachTag?: boolean;
   prefix: Uint8Array;
   key: Uint8Array;
   iv: Uint8Array;
@@ -38,6 +42,8 @@ export interface FileEncryption {
   plaintextSha256: string; plaintextBytes: number;
   /** Digest and size of everything written to `target`. */
   sha256: string; byteSize: number;
+  /** Present when `detachTag` was requested. */
+  authTag?: Uint8Array;
 }
 
 export interface FileDecryptRequest {
@@ -131,12 +137,19 @@ function fileCryptoWorker(require: NodeJS.Require): void {
       if (job.kind === "digest") {
         input = job.fd ?? fs.openSync(job.file!, "r");
         if (job.copyTo !== undefined) output = fs.openSync(job.copyTo, "wx", 0o600);
-        const digest = crypto.createHash(job.algorithm);
-        const count = await pump(input, job.start, job.end === undefined ? Infinity : job.end + 1, cancel, output, part => {
-          digest.update(part);
-          return part;
+        const digest = crypto.createHash(job.algorithm), parts: string[] = [];
+        let part = crypto.createHash(job.algorithm), filled = 0;
+        const count = await pump(input, job.start, job.end === undefined ? Infinity : job.end + 1, cancel, output, data => {
+          digest.update(data);
+          for (let at = 0; job.partBytes && at < data.length;) {
+            const taken = data.subarray(at, at + job.partBytes - filled);
+            part.update(taken); at += taken.length; filled += taken.length;
+            if (filled === job.partBytes) { parts.push(part.digest("hex")); part = crypto.createHash(job.algorithm); filled = 0; }
+          }
+          return data;
         });
-        return { hex: digest.digest("hex"), bytes: count };
+        if (filled) parts.push(part.digest("hex"));
+        return { hex: digest.digest("hex"), bytes: count, ...(job.partBytes ? { parts } : {}) };
       }
       const key = bytes(job.key);
       try {
@@ -151,8 +164,10 @@ function fileCryptoWorker(require: NodeJS.Require): void {
           await writeAll(target, store(bytes(job.prefix)));
           const plaintextBytes = await pump(input, undefined, Infinity, cancel, target, part => { plaintext.update(part); return store(cipher.update(part)); });
           await writeAll(target, store(cipher.final()));
-          await writeAll(target, store(cipher.getAuthTag()));
-          return { plaintextSha256: plaintext.digest("hex"), plaintextBytes, sha256: stored.digest("hex"), byteSize };
+          const authTag = new Uint8Array(cipher.getAuthTag());
+          if (!job.detachTag) await writeAll(target, store(authTag));
+          return { plaintextSha256: plaintext.digest("hex"), plaintextBytes, sha256: stored.digest("hex"), byteSize,
+            ...(job.detachTag ? { authTag } : {}) };
         }
         const decipher = crypto.createDecipheriv("aes-256-gcm", key, bytes(job.iv));
         decipher.setAAD(bytes(job.aad)); decipher.setAuthTag(bytes(job.authTag));

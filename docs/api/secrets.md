@@ -345,18 +345,31 @@ Every route in this surface enforces the same redaction contract:
 - Activity log entries record vault id, provider, displayName, status, and
   isDefault transitions — never `config` payloads or health detail bodies.
 
-## Remote Import From AWS Secrets Manager
+## Remote Import From Provider Vaults
 
-Remote import links existing AWS Secrets Manager entries into Paperclip as
+Remote import links existing entries of a provider vault into Paperclip as
 `external_reference` secrets. Import stores provider reference metadata only; it
-does not copy the remote secret plaintext into Paperclip.
+does not copy the remote secret plaintext into Paperclip. Two providers list
+entries for import: AWS Secrets Manager and 1Password (`listsRemoteSecrets` on
+the provider descriptor).
 
 The routes are user-only and company-scoped. `providerConfigId` must point to
-a same-company AWS provider vault with status `ready` or `warning`. Disabled,
-coming-soon, non-AWS, and cross-company vaults are rejected. Imported secrets
+a same-company provider vault of a provider that lists entries: an AWS vault
+with status `ready` or `warning`, or a 1Password vault with status `ready`
+whose vault is the one the server maps this company to. Disabled, coming-soon,
+other providers' and cross-company vaults are rejected. Imported secrets
 resolve later through the selected vault, so runtime reads still need
 `secretsmanager:GetSecretValue` and any required KMS decrypt permission on the
-selected external secret.
+selected external secret for AWS, and the provider's service account access to
+the item for 1Password.
+
+For 1Password, a candidate's `externalRef` is a reference made of ids, and its
+`name` and `key` are built from those ids; the item's title is returned as
+`remoteName` for the board only. The preview reads no item. Each committed row
+is verified with one read and linked once per field: a field already linked is
+reported as skipped with an `exact_reference` conflict, and a blank field is
+refused. Selected `name` and
+`key` values are ignored for 1Password.
 
 ### Preview Remote Import Candidates
 

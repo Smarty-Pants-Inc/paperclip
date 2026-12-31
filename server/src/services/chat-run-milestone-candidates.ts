@@ -216,6 +216,18 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
   // upstream's (company, bound task, updated_at) expression index, as
   // chatRunMilestoneSource does; one conversation row per (company, task, agent)
   // keeps one row per run, as the former EXISTS fence did.
+  // PostgreSQL takes company and agent for independent, so it expects very few
+  // runs per agent and would walk all runs of the agent once for each chat.
+  // Compared as text, the agent cannot choose the index; the task does.
+  const sameAgent = sql`${heartbeatRuns.agentId}::text = open_chat.agent_id::text`; // Fork: compared as text on purpose
+  // Fork: a run brings its chats along. Joining them to the runs a second time
+  // compared every chat with every run whose news is not published. The three
+  // lists come from the same rows in the same order.
+  const chatLists = includeConversations ? sql`,
+              array_agg(conversation_id) as chat_ids, array_agg(endpoint_id) as chat_endpoint_ids,
+              array_agg(allows_automatic_run_publication) as chat_allows` : sql``;
+  const chatListsOf = (alias: string) => includeConversations
+    ? sql.raw(`, ${alias}.chat_ids, ${alias}.chat_endpoint_ids, ${alias}.chat_allows`) : sql``;
   return new Subquery(sql`
     with ${automaticConversationCtes(scope)},
     chat_milestone_runs as materialized (
@@ -225,7 +237,7 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
         matched.context ->> 'source' as context_source,
         matched.context ->> 'interactionId' as context_interaction_id,
         matched.context ->> 'sourceRunId' as context_source_run_id,
-        ${contextCommentIdsSql()} as context_comment_ids
+        ${contextCommentIdsSql()} as context_comment_ids${chatListsOf("matched")}
       from (
         select bound.*, bound.context_snapshot || '{}'::jsonb as context
         from (
@@ -233,10 +245,10 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
             ${heartbeatRuns.agentId}, ${heartbeatRuns.status},
             ${heartbeatRuns.errorCode}, ${heartbeatRuns.updatedAt},
             ${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId},
-            ${heartbeatRuns.contextSnapshot}, open_chat.issue_id::text as bound_issue_id
+            ${heartbeatRuns.contextSnapshot}, open_chat.issue_id::text as bound_issue_id${chatListsOf("open_chat")}
           from (
             select company_id, issue_id, assigned_agent_id as agent_id,
-              array_agg(distinct endpoint_id) as endpoint_ids
+              array_agg(distinct endpoint_id) as endpoint_ids${chatLists}
             from active_conversations
             where assigned_agent_id is not null
             group by company_id, issue_id, assigned_agent_id
@@ -245,7 +257,7 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
             on ${heartbeatRuns.companyId} = open_chat.company_id
             and ${boundRunIssueIdSql()} = open_chat.issue_id::text
             and ${boundRunIssueIdSql()} is not null
-            and ${heartbeatRuns.agentId} = open_chat.agent_id
+            and ${sameAgent}
           where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}::timestamptz
             and ${heartbeatRuns.status} in (${sql.join(CHAT_MILESTONE_RUN_STATUSES.map((status) => sql`${status}`), sql`, `)})
             and exists (
@@ -265,8 +277,8 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
     ${includeConversations ? sql`
       select m.*, ac.conversation_id, ac.endpoint_id, ac.allows_automatic_run_publication
       from chat_milestone_runs m
-      inner join active_conversations ac on ac.company_id = m.company_id
-        and ac.issue_id = m.bound_issue_id::uuid and ac.assigned_agent_id = m.agent_id
+      cross join lateral unnest(m.chat_ids, m.chat_endpoint_ids, m.chat_allows)
+        as ac(conversation_id, endpoint_id, allows_automatic_run_publication)
     ` : sql`select * from chat_milestone_runs`}
   `, selectedFields, "heartbeat_runs");
 }

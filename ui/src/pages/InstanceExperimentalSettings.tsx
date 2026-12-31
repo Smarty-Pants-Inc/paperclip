@@ -289,8 +289,6 @@ export function InstanceExperimentalSettings() {
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
   const enablePaperclipDeveloperMode =
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
-  const enableSimplifiedEnglishInteractions =
-    experimentalQuery.data?.enableSimplifiedEnglishInteractions === true;
   const enableFirstTaskPlanProposal =
     experimentalQuery.data?.enableFirstTaskPlanProposal === true;
   const enableCloudTrialInference =
@@ -556,6 +554,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Azure Foundry"
+          description="Connect Azure Microsoft Foundry projects for model inference, hire custom Foundry agents into your org chart, and run agents on Azure Foundry Hosted Agents or BYO AKS."
+          footnote="Off by default. Turning this off hides Microsoft Foundry from Onboarding, New Agent setup, Connectors, and Environments."
+          checked={experimentalQuery.data?.enableAzureFoundry === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableAzureFoundry: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableAzureFoundry"
+          managed={managedKeys.enableAzureFoundry}
+          ariaLabel="Toggle Azure Foundry experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Dreamdata connector"
           description="Show the built-in Dreamdata MCP connector while Dreamdata OAuth client allowlist approval is pending."
           footnote="Off by default. While off, Dreamdata is hidden from Apps and cannot be set up or run."
@@ -674,19 +684,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableRecords"
           managed={managedKeys.enableRecords}
           ariaLabel="Toggle Record Databases experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Simplified English Interactions"
-          description="Instruct agents to write user interactions (plan confirmations, questions, suggested tasks, checkbox prompts) in ASD-STE100 Simplified Technical English, with brief context on what information the decision needs and what happens for each choice."
-          checked={enableSimplifiedEnglishInteractions}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableSimplifiedEnglishInteractions: checked })
-          }
-          disabled={toggleMutation.isPending}
-          settingKey="enableSimplifiedEnglishInteractions"
-          managed={managedKeys.enableSimplifiedEnglishInteractions}
-          ariaLabel="Toggle simplified english interactions experimental setting"
         />
 
         <ExperimentalToggleCard

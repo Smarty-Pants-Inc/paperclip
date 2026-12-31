@@ -1,4 +1,4 @@
-import { canActorReadAssetContent } from "../services/asset-content-access.js";
+import { canActorReadAssetContent, isLinkThreadAsset } from "../services/asset-content-access.js";
 import {
   AssetCacheBypassError,
   AssetCacheClientAbortedError,
@@ -20,6 +20,7 @@ import { JSDOM } from "jsdom";
 import type { Db } from "@paperclipai/db";
 import {
   ASSET_NAMESPACE_RULE,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   createAssetImageMetadataSchema,
   resolveAssetThumbnailSize,
   type AssetThumbnailSize,
@@ -32,7 +33,7 @@ import {
   isInlineAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
 } from "../attachment-types.js";
-import { assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertCompanyAccess, getAccessibleResource, getActorInfo, markPrivateThreadAnswer } from "./authz.js";
 import { streamStoredContent } from "./stream-stored-content.js";
 const SVG_CONTENT_TYPE = "image/svg+xml";
 const ALLOWED_COMPANY_LOGO_CONTENT_TYPES = new Set([
@@ -427,6 +428,8 @@ export function assetRoutes(db: Db, storage: StorageService) {
     if (!(await canActorReadAssetContent(db, req.actor, asset))) {
       res.status(404).json({ error: "Asset not found" }); return;
     }
+    // Fork: no second copy of a link thread's file, which would go by the readers of the run that asked.
+    if (req.actor.type === "agent" && await isLinkThreadAsset(db, asset)) markPrivateThreadAnswer(req, res, { originKind: PRIMARY_AGENT_LINK_ORIGIN_KIND });
 
     if (res.destroyed || res.writableEnded) return;
     const parsedSize = parseThumbnailSizeQuery(req.query.size);

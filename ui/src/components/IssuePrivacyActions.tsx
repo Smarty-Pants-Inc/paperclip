@@ -17,6 +17,7 @@ import { issuesApi } from "@/api/issues";
 import { describeError } from "@/api/errors";
 import { useToastActions } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { cn } from "@/lib/utils";
 import { useQueryView } from "./QueryView";
 import type { ShareSheetImplicitPrincipal } from "./IssueShareSheet";
@@ -63,6 +64,7 @@ export function IssuePrivacyActions({
   const [shareOpen, setShareOpen] = useState(false);
   const [makePublicOpen, setMakePublicOpen] = useState(false);
   const isPrivate = issue.visibility === "private";
+  const privateControls = !useHiddenSettings().hidden.has("tasks.privacy");
   const constraintsQuery = useQuery({
     queryKey: [...queryKeys.issues.privacyConstraints(issue.id), issue.privacyParentIssueId ?? null, issue.projectId ?? null],
     queryFn: () => issuesApi.privacyConstraints(issue.id),
@@ -149,7 +151,7 @@ export function IssuePrivacyActions({
             }}>Retry access check</button>
           ) : null}
         </>
-      ) : (
+      ) : privateControls && (
         withTooltip(
           <button
             type="button"

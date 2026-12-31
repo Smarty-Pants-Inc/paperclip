@@ -362,6 +362,24 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     return current;
   }
 
+  /** At a run's start: may the sender of this message still start work? True for a message that is not inbound chat.
+   * It takes an incoming message's locks in a transaction of its own, so the caller must not hold the task's row. */
+  async function inboundSenderMayStart(input: { companyId: string; issueId: string; commentId: string }) {
+    const [source] = await db.select({ endpoint: chatEndpoints, delivery: chatDeliveries, authorUserId: issueComments.authorUserId })
+      .from(chatMessageLinks)
+      .innerJoin(issueComments, and(eq(issueComments.id, chatMessageLinks.commentId), eq(issueComments.issueId, input.issueId)))
+      .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatMessageLinks.deliveryId), eq(chatDeliveries.companyId, input.companyId)))
+      .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatDeliveries.endpointId), eq(chatEndpoints.companyId, input.companyId)))
+      .where(and(eq(chatMessageLinks.companyId, input.companyId), eq(chatMessageLinks.commentId, input.commentId),
+        eq(chatMessageLinks.direction, "inbound"))).limit(1);
+    const principalId = source?.delivery.principalId;
+    if (!source || !principalId) return true;
+    const access = await db.transaction(tx => lockCurrentPrincipalAuthorization(tx, source.endpoint, principalId));
+    // An automatic GitHub request runs for the policy's user, not its sender's; admission already judged that policy.
+    return access.allowed && (isGitHubAutomaticDelivery(source.delivery) || Boolean(source.delivery.normalizedEvent.githubIssue)
+      || access.userId === source.authorUserId);
+  }
+
   async function authorizeFastResponse(tx: Db, request: typeof fastResponseRequests.$inferSelect) {
     const [action] = await tx.select().from(chatActions).where(and(eq(chatActions.companyId, request.companyId), eq(chatActions.deliveryId, request.deliveryId!), eq(chatActions.kind, "inbound_wakeup")));
     if (!action || action.endpointId !== request.endpointId || action.conversationId !== request.conversationId || action.payload.commentId !== request.sourceCommentId || action.payload.agentId !== request.agentId || action.payload.issueId !== request.issueId) throw forbidden();
@@ -377,5 +395,5 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       attachments: normalized.message?.attachments?.map(a => `${a.name ?? "Attachment"} (${a.mimeType ?? "unknown type"})`)
     };
   }
-  return { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, authorizeFastResponse };
+  return { authorizeInboundWakeup, authorizeGitHubTaskRetryBatch, authorizeInboundWorkStart, inboundSenderMayStart, authorizeFastResponse };
 }

@@ -11,6 +11,7 @@ import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
 import { encodedValueForms, hasUnsafeView, holdsEncodedValue, type EncodedForms } from "./trace-search-encoded-forms.js";
+import { traceSearchDenyLocation, traceSearchDenyRuns } from "./trace-search-deny-list.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -27,6 +28,8 @@ export const SEARCH_TRACES = "search_traces";
  * continuation that never ends; reaching it counts as incomplete coverage.
  */
 const MAX_PAGES = 200;
+/** How many withheld entries one search names in the server's log. The rest are only counted. */
+const MAX_WITHHELD_NAMED = 50;
 /**
  * Told to the agent when a search stopped at a bound (the candidate budget or
  * MAX_PAGES) before its limit was met. It says nothing of what was withheld.
@@ -62,13 +65,24 @@ export function traceSearchReady(): Promise<TraceSearch | null> {
 /**
  * The search_traces definition when this server offers it to a run of this
  * company, else null. It is offered only when PAPERCLIP_TRACE_SEARCH_ENABLED
- * is true AND PAPERCLIP_TRACE_SEARCH_COMPANY_IDS (comma-separated company
- * ids) lists the company. An absent or empty list admits no company.
+ * is true, PAPERCLIP_TRACE_SEARCH_COMPANY_IDS (comma-separated company
+ * ids) lists the company, the company has a deny-list object location
+ * configured in PAPERCLIP_TRACE_SEARCH_DENY_URIS, AND a query role is set in
+ * PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN to read it with. An absent or empty
+ * list admits no company; a company with no deny-list location, or a server
+ * with no query role, has search disabled (never unfiltered search).
  */
 export function traceSearchDefinition(companyId: string): Record<string, unknown> | null {
   if (!traceSearch?.traceSearchEnabled()) return null;
   const allowed = (process.env.PAPERCLIP_TRACE_SEARCH_COMPANY_IDS ?? "").split(",").map(id => id.trim().toLowerCase()).filter(Boolean);
   if (!allowed.includes(companyId.toLowerCase())) return null;
+  // The deny list is read only with the query role, never with the host's own credentials.
+  if (!traceSearch.traceSearchQueryIdentity().credentials) return null;
+  try {
+    if (!traceSearchDenyLocation(companyId)) return null;
+  } catch {
+    return null;
+  }
   return traceSearch.SEARCH_TRACES_DEFINITION;
 }
 
@@ -81,6 +95,10 @@ const LOGGED_ERROR_CODES = new Set(["trace_search_assume_role_empty", "trace_sea
   "trace_search_company_id_invalid", "trace_search_embedder_required", "trace_search_exclude_run_ids_too_many",
   "trace_search_mode_invalid", "trace_search_queries_invalid", "trace_search_top_k_invalid",
   "trace_search_secret_tool_catalog_invalid", "trace_search_secret_tool_catalog_unavailable",
+  "trace_search_deny_uris_invalid", "trace_search_deny_location_unset", "trace_search_deny_query_role_unset", "trace_search_deny_list_unreadable",
+  "trace_search_deny_list_timeout",
+  "trace_search_deny_list_invalid", "trace_search_deny_list_company_mismatch",
+  "trace_search_deny_list_sum_mismatch", "trace_search_deny_list_unchecked", "trace_search_deny_list_stale",
   "search_traces_unavailable", "run_secret_registry_unreadable"]);
 
 const UNAVAILABLE = { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." } as const;
@@ -102,6 +120,9 @@ const AGENT_REFUSALS: Record<string, string> = {
   trace_search_role_invalid: "role must be one of user, assistant, tool_call or tool_result.",
   trace_search_query_empty: "query must not be empty.",
   trace_search_query_refused: "The query looks like it contains a credential, so it was not searched. Search without the secret.",
+  trace_search_query_too_long: "The query is over 1,024 characters, so it was not searched. Shorten it.",
+  trace_search_query_too_many_tokens: "The query is over 512 tokens, more than hybrid search can embed, so it was not searched. Shorten it, or search with mode bm25, which has no token limit.",
+  trace_search_query_word_too_long: "The query has a word over 255 bytes, which full-text search skips, so it was not searched. Search for part of it, or filter by run_id.",
   trace_search_since_invalid: "since must be an ISO-8601 time.",
   trace_search_until_invalid: "until must be an ISO-8601 time.",
   trace_search_since_needs_timezone: "since needs a time zone: end it with Z or an offset such as +02:00.",
@@ -223,7 +244,11 @@ function holdsRegisteredValue(hit: { text: string; role: string | null; ts: stri
  * final fields (redacted text, run link, agent name) carry a credential is
  * withheld whole. So is a hit whose stored fields hold a secret value
  * registered for ANY run of the company (both registries, read once per call;
- * a failed read fails the call). Every failure is a failed tool outcome with a fixed
+ * a failed read fails the call). The company's deny list is read and validated
+ * once per call; every listed run is in `denied` before any readability query or
+ * page filter, and an unreadable, malformed, or foreign list fails the whole
+ * call with the unavailable refusal (fail closed, never unfiltered results).
+ * Every failure is a failed tool outcome with a fixed
  * message: an argument the agent can fix gets its own fixed message; anything
  * else, including the search service's error (its name, logged on
  * the server only), is "Trace search failed. Try again later."
@@ -233,12 +258,15 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   if (!search) return UNAVAILABLE;
   try {
     const args = search.parseSearchTracesArgs(input);
+    const listedRuns = await traceSearchDenyRuns(binding.companyId, search.traceSearchQueryIdentity());
     const deps = search.defaultSearchTracesDeps();
     const budget = search.LIMITS.maxCandidates;
     const runs = new Map<string, { link: string | null; agent: string }>();
-    const denied = new Set<string>();
+    const denied = new Set<string>(listedRuns);
+    const isDenied = (id: string) => denied.has(id) || denied.has(id.toLowerCase());
     const seen = new Set<string>();
     let withheld = 0, packageWithheld = 0, returned = 0, pages = 0;
+    const packageWithheldKeys: string[] = [], examined: string[] = [];
     let registered: ScreenValues | null = null;
     let next: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>["next"] = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
@@ -258,18 +286,19 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
       pages++;
       returned += page.returned;
       packageWithheld += page.withheld;
+      packageWithheldKeys.push(...page.withheldKeys);
       next = page.next;
       const fresh = page.hits.filter(hit => !seen.has(hit.key));
       for (const hit of fresh) seen.add(hit.key);
       const unclassified = [...new Set(fresh.map(hit => hit.run_id).filter((id): id is string =>
-        id !== null && !runs.has(id) && !denied.has(id)))];
+        id !== null && !runs.has(id) && !isDenied(id)))];
       const readable = await readableRuns(db, actor, binding.companyId, unclassified);
       for (const id of unclassified) {
         const run = readable.get(id);
         if (run) runs.set(id, run);
         else if (UUID.test(id)) denied.add(id);
       }
-      const kept = fresh.filter(hit => hit.run_id !== null && runs.has(hit.run_id));
+      const kept = fresh.filter(hit => hit.run_id !== null && !isDenied(hit.run_id) && runs.has(hit.run_id));
       if (kept.length && registered === null) registered = await companyScreenValues(db, binding.companyId);
       const texts = await redactHitTexts(db, binding.companyId, kept.map(hit => ({ runId: hit.run_id!, text: hit.text })));
       kept.forEach((hit, index) => {
@@ -278,6 +307,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         // The resolved fields (redacted text, run link, agent name) are screened again:
         // a hit with a credential in any of them is withheld whole, with no marker.
         if (results.length >= args.limit) return;
+        examined.push(hit.key);
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
         if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered) || !search.hitIsShowable(final)) { withheld++; return; }
@@ -292,8 +322,15 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     // Short of the limit, the search covered every candidate only if the index ran out before the budget (or the
     // page guard) did: a ranked list that filled the budget may go on beyond it.
     const incomplete = results.length < args.limit && (next !== null || returned >= budget);
-    // The counts go to the server log only; the agent's result never mentions them.
-    if (withheld || packageWithheld) logger.warn({ runId: binding.runId, withheld, packageWithheld }, "search_traces withheld hits whose resolved fields carry a credential");
+    // The counts and the entries go to the server log only; the agent's result never mentions them. The entries are for whoever looks
+    // after the index, to take them out of it. Each is named by the hash the ingest's own reports use, never by its key or its text.
+    if (withheld || packageWithheld) {
+      const shown = new Set(results.map(result => result.entry_id));
+      const entries = [...packageWithheldKeys, ...examined.filter(key => !shown.has(key))].slice(0, MAX_WITHHELD_NAMED)
+        .map(id => search.passageIdHash({ id }));
+      logger.warn({ companyId: binding.companyId, runId: binding.runId, withheld, packageWithheld, entries },
+        "search_traces withheld hits whose resolved fields carry a credential");
+    }
     return { mode: args.mode, results, ...(incomplete ? { note: INCOMPLETE_NOTE } : {}) };
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;

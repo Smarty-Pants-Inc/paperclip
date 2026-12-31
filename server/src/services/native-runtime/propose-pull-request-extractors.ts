@@ -193,18 +193,36 @@ export async function extractLocalWorkspaceGitPatch(input: {
 
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-index-"));
   const tmpIndex = path.join(tmpDir, "index");
+  let indexCopied = true;
   try {
-    const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
-    const resolvedIndex = path.resolve(repoDir, indexPath);
-    const indexStat = await stat(resolvedIndex).catch(() => null);
-    if (indexStat?.isFile()) {
-      await copyFile(resolvedIndex, tmpIndex);
-      // A newer index timestamp can make Git trust stale stat data for a same-size edit.
-      // Round down so even a subsecond timestamp loss forces a content check.
-      await utimes(tmpIndex, indexStat.atime, Math.floor(indexStat.mtimeMs / 1000));
+    try {
+      const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
+      const resolvedIndex = path.resolve(repoDir, indexPath);
+      const indexStat = await stat(resolvedIndex).catch(() => null);
+      if (indexStat?.isFile()) {
+        await copyFile(resolvedIndex, tmpIndex);
+        // A newer index timestamp can make Git trust stale stat data for a same-size edit.
+        // Round down so even a subsecond timestamp loss forces a content check.
+        await utimes(tmpIndex, indexStat.atime, Math.floor(indexStat.mtimeMs / 1000));
+      }
+    } catch {
+      // Go on without the copy. Fill the private index from HEAD: from an empty one,
+      // a tracked file that .gitignore names would look deleted.
+      await runReadOnlyGit(repoDir, ["read-tree", "HEAD"], { GIT_INDEX_FILE: tmpIndex });
+      indexCopied = false;
     }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
+    // Only the workspace's index tells a deleted file from one that was renamed to an ignored path or is hidden on purpose.
+    if (!indexCopied && await runReadOnlyGit(
+      repoDir,
+      ["diff", "--cached", "--no-ext-diff", "--no-renames", "--diff-filter=D", "--name-only", "-z", "HEAD"],
+      indexEnv,
+    )) {
+      throw unprocessable(
+        "Could not read the workspace's git index, so its missing files cannot be confirmed as deleted. Make the index readable, then propose the pull request again.",
+      );
+    }
     const numstat = await runReadOnlyGit(
       repoDir,
       ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--numstat", "-z", baseSha],

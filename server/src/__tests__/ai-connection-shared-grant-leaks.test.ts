@@ -366,8 +366,8 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         record: { version: 4, runId: published.runId, persons: ["carol"], historyKnown: true, personScopedReads: false }, daveContinues: true });
     });
 
-    // After alice's accepted Steer the turn acts as alice, so its later reads may use her personal credential: it is her turn, and not even its
-    // writer continues over it.
+    // After alice's accepted Steer the turn acts as alice, so its later reads may use her personal credential: it is her turn, so alice, whose own
+    // Steer was accepted, continues it, and no one else does, not even its writer.
     it("A1/B1: a published turn steered by a person who holds a personal credential never continues for anyone else, its writer included", async () => {
       await alicesSecret(`steer-${randomUUID().slice(0, 8)}`);
       const a = await prepare("alice");
@@ -378,7 +378,7 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         bobContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, bob, "bob"),
         aliceContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, a, "alice") };
       console.log("OBS published-steer", JSON.stringify(observed));
-      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: false });
+      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: true });
     });
 
     it("A1/B1, failed result: the row published with an accepted failed result carries the record, so another person continues", async () => {
@@ -402,7 +402,7 @@ describe("shared AI connection: personal-data and compatibility REDs", () => {
         persons: [...(((published.row.sessionParamsJson as Record<string, unknown> | null)?.paperclipSharedAudience as { persons?: string[] } | undefined)?.persons ?? [])].sort(),
         bobContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, bob, "bob"),
         aliceContinues: await continues(published.row.sessionParamsJson, published.row.lastRunId!, a, "alice") };
-      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: false });
+      expect(observed).toEqual({ outcome: "published", persons: ["alice", "bob"], bobContinues: false, aliceContinues: true });
     });
 
     it("B2: a Resume of another person's earlier run is judged on that run, never on the task session row's clean record", async () => {

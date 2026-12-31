@@ -25,7 +25,7 @@ import { startMaintenanceServer, withMaintenanceProvider } from "./maintenance/s
 
 const repoRoot = resolve(import.meta.dirname, "../../../..");
 const target = join(repoRoot, "packages/paperclip-runner/runner/target");
-const bins = ["release", "debug"].map(mode => join(target, mode)).find(dir =>
+export const bins = ["release", "debug"].map(mode => join(target, mode)).find(dir =>
   existsSync(join(dir, "paperclip-runnerd")) && existsSync(join(dir, "fake-codex-app-server")));
 
 // Every saved path with its content digest, link target or kind. Runner state is never saved.
@@ -42,7 +42,7 @@ async function files(root: string, relative = ""): Promise<Record<string, string
 }
 
 // The dedicated SSH machine must see all its processes, not the CI host's other users.
-async function startHost(root: string) {
+export async function startHost(root: string) {
   const home = join(root, "ssh-home");
   await mkdir(home);
   // A caller already running the entire suite under bwrap --unshare-pid need not nest user namespaces.
@@ -85,7 +85,7 @@ async function buildOwnerIsAlive(lock: string) {
 }
 
 // Vitest forks share the build outputs, but not prepareMaintenanceRuntime's promise.
-async function prepareMaintenanceRuntimeAcrossWorkers() {
+export async function prepareMaintenanceRuntimeAcrossWorkers() {
   const key = createHash("sha256").update(repoRoot).digest("hex").slice(0, 12);
   const stem = join(tmpdir(), `paperclip-runner-test-build-${key}`);
   const lock = `${stem}.lock`;
@@ -471,9 +471,16 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
           expect(turns).toHaveLength(2);
           const texts = turns[1]!.filter(item => item.type === "text").map(item => item.text ?? "");
           expect(texts).toHaveLength(1);
-          const prompt = (JSON.parse(texts[0]!) as { task?: { prompt?: string } }).task?.prompt ?? "";
-          const latest = /Latest request from the user, message ([0-9a-f-]+):\n```text\n([\s\S]*?)\n```/.exec(prompt);
-          expect(latest?.slice(1)).toEqual([followUp.id, "Read the note."]);
+          const opening = JSON.parse(texts[0]!) as { schema?: string; events?: string; task?: { prompt?: string } };
+          if (opening.schema === "paperclip.native-continuation.v1") {
+            // A resumed conversation receives its new messages as events, not a second opening prompt.
+            const { messages } = JSON.parse(opening.events!) as { messages: Array<{ id: string; authorType: string; body: string }> };
+            expect(messages.filter(message => message.id === followUp.id)).toHaveLength(1);
+            expect(messages.at(-1)).toMatchObject({ id: followUp.id, authorType: "user", body: "Read the note." });
+          } else {
+            const latest = /Latest request from the user, message ([0-9a-f-]+):\n```text\n([\s\S]*?)\n```/.exec(opening.task?.prompt ?? "");
+            expect(latest?.slice(1)).toEqual([followUp.id, "Read the note."]);
+          }
           const saves = await db.$client`select id from workspace_operations where heartbeat_run_id = ${first!.id}
             and phase = 'remote_workspace_snapshot' and status = 'succeeded' and metadata->>'boundary' = 'final'`;
           expect(saves).toHaveLength(1);

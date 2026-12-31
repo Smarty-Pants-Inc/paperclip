@@ -900,33 +900,51 @@ export function secretRoutes(db: Db, deps: SecretRoutesDeps = {}) {
     next();
   }, validate(createSecretSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
+    const provider = req.body.provider ?? defaultProvider;
+    const actor = { userId: req.actor.userId ?? "board", agentId: null };
 
-    const created = await svc.create(
-      companyId,
-      {
+    // A 1Password link of a field this company already links returns that pointer; it is not a new creation.
+    const { secret: created, created: isNew } = provider === "onepassword"
+      ? await svc.linkOnePassword(companyId, {
         name: req.body.name,
-        key: req.body.key,
-        provider: req.body.provider ?? defaultProvider,
         providerConfigId: req.body.providerConfigId,
         managedMode: req.body.managedMode,
         value: req.body.value,
         description: req.body.description,
         externalRef: req.body.externalRef,
         providerVersionRef: req.body.providerVersionRef,
-        providerMetadata: req.body.providerMetadata,
-      },
-      { userId: req.actor.userId ?? "board", agentId: null },
-    );
+      }, actor)
+      : {
+        secret: await svc.create(
+          companyId,
+          {
+            name: req.body.name,
+            key: req.body.key,
+            provider,
+            providerConfigId: req.body.providerConfigId,
+            managedMode: req.body.managedMode,
+            value: req.body.value,
+            description: req.body.description,
+            externalRef: req.body.externalRef,
+            providerVersionRef: req.body.providerVersionRef,
+            providerMetadata: req.body.providerMetadata,
+          },
+          actor,
+        ),
+        created: true,
+      };
 
-    await logActivity(db, {
-      companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
-      action: "secret.created",
-      entityType: "secret",
-      entityId: created.id,
-      details: { name: created.name, provider: created.provider },
-    });
+    if (isNew) {
+      await logActivity(db, {
+        companyId,
+        actorType: "user",
+        actorId: req.actor.userId ?? "board",
+        action: "secret.created",
+        entityType: "secret",
+        entityId: created.id,
+        details: { name: created.name, provider: created.provider },
+      });
+    }
 
     res.status(201).json(created);
   });

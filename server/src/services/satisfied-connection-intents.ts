@@ -15,7 +15,7 @@ import { createToolGatewayService } from "./tool-gateway.js";
 import { isAiAuthenticationBlocked, isAiAuthenticationFailure, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { attributeBlock, blockedStatusDetailsSql } from "./interruption-block-release.js";
+import { attributeBlock, blockDecisionSql } from "./interruption-block-release.js";
 import {
   hasNativeLocalProcessStop,
   PROCESS_IDENTITY_RECORDED,
@@ -305,7 +305,7 @@ export async function currentAiBlockedTaskRecovery(
     eq(activityLog.entityType, "issue"),
     eq(activityLog.entityId, task.id),
     gte(activityLog.createdAt, blockFloor),
-    blockedStatusDetailsSql(activityLog.details),
+    blockDecisionSql(activityLog), // Fork: a repeat of the status is not the block.
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
   if (latestBlockActivity && ["user", "assignee"].includes(attributeBlock(latestBlockActivity, issue.assigneeAgentId))) {
     return null;
@@ -386,7 +386,7 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
       if (!generation || generation === payload.savedSetup.credentialRotation.previousId || !endpoint.setup.webhookVerifiedAt) return null;
     }
     const capability = await connectionManagementService(db).capability({ type: "agent", agentId: payload.requestingAgentId,
-      companyId: task.companyId, onBehalfOfUserId: intent.addresseeUserId }, "connections:configure", {
+      companyId: task.companyId, onBehalfOfUserId: intent.addresseeUserId, linkThreadId: task.id }, "connections:configure", {
       type: "connection_management", companyId: task.companyId, connectionId: connection.id, projectId: task.projectId,
       issueId: task.id, targetAgentId: payload.requestingAgentId, purpose: "chat", operation: "chat.authentication_handoff",
     });

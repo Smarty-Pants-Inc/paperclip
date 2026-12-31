@@ -1,12 +1,13 @@
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
-  readRemoteWorkspaceAuthority, remoteWorkspaceSourceSchema,
+  readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
   type RemoteWorkspaceAuthority, type RemoteWorkspaceRunReference, type RemoteWorkspaceSource,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { persistActivity } from "./activity-log.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
@@ -101,10 +102,11 @@ export function isSavedWorkspaceRepository(
 export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, input: {
   workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority;
   callerOwnsWriter?: boolean; allowWithRequiredWorkspaceRecovery?: boolean; wakeWaiters?: boolean;
+  retiredAttachmentOnly?: boolean;
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
-  if (!runId || !authority.dirty || !authority.snapshotId || !readUnchangedBaseline(workspace.metadata)) return null;
+  if (!runId || !authority.dirty || !readUnchangedBaseline(workspace.metadata)) return null;
   // Never wait on a writer run another transaction holds; that owner settles it.
   const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId))).for("update", { skipLocked: true });
@@ -112,6 +114,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   const proof = await proveRemoteWorkspaceUnchanged(tx as unknown as Db, { workspace, authority,
     callerOwnsWriter: input.callerOwnsWriter,
     allowWithRequiredWorkspaceRecovery: input.allowWithRequiredWorkspaceRecovery,
+    retiredAttachmentOnly: input.retiredAttachmentOnly,
     isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
   if (!proof.proven) {
     logger.info({ runId, workspaceId: workspace.id, reason: proof.reason }, "Remote workspace keeps its full save");
@@ -119,6 +122,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   }
   const at = new Date();
   const released: RemoteWorkspaceAuthority = { ...authority, dirty: false, writerRunId: null };
+  if (input.wakeWaiters !== false) await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: released,
     [UNCHANGED_BASELINE_KEY]: { ...proof.baseline, releasedAt: at.toISOString() } }, updatedAt: at })
     .where(eq(executionWorkspaces.id, workspace.id)).returning();
@@ -134,13 +138,25 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   return { workspace: saved!, authority: released };
 }
 
+/** Fork: this run's workspace was handed on at its saved version, because the run was proven not to have changed a file. */
+export async function remoteWorkspaceReleasedUnchanged(tx: Pick<Db, "select">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runnerProfileJson">): Promise<boolean> {
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
+  if (!reference.success) return false;
+  const [workspace] = await tx.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, reference.data.workspaceId)));
+  const baseline = readUnchangedBaseline(workspace?.metadata);
+  return baseline?.runId === run.id && Boolean(baseline.releasedAt);
+}
+
 /** Locks the workspace and releases `runId` as its unchanged ended writer, if provable. */
 export async function releaseUnchangedRemoteWorkspaceWriterById(tx: Transaction, input: {
-  companyId: string; workspaceId: string; runId: string;
+  companyId: string; workspaceId: string; runId: string; retiredAttachmentOnly?: boolean;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
     eq(executionWorkspaces.id, input.workspaceId))).for("update");
   const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
   if (!workspace || !authority || authority.writerRunId !== input.runId) return null;
-  return releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority });
+  return releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority,
+    ...(input.retiredAttachmentOnly ? { retiredAttachmentOnly: true, allowWithRequiredWorkspaceRecovery: true } : {}) });
 }

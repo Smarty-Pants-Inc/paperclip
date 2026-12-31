@@ -7,7 +7,7 @@ import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { and, desc, eq, inArray, isNull, isNotNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import type {
   IssueRecoveryAction,
@@ -333,6 +333,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
   function buildInsertValues(
     input: UpsertIssueRecoveryActionInput,
     ownerType: IssueRecoveryActionOwnerType,
+    ownerUserId: string | null,
     now: Date,
   ) {
     return {
@@ -343,7 +344,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
       status: "active" as const,
       ownerType,
       ownerAgentId: input.ownerAgentId ?? null,
-      ownerUserId: input.ownerUserId ?? null,
+      ownerUserId,
       previousOwnerAgentId: input.previousOwnerAgentId ?? null,
       returnOwnerAgentId: input.returnOwnerAgentId ?? null,
       cause: input.cause,
@@ -370,6 +371,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     input: UpsertIssueRecoveryActionInput,
     priorActionId: string,
     ownerType: IssueRecoveryActionOwnerType,
+    ownerUserId: string | null,
     now: Date,
     retryCount: number,
   ): Promise<IssueRecoveryAction> {
@@ -402,7 +404,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         if (!superseded) return null;
         const [row] = await tx
           .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, now))
+          .values(buildInsertValues(input, ownerType, ownerUserId, now))
           .returning();
         if (row) await logRecoveryAssignment(tx, row);
         return row ?? null;
@@ -422,9 +424,13 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     const existing = await getActiveForIssue(input.companyId, input.sourceIssueId);
     const now = new Date();
     if (existing && input.createOnly) return existing;
+    const [source] = await db.select({
+      status: issues.status,
+      conversationAgentId: issues.conversationAgentId,
+      conversationUserId: issues.conversationUserId,
+    }).from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceIssueId))).limit(1);
     if (!existing) {
-      const [source] = await db.select({ status: issues.status }).from(issues)
-        .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceIssueId))).limit(1);
       if (source && (source.status === "done" || source.status === "cancelled")) {
         const [settled] = await db.select().from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, input.companyId),
@@ -437,7 +443,33 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         if (settled) return toReadModel(settled);
       }
     }
-    const ownerType = input.ownerType ?? (input.ownerAgentId ? "agent" : "board");
+    // On a chat task, a person-owned hold must name an active member. An
+    // archived member's explicit hold falls back to the board instead of
+    // creating a card in a dead inbox. Board holds always stay board-owned.
+    const resolveWriteOwner = async (
+      requestedType: IssueRecoveryActionOwnerType,
+      requestedUserId: string | null,
+    ): Promise<{ ownerType: IssueRecoveryActionOwnerType; ownerUserId: string | null }> => {
+      if (requestedType !== "user" || source?.conversationAgentId == null || !requestedUserId) {
+        return { ownerType: requestedType, ownerUserId: requestedType === "user" ? requestedUserId : null };
+      }
+      const [membership] = await db.select({ status: companyMemberships.status }).from(companyMemberships)
+        .where(and(
+          eq(companyMemberships.companyId, input.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, requestedUserId),
+        )).limit(1);
+      if (membership && membership.status !== "active") {
+        return { ownerType: "board", ownerUserId: null };
+      }
+      return { ownerType: "user", ownerUserId: requestedUserId };
+    };
+    const writeOwner = await resolveWriteOwner(
+      input.ownerType ?? (input.ownerAgentId ? "agent" : "board"),
+      input.ownerUserId ?? null,
+    );
+    const ownerType = writeOwner.ownerType;
+    const ownerUserId = writeOwner.ownerUserId;
     if (existing) {
       // A distinct failure identity must not overwrite the active action of a
       // prior identity. Resolve the prior action and insert a new one, so the
@@ -446,7 +478,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         input.supersedeOnIdentityChange &&
         (existing.cause !== input.cause || existing.fingerprint !== input.fingerprint)
       ) {
-        return supersedePriorAndInsert(input, existing.id, ownerType, now, retryCount);
+        return supersedePriorAndInsert(input, existing.id, ownerType, ownerUserId, now, retryCount);
       }
       // `maxAttempts` is an execution budget, not display metadata. Once the
       // same recovery identity consumes it, retain one inspectable board-owned
@@ -578,7 +610,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
               : input.ownerAgentId ?? null,
             ownerUserId: input.preserveExistingOwner
               ? existing.ownerUserId
-              : input.ownerUserId ?? null,
+              : ownerUserId,
             previousOwnerAgentId: input.preserveExistingOwner
               ? existing.previousOwnerAgentId
               : input.previousOwnerAgentId ?? existing.previousOwnerAgentId,
@@ -641,7 +673,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         const rows = await tx
           .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, now))
+          .values(buildInsertValues(input, ownerType, ownerUserId, now))
           .returning();
         if (rows[0]) await logRecoveryAssignment(tx, rows[0]);
         return rows;

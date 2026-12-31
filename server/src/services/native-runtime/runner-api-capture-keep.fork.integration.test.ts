@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { assets, heartbeatRuns, issues, projects, runnerApiResponseReservations } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -35,6 +37,24 @@ it("stores a mutation's response under keep and an ordinary read outside it", as
   expect(ordinary).toBeDefined();
   expect(write).toMatchObject({ ok: true, artifact: { artifactId: kept!.id } });
   expect(read).toMatchObject({ ok: true, artifact: { artifactId: ordinary!.id } });
+});
+
+it.runIf(process.platform === "linux")("reads a saved response back whole with the first way the offered call_api description names", async () => {
+  const fixture = await server.fixture();
+  const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, workspaceRoot: fixture.workspace });
+  const description = "x".repeat(64 * 1024);
+  await server.db.update(projects).set({ description }).where(eq(projects.id, fixture.projectId));
+  const { artifact } = await authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+    operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId },
+  } }) as { artifact: { artifactId: string; byteSize: number; sha256: string } };
+  const offered = authority.definitions();
+  const largeText = /large text response.*/s.exec(String(offered.find(tool => tool.name === "call_api")!.description))![0];
+  const named = /download_artifact|GET \/api\/assets\/\{assetId\}\/content/.exec(largeText)![0];
+  expect(offered.map(tool => tool.name)).toContain(named);
+  const { artifactId, byteSize, sha256 } = artifact;
+  expect(await authority.execute({ tool: named, callId: randomUUID(), arguments: { artifactId, byteSize, sha256, destination: "project.json" } }))
+    .toMatchObject({ outcome: "completed" });
+  expect(JSON.parse(await readFile(join(fixture.workspace, "project.json"), "utf8"))).toMatchObject({ description });
 });
 
 it("protects existing keep objects even after their run ends, but still charges them to the company", async () => {

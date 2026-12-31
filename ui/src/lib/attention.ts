@@ -963,3 +963,7 @@ export function groupAttentionItems(
     })
     .map(([key, value]) => ({ key, label: value.label, items: value.items }));
 }
+
+// Ours: `?decisionId=` finds a decision or an issue-thread card; a Seen card's thin line in the chat links to its card this way.
+export const attentionDeepLinkable = (item: Pick<AttentionItem, "sourceKind">) =>
+  item.sourceKind === "decision" || item.sourceKind === "issue_thread_interaction";

@@ -1,5 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { eq, sql } from "drizzle-orm";
@@ -25,10 +28,26 @@ const SHORT_VALUE = "kw7q2";
 
 type FakeVector = { key: string; metadata: Record<string, string | number> };
 
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve(`http://127.0.0.1:${port}`);
+    });
+  });
+}
+
+function close(server: Server): Promise<void> {
+  return new Promise(resolve => server.close(() => resolve()));
+}
+
 describe("search_traces withholds hits that hold a value registered anywhere in the company", () => {
   let db: schema.Db;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let directory: string;
+  let s3Server: Server;
+  let denyBody = "{}";
   let companyId: string;
   let agentId: string;
   const runs: Record<"caller" | "outputOwner" | "registryOwner" | "quoting" | "broken", string> = {} as never;
@@ -57,13 +76,45 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "trace-search-registered-"));
+    s3Server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (request.method === "GET" && url.pathname === "/trace-search-deny/trace-search/deny.json") {
+        const bytes = Buffer.from(denyBody);
+        response.writeHead(200, {
+          "content-type": "application/json",
+          "content-length": String(bytes.length),
+          "x-amz-meta-checked-at": new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+          "x-amz-meta-sha256": createHash("sha256").update(bytes).digest("hex"),
+        });
+        response.end(bytes);
+        return;
+      }
+      // The same edge answers the role the server assumes to read the list.
+      if (request.method === "POST") {
+        response.writeHead(200, { "content-type": "text/xml" });
+        response.end(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials>`
+          + `<AccessKeyId>test-query-key</AccessKeyId><SecretAccessKey>test-query-secret</SecretAccessKey>`
+          + `<SessionToken>test-query-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration>`
+          + `</Credentials></AssumeRoleResult></AssumeRoleResponse>`);
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/xml" });
+      response.end("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
+    });
+    const s3Url = await listen(s3Server);
+    vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
+    vi.stubEnv("AWS_ENDPOINT_URL_STS", s3Url);
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_ENABLED", "true");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "arn:aws:iam::000000000000:role/test-trace-query");
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(directory, "storage"));
     database = await startEmbeddedPostgresTestDatabase("trace-search-registered-");
     db = schema.createDb(database.connectionString);
 
@@ -90,6 +141,9 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       })),
     ).returning();
     [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting, runs.broken] = rows.map(row => row.id);
+    // A valid empty deny list: these cases search unfiltered apart from the deny list, which lists no run.
+    denyBody = JSON.stringify({ format: "trace-search-deny/v2", company_id: companyId, runs: {}, unknown: {} });
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=s3://trace-search-deny/trace-search/deny.json`);
   });
 
   beforeEach(() => {
@@ -99,6 +153,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   afterAll(async () => {
     vi.restoreAllMocks();
     await database?.cleanup();
+    await close(s3Server);
     vi.unstubAllEnvs();
     if (directory) await rm(directory, { recursive: true, force: true });
   });
@@ -230,6 +285,59 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       expect(served).not.toContain(fake);
     });
 
+    /** The name the ingest's reports give an entry (passageIdHash). */
+    const hash = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
+    /** The server's own log lines while this runs, as they are written: finished JSON, not the calls that make it. */
+    const logged = async (run: () => Promise<unknown>) => {
+      const lines: string[] = [], written = channel("tracing:pino_asJson:end");
+      const take = (event: unknown) => { lines.push((event as { result: string }).result); };
+      written.subscribe(take);
+      try { await run(); } finally { written.unsubscribe(take); }
+      return lines.filter(line => line.includes("search_traces withheld"));
+    };
+
+    it("names the withheld entries in one line of the server's log, never what they hold", async () => {
+      const fake = `AKIA${"ABCDEFGHIJKLMNOP"}`, encoded = Buffer.from(OUTPUT_VALUE).toString("base64");
+      const owner = randomUUID();
+      await db.insert(schema.heartbeatRuns).values({ id: owner, companyId, agentId, status: "succeeded", scopeKind: "company" });
+      await createRunOutputSecretStore(db).registerAll(companyId, runs.caller, [`${owner.slice(-12)}#6`]);
+      vectors = [
+        passage(runs.quoting, "1", `harbor note ${OUTPUT_VALUE}`),
+        passage(runs.quoting, "2.1", `harbor note ${encoded}`),
+        passage(runs.quoting, "3", `harbor key ${fake}`),
+        { ...passage(runs.quoting, "4", "harbor note"), key: `not a key ${OUTPUT_VALUE}` },
+        passage(runs.quoting, "5", "clean harbor note"),
+        passage(owner, "6", "clean harbor note, but its own key holds a registered value"),
+      ];
+      const lines = await logged(async () => {
+        expect((await search()).results?.map(hit => hit.entry_id)).toEqual([`${runs.quoting}#5`]);
+      });
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ companyId, runId: runs.caller, withheld: 3, packageWithheld: 2 });
+      // Four of five: the one whose key is no key of the index is only counted.
+      const entries = [...["1", "2.1", "3"].map(seq => `${runs.quoting}#${seq}`), `${owner}#6`];
+      expect((JSON.parse(lines[0]!) as { entries: string[] }).entries.sort()).toEqual(entries.map(hash).sort());
+      for (const held of [OUTPUT_VALUE, encoded, fake, "harbor", owner, runs.quoting]) expect(lines[0]).not.toContain(held);
+    });
+
+    it("names no key as such, also when the package withheld every hit and no registry was read", async () => {
+      vectors = [passage(runs.quoting, "3", `harbor key AKIA${"ABCDEFGHIJKLMNOP"}`)];
+      const lines = await logged(async () => { expect((await search()).results).toEqual([]); });
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ withheld: 0, packageWithheld: 1, entries: [hash(`${runs.quoting}#3`)] });
+      expect(lines[0]).not.toContain(runs.quoting);
+    });
+
+    it("writes nothing about a search that withheld nothing, and names at most 50 of many", async () => {
+      vectors = [passage(runs.quoting, "4", "clean harbor note")];
+      expect(await logged(() => search())).toEqual([]);
+      vectors = Array.from({ length: 120 }, (_, i) => passage(runs.quoting, String(i + 1), `harbor note ${OUTPUT_VALUE} ${i}`));
+      const lines = await logged(() => search());
+      expect(lines).toHaveLength(1);
+      const line = JSON.parse(lines[0]!) as { withheld: number; entries: unknown[] };
+      expect({ withheld: line.withheld, named: line.entries.length }).toEqual({ withheld: 120, named: 50 });
+    });
+
     const behind = async (rank: number) => {
       // A clean passage at this rank, behind (rank - 1) passages that each hold the registered value.
       vectors = [
@@ -301,6 +409,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   describe("for a non-admin agent acting for a non-admin member", () => {
     let authority: PaperclipRunnerToolAuthority;
     const access = {} as Record<"readable" | "visibleTask" | "hiddenTask" | "otherCompany", string>;
+    const caller = {} as { agentId: string; memberId: string };
 
     beforeAll(async () => {
       vi.stubEnv("PAPERCLIP_TRACE_SEARCH_COMPANY_IDS", companyId);
@@ -309,7 +418,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
         emailVerified: true, image: null, createdAt: new Date(), updatedAt: new Date() })));
       await db.insert(schema.companyMemberships).values([memberId, ownerId].map(principalId => ({
         companyId, principalType: "user", principalId, status: "active", membershipRole: "operator" })));
-      const [caller, otherAgent] = await db.insert(schema.agents).values([
+      const [searching, otherAgent] = await db.insert(schema.agents).values([
         { companyId, name: "Searching Agent", adapterType: "paperclip_runner", status: "active" },
         { companyId, name: "Other Agent", adapterType: "paperclip_runner", status: "active" },
       ]).returning();
@@ -319,15 +428,15 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
           priority: "medium", ...input, privacyRootIssueId: input.visibility === "private" ? id : null });
         return id;
       };
-      const callerTask = await task({ visibility: "open", responsibleUserId: memberId, assigneeAgentId: caller.id });
+      const callerTask = await task({ visibility: "open", responsibleUserId: memberId, assigneeAgentId: searching.id });
       // Not readable: another member's private task, assigned to another agent.
       const hiddenIssue = await task({ visibility: "private", responsibleUserId: ownerId, assigneeAgentId: otherAgent.id });
       // Readable: the agent is its assignee AND the person it acts for is its responsible user.
-      const visibleIssue = await task({ visibility: "private", responsibleUserId: memberId, assigneeAgentId: caller.id });
+      const visibleIssue = await task({ visibility: "private", responsibleUserId: memberId, assigneeAgentId: searching.id });
       const [other] = await db.insert(schema.companies).values({ name: "OtherTraceCo", issuePrefix: "OTC" }).returning();
       const [otherCompanyAgent] = await db.insert(schema.agents)
         .values({ companyId: other.id, name: "Other Company Agent", adapterType: "codex_local" }).returning();
-      const run = (extra: Record<string, unknown>) => ({ companyId, agentId: caller.id, status: "succeeded", scopeKind: "company" as const, ...extra });
+      const run = (extra: Record<string, unknown>) => ({ companyId, agentId: searching.id, status: "succeeded", scopeKind: "company" as const, ...extra });
       const rows = await db.insert(schema.heartbeatRuns).values([
         run({ status: "running", runtimeMode: "native", scopeKind: "issue", issueId: callerTask, nativeIssueId: callerTask, responsibleUserId: memberId }),
         run({}),
@@ -338,8 +447,9 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       const callerRun = rows[0]!.id;
       [access.readable, access.visibleTask, access.hiddenTask, access.otherCompany] = rows.slice(1).map(row => row.id);
       await db.update(schema.issues).set({ executionRunId: callerRun }).where(eq(schema.issues.id, callerTask));
-      authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller.id, issueId: callerTask, runId: callerRun,
+      authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: searching.id, issueId: callerTask, runId: callerRun,
         enqueueWakeup: vi.fn() } as never);
+      Object.assign(caller, { agentId: searching.id, memberId });
     });
 
     const searchAsAgent = (limit: number) => authority.execute({ tool: "search_traces", callId: randomUUID(),
@@ -364,6 +474,26 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       expect(served).not.toContain("hidden from the caller");
       // limit 1: the unreadable hits ranked first do not end the search.
       expect((await searchAsAgent(1)).results?.map(hit => hit.entry_id)).toEqual([`${access.readable}#3`]);
+    });
+
+    it("finds a person's primary agent link thread, and what its runs said, only in a run on that thread", async () => {
+      const thread = randomUUID(), words = "harbor compass notes that stand in the link thread alone";
+      await db.insert(schema.issues).values({ id: thread, companyId, title: "Harbor thread", status: "in_progress", priority: "medium", visibility: "private", privacyRootIssueId: thread,
+        originKind: "primary_agent_link", originId: randomUUID(), responsibleUserId: caller.memberId, assigneeAgentId: caller.agentId });
+      const onThread = { companyId, agentId: caller.agentId, scopeKind: "issue" as const, issueId: thread, nativeIssueId: thread, responsibleUserId: caller.memberId };
+      const [said, running] = await db.insert(schema.heartbeatRuns).values([{ ...onThread, status: "succeeded" }, { ...onThread, status: "running", runtimeMode: "native" }]).returning();
+      await db.update(schema.issues).set({ executionRunId: running!.id }).where(eq(schema.issues.id, thread));
+      vectors = [passage(said!.id, "1", `[seq 1 · assistant · 2026-12-15T12:04:00.000Z]\n${words}`),
+        passage(access.readable, "3", "[seq 3 · assistant · 2026-12-15T12:04:01.000Z]\nharbor compass notes from a company run")];
+      const inThread = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller.agentId, issueId: thread, runId: running!.id, enqueueWakeup: vi.fn() } as never);
+      const ask = async (tools: PaperclipRunnerToolAuthority) => {
+        const traces = await tools.execute({ tool: "search_traces", callId: randomUUID(), arguments: { query: "harbor compass notes", mode: "bm25", limit: 10 } }) as { results?: Array<{ entry_id: string }> };
+        const tasks = await tools.execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query: "Harbor thread" } });
+        return { traces: traces.results?.map(hit => hit.entry_id), words: JSON.stringify(traces).includes("link thread alone"), task: JSON.stringify(tasks).includes(thread) };
+      };
+      // The agent is the same and acts for the same person; its other task is open, so everyone in the company may read what stands in that run.
+      expect(await ask(authority)).toEqual({ traces: [`${access.readable}#3`], words: false, task: false });
+      expect(await ask(inThread)).toEqual({ traces: [`${said!.id}#1`, `${access.readable}#3`], words: true, task: true });
     });
   });
 });

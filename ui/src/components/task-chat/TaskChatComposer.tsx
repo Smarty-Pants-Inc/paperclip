@@ -14,6 +14,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
@@ -25,6 +26,7 @@ import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
+import { useAgentPrewarm, useMentionedSkillKeys } from "@/hooks/useAgentPrewarm";
 import { isSelectionInsideList } from "@/lib/list-selection";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
@@ -49,6 +51,7 @@ import {
   type ComposerDraftSubmission,
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
+import { useKeptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
 import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
@@ -60,6 +63,8 @@ import {
   RotateCw,
   Square,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   CircleHelp,
   Loader2,
@@ -78,7 +83,8 @@ import {
   AttachmentTitle,
 } from "@/components/ui/attachment";
 import { fileKindForName, formatFileSize, isImageAttachment } from "./task-chat-attachments";
-import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
+import { MarkdownEditor, type MarkdownEditorProps, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
+import { planModeNote } from "@/lib/plan-mode-note";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -111,18 +117,34 @@ export interface CommentReassignment {
   assigneeUserId: string | null;
 }
 
+export interface TaskChatComposerPendingItem {
+  id: string;
+  label: string;
+  /** Distinguishing excerpt rendered ahead of the shared label when batch items collide. */
+  detail?: string;
+  active: boolean;
+}
+
 export interface TaskChatComposerTakeover {
   /** The composer owns the deep link while the mobile timeline omits its duplicate. */
   anchoredInteractionId?: string;
   id: string;
   label: string;
   pendingCount: number;
+  /** 0-based index of the active item in the pending batch, when applicable. */
+  pendingIndex?: number;
+  /** Compact queue items for jumping directly between pending approvals. */
+  pendingItems?: TaskChatComposerPendingItem[];
   content: ReactNode;
   /** Hides the takeover without resolving it; the pending indicator can reopen it. */
   onDismiss: () => void;
   openRequests?: number;
   onSkip: () => Promise<void> | void;
+  onShowPrevious?: () => void;
   onShowNext?: () => void;
+  onSelectPending?: (id: string) => void;
+  /** A chat question that stays open through another send on a phone. */
+  fitQuestion?: boolean;
   /** Places Skip inside a structured question form's action row. */
   inlineSkip?: boolean;
   hideLabel?: boolean;
@@ -200,6 +222,7 @@ interface TaskChatComposerProps {
   onImageUpload?: (file: File) => Promise<string>;
   /** Mentionable entities for the editor's @-autocomplete. */
   mentions?: MentionOption[];
+  currentIssueId?: string | null;
   enableReassign?: boolean;
   conversationMode?: boolean;
   reassignOptions?: InlineEntityOption[];
@@ -220,7 +243,7 @@ interface TaskChatComposerProps {
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;
   /** When set, the main composer temporarily edits this queued message. */
-  queuedEdit?: { commentId: string; body: string; stale?: boolean } | null;
+  queuedEdit?: { commentId: string; body: string; original?: string; stale?: boolean } | null;
   onSaveQueuedEdit?: (commentId: string, body: string) => Promise<void>;
   onCancelQueuedEdit?: () => void;
   pause?: TaskComposerPause | null;
@@ -389,6 +412,60 @@ function trimMessage(body: string): string {
   return lines.includes("\n") ? lines : lines.trim();
 }
 
+// The editor needs every character. The controls only need transitions
+// affecting Send, Stop, delivery choices, the paused chat and swarm hint.
+function draftKind(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return "empty";
+  if (trimmed === "/new") return "reset";
+  const swarm = parseSwarmCommand(value);
+  return swarm ? (swarm.request ? "swarm" : "swarm-command") : "text";
+}
+
+function createReplyDraft(initial: string) {
+  const listeners = new Set<() => void>();
+  let text = initial;
+  let kind = draftKind(initial);
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    read: () => text,
+    controls: () => kind,
+    write(value: string) {
+      if (text === value) return;
+      text = value;
+      kind = draftKind(value);
+      for (const notify of listeners) notify();
+    },
+  };
+}
+
+// Keep the same editor mounted. Stop needs synchronous setValue and caret restore.
+function ComposerEditor({ draft, value, companyId, assigneeAgentId, prewarmEnabled, ...props }: Omit<MarkdownEditorProps, "value"> & {
+  draft: ReturnType<typeof createReplyDraft>;
+  companyId?: string | null;
+  assigneeAgentId: string | null;
+  prewarmEnabled: boolean;
+  value?: string;
+  ref: Ref<MarkdownEditorRef>;
+}) {
+  const reply = useSyncExternalStore(draft.subscribe, draft.read, draft.read);
+  const body = value ?? reply;
+  const mentionedSkillKeys = useMentionedSkillKeys([body], companyId);
+  useAgentPrewarm({
+    agentId: assigneeAgentId,
+    companyId,
+    issueId: props.currentIssueId ?? null,
+    mentionedSkillKeys,
+    source: "composer",
+    enabled: prewarmEnabled,
+    onlyOnMentionedSkills: true,
+  });
+  return <MarkdownEditor {...props} value={body} />;
+}
+
 export function TaskChatComposer({
   composerRef,
   onAdd,
@@ -410,6 +487,7 @@ export function TaskChatComposer({
   placeholder,
   onAttachImage,
   onImageUpload,
+  currentIssueId,
   mentions,
   enableReassign = false,
   conversationMode = false,
@@ -439,8 +517,10 @@ export function TaskChatComposer({
   const streamlined = useStreamlinedTaskChatPresentation();
   const submitKey = useComposerSubmitKey();
   const stopControl = useComposerStop(onStop, stopPending, confirmedStoppedRunIds);
-  const [localBody, setBody] = useState(() => (draftKey ? loadDraft(draftKey) : ""));
-  const body = creation ? creation.value : localBody;
+  const [draft] = useState(() => createReplyDraft(draftKey ? loadDraft(draftKey) : ""));
+  const replyKind = useSyncExternalStore(draft.subscribe, draft.controls, draft.controls);
+  const kind = creation ? draftKind(creation.value) : replyKind;
+  const hasText = kind !== "empty";
   const [submitting, setSubmitting] = useState(false);
   const [uncertainSubmission, setUncertainSubmission] =
     useState<ComposerDraftSubmission | null>(() =>
@@ -465,6 +545,7 @@ export function TaskChatComposer({
     useState<HTMLElement | null>(null);
   const [takeoverControlsSlot, setTakeoverControlsSlot] =
     useState<HTMLElement | null>(null);
+  const [questionFooterSlot, setQuestionFooterSlot] = useState<HTMLDivElement | null>(null);
   const [pendingModeOverride, setPendingMode] = useState<IssueWorkMode | null>(null);
   const modeChoiceGeneration = useRef(0);
   const sentModeChoice = useRef<{ attemptId: string; generation: number } | null>(null);
@@ -548,8 +629,12 @@ export function TaskChatComposer({
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<MarkdownEditorRef>(null);
-  const bodyRef = useRef(body);
-  bodyRef.current = body;
+  const bodyRef = useRef(creation?.value ?? draft.read());
+  if (creation) bodyRef.current = creation.value;
+  function setBody(value: string) {
+    bodyRef.current = value;
+    draft.write(value);
+  }
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
   const isCurrentAccount = useCurrentAccountGuard();
@@ -642,6 +727,9 @@ export function TaskChatComposer({
   queuedEditRef.current = queuedEdit;
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
+  // Fork: the composer reads each character only while a queued message is open in it.
+  const readQueuedEdit = () => queuedEdit ? draft.read() : "";
+  useKeptQueuedEdit(draftKey, queuedEdit ?? null, useSyncExternalStore(draft.subscribe, readQueuedEdit, readQueuedEdit), submitting);
 
   useLayoutEffect(() => {
     setTakeoverBusy(false);
@@ -743,11 +831,15 @@ export function TaskChatComposer({
       }
       return;
     }
-    if (draftTimer.current) clearTimeout(draftTimer.current);
-    draftTimer.current = setTimeout(() => {
-      saveDraft(draftKey, body);
-    }, DRAFT_DEBOUNCE_MS);
-  }, [body, draftKey, queuedEdit, submitting]);
+    const scheduleSave = () => {
+      if (draftTimer.current) clearTimeout(draftTimer.current);
+      draftTimer.current = setTimeout(() => {
+        saveDraft(draftKey, bodyRef.current);
+      }, DRAFT_DEBOUNCE_MS);
+    };
+    scheduleSave();
+    return draft.subscribe(scheduleSave);
+  }, [draft, creation?.value, draftKey, queuedEdit, submitting]);
 
   useEffect(() => {
     return () => {
@@ -777,7 +869,11 @@ export function TaskChatComposer({
         saveDraft(draftKey, bodyRef.current);
     };
     window.addEventListener("beforeunload", flushDraft);
-    return () => window.removeEventListener("beforeunload", flushDraft);
+    window.addEventListener("pagehide", flushDraft);
+    return () => {
+      window.removeEventListener("beforeunload", flushDraft);
+      window.removeEventListener("pagehide", flushDraft);
+    };
   }, [draftKey]);
 
   const canAcceptFiles =
@@ -790,6 +886,7 @@ export function TaskChatComposer({
   );
   const assigneeValue = creation || conversationMode ? currentAssigneeValue : pendingAssignee ?? suggestedAssigneeValue ?? currentAssigneeValue;
   const conversationAgent = modelAgents?.get(assigneeValue.slice(6));
+  const planNote = pendingMode === "planning" && !queuedEdit ? planModeNote(conversationAgent, conversationMode) : null;
   // A Pi chat's owner can always correct a refused level in the chat, in either workspace.
   const showConversationModel = conversationMode && (coordinator || composerCatalogProvider(conversationAgent) === "pi_rpc")
     && supportsComposerModel(conversationAgent);
@@ -798,7 +895,7 @@ export function TaskChatComposer({
   // A bare /swarm is refused on send, so it gets no hint.
   const showSwarmHint = !creation && !queuedEdit && !conversationMode && assigneeValue.startsWith("agent:") &&
     antigravitySwarmAvailable(modelAgents?.get(assigneeValue.slice(6)), swarmSetting, pendingMode) &&
-    Boolean(parseSwarmCommand(body)?.request);
+    kind === "swarm";
   const assigneeAgentId = assigneeValue.startsWith("agent:")
     ? assigneeValue.slice("agent:".length)
     : null;
@@ -1069,7 +1166,7 @@ export function TaskChatComposer({
   const canShowStop =
     !queuedEdit &&
     Boolean(onStop || stopControl.stopping);
-  const hasDraftContent = body.trim().length > 0 || draftAttachments.length > 0;
+  const hasDraftContent = hasText || draftAttachments.length > 0;
   const showStop = canShowStop && !submitting && !hasDraftContent;
   const showSecondaryStop = canShowStop && !showStop;
   const modelRetry = showConversationModel && !creation && !queuedEdit && !pause && !takeover && !canShowStop
@@ -1091,8 +1188,9 @@ export function TaskChatComposer({
   const reducedMotion = usePrefersReducedMotion();
   const takeoverHeaderRef = useRef<HTMLDivElement | null>(null);
   const takeoverBodyRef = useRef<HTMLDivElement | null>(null);
-  const { scrubbedCompact, expandFromScrub } = useTakeoverScrollScrub({
+  const { scrubbedCompact, shortQuestion, expandFromScrub } = useTakeoverScrollScrub({
     active: takeoverVisible,
+    fitQuestion: takeover?.fitQuestion,
     mobile,
     reducedMotion,
     manualCollapsed: takeoverCollapsed,
@@ -1107,15 +1205,9 @@ export function TaskChatComposer({
   // Phone row: the text keeps a readable minimum width (index.css). When the
   // controls beside it leave less, the text takes its own line above them.
   const [phoneRowElement, setPhoneRowElement] = useState<HTMLDivElement | null>(null);
-  const phoneRowFit = useRef("");
-  const fitPhoneRow = useCallback((force = false) => {
+  const fitPhoneRow = useCallback(() => {
     const row = phoneRowElement;
     if (!row) return;
-    // The fit depends on the row width and the controls beside the text, not on the text.
-    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
-    const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
-    if (!force && key === phoneRowFit.current) return;
-    phoneRowFit.current = key;
     // The one-line trial must not shorten the row even for this measure: a
     // shorter composer moves the thread a reader is following.
     const own = row.getAttribute("data-input-line") === "own";
@@ -1125,8 +1217,6 @@ export function TaskChatComposer({
     if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
     if (own) row.style.minHeight = minHeight;
   }, [phoneRowElement]);
-  // A render can add or remove a control (Stop, delivery menu, mode chip).
-  useLayoutEffect(() => fitPhoneRow());
   useLayoutEffect(() => {
     const row = phoneRowElement;
     if (!row) return;
@@ -1135,22 +1225,28 @@ export function TaskChatComposer({
     const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => fitPhoneRow());
     for (const group of controls) mutations?.observe(group, { childList: true, characterData: true, subtree: true });
     // The row width, and a control group's size (label fonts), can change without a mutation.
-    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
+    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => fitPhoneRow());
     sizes?.observe(row);
     for (const group of controls) sizes?.observe(group);
     return () => { mutations?.disconnect(); sizes?.disconnect(); };
   }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
+  // Ours: a card can leave by itself (a Seen card moves under its note). Take focus only when the person used this card and nothing else has focus.
+  const usedTakeoverIdRef = useRef<string | null>(null);
+  const markTakeoverUsed = () => { usedTakeoverIdRef.current = takeover?.id ?? null; };
+  const previousTakeoverIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
-      requestAnimationFrame(() => editorRef.current?.focus());
+    if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit && usedTakeoverIdRef.current === previousTakeoverIdRef.current) {
+      requestAnimationFrame(() => { if (!document.activeElement || document.activeElement === document.body) editorRef.current?.focus(); });
     }
     previousTakeoverVisibleRef.current = takeoverVisible;
-  }, [queuedEdit, takeoverVisible]);
+    previousTakeoverIdRef.current = takeoverVisible ? takeover?.id ?? null : null;
+  }, [queuedEdit, takeover?.id, takeoverVisible]);
 
-  const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
+  const canResetPausedConversation = conversationMode && !queuedEdit && kind === "reset" && attachments.length === 0;
 
-  const offerDelivery = deliveryRun && !showStop && !queuedEdit && !pause && body.trim() !== "/new" && !parseSwarmCommand(body) && (body.trim() || attachedRefs.length) ? deliveryRun : undefined;
+  const offerDelivery = deliveryRun && !showStop && !queuedEdit && !pause &&
+    (kind === "text" || (kind === "empty" && attachedRefs.length > 0)) ? deliveryRun : undefined;
   const isMac = /^Mac/.test(navigator.platform);
   const defaultKey = submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter";
   const queueKey = isMac ? "Ctrl+⌘+Enter" : "Ctrl+Alt+Enter";
@@ -1161,8 +1257,13 @@ export function TaskChatComposer({
   const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.defaultMode === "interrupt" ? "Send now, stop this reply"
     : offerDelivery?.waitsForReply || offerDelivery?.defaultMode === "queue" ? "Send, after this reply" : "Send";
   const SendControlGroup = splitSend ? "div" : Fragment;
+  // The controls beside the text, from props and state alone: a render that changes none of them does not touch layout.
+  const phoneControls = [pendingMode, Boolean(onWorkModeChange), showAssignee && !conversationMode, showAssignee ? assigneeLabel : "",
+    (showAssignee || showConversationModel) && Boolean(companyId && modelAgents), modelRetry ? modelRetry.pending : null,
+    showSecondaryStop, showStop, splitSend, noteOnly].join("|");
+  useLayoutEffect(() => fitPhoneRow(), [fitPhoneRow, phoneControls]);
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
-    uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
+    uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (!hasText && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
 
   async function submit(mode?: ChatSendMode, reopenTask = false) {
     if (disabled || (pause && !canResetPausedConversation)) return;
@@ -1672,8 +1773,6 @@ export function TaskChatComposer({
     </Button>
   ) : null;
 
-  // Swapping editors can lose a new task's draft. Stop also needs synchronous setValue and caret restore.
-  const ComposerEditor = MarkdownEditor;
   // Share the editor instance/handlers between the legacy layout and the phone row.
   const composerInput = (
     <div
@@ -1694,8 +1793,12 @@ export function TaskChatComposer({
       } : undefined}
     >
       <ComposerEditor
+        draft={draft}
+        companyId={companyId}
+        prewarmEnabled={!creation && !disabled}
+        assigneeAgentId={assigneeAgentId}
         ref={editorRef}
-        value={body}
+        value={creation?.value}
         // A message is the agent's prompt: stored as typed, shown as Markdown in
         // the thread. A new task's description keeps the Markdown editor.
         plainText={!creation}
@@ -1711,6 +1814,8 @@ export function TaskChatComposer({
         }
         readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
         mentions={mentions}
+        taskMentionCompanyId={companyId}
+        currentIssueId={currentIssueId}
         actionCommands={editorActionCommands}
         onSubmit={() => void submit()}
         submitKey={submitKey}
@@ -1728,10 +1833,10 @@ export function TaskChatComposer({
     </div>
   );
 
-  const takeoverCompact = takeoverCollapsed || scrubbedCompact;
+  const takeoverCompact = takeoverCollapsed || scrubbedCompact || shortQuestion;
   const mobileSummary = mobile && takeoverCompact;
   const toggleTakeoverExpanded = () => {
-    if (scrubbedCompact && !takeoverCollapsed) {
+    if ((scrubbedCompact || shortQuestion) && !takeoverCollapsed) {
       expandFromScrub();
       return;
     }
@@ -1742,7 +1847,7 @@ export function TaskChatComposer({
   };
 
   if (pause && (!conversationMode || queuedEdit)) {
-    return <TaskChatPausedTakeover {...pause} hasDraft={Boolean(body.trim() || attachments.length)} />;
+    return <TaskChatPausedTakeover {...pause} hasDraft={hasText || attachments.length > 0} />;
   }
 
   return (
@@ -1768,12 +1873,14 @@ export function TaskChatComposer({
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
-            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
+            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
           data-onboarding-choices-animation={onWelcomeChoicesRevealed ? "true" : undefined}
           onClick={scrubbedCompact ? expandFromScrub : undefined}
+          onClickCapture={markTakeoverUsed}
+          onKeyDownCapture={markTakeoverUsed}
           onAnimationEnd={event => {
             if (revealChoices && event.target === event.currentTarget && document.visibilityState === "visible") {
               onWelcomeChoicesRevealed?.();
@@ -1803,6 +1910,13 @@ export function TaskChatComposer({
                   <strong className="block truncate text-sm font-medium text-foreground">
                     {takeover.label}
                   </strong>
+                ) : takeover.pendingCount > 1 && typeof takeover.pendingIndex === "number" && takeover.pendingIndex >= 0 ? (
+                  <span
+                    className="block truncate text-xs font-medium tabular-nums text-muted-foreground"
+                    data-testid="task-chat-composer-takeover-progress"
+                  >
+                    {takeover.pendingIndex + 1} of {takeover.pendingCount}
+                  </span>
                 ) : null
               ) : null}
               <div
@@ -1813,9 +1927,43 @@ export function TaskChatComposer({
             </div>
             <div className="ml-auto flex shrink-0 items-center gap-1" onClick={scrubbedCompact ? (event) => event.stopPropagation() : undefined}>
               {takeover.pendingCount > 1 && !mobileSummary ? (
-                <Button type="button" size="sm" variant="ghost" className="h-7 px-2" onClick={takeover.onShowNext}>
-                  {takeover.pendingCount} pending
-                </Button>
+                <div className="flex shrink-0 items-center gap-0.5" data-testid="task-chat-composer-takeover-batch-nav">
+                  {(!takeover.hideLabel || takeoverCompact) && typeof takeover.pendingIndex === "number" && takeover.pendingIndex >= 0 ? (
+                    <span
+                      className="px-1 text-xs font-medium tabular-nums text-muted-foreground"
+                      data-testid="task-chat-composer-takeover-progress"
+                    >
+                      {takeover.pendingIndex + 1} of {takeover.pendingCount}
+                    </span>
+                  ) : null}
+                  {takeover.onShowPrevious ? (
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      className="text-muted-foreground hover:text-foreground"
+                      aria-label="Previous pending input"
+                      onClick={takeover.onShowPrevious}
+                    >
+                      <ChevronLeft aria-hidden />
+                    </Button>
+                  ) : null}
+                  <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={takeover.onShowNext}>
+                    {takeover.pendingCount} pending
+                  </Button>
+                  {takeover.onShowNext ? (
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      className="text-muted-foreground hover:text-foreground"
+                      aria-label="Next pending input"
+                      onClick={takeover.onShowNext}
+                    >
+                      <ChevronRight aria-hidden />
+                    </Button>
+                  ) : null}
+                </div>
               ) : null}
               <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCompact && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
               {mobile ? (
@@ -1839,10 +1987,51 @@ export function TaskChatComposer({
               </Button>
             </div>
           </div>
+          {takeover.pendingItems && takeover.pendingItems.length > 1 && !takeoverCompact && !mobileSummary ? (
+            <div
+              role="navigation"
+              aria-label="Pending queue"
+              data-testid="task-chat-composer-pending-queue"
+              className="mb-3 flex shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-auto-hide"
+            >
+              {takeover.pendingItems.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={item.detail ? `${item.detail} (${item.label})` : item.label}
+                  aria-current={item.active ? "step" : undefined}
+                  onClick={() => takeover.onSelectPending?.(item.id)}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    item.detail ? "max-w-64" : "max-w-44",
+                    item.active
+                      ? "border-border bg-selected font-medium text-foreground"
+                      : "border-transparent bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <span className="shrink-0 tabular-nums opacity-75">{idx + 1}.</span>
+                  {item.detail ? (
+                    <>
+                      <span data-testid="pending-queue-item-detail" className="min-w-0 flex-1 truncate">
+                        {item.detail}
+                      </span>
+                      <span className="max-w-24 shrink-0 truncate opacity-70">
+                        · {item.label}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="truncate">{item.label}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          ) : null}
           <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
             !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
-            mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
-            takeoverCollapsed && "hidden",
+            mobile && "min-h-0 overflow-y-auto overscroll-y-contain",
+            // A pinned footer already gives the last option clearance. Padding here would count as one more choice.
+            mobile && !takeover.fitQuestion && "pb-1",
+            (takeoverCollapsed || shortQuestion) && "hidden",
           )}
             data-testid="task-chat-composer-takeover-body">
             <TaskChatComposerTakeoverActionsContext.Provider
@@ -1852,12 +2041,14 @@ export function TaskChatComposer({
                 dismiss: takeover.onDismiss,
                 headerSlot: takeoverHeaderSlot,
                 controlsSlot: takeoverControlsSlot,
+                questionFooterSlot: takeover.fitQuestion ? questionFooterSlot : null,
                 setHeaderClaimed: setTakeoverHeaderClaimed,
               }}
             >
               {takeover.content}
             </TaskChatComposerTakeoverActionsContext.Provider>
           </div>
+          {takeover.fitQuestion && <div ref={setQuestionFooterSlot} hidden={takeoverCompact} className="shrink-0" />}
           {takeoverError && !takeoverCompact ? <p className="mt-2 text-sm text-destructive" role="alert">{takeoverError}</p> : null}
           {!takeover.inlineSkip && !takeover.hideSkip && !takeoverCompact ? (
             <div className="mt-3 flex items-center justify-end gap-2">{takeoverSkipButton}</div>
@@ -1957,7 +2148,7 @@ export function TaskChatComposer({
       ) : null}
           {pause && conversationMode ? (
             <div className="space-y-2">
-              <TaskChatPausedTakeover {...pause} hasDraft={Boolean(body.trim() || attachments.length)} />
+              <TaskChatPausedTakeover {...pause} hasDraft={hasText || attachments.length > 0} />
               <p className="text-xs text-muted-foreground">Send /new to start a fresh session and resume this conversation.</p>
             </div>
           ) : null}
@@ -2320,6 +2511,7 @@ export function TaskChatComposer({
             </div>
             </div>
           </div>
+          {planNote ? <p className="mt-1 text-xs text-muted-foreground" data-testid="task-chat-plan-note">{planNote}</p> : null}
           {stopControl.error ? (
             <p role="alert" className="text-xs text-destructive">
               {stopControl.error}

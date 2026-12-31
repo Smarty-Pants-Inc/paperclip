@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
@@ -414,6 +415,8 @@ export function FailedRunInboxRow({
     : interruption?.retryWait ? interruption.retryWait.message
     : interruption?.state === "working" ? "Thinking"
     : interruption?.state === "retry_scheduled" ? "Trying again…"
+      : interruption?.savedFilesMissing ? `${interruption.savedFilesMissing.title}. ${interruption.savedFilesMissing.message}`
+      : interruption?.setupWait ? `${interruption.setupWait.title}. ${interruption.setupWait.message}`
       : interruption?.state === "failed" ? "Couldn’t finish this attempt. Your message is saved."
         : interruption?.state === "waiting_for_user" ? ({
           approval: "Approval required", question: "Respond to the pending question", reconnect: "Sign in to AI account", provider_billing: "Review provider billing and usage", assign_agent: "Assign an agent", choose_model: "Choose a supported model",
@@ -856,6 +859,13 @@ export interface InboxSurfaceProps {
 }
 
 export function Inbox(props: InboxSurfaceProps = {}) {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, useLocation().pathname);
+  if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
+  return <InboxContent {...props} />;
+}
+
+function InboxContent(props: InboxSurfaceProps = {}) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const coordinator = useCoordinatorPresentation();
   return streamlinedUiEnabled || coordinator ? (

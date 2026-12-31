@@ -63,7 +63,8 @@ async function assignmentMaker(db: Db, task: Task, receivingRunId?: string) {
     if (!trust || trust.kind === "denied" || (trust.kind === "low_trust_review" &&
         !await isTaskWithinLowTrustBoundary(db, trust.boundary, task))) return null;
   }
-  const actor = { type: "agent" as const, companyId, agentId, runId: receivingRunId, onBehalfOfUserId: origin.task.responsibleUserId };
+  const actor = { type: "agent" as const, companyId, agentId, runId: receivingRunId, onBehalfOfUserId: origin.task.responsibleUserId,
+    ...(receivingRunId ? {} : { linkThreadId: origin.task.id }) };
   const access = authorizationService(db);
   for (const issue of [origin.task, task]) {
     if (!(await access.decide({ actor, action: "issue:read", resource: { type: "issue", companyId, issueId: issue.id,

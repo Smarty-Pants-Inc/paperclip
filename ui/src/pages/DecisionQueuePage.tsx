@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiStyle } from "@/lib/ui-refresh";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -65,6 +66,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popove
  * is surfaced.
  */
 export function DecisionQueuePage() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "decision-queue");
+  if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading decisions…</div>;
+  return <DecisionQueuePageContent />;
+}
+
+function DecisionQueuePageContent() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();

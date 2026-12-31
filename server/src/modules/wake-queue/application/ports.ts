@@ -31,11 +31,6 @@ export type ReleaseTransactionResult = {
   postCommitEffects: PostCommitEffect[];
 };
 
-/**
- * The three host callbacks the release use case needs. These members do
- * not run on the module's own transaction, which is why two of them take
- * the transaction-scoped issue snapshot instead of an issue id.
- */
 export interface WakeQueueHost {
   /**
    * Takes the transaction-scoped issue snapshot, not an issue id, so this
@@ -106,6 +101,7 @@ export type PromoteDeferredWakeInput = {
   source: string;
   triggerDetail: string | null;
   payload: Record<string, unknown>;
+  answerContinuation?: import("./fresh-issue-run.js").AnswerContinuation;
   responsibleUserId: string;
   sessionBefore: string | null;
   /** Only the transaction's verified chat or run-detail source carries retry lineage. */
@@ -162,6 +158,16 @@ export interface WakeQueueTransaction {
   handedBackInputRefusal?(input: {
     companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
   }): Promise<string | null>;
+  /**
+   * A saved wake that holds a stopped run's undelivered input for its author, rechecked as its turn comes: the
+   * candidate without a question the person withdrew while it waited, `"withdrawn"` when nothing else is left, or null
+   * when the row is no longer saved. The candidate itself for any other wake.
+   */
+  recheckSavedStoppedInput?(input: {
+    companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
+  }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
+  /** Fork: a model refused the text of this run, and that holds a review for a person. */
+  isHeldAfterRefusedReview?(input: { companyId: string; issueId: string; runId: string }): Promise<boolean>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;
@@ -437,6 +443,8 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
+      onePersonAuthorId?: string;
     },
   ): Promise<ExistingDeferredWake | null>;
 }

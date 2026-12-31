@@ -24,9 +24,12 @@ import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
+import { answerStartsNoRun, parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
+import { buildLowTrustSourceTrust, isLowTrustQuarantined } from "./source-trust.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -53,6 +56,7 @@ import {
   channels,
   chatVoiceSessions,
   authUsers,
+  companyMemberships, // Fork: an addressee is a member here.
   companySecretProposals,
   companies,
   documents,
@@ -128,6 +132,7 @@ import {
   connectionIntentResultSchema,
   createIssueThreadInteractionSchema,
   legacyIssueThreadInteractionResolverPolicyAlias,
+  normalizeAskUserQuestionsPayloadForStorage,
   normalizeIssueThreadInteractionResolverPolicy,
   rejectIssueThreadInteractionSchema,
   requestCheckboxConfirmationPayloadSchema,
@@ -197,8 +202,9 @@ import {
   TERMINAL_HEARTBEAT_RUN_STATUSES,
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { HELD_ANSWER_PLACEHOLDER, heldAnswerIds } from "./held-answer-reads.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
-import { cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
   cancelPendingIssueInteractionChatPublications,
   enqueueIssueInteractionChatPublications,
@@ -209,6 +215,7 @@ import {
   canonicalizeStoredResolverPolicy,
   issueThreadInteractionResolutionError,
   type IssueThreadInteractionResolverRestriction,
+  conversationInteractionResponderAllowed, // Fork: agents may name only a chat's owner.
 } from "./issue-thread-interaction-resolution.js";
 import {
   createPullRequestMergeStateResolver,
@@ -228,6 +235,7 @@ type InteractionActor = {
   runId?: string | null;
   userId?: string | null;
   systemId?: string | null;
+  source?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy
     | IssueThreadInteractionResolverRestriction
@@ -243,11 +251,19 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
     operation: "edit", issueId: issue.id, lock: true });
   await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
     operation: "comment", issueId: issue.id, texts, lock: true });
-  if (!actor.agentId || !actor.runId) return;
+  const runId = actor.runId ?? (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.runId : null);
+  if (!actor.agentId || !runId) return;
   // Keep the same issue -> run lock order as task mutation and checkout.
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
-  await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
+  const source =
+    actor.source ??
+    (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.source : null);
+  await assertAgentRunWriteAllowed(tx, issue.companyId, {
+    agentId: actor.agentId,
+    runId,
+    source,
+  });
 }
 
 type CreateInteractionOptions = {
@@ -259,6 +275,8 @@ type CreateInteractionOptions = {
   allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
+  /** Fork: the runner tool sets it; the agent's API route needs no flag. The person an agent names must belong to the task's company, or no page lets them answer. */
+  requireMemberAddressee?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
   afterInsertInTransaction?: (tx: Db, row: IssueThreadInteractionRow) => Promise<void>;
 };
@@ -510,12 +528,16 @@ export function resolveInteractionPolicy(args: {
   governance: InteractionResolverGovernance;
   hasToolAction: boolean;
   hasSecretProposal?: boolean;
+  /** An agent raised an ask_user_questions card on a task owned by a person. */
+  agentQuestionOnPersonTask?: boolean;
 }) {
   const kindGovernance = args.governance[args.kind];
   const requestedPolicyInput =
     args.requested ??
-    kindGovernance?.defaultPolicy ??
-    DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind];
+    (args.agentQuestionOnPersonTask
+      ? "human_only"
+      : kindGovernance?.defaultPolicy ??
+        DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind]);
   const requestedResolverPolicy =
     normalizeIssueThreadInteractionResolverPolicy(requestedPolicyInput);
   const resolverPolicyProvenance: IssueThreadInteractionResolverPolicyProvenance =
@@ -706,10 +728,14 @@ function isEquivalentCreateRequest(
   input: CreateIssueThreadInteraction,
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
+  inheritedQuestionPolicy = false,
 ) {
   return (
     row.kind === input.kind &&
-    row.requestedResolverPolicy === input.resolverPolicy &&
+    // Fork: a question's default depends on who is on the task. The card keeps the one it was made with, so a
+    // request that names no policy still finds it after the person has left the task, or after an update.
+    (row.requestedResolverPolicy === input.resolverPolicy ||
+      (inheritedQuestionPolicy && row.resolverPolicyProvenance === "inherited")) &&
     (row.addresseeAgentId ?? null) === (input.addresseeAgentId ?? null) &&
     (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId) &&
     row.continuationPolicy === input.continuationPolicy &&
@@ -797,8 +823,9 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
 function hydrateInteractionForIssue(
   row: IssueThreadInteractionRow,
   issue?: { status: string },
+  withheld?: ReadonlySet<string>,
 ): IssueThreadInteraction {
-  return hydrateInteraction(
+  const interaction = hydrateInteraction(
     issue &&
       isTerminalIssueStatus(issue.status) &&
       row.status === "pending" &&
@@ -811,6 +838,9 @@ function hydrateInteractionForIssue(
         }
       : row,
   );
+  if (!withheld?.has(interaction.id)) return interaction;
+  return { ...interaction, summary: HELD_ANSWER_PLACEHOLDER,
+    result: { summaryMarkdown: HELD_ANSWER_PLACEHOLDER } } as unknown as IssueThreadInteraction;
 }
 
 export function hydrateInteraction(
@@ -1030,19 +1060,11 @@ export async function assertInteractionAddresseeUserAvailable(
 ) {
   const [user] = await db.select({ id: authUsers.id }).from(authUsers)
     .where(eq(authUsers.id, userId));
-  const cloudManaged = isCloudManagedInstance();
-  // No-login installs have an implicit board, which need not have an
-  // auth row. Never infer this authority in authenticated/Cloud mode.
-  const localImplicit = userId === "local-board"
-    && !cloudManaged && resolveDeploymentMode() === "local_trusted";
+  const actor = interactionAddresseeActor(userId); // Fork: shared with the read check below.
   // Use the normal board mutation policy, including viewer restrictions,
   // local/instance-admin eligibility and Cloud's no-stale-admin rule.
-  const decision = user || localImplicit ? await authorizationService(db).decide({
-    actor: {
-      type: "board",
-      userId,
-      source: localImplicit ? "local_implicit" : cloudManaged ? "cloud_tenant" : "session",
-    },
+  const decision = user || actor.source === "local_implicit" ? await authorizationService(db).decide({ // Fork: shared actor.
+    actor,
     action: "issue:mutate",
     resource: { type: "issue", companyId: issue.companyId, issueId: issue.id, ...issueRow },
   }) : null;
@@ -1050,6 +1072,70 @@ export async function assertInteractionAddresseeUserAvailable(
     throw unprocessable("addresseeUserId must identify a user authorized to respond in this company", {
       code: "interaction_addressee_user_unavailable",
     });
+  }
+}
+
+/** Fork: the person a card names, as the authorization service sees them when they sign in themselves. */
+function interactionAddresseeActor(userId: string) {
+  const cloudManaged = isCloudManagedInstance();
+  // No-login installs have an implicit board, which need not have an
+  // auth row. Never infer this authority in authenticated/Cloud mode.
+  const localImplicit = userId === "local-board"
+    && !cloudManaged && resolveDeploymentMode() === "local_trusted";
+  return {
+    type: "board" as const,
+    userId,
+    source: localImplicit ? "local_implicit" as const : cloudManaged ? "cloud_tenant" as const : "session" as const,
+  };
+}
+
+/**
+ * Fork: in a chat, a card an agent makes may name only the chat's owner, whatever its kind: no one else can answer it.
+ * The runner tool and the agent's API route call this before create; a chat's owner never changes.
+ */
+export function assertAgentChatAddressee(
+  issue: { conversationAgentId?: string | null; conversationUserId?: string | null },
+  userId: string | null | undefined,
+) {
+  if (!userId || conversationInteractionResponderAllowed(issue, userId)) return;
+  throw unprocessable("Only the person in this chat can answer its cards, so no card was made. Omit addresseeUserId.", {
+    code: "interaction_chat_addressee_mismatch",
+  });
+}
+
+/**
+ * Fork: naming a person on a card never shares the task with them. An agent may name only someone who can already read
+ * the task, by the same decision that person's own read gets. Call in the insert transaction, under the task lock, so a
+ * refusal leaves no card and no grant.
+ */
+async function assertAgentNamedAddresseeAllowed(
+  tx: Db,
+  issue: { id: string; companyId: string },
+  issueRow: Record<string, unknown>,
+  userId: string,
+  requireMember: boolean,
+) {
+  await assertInteractionAddresseeUserAvailable(tx, issue, issueRow, userId);
+  const actor = interactionAddresseeActor(userId);
+  // Every page and answer route lets a signed-in person into their own companies only, an instance admin too, while the
+  // decisions here allow an instance admin everywhere. Without a membership here they could never open or answer the card.
+  if (requireMember && actor.source !== "local_implicit") {
+    const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, issue.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+    if (!member) {
+      throw unprocessable("The person in addresseeUserId is not an active member of this company, so they could never answer. No card was made.",
+        { code: "interaction_addressee_user_unavailable" });
+    }
+  }
+  const read = await authorizationService(tx).decide({
+    actor,
+    action: "issue:read",
+    resource: { type: "issue", companyId: issue.companyId, issueId: issue.id },
+  });
+  if (!read.allowed) {
+    throw unprocessable("The person in addresseeUserId may not read this private task. No card was made and nothing was shared. "
+      + "Ask your lead, or name someone who can already read the task.", { code: "interaction_addressee_task_private" });
   }
 }
 
@@ -5072,6 +5158,8 @@ export function issueThreadInteractionService(
     listForIssue: async (
       issueId: string,
       known?: { status: string; companyId: string; executionWorkspaceId: string | null },
+      /** An agent's read: an answer the person's Stop held is withheld until it is settled, as in its prompt. */
+      options: { withholdHeldAnswers?: boolean } = {},
       // Ours: keep the receipt digest private, from the same snapshot as the answer, before hydration or masking.
       resultRevisions?: Map<string, string>,
     ) => {
@@ -5103,11 +5191,14 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
+      const withheld = options.withholdHeldAnswers && issue
+        ? await heldAnswerIds(db, { companyId: issue.companyId, issueId }) : new Set<string>();
       const interactions = rows
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map(({ resultSha256, ...row }) => {
-          if (resultSha256) resultRevisions?.set(row.id, resultSha256);
-          return hydrateInteractionForIssue(row, issue);
+          // A withheld answer was not read: it gets no receipt.
+          if (resultSha256 && !withheld.has(row.id)) resultRevisions?.set(row.id, resultSha256);
+          return hydrateInteractionForIssue(row, issue, withheld);
         });
       return withAcceptanceReadiness(interactions, issue);
     },
@@ -5115,6 +5206,7 @@ export function issueThreadInteractionService(
     listForIssues: async (
       companyId: string,
       issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
+      options: { withholdHeldAnswers?: boolean } = {},
     ) => {
       const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
       const uniqueIds = [...issueById.keys()];
@@ -5131,11 +5223,13 @@ export function issueThreadInteractionService(
           asc(issueThreadInteractions.createdAt),
           asc(issueThreadInteractions.id),
         );
+      const withheld = options.withholdHeldAnswers && rows.length
+        ? await heldAnswerIds(db, { companyId, issueIds: uniqueIds }) : undefined;
       const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
-        hydratedItems.push(hydrateInteractionForIssue(row, issue));
+        hydratedItems.push(hydrateInteractionForIssue(row, issue, withheld));
       }
       const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
       for (const item of readyItems) {
@@ -5529,6 +5623,9 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      // Fork: the person an agent chose, by the runner tool, the API or a plugin. A card a person or the server itself
+      // addresses, and a chat question's default owner, keep the ordinary path.
+      const agentNamedUserId = actor.agentId && !actor.systemId ? data.addresseeUserId ?? null : null;
       if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
         if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
           throw unprocessable("Project GitHub authorization requires its own human consent card");
@@ -5553,13 +5650,19 @@ export function issueThreadInteractionService(
       // Chat ownership is server-owned and immutable. Ordinary human questions
       // must not depend on a model copying an opaque user identity correctly.
       let defaultAddresseeUserId: string | null = null;
-      if (data.kind === "ask_user_questions" && !data.addresseeAgentId) {
-        const [conversation] = await db
-          .select({ agentId: issues.conversationAgentId, userId: issues.conversationUserId })
+      let agentQuestionOnPersonTask = false;
+      if (data.kind === "ask_user_questions") {
+        const [questionIssue] = await db
+          .select({
+            agentId: issues.conversationAgentId,
+            userId: issues.conversationUserId,
+            createdByUserId: issues.createdByUserId,
+            assigneeUserId: issues.assigneeUserId,
+          })
           .from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
-        if (conversation?.agentId && conversation.userId) {
-          defaultAddresseeUserId = conversation.userId;
+        if (!data.addresseeAgentId && questionIssue?.agentId && questionIssue.userId) {
+          defaultAddresseeUserId = questionIssue.userId;
           if (data.addresseeUserId && data.addresseeUserId !== defaultAddresseeUserId) {
             throw unprocessable("Chat questions must address the conversation owner; omit addresseeUserId", {
               code: "interaction_chat_addressee_mismatch",
@@ -5567,6 +5670,12 @@ export function issueThreadInteractionService(
           }
           data.addresseeUserId = defaultAddresseeUserId;
         }
+        // Fork: an agent's question to nobody in particular, or to a person. One it puts to another agent stays that agent's.
+        agentQuestionOnPersonTask =
+          Boolean(actor.agentId) &&
+          !actor.userId &&
+          !data.addresseeAgentId &&
+          Boolean(questionIssue?.createdByUserId || questionIssue?.assigneeUserId);
       }
       const usedDeprecatedResolverPolicyAlias =
         data.resolverPolicy === "board_or_agents" ||
@@ -5589,7 +5698,9 @@ export function issueThreadInteractionService(
         hasSecretProposal:
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
+        agentQuestionOnPersonTask,
       });
+      const inheritedQuestionPolicy = data.kind === "ask_user_questions" && !data.resolverPolicy;
       const normalizedData = {
         ...data,
         resolverPolicy: policy.requestedResolverPolicy,
@@ -5661,7 +5772,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (existing) {
-          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
             if (!options.replayAcceptedInteractionIds?.includes(existing.id)) {
               throw conflict(
                 "Interaction idempotency key already exists for a different request",
@@ -5809,7 +5920,7 @@ export function issueThreadInteractionService(
             if (existing) {
               const acceptedReplay = await isEquivalentAcceptedReplay(tx as unknown as Db, existing, normalizedData, actor,
                 options.replayAcceptedInteractionIds, defaultAddresseeUserId);
-              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) && !acceptedReplay) {
+              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) && !acceptedReplay) {
                 throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
               }
               if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
@@ -5823,7 +5934,11 @@ export function issueThreadInteractionService(
           if (!issueRow || isTerminalIssueStatus(issueRow.status)) {
             throw conflict("Cannot create an interaction on a closed issue");
           }
-          if (data.addresseeUserId) {
+          if (agentNamedUserId) {
+            // Fork: an agent's card shares nothing. A request on the API route carries the agent's own sign-in; the runner tool asks by its option.
+            await assertAgentNamedAddresseeAllowed(tx as unknown as Db, issue, issueRow, agentNamedUserId,
+              options.requireMemberAddressee === true || actor.authorizationActor?.type === "agent");
+          } else if (data.addresseeUserId) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
           }
           if (
@@ -5978,7 +6093,7 @@ export function issueThreadInteractionService(
             .returning();
 
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
-          if (row.addresseeAgentId || row.addresseeUserId) {
+          if (!agentNamedUserId && (row.addresseeAgentId || row.addresseeUserId)) { // Fork: a person an agent named already has access.
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
             await ensureAssignmentIssueAccessGrant(tx, { ...privacyIssue!,
               assigneeAgentId: row.addresseeAgentId, assigneeUserId: row.addresseeUserId,
@@ -6110,7 +6225,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (!existing) throw error;
-        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
           throw conflict(
             "Interaction idempotency key already exists for a different request",
             {
@@ -6290,6 +6405,8 @@ export function issueThreadInteractionService(
                 companyId: issues.companyId,
                 conversationAgentId: issues.conversationAgentId,
                 conversationSessionGeneration: issues.conversationSessionGeneration,
+                sourceTrust: issues.sourceTrust,
+                executionPolicy: issues.executionPolicy,
               })
               .from(issues)
               .where(
@@ -6307,9 +6424,59 @@ export function issueThreadInteractionService(
       const parentById = new Map(
         parentRows.map((row) => [row.id, row] as const),
       );
-      const sourceConversation = parentById.get(issue.id)?.conversationAgentId
-        ? parentById.get(issue.id)!
+      const sourceIssueRow = parentById.get(issue.id) ?? null;
+      const sourceConversation = sourceIssueRow?.conversationAgentId
+        ? sourceIssueRow
         : null;
+      const proposerAgentId = interaction.createdByAgentId ?? null;
+      let shouldQuarantineSuggestedTasks = isLowTrustQuarantined(sourceIssueRow?.sourceTrust);
+      if (!shouldQuarantineSuggestedTasks && proposerAgentId) {
+        const [proposerAgent, proposerRun] = await Promise.all([
+          db
+            .select({
+              companyId: agents.companyId,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+            .then((rows) => rows[0] ?? null),
+          interaction.sourceRunId
+            ? db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  contextSnapshot: heartbeatRuns.contextSnapshot,
+                })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, interaction.sourceRunId),
+                    eq(heartbeatRuns.companyId, issue.companyId),
+                  ),
+                )
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+        ]);
+        const proposerRunSnapshot =
+          proposerRun && proposerRun.agentId === proposerAgentId
+            ? (proposerRun.contextSnapshot as Record<string, unknown> | null)
+            : null;
+        const proposerTrust = resolveCoreTrustPreset({
+          companyId: issue.companyId,
+          agent: proposerAgent,
+          issue: sourceIssueRow
+            ? { companyId: sourceIssueRow.companyId, executionPolicy: sourceIssueRow.executionPolicy }
+            : null,
+          run: proposerRunSnapshot
+            ? { companyId: issue.companyId, executionPolicy: proposerRunSnapshot.executionPolicy ?? null }
+            : null,
+        });
+        shouldQuarantineSuggestedTasks =
+          proposerTrust.kind === "low_trust_review" ||
+          proposerTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.run === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.issue === LOW_TRUST_REVIEW_PRESET;
+      }
       const createdByClientKey = new Map<
         string,
         SuggestTasksResultCreatedTask
@@ -6374,6 +6541,44 @@ export function issueThreadInteractionService(
           throw interactionAlreadyResolvedError();
         }
 
+        const lowTrustAssigneeIds = new Set<string>();
+        if (shouldQuarantineSuggestedTasks) {
+          const distinctAssigneeIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId).assigneeAgentId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          if (distinctAssigneeIds.length > 0) {
+            const assigneeRows = await tx
+              .select({
+                id: agents.id,
+                companyId: agents.companyId,
+                permissions: agents.permissions,
+              })
+              .from(agents)
+              .where(
+                and(
+                  eq(agents.companyId, issue.companyId),
+                  inArray(agents.id, distinctAssigneeIds),
+                ),
+              );
+            for (const assigneeAgent of assigneeRows) {
+              const assigneeTrust = resolveCoreTrustPreset({
+                companyId: issue.companyId,
+                agent: assigneeAgent,
+              });
+              if (
+                assigneeTrust.kind === "low_trust_review" ||
+                assigneeTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET
+              ) {
+                lowTrustAssigneeIds.add(assigneeAgent.id);
+              }
+            }
+          }
+        }
+
         for (const task of orderedTasks) {
           const proposedParentId = task.parentClientKey
             ? (createdByClientKey.get(task.parentClientKey)?.issueId ?? null)
@@ -6387,7 +6592,18 @@ export function issueThreadInteractionService(
             );
           }
 
+          const suggestedIssueId = shouldQuarantineSuggestedTasks ? randomUUID() : null;
           const createInput = {
+            ...(suggestedIssueId
+              ? {
+                  id: suggestedIssueId,
+                  sourceTrust: buildLowTrustSourceTrust({
+                    issueId: suggestedIssueId,
+                    runId: interaction.sourceRunId ?? null,
+                    agentId: proposerAgentId ?? sourceIssueRow?.sourceTrust?.sourceAgentId ?? null,
+                  }),
+                }
+              : {}),
             title: task.title,
             description: task.description ?? null,
             initialPlan: task.initialPlan ?? null,
@@ -6438,11 +6654,17 @@ export function issueThreadInteractionService(
             parentIssueId,
             parentIdentifier,
           });
-          createdWakeTargets.push({
-            id: createdIssue.id,
-            assigneeAgentId: createdIssue.assigneeAgentId ?? null,
-            status: createdIssue.status,
-          });
+          const holdWakeUntilPromotion =
+            shouldQuarantineSuggestedTasks &&
+            Boolean(createdIssue.assigneeAgentId) &&
+            !lowTrustAssigneeIds.has(createdIssue.assigneeAgentId!);
+          if (!holdWakeUntilPromotion) {
+            createdWakeTargets.push({
+              id: createdIssue.id,
+              assigneeAgentId: createdIssue.assigneeAgentId ?? null,
+              status: createdIssue.status,
+            });
+          }
         }
 
         const [updated] = await tx
@@ -7685,7 +7907,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            payload,
+            payload: normalizeAskUserQuestionsPayloadForStorage(payload),
             status: "answered",
             result: {
               version: 1,
@@ -7712,10 +7934,14 @@ export function issueThreadInteractionService(
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
-          await tx
-            .insert(issueQuestionResponseDeliveries)
-            .values(questionResponseDeliveryValues(answered));
+          // Ours: no delivery, so no run, for an answer nobody waits for; input its turn held on the card still needs that run.
+          if (!answerStartsNoRun(answered) || (answered.sourceRunId && await cardHoldsUnsettledInput(tx as unknown as Db,
+            { companyId: issue.companyId, cardId: row.id, runId: answered.sourceRunId }))) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+            await tx
+              .insert(issueQuestionResponseDeliveries)
+              .values(questionResponseDeliveryValues(answered));
+          }
           const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
             tx as unknown as Db,
             {

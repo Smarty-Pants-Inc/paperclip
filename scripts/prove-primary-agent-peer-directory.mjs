@@ -3,7 +3,7 @@
 //
 // It drives a running Paperclip server through its HTTP API only, with real agent API keys and a real running run.
 // Use a throwaway instance: it creates a TEST company with made-up people and writes only there. The people are
-// inserted straight into the instance's database, as the fork's browser tests do (tests/e2e/admin-sets-primary.fork.spec.ts).
+// inserted straight into the instance's database, as the fork's browser tests do (tests/e2e/admin-sets-primary.fork.journey.ts).
 //
 // Start a throwaway local server from this checkout, then run the proof from the repository root:
 //   PAPERCLIP_LOCAL_OPERATOR_CREDENTIAL=off PAPERCLIP_HOME=$(mktemp -d) PAPERCLIP_INSTANCE_ID=proof PORT=3199 \
@@ -99,7 +99,7 @@ try {
   log("A primary agent reads the list", { status: a.status, entries: Array.isArray(a.body) ? a.body.length : null,
     exactlyBeaAndHerPrimaryAgentWithNoChatId: exactList });
   expectStatus("list as a primary agent", a.status, 200);
-  if (a.status === 200) check(exactList, "the list is exactly Bea and her primary agent, with no chat id");
+  if (a.status === 200) check(exactList, "the list is exactly Bea and her primary agent, with no chat id while she has no chat");
   const b = await list(workerKey);
   log("A worker reads the list", { status: b.status });
   expectStatus("list as a worker", b.status, 403);

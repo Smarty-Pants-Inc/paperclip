@@ -49,6 +49,8 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
 });
 import { WARM_IDLE_CLOSE_MAX_RETRIES, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   readNativeSessionIdleWork, warmIdleCloseRetryTiming } from "./native-session-executor.js";
+import { RemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { assertNativeRunnerCheckpointOwner, registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { readStoredTaskRecords, warmCloseFailureEvents, withoutWarmCloseFailureRecords } from "./native-warm-stored-records.fork.test-support.js";
 
@@ -61,7 +63,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
   async function idleOwnerSupersededBySuccessor(label: string, successorKind: Successor, idleTimeoutMs: number,
-    options: { transientCloseFailures?: number } = {}) {
+    options: { transientCloseFailures?: number; lastingCloseFailure?: Error; successorLater?: boolean } = {}) {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
     const [contract] = await fixture.db.select().from(completionContracts).where(and(
@@ -97,6 +99,10 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
     let completedCloses = 0;
     transport.close = async () => {
       if (closeSettles) return;
+      if (options.lastingCloseFailure) {
+        closeFailures.push(String(options.lastingCloseFailure));
+        throw options.lastingCloseFailure;
+      }
       if (transientCloseFailures > 0) {
         transientCloseFailures -= 1;
         closeFailures.push("Error: injected transient close failure");
@@ -155,7 +161,7 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
       .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, fixture.runId))).returning();
     expect(finalized.resultId).not.toBeNull();
     const successorRunId = randomUUID(), successorRunner = randomUUID();
-    if (successorKind !== "none") await insertSuccessor();
+    if (successorKind !== "none" && !options.successorLater) await insertSuccessor();
     async function insertSuccessor() {
     await fixture.db.insert(heartbeatRuns).values({ id: successorRunId, companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: fixture.issueId, invocationSource: "automation", triggerDetail: "system", contextSnapshot: { issueId: fixture.issueId },
@@ -202,7 +208,13 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         return checkpoint && { runId: checkpoint.runId, predecessor: checkpoint.predecessor,
           recoveryEvidence: checkpoint.recoveryEvidence, records: Object.fromEntries(checkpoint.records) };
       },
-      successorRunId,
+      successorRunId, startSuccessor: insertSuccessor,
+      saveStopReceipt: async () => {
+        const lease = { id: randomUUID(), companyId, heartbeatRunId: fixture.runId, provider: "fixture", providerLeaseId };
+        await fixture.db.insert(environmentLeases).values({ ...lease, environmentId, issueId: fixture.issueId, status: "expired",
+          leasePolicy: "reuse_by_environment", releasedAt: new Date(), cleanupStatus: "success",
+          metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId, state: "stopped" }) } });
+      },
       successorLease: () => fixture.db.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, successorRunId))),
       successorRun: () => fixture.db.select().from(heartbeatRuns).where(and(
@@ -261,6 +273,30 @@ describeEmbeddedPostgres("idle warm owner whose ownership moved to a successor",
         await owner.release();
       }
     }, 45_000);
+
+  realProcessIt.each(["a later run's own Runner", "a stop receipt"])("asks only the database for an owner whose close returns its first failure again, once the retries are over: %s ends the wait", async ending => {
+    Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 300, backoffMaxMs: 400 });
+    // As the real transport does: the same failure each time, whatever happens in the sandbox.
+    const lastingCloseFailure = new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_runner_id_missing" });
+    const owner = await idleOwnerSupersededBySuccessor(`WARM-ASKS-DATABASE-${ending === "a stop receipt"}`, "own_runner", 1_000, { lastingCloseFailure, successorLater: true });
+    const closes = (count: number) => vi.waitFor(() => expect(owner.closeFailures.length).toBeGreaterThanOrEqual(count),
+      { timeout: 20_000, interval: 20 });
+    try {
+      await vi.waitFor(() => expect(owner.sandboxCommands.join("\n")).toContain("paperclip-runner-session-inspect"), { timeout: 10_000 });
+      // The first close, its three fast retries and one round more: from then on the sandbox is left alone.
+      await closes(1 + WARM_IDLE_CLOSE_MAX_RETRIES + 1);
+      const before = owner.sandboxCommands.length;
+      await closes(1 + WARM_IDLE_CLOSE_MAX_RETRIES + 5);
+      expect(owner.sandboxCommands.slice(before)).toEqual([]);
+      expect(readNativeSessionIdleWork(), "nothing gives the owner up").toBe("present");
+      // What the database learns still ends the wait.
+      await (ending === "a stop receipt" ? owner.saveStopReceipt() : owner.startSuccessor());
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 10_000, interval: 50 });
+      expect(owner.sandboxCommands.slice(before)).toEqual([]);
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
 
   realProcessIt("closes an owner whose idle close failed past its fast retries once the fault clears", async () => {
     Object.assign(warmIdleCloseRetryTiming, { retryMs: 200, backoffStartMs: 500, backoffMaxMs: 2_000 });

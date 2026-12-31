@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
   assets,
   heartbeatRuns,
@@ -7,11 +7,12 @@ import {
   recordAttachments,
   recordDatabasePermissions,
   recordDatabases,
+  records,
   runnerApiResponseReservations,
   type Db,
   type RecordDatabasePermissionRow,
 } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
+import { isUuidLike, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { canActorReadHeartbeatRun } from "./heartbeat-run-privacy.js";
 import {
@@ -19,6 +20,10 @@ import {
   resolveRecordServiceActorFromAuthorizationActor,
   toAuthorizationActorForRecords,
 } from "./records/common.js";
+import {
+  isLowTrustRecordScopeAllowed,
+  shouldRedactQuarantinedRecordForActor,
+} from "./records/trust-policy.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -31,6 +36,19 @@ export async function isRunnerApiResponseAsset(db: Pick<Db, "select">, asset: As
   if (namespace(asset) === "runner-api") return true;
   return !!(await db.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations)
     .where(and(eq(runnerApiResponseReservations.assetId, asset.id), eq(runnerApiResponseReservations.companyId, asset.companyId))).limit(1))[0];
+}
+
+/** Fork: a file of a person's private link thread, attached to it or uploaded for it, whatever else names the file. */
+export async function isLinkThreadAsset(db: Pick<Db, "select">, asset: Asset): Promise<boolean> {
+  const parts = asset.objectKey.split("/");
+  const sourceIssueId = namespace(asset) === "issues" ? (parts[1] === "assets" ? parts[3] : parts[2]) : undefined;
+  return !!(await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, asset.companyId), eq(issues.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND),
+    or(
+      sourceIssueId && isUuidLike(sourceIssueId) ? eq(issues.id, sourceIssueId) : undefined,
+      sql`exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${asset.companyId} and ${issueAttachments.assetId} = ${asset.id} and ${issueAttachments.issueId} = ${issues.id})`,
+    ),
+  )).limit(1))[0];
 }
 
 export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor, asset: Asset): Promise<boolean> {
@@ -75,9 +93,11 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     db
       .select({
         database: recordDatabases,
+        recordSourceTrust: records.sourceTrust,
       })
       .from(recordAttachments)
       .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+      .leftJoin(records, eq(records.id, recordAttachments.recordId))
       .where(
         and(
           eq(recordAttachments.assetId, asset.id),
@@ -149,15 +169,12 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     if (boundDatabases.length === 0) {
       if (actor.type === "agent") {
         const recordActor = await getRecordActor();
-        if (
-          !(
-            await access.decide({
-              actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
-              action: "company_scope:read",
-              resource: { type: "company", companyId: asset.companyId },
-            })
-          ).allowed
-        ) {
+        const scopeDecision = await access.decide({
+          actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
+          action: "company_scope:read",
+          resource: { type: "company", companyId: asset.companyId },
+        });
+        if (!isLowTrustRecordScopeAllowed(recordActor, scopeDecision)) {
           return false;
         }
       }
@@ -182,17 +199,15 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
           ),
         ),
     ]);
-    if (
-      actor.type === "agent" &&
-      !(
-        await access.decide({
-          actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
-          action: "company_scope:read",
-          resource: { type: "company", companyId: asset.companyId },
-        })
-      ).allowed
-    ) {
-      return false;
+    if (actor.type === "agent") {
+      const scopeDecision = await access.decide({
+        actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
+        action: "company_scope:read",
+        resource: { type: "company", companyId: asset.companyId },
+      });
+      if (!isLowTrustRecordScopeAllowed(recordActor, scopeDecision)) {
+        return false;
+      }
     }
 
     const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
@@ -202,14 +217,19 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       permsByDbId.set(p.databaseId, list);
     }
 
-    const canReadAtLeastOne = boundDatabases.some(
-      (database) =>
-        evaluateEffectivePermissions(
-          recordActor,
-          database,
-          permsByDbId.get(database.id) ?? [],
-        ).read,
-    );
+    const canReadAtLeastOne = recBindings.some((binding) => {
+      if (!binding.database) return false;
+      const canReadDb = evaluateEffectivePermissions(
+        recordActor,
+        binding.database,
+        permsByDbId.get(binding.database.id) ?? [],
+      ).read;
+      if (!canReadDb) return false;
+      if (shouldRedactQuarantinedRecordForActor(binding.recordSourceTrust, recordActor)) {
+        return false;
+      }
+      return true;
+    });
     if (!canReadAtLeastOne) return false;
   }
 

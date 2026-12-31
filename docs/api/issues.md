@@ -304,6 +304,16 @@ POST /api/issues/{issueId}/release
 
 Releases your ownership of the task.
 
+## Delete Task
+
+```
+DELETE /api/issues/{issueId}
+```
+
+Deletes the task for good, with its messages, question cards, files, documents and work products. To close a task and keep all of that, set its status to `cancelled` instead.
+
+An agent that may change the task can delete it only while none of these is on it and it has no run. Otherwise the server answers `403` with `details.code` `task_record_kept`, names what it found in `details.kept`, and changes nothing. The usual checks for changing a task come first, so an agent can get their answer instead, for example `401` for a task in progress without a run id. A person's delete has no check of the record.
+
 ## Retry a Stopped Task (Board, or an Agent with a Retry Grant)
 
 ```
@@ -319,6 +329,8 @@ Saves a Retry request for the task's latest stopped run. The same `idempotencyKe
 - `202` with `accepted: true`: admission took the request, or admission is still running after five seconds and continues after the answer.
 - `200` with `accepted: false` and `refused: { reason, message }`: admission refused the request for a reason that another click cannot change. `message` is the text that the task view shows. The request stays saved. If its reason clears later, it starts by itself.
 - `200` with `accepted: false` and `stale: true`: `observedRunId` is no longer the task's latest run. Read the task again.
+
+When the file storage doesn't have the task's saved files and a person has to decide, `presentation.savedFilesMissing` says so in plain words. A Retry then looks for the files again and gives nothing up. Add `"withoutSavedFiles": true` to go on without them. Only a person's own signed-in session can choose that. With an API key, or from an agent, the server only looks again.
 
 Every answer includes `presentation`, the task's current interruption state.
 
@@ -473,7 +485,7 @@ Supported `kind` values:
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
 - `request_decision_view`: (experimental, requires `enableInteractiveDecisionViews`) render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer. Creating new `request_decision_view` interactions returns `404` when disabled; existing cards remain readable, resolvable, and cancellable.
 
-Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` on confirmations or reviews when an agent must not decide (agents cannot set `human_only` or `board_only` on `ask_user_questions`; omit `resolverPolicy` for agent questions). Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
+Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, except that an agent's `ask_user_questions` on a task created by or assigned to a person inherits `human_only` unless the agent explicitly supplies a resolver policy or addresses the question to another agent (`addresseeAgentId`). A card keeps the policy it was created with, and a repeated create with the same `idempotencyKey` and no policy returns it, also after the person has left the task. Use `not_creator` when independent review is required and `human_only` on confirmations or reviews when an agent must not decide (agents cannot set `human_only` or `board_only` on `ask_user_questions`; omit `resolverPolicy` for agent questions). Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
 The server snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, plus their provenance and source, when the interaction is created. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance`, keyed by kind, with optional `defaultPolicy` and `cap`; governance may narrow but never widen the requested audience. Historical rows whose explicit-vs-default provenance cannot be proved retain their restrictions: legacy `board_or_agents` semantics migrate to `not_creator`, and legacy `board_only` semantics migrate to `human_only`.
 

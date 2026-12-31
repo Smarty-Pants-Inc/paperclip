@@ -221,6 +221,20 @@ export function isNativeProviderRecoveryDeadlineError(error: unknown): error is 
   return error instanceof Error && "code" in error && error.code === "native_provider_recovery_deadline";
 }
 
+/**
+ * Fork: a person's Stop while a provider is being started. The driver ends the start as soon as its Runner can be told, and notes
+ * here whether what the Runner left can be opened by the next one: it settled its state, or it was never launched.
+ */
+export class ProviderStartStoppedError extends Error {
+  readonly code = "native_provider_start_stopped";
+  conversationSettled = false;
+
+  constructor() {
+    super("native_session_cancelled");
+    this.name = "ProviderStartStoppedError";
+  }
+}
+
 /** An authenticated, exactly bound runner event failed permanent integrity checks. */
 export class NativeSessionProtocolIntegrityError extends Error {
   readonly code = "native_event_replay_conflict";
@@ -418,6 +432,19 @@ export class NativeProviderSideEffectPendingError extends Error {
   }
 }
 
+/**
+ * Fork: the turn's start asked this session for something it can never do, so
+ * nothing was sent to the provider. The same start meets the same refusal:
+ * the run ends here, and only a change by a person makes another start useful.
+ */
+export class NativeTurnStartRefusedError extends Error {
+  readonly code = "native_turn_start_refused";
+  constructor(message: string, readonly refusal: { kind: "collaboration_mode"; requested: "default" | "plan" } | { kind: "turn_reasoning" }) {
+    super(message);
+    this.name = "NativeTurnStartRefusedError";
+  }
+}
+
 /** The provider failed to start while resuming the saved session: killed by a
  * signal, no answer inside the startup bound, or ended before it answered
  * (providerCrash.kind). The saved session is intact and is not replaced: the
@@ -427,6 +454,14 @@ export class NativeProviderProcessCrashedError extends Error {
   constructor(reason: string, readonly providerCrash: NativeProviderCrashRecord | null = null) {
     super(`native_session_recovery_failed: ${reason}`);
     this.name = "NativeProviderProcessCrashedError";
+  }
+}
+
+/** Fork: a Stop was delivered, and within its limit the Runner didn't say that the turn has ended. */
+export class NativeStoppedTurnUnansweredError extends Error {
+  constructor() {
+    super("native_stopped_turn_unanswered");
+    this.name = "NativeStoppedTurnUnansweredError";
   }
 }
 
@@ -444,8 +479,8 @@ export type NativeNotificationTransportFailureCode = typeof NATIVE_ADOPTED_RUNNE
 
 /** A notification-transport failure carrying a typed code alongside its human message. */
 export class NativeNotificationTransportFailure extends Error {
-  constructor(readonly code: NativeNotificationTransportFailureCode, message: string) {
-    super(message);
+  constructor(readonly code: NativeNotificationTransportFailureCode, message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "NativeNotificationTransportFailure";
   }
 }

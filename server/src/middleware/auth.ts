@@ -1,5 +1,6 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import { onPrimaryAgentLinkMembershipChanged } from "../services/primary-agent-links.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
 import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
@@ -26,7 +27,8 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
-import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
+import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/terminal-status.js";
+import { callersLinkThread, loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
@@ -35,6 +37,7 @@ import { localOperatorCredential, type LocalOperatorCredential } from "./local-o
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
 import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
+import { seedActorAuthorizationContext } from "../services/authorization-read-scope.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 import { notifyChatCompanyAuthorityChange } from "../services/chat-run-milestone-notifications.js";
@@ -91,8 +94,12 @@ function invalidAgentTokenMessage(token: string) {
 }
 
 const agentAuthenticationFields = {
+  id: agents.id,
   companyId: agents.companyId,
+  role: agents.role,
   status: agents.status,
+  reportsTo: agents.reportsTo,
+  permissions: agents.permissions,
   lifecycleHolds: agents.lifecycleHolds,
 };
 
@@ -311,6 +318,13 @@ const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}
 
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
+/** Fork: a key names its run in a header. The link thread that run works on, when it is this agent's run in this company; otherwise none. */
+async function linkThreadOfRun(db: Db, input: { companyId: string; agentId: string; runId: string | undefined }): Promise<string | null> {
+  if (!input.runId || !isUuidLike(input.runId)) return null;
+  const [run] = await loadAgentRunAuthentication(db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId });
+  return callersLinkThread(run);
+}
+
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
   const touchAgentApiKey = createDebouncedKeyToucher((keyId) =>
@@ -498,14 +512,15 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
 
       const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
       const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
-      const [agentRecord, [identityRun]] = await Promise.all([
-        loadAgentAuthentication(db, claims.sub),
-        runHeaderMismatch ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
-          runId: claims.run_id,
-          companyId: claims.company_id,
-          agentId: claims.sub,
-        }),
-      ]);
+      const agentReadAt = Date.now();
+      const agentReadPromise = loadAgentAuthentication(db, claims.sub);
+      const runReadAt = Date.now();
+      const runReadPromise = runHeaderMismatch || !isUuidLike(claims.run_id) ? Promise.resolve([]) : loadAgentRunAuthentication(db, {
+        runId: claims.run_id,
+        companyId: claims.company_id,
+        agentId: claims.sub,
+      });
+      const [agentRecord, [identityRun]] = await Promise.all([agentReadPromise, runReadPromise]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -544,9 +559,15 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      if (agentRunWritesRevoked(identityRun)
-        && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-        const conversation = identityRun?.contextSnapshot?.conversationMode === true;
+      if (!identityRun) {
+        next(unauthorized("Agent run is missing or belongs to another company; obtain fresh credentials and retry"));
+        return;
+      }
+
+      const isReadMethod = ["GET", "HEAD", "OPTIONS"].includes(req.method);
+      const runIsActiveStatus = isHeartbeatRunRuntimeStatusActive(identityRun.status);
+      if (agentRunWritesRevoked(identityRun) && (!isReadMethod || !runIsActiveStatus)) {
+        const conversation = identityRun.contextSnapshot?.conversationMode === true;
         if (agentRunSupersededByFreshContinuation(identityRun)) {
           _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
           return;
@@ -555,10 +576,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
-      if (identityRun) {
-        Object.assign(identityRun, await resolveRequestRunIdentity(db,
-          { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
+      if (!runIsActiveStatus) {
+        next(unauthorized("Agent run is no longer active; obtain fresh credentials and retry"));
+        return;
       }
+      Object.assign(identityRun, await resolveRequestRunIdentity(db,
+        { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
       if (claims.authorizing_user_id) {
         // This signed projection exists only for internal native tools. Recheck
         // the admitted run and current immutable binding on every API call.
@@ -605,8 +628,38 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ...(claims.authorizing_user_id ? { authorizingUserId: claims.authorizing_user_id } : {}),
         identityContextId: identityRun?.activeIdentityContextId ?? null,
         onBehalfOfMemberships,
+        linkThreadId: callersLinkThread(identityRun),
         source: "agent_jwt",
       };
+      if (
+        typeof agentRecord.id === "string"
+        && typeof agentRecord.role === "string"
+        && "permissions" in agentRecord
+      ) {
+        seedActorAuthorizationContext(req.actor, {
+          db,
+          agent: {
+            id: agentRecord.id,
+            companyId: agentRecord.companyId,
+            role: agentRecord.role,
+            status: agentRecord.status,
+            reportsTo: agentRecord.reportsTo ?? null,
+            permissions: agentRecord.permissions,
+            readAt: agentReadAt,
+          },
+          ...(!runHeaderMismatch && (!identityRun || "executionPolicy" in identityRun)
+            ? {
+                runPolicy: {
+                  runId: claims.run_id,
+                  companyId: claims.company_id,
+                  agentId: claims.sub,
+                  executionPolicy: identityRun?.executionPolicy ?? null,
+                  readAt: runReadAt,
+                },
+              }
+            : {}),
+        }, _res);
+      }
       next();
       return;
     }
@@ -658,6 +711,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         userId: responsibleUserId,
       }),
       runId: runIdHeader || undefined,
+      linkThreadId: await linkThreadOfRun(db, { companyId: key.companyId, agentId: key.agentId, runId: runIdHeader }),
       source: "agent_key",
     };
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {
@@ -839,6 +893,10 @@ async function resolveCloudTenantActorOnce(
         if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
           await notifyChatCompanyAuthorityChange(tx, { companyId });
           await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
+        }
+        // Reactivation advances the person's link history; it never clears a stored end.
+        if (existing && existing.status !== "active") {
+          await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
         }
         return tx
           .insert(companyMemberships)

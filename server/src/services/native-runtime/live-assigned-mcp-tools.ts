@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { hashToolValue } from "../tool-content-guards.js";
 import type { RunToolBinding, ToolGatewayService } from "../tool-gateway.js";
-import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
+import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, isPullRequestRead, getAssignedMcpGateway, type AssignedMcpTools } from "./assigned-mcp-tools.js";
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
 const reference = z.string().min(1).max(4096);
@@ -100,6 +100,9 @@ export function createLiveAssignedMcpTools(input: {
 
   return {
     hasCustomByteBudget: budget.toolCatalog?.maxBytes != null || budget.toolCatalog?.bridge != null,
+    async discoverDirectTools() {
+      if (!deferred) await catalog.discover(budget);
+    },
     async prepareDirectTools(reserved) {
       if (deferred) return;
       const normalizedReserved = directRefs.size > 0
@@ -119,7 +122,9 @@ export function createLiveAssignedMcpTools(input: {
     get directToolNames() { return [...directRefs.keys()]; },
     get catalogDigest() {
       // References are randomized and run-bound. Compare stable operation identities instead.
-      return hashToolValue(["live.v1", budget, deferred,
+      // Fork: the room that a turn's own words take is no part of the catalog. Where it changes what fits, the actions differ. (A message of a
+      // start that fell goes along with the next one: two criteria instead of one, and the warm process was given up for that.)
+      return hashToolValue(["live.v1", { ...budget, reservedRunAttachBytes: undefined }, deferred,
         [...(selected?.actions ?? [])].map(([name, t]) => [name, t.catalogEntryId, t.operationDigest])]);
     },
     deferDirectTools() {
@@ -142,13 +147,17 @@ export function createLiveAssignedMcpTools(input: {
       if (call.tool === SEARCH_TOOL) {
         const { query, cursor, limit, schemaTool, schemaOffset } = search.parse(call.arguments);
         if (schemaTool !== undefined) {
-          if (query || cursor !== undefined || limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+          if (query) throw new Error('assigned_mcp_tool_invalid_arguments: With schemaTool, set query to "".');
+          if (cursor !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit cursor.");
+          if (limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit limit.");
           return gateway.readRunToolSchema({
             ...await catalog.authenticate(), ref: schemaTool, schemaOffset: schemaOffset ?? 0,
             maxCharacters: onDemand ? 16 * 1024 : undefined,
           });
         }
-        if (schemaOffset !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+        if (schemaOffset !== undefined) {
+          throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset requires schemaTool. Omit schemaOffset to search.");
+        }
         return gateway.searchRunTools({
           ...await catalog.authenticate(), query, cursor, limit, directToolRefs: directRefs,
           maxBytes: onDemand ? 32 * 1024 : undefined,
@@ -159,16 +168,18 @@ export function createLiveAssignedMcpTools(input: {
       const ref = wrapped?.ref ?? direct?.ref;
       if (!ref) throw new Error("assigned_mcp_tool_unknown");
       const { sessionToken } = await catalog.authenticate();
-      let review = false;
+      let review = false, pullRequestRead = false;
       return executeAssignedAction(() => gateway.executeTool({
         sessionToken, tool: direct?.name ?? wrapped?.name, parameters: wrapped?.arguments ?? call.arguments,
         runTarget: {
-          ...binding, ref, deliveredInstructions,
+          // Fork: only a listed direct name uses a server-owned reference. A wrapper's ref is always the caller's.
+          ...binding, ref, deliveredInstructions, preparedDirect: wrapped ? undefined : direct,
           onResolved(tool) {
             review = tool.providerType === "paperclip_github_chat" && tool.upstreamToolName === "submit_review";
+            pullRequestRead = isPullRequestRead(tool); // Fork
           },
         },
-      }), onDemand, () => review);
+      }), onDemand, () => review, () => pullRequestRead);
     },
     close: catalog.close,
   };

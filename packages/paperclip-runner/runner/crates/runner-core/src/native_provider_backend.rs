@@ -29,6 +29,7 @@ fn check_initial_catalog(command: &Command) -> Result<(), DurableRunnerError> {
         .and_then(Value::as_str)
     {
         Some("aws_agentcore") => crate::aws_agentcore_provider::MAX_AGENTCORE_TOOLS,
+        Some("azure_foundry") => crate::azure_foundry_provider::MAX_AZURE_FOUNDRY_TOOLS,
         Some("claude_managed") => crate::claude_managed_provider::MAX_REMOTE_TOOLS,
         Some("codex" | "acpx" | "cursor_cloud" | "opencode") => {
             crate::provider_bridge::MAX_AUTHORIZED_TOOLS
@@ -215,6 +216,8 @@ pub struct NativeProviderCommandExecutor {
     credentials: CredentialObserver,
     attachments: AttachmentDownloads,
     attachment_result: Option<PolledEvent>,
+    /// Fork: for the next command, see `watch_for_stop`.
+    stop_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl NativeProviderCommandExecutor {
@@ -224,6 +227,7 @@ impl NativeProviderCommandExecutor {
         Self {
             attachments: AttachmentDownloads::new(&state_dir),
             attachment_result: None,
+            stop_signal: None,
             state_dir,
             config: config.clone(),
             selected: None,
@@ -403,7 +407,7 @@ impl NativeProviderCommandExecutor {
                 &self.state_dir,
                 &self.config,
             )),
-            "claude_managed" | "aws_agentcore" => SelectedExecutor::Managed(
+            "claude_managed" | "aws_agentcore" | "azure_foundry" => SelectedExecutor::Managed(
                 ManagedProviderCommandExecutor::with_runner_config(&self.state_dir, &self.config),
             ),
             _ => {
@@ -417,6 +421,10 @@ impl NativeProviderCommandExecutor {
 }
 
 impl CommandExecutor for NativeProviderCommandExecutor {
+    fn watch_for_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.stop_signal = Some(stop); // Fork: handed on once the executor is known.
+    }
+
     fn host_park_ready(&mut self) -> Result<bool, DurableRunnerError> {
         // Observe credentials without selecting or restoring a provider.
         self.credentials.poll(true)?;
@@ -549,6 +557,12 @@ impl CommandExecutor for NativeProviderCommandExecutor {
                 | "run.cancel"
         ) {
             let _ = self.credentials.poll(true);
+        }
+        // Fork: the first command selects the executor, so it gets the signal here.
+        if let (Some(stop), Some(SelectedExecutor::LocalFacade(executor))) =
+            (self.stop_signal.take(), self.selected.as_mut())
+        {
+            executor.watch_for_stop(stop);
         }
         let mut result = self
             .selected

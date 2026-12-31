@@ -1,4 +1,5 @@
 import { randomUUID, createHash, generateKeyPairSync } from "node:crypto";
+import { inspect } from "node:util";
 import { eq, sql } from "drizzle-orm";
 import {
   createDb,
@@ -17,7 +18,9 @@ import {
 } from "@aws-sdk/client-s3";
 import { createS3StorageProvider } from "../../storage/s3-provider.js";
 import { createObjectRunLogStore } from "../object-run-log-store.js";
-import { createNativeRunLogExporter, formatNativeRunLogEvent } from "./native-run-log-export.js";
+import { createNativeRunLogExporter, formatNativeRunLogEvent, nativeRunLogPrefixCursor } from "./native-run-log-export.js";
+import type { RunLogHandle } from "../run-log-store.js";
+import { logger } from "../../middleware/logger.js";
 import { recoverSettledNativeRunLog, readRecoverableRunLog } from "./native-run-log-recovery.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -470,5 +473,38 @@ describe.skipIf(!url || !endpoint)("native run log source recovery", () => {
     await rejected;
     expect((await read).content.trim().split("\n")).toHaveLength(1);
     await a.finalize(h);
+  });
+});
+
+// Needs no database or object store: the proof write is a stub, and an empty log never reads either. So it runs in every
+// CI job that runs this file, unlike the gated suite above.
+describe("native run log source proof warning", () => {
+  it("logs an unrecorded source proof by the error's name and code only, never its message or cause", async () => {
+    const credentialed = "https://AKIAFORKPROOF:proof-secret-token@run-logs.example.test/log";
+    const sdkError = Object.assign(new Error(`PutObject ${credentialed} was refused`), {
+      name: "S3ServiceException",
+      code: "AccessDenied",
+      cause: new Error(`request to ${credentialed}`),
+    });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      const cursor = await nativeRunLogPrefixCursor({
+        db: {} as Db,
+        companyId: randomUUID(),
+        runId: randomUUID(),
+        store: { recordVerifiedSourcePrefix: async () => { throw sdkError; } },
+        handle: { store: "local_file", logRef: "proof-log", initialBytes: 0, initialSourceCursor: 0 } as RunLogHandle,
+        redactChunks: chunk => [chunk],
+      });
+      expect(cursor).toBe(0);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const logged = inspect(warn.mock.calls[0], { depth: 10 });
+      expect(logged).not.toContain("proof-secret-token");
+      expect(logged).not.toContain("AKIAFORKPROOF");
+      expect(logged).toContain("S3ServiceException");
+      expect(logged).toContain("AccessDenied");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

@@ -16,7 +16,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "configuration_mentions" | "configuration_github_identity" | "configuration_secrets"
   | "configuration_ai_runtime" | "configuration_skills" | "configuration_skills_adopted" | "configuration_connector_assignments"
   | "configuration_connector_skills" | "configuration_connector_delivery"
-  | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context"
+  | "configuration_mcp_skills" | "configuration_mcp_skill_bundles" | "configuration_mcp_app_context" | "configuration_github_review_opening"
   | "configuration_connection_instructions" | "configuration_connection_health" | "configuration_connection_instruction_read" | "configuration_agent_identity"
   | "workspace_source_resolution" | "workspace_verification" | "workspace_plugin_prepare"
   | "workspace_provision_policy"
@@ -37,7 +37,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "workspace_project_repositories"
   | "workspace_recovery_root"
   | "github_access" | "github_access_bridge" | "github_access_probe" | "github_access_launchers" | "wake_binding" | "backend_setup" | "connector_assignments"
-  | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
+  | "assigned_mcp" | "tool_authority" | "tool_selection" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
@@ -52,10 +52,9 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection";
 
 export type ExecutionPhase =
-  | "skills.inventory" | "skills.inventory.wait" | "skills.inventory.bundled" | "skills.inventory.releases"
-  | "skills.inventory.folders" | "skills.inventory.local_sources" | "skills.rows"
-  | "skills.cache.acquire" | "skills.version.read" | "skills.repository.read"
-  | "skills.version.verify" | "skills.version.materialize" | "skills.consume"
+  | "skills.rows"
+  | "skills.repository.read"
+  | "skills.version.materialize" | "skills.consume"
   | "workspace.transaction" | "workspace.transaction.entry" | "workspace.transaction.commit" | "workspace.transaction.rollback"
   | "workspace.identity_read" | "workspace.row_lock" | "workspace.provenance" | "workspace.notification" | "workspace.write"
   | "workspace.sources" | "workspace.sources.canonicalize" | "workspace.sources.inventory" | "workspace.sources.alias_scan"

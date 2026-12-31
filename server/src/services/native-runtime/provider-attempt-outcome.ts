@@ -2,6 +2,7 @@ import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents } from "@paperclipai/db";
 import { PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
+import { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-event-types.fork.js";
 
 /**
  * Work-based attempt budgets (durable-ownership plan, section F).
@@ -28,8 +29,7 @@ export type ProviderAttemptOutcome =
   | "provider_started_without_progress"
   | "provider_progressed";
 
-export const PROVIDER_TURN_ACCEPTED_EVENT_TYPES = ["turn.accepted", "turn.started"] as const;
-export const PROVIDER_PROGRESS_EVENT_TYPES = ["tool.execution.completed", "item.completed"] as const;
+export { PROVIDER_PROGRESS_EVENT_TYPES, PROVIDER_TURN_ACCEPTED_EVENT_TYPES };
 
 /**
  * Uncharged restarts are still bounded: from this controller generation on
@@ -86,8 +86,10 @@ export async function providerAttemptWindowStart(
  */
 export async function readProviderAttemptOutcome(
   tx: Pick<Db, "select">,
-  input: { runId: string; sinceSeq: number; adoptedProviderWork?: boolean },
+  input: { runId: string; sinceSeq: number; adoptedProviderWork?: boolean; companyId?: string },
 ): Promise<ProviderAttemptOutcome> {
+  // Fork: a continuation can only use its own company's work evidence.
+  const company = input.companyId === undefined ? undefined : eq(heartbeatRunEvents.companyId, input.companyId);
   const workTurnId = sql`${heartbeatRunEvents.payload} -> 'prpEvent' ->> 'turnId'`;
   const acceptedFrom = input.adoptedProviderWork ? 0 : input.sinceSeq;
   const [work] = await tx
@@ -95,12 +97,13 @@ export async function readProviderAttemptOutcome(
     .from(heartbeatRunEvents)
     .where(and(
       eq(heartbeatRunEvents.runId, input.runId),
-      gt(heartbeatRunEvents.seq, input.sinceSeq),
+      gt(heartbeatRunEvents.seq, input.sinceSeq), company,
       inArray(heartbeatRunEvents.eventType, [...PROVIDER_PROGRESS_EVENT_TYPES]),
       sql`coalesce(${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'kind', '') <> 'usage'`,
       // The inner alias hides the table name, so unqualified outer references
       // below resolve to the outer completed-work row.
       sql`exists (select 1 from ${heartbeatRunEvents} as accepted_turn where accepted_turn.run_id = ${input.runId}
+        ${input.companyId === undefined ? sql`` : sql`and accepted_turn.company_id = ${input.companyId}`}
         and accepted_turn.seq > ${acceptedFrom} and accepted_turn.seq < ${heartbeatRunEvents.seq}
         and accepted_turn.event_type in (${sql.join(PROVIDER_TURN_ACCEPTED_EVENT_TYPES.map(type => sql`${type}`), sql`, `)})
         and accepted_turn.payload -> 'prpEvent' ->> 'turnId' = ${workTurnId})`,
@@ -113,7 +116,7 @@ export async function readProviderAttemptOutcome(
     .from(heartbeatRunEvents)
     .where(and(
       eq(heartbeatRunEvents.runId, input.runId),
-      gt(heartbeatRunEvents.seq, input.sinceSeq),
+      gt(heartbeatRunEvents.seq, input.sinceSeq), company,
       inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_ACCEPTED_EVENT_TYPES]),
     ))
     .limit(1);

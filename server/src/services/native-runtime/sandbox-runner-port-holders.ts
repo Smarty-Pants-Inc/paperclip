@@ -167,7 +167,7 @@ type RunnerStart = { holder: SandboxRunnerHolder; boot: string; ticks: bigint };
  * (`linux:<boot id>:<start ticks>` in its identity), and the sandbox's current boot. Null when the
  * record cannot be read whole, names no Runner, or names one whose start it does not carry.
  */
-async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<{ starts: RunnerStart[]; current: string } | null> {
+async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string, allowEmpty = false): Promise<{ starts: RunnerStart[]; current: string } | null> {
   const listed = await runner.execute({
     command: "sh",
     args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-boot-proof", runtimeRoot, ""],
@@ -182,7 +182,7 @@ async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot
   if (!end || Number(end[1]) !== count || createHash("sha256").update(rows).digest("hex") !== end[2]) return null;
   // A row that does not parse is a Runner whose start this cannot read: it proves nothing.
   const holders = parseSandboxRunnerHolders(rows);
-  if (holders.length === 0 || holders.length !== count) return null;
+  if ((!allowEmpty && holders.length === 0) || holders.length !== count) return null;
   const boot = await runner.execute({ command: "cat", args: ["/proc/sys/kernel/random/boot_id"], bypassSession: true, timeoutMs: 10_000 })
     .catch(() => null);
   const current = boot && !boot.timedOut && boot.exitCode === 0 ? boot.stdout.trim().toLowerCase() : "";
@@ -203,10 +203,31 @@ async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot
  * brings back. False when the record cannot be read whole, names no Runner, or names one without a boot
  * or on the current boot: then a Runner, or a tool it started, may still be writing the files.
  */
-export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<boolean> {
-  const read = await readRunnerStarts(runner, runtimeRoot);
-  return read !== null && read.starts.every(start => start.boot !== read.current);
+export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string,
+  expected?: CheckedIdleRunner & { missing: boolean }): Promise<boolean> {
+  const read = await readRunnerStarts(runner, runtimeRoot, expected?.missing);
+  if (!read || !read.starts.every(start => start.boot !== read.current)) return false;
+  if (!expected) return true;
+  // Fork: the idle close belongs to one exact predecessor, never to a
+  // different Runner merely because its marker survived a reboot.
+  const match = read.starts.find(({ holder }) => holder.identityPath === expected.identityPath)?.holder;
+  if (!expected.missing) return Boolean(match && match.idle && match.runId === expected.runId && match.nonce === expected.nonce
+    && match.runnerInstanceId === expected.runnerInstanceId && match.pid === expected.pid
+    && match.processStartFingerprint === expected.processStartFingerprint);
+  // A marker missing on the *second* probe still has a checked start on
+  // the first probe of this acquisition. Require a different boot and prove
+  // the path stayed absent, not inaccessible, replaced or a dangling link.
+  const boot = /^linux:([^:]+):[0-9]+$/.exec(expected.processStartFingerprint)?.[1]?.toLowerCase();
+  if (match || !boot || !BOOT_ID_PATTERN.test(boot) || boot === read.current) return false;
+  const absent = await runner.execute({ command: "sh", args: ["-c",
+    'd=${1%/*}; test -d "$d" && test ! -L "$d" && test -r "$d" && test -x "$d" && test ! -L "$1" && test ! -e "$1"',
+    "paperclip-runner-marker-absent", expected.identityPath], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  return absent?.exitCode === 0 && !absent.timedOut;
 }
+
+export type CheckedIdleRunner = Omit<SandboxRunnerHolder, "idle" | "runId" | "processStartFingerprint"> & {
+  runId: string; processStartFingerprint: string;
+};
 
 const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 const LINEAGE_REAPED_ACTION = "native.runner_lineage_reaped";
@@ -239,8 +260,8 @@ const reapReasonForLog = (reason: unknown) => reason === undefined || reason ===
   : typeof reason === "string" && LINEAGE_REAP_REASONS.has(reason) ? reason : "unrecognized";
 const countForRecord = (count: unknown) => Number.isSafeInteger(count) && (count as number) >= 0 ? count as number : null;
 
-async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, args: string[]): Promise<LineageReap | null> {
-  const reaped = await runner.execute({ command: "sh", args: ["-c", script, "paperclip-runner-lineage-reap", ...args],
+async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, args: string[], label = "paperclip-runner-lineage-reap"): Promise<LineageReap | null> {
+  const reaped = await runner.execute({ command: "sh", args: ["-c", script, label, ...args],
     bypassSession: true, timeoutMs: 15_000 }).catch(() => null);
   if (!reaped || reaped.timedOut) return null;
   // A refusal exits non-zero but still prints its report.
@@ -250,6 +271,33 @@ async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, 
     journals: report.journals, signalled: report.signalled,
     remaining: Array.isArray(report.remaining)
       ? report.remaining.filter((pid): pid is number => Number.isSafeInteger(pid) && (pid as number) > 0).slice(0, 32) : [] } : null;
+}
+
+// A successful reap consumes its input before the idle save can fail. As
+// for a lost reply, retain the journal and run the verifier again, never
+// infer that the box is still idle from a previous successful report.
+export async function reapIdlePredecessor(runner: CommandManagedRuntimeRunner, input: {
+  binary: string; state: string; marker: string; pid: number; runId: string; providerLeaseId: string;
+}) {
+  const { binary, state, marker, pid, runId, providerLeaseId } = input;
+  const key = createHash("sha256").update(JSON.stringify([state, providerLeaseId, runId, marker])).digest("hex");
+  const kept = posix.join(state, "process-lineage-reaped", `idle-${key}`);
+  const result = await reapLineage(runner, LINEAGE_REAP_SCRIPT, [binary, state, String(pid), kept], "paperclip-runner-predecessor-reap");
+  if (!result || result.verified || result.reason !== "journal_unavailable") return result;
+  const [nonce, , , instance, fingerprint] = marker.split("\n");
+  const read = await readRunnerStarts(runner, posix.resolve(state, "../../.."));
+  const current = read?.starts.find(start => start.holder.identityPath === posix.join(state, "runner-process.identity"));
+  const holder = current?.holder;
+  if (!holder?.idle || current?.boot !== read?.current || holder.pid !== pid || holder.runId !== runId || holder.nonce !== nonce ||
+      holder.runnerInstanceId !== instance || holder.processStartFingerprint !== fingerprint ||
+      await probeHolder(runner, holder) !== "gone") return result;
+  // A corrupt marker or a new lineage is not a consumed journal.
+  const unchanged = [
+    'dir=$4/process-lineage; test -d "$dir" && test ! -L "$dir" && test -r "$dir" && test -x "$dir" || exit 98',
+    'for entry in "$dir"/writer-*.json "$dir"/lineage-*.json; do test ! -e "$entry" && test ! -L "$entry" || exit 98; done',
+    LINEAGE_REPLAY_SCRIPT,
+  ].join("\n");
+  return await reapLineage(runner, unchanged, [binary, kept, String(pid), state]) ?? result;
 }
 
 /**
@@ -349,23 +397,44 @@ export async function sandboxSessionRunnerExited(input: {
   return holder !== undefined && await checkHolder(input.runner, holder, "paperclip-runner-exit-check") === 45;
 }
 
+// Fork: whether this run's Runner has ended: the one its marker names, and any twin. A launch that ran twice leaves two
+// Runners and one marker, so no process of the box may carry this Runner's id, which the server knows without the marker. A box that was just woken can hide files
+// or give no answer while its disk loads. That is asked again within the bound, and is never read as an end.
+export async function sandboxRunRunnerGone(input: {
+  runner: Pick<CommandManagedRuntimeRunner, "execute">; runtimeRoot: string; sessionDirectory: string; runId: string; runnerInstanceId: string;
+}): Promise<boolean> {
+  const runner = input.runner as CommandManagedRuntimeRunner;
+  for (const deadline = Date.now() + 10_000; ;) {
+    const { holders } = await listSandboxRunnerHolders(runner, input.runtimeRoot, "");
+    const holder = holders?.find(candidate => holderSessionDirectory(candidate) === input.sessionDirectory);
+    if (holder?.runId && holder.runId !== input.runId) return false;
+    if (holder?.runId && await probeHolder(runner, holder) === "gone") {
+      const box = await inspectSandboxSessionRunner({ runner, stateDirectory: posix.dirname(holder.identityPath),
+        runnerInstanceId: input.runnerInstanceId });
+      if (box?.procfs && box.unreadableProcesses === 0 && !box.processes.some(process => process.carriesRunnerId && process.state !== "Z")) return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise(done => setTimeout(done, 500));
+  }
+}
+
 export const SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT = [
   "const fs=require('fs'),path=require('path');",
-  "const dir=process.argv[1];",
+  "const dir=process.argv[1],known=process.argv[2]||null;",
   "const readSafe=f=>{try{if(fs.lstatSync(f).isSymbolicLink())return null;return fs.readFileSync(f,'utf8')}catch{return null}};",
   "let state=null;try{const v=JSON.parse(readSafe(path.join(dir,'runner-state.json')));if(v&&typeof v==='object'&&!Array.isArray(v))state=v}catch{}",
   "const marker=(readSafe(path.join(dir,'runner-process.identity'))||'').split(String.fromCharCode(10));",
-  "const runnerId=marker[3]||null,markerPid=/^[1-9][0-9]*$/.test(marker[1]||'')?Number(marker[1]):null;",
+  "const runnerId=marker[3]||null,ids=[runnerId,...(process.argv[2]||'').split(',')].filter(Boolean),markerPid=/^[1-9][0-9]*$/.test(marker[1]||'')?Number(marker[1]):null;",
   "const str=v=>typeof v==='string'?v:null;",
   "const out={state:state&&{lifecycle:str(state.lifecycle),runId:str(state.runId),normalizedSessionId:str(state.normalizedSessionId),",
   "runnerInstanceId:str(state.runnerInstanceId),settled:Array.isArray(state.outbox)&&state.outbox.length===0&&state.pendingTerminalDelivery==null",
-  "&&state.pendingProviderCleanup==null&&state.warmTransition==null},markerPid,",
+  "&&state.pendingProviderCleanup==null&&state.warmTransition==null},markerPid,...(process.argv[2]?{knownRunnerIds:ids.length}:{}),",
   "markerRunnerIdMatchesState:runnerId!==null&&state!==null&&state.runnerInstanceId===runnerId,procfs:false,unreadableProcesses:0,processes:[]};",
   "let entries=null;try{entries=fs.readdirSync('/proc')}catch{}",
   "if(entries&&fs.existsSync('/proc/self/cmdline')){out.procfs=true;for(const d of entries){",
   "if(String(Number(d))!==d||Number(d)===process.pid||Number(d)===process.ppid)continue;",
   "let a;try{a=fs.readFileSync('/proc/'+d+'/cmdline','utf8').split(String.fromCharCode(0))}catch(e){if(e.code!=='ENOENT'&&e.code!=='ESRCH')out.unreadableProcesses++;continue}",
-  "const carries=runnerId!==null&&a.includes('--runner-id')&&a.includes(runnerId);",
+  "const carries=a.includes('--runner-id')&&ids.some(id=>a.includes(id));",
   "if(!carries&&(a[0]||'').split('/').pop()!=='paperclip-runnerd')continue;",
   "let st=null;try{const s=fs.readFileSync('/proc/'+d+'/stat','utf8');st=s.slice(s.lastIndexOf(')')+2).split(' ')[0]||null}catch{}",
   "out.processes.push({pid:Number(d),state:st,carriesRunnerId:carries})}}",
@@ -376,6 +445,8 @@ export type SandboxSessionRunnerInspection = {
   state: { lifecycle: string | null; runId: string | null; normalizedSessionId: string | null;
     runnerInstanceId: string | null; settled: boolean } | null;
   markerPid: number | null;
+  /** Fork: how many Runner ids the processes were compared with, when the caller named some. */
+  knownRunnerIds?: number;
   markerRunnerIdMatchesState: boolean;
   procfs: boolean;
   unreadableProcesses: number;
@@ -385,11 +456,15 @@ export type SandboxSessionRunnerInspection = {
 export async function inspectSandboxSessionRunner(input: {
   runner: CommandManagedRuntimeRunner;
   stateDirectory: string;
+  /** Fork: the Runner to look for, also when its marker is out of sight. */
+  runnerInstanceId?: string;
+  /** Fork: ids of this session's Runners, for a sandbox in which the files that name them can be gone. */
+  runnerIds?: readonly string[];
 }): Promise<SandboxSessionRunnerInspection | null> {
   const result = await input.runner.execute({
     command: "sh",
-    args: ["-c", 'exec node -e "$1" "$2"', "paperclip-runner-session-inspect", SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT,
-      input.stateDirectory],
+    args: ["-c", 'exec node -e "$1" "$2" "$3"', "paperclip-runner-session-inspect", SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT,
+      input.stateDirectory, [input.runnerInstanceId, ...input.runnerIds ?? []].filter(Boolean).join(",")],
     bypassSession: true,
     timeoutMs: 5_000,
   }).catch(() => null);

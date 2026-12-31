@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
@@ -14,20 +14,33 @@ export type BlockedRootProbeRow = {
 
 export type BlockerHoldRuns = Awaited<ReturnType<typeof providerHoldRuns>>;
 
-/** A resolved no-replay decision can still owe a file save. Only the system's
- * current adoption of that same source covers the task, not the historical
- * decision itself or an exhausted generation returned to the board. */
+// Fork: these are candidates, not live-work proofs. A resolved save can be board-owned after
+// exhaustion. An adopted export is still active. Neither may bypass the source and time checks.
 function savingFiles() {
-  const { status, outcome, ownerType, evidence } = issueRecoveryActions;
-  return sql<boolean>`(${status} = 'resolved' and ${outcome} = 'blocked' and ${ownerType} = 'system'
-    and ${evidence} ? 'systemRecovery' and ${evidence}->'siblingWorkspaceRecovery' is null
+  const { status, outcome, cause, ownerType, evidence } = issueRecoveryActions;
+  const state = sql`${evidence}#>>'{systemRecovery,state}'`;
+  const activeSave = sql`(${ownerType} = 'system' and ${state} in ('scheduled', 'running', 'awaiting_evidence'))`;
+  const undecided = sql`(${evidence}->'executionReconciliation' is null and ${evidence}->'freshContinuation' is null
+    and ${evidence}->'retainedSourceFallback' is null)`;
+  // Between two rounds of stop checks the system keeps the hold. The reader below checks that a round is left.
+  const stopCheckWait = sql`(${ownerType} = 'system' and ${state} = 'exhausted' and ${undecided}
+    and ${evidence}#>>'{systemRecovery,failure,code}' = 'agent_stop_unconfirmed')`;
+  const adoptedExport = sql`(${status} = 'active' and (${activeSave} or ${stopCheckWait})
+    and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`;
+  const afterSave = sql`(${undecided} and (
+      (${ownerType} = 'system' and ${state} = 'complete' and ${evidence} ? 'freshContinuationCheck')
+      or (${ownerType} in ('system', 'board') and ${state} = 'exhausted'
+        and (${evidence} ? 'freshContinuationCheck' or ${evidence}#>>'{systemRecovery,failure,code}' = 'agent_stop_unconfirmed'))))`;
+  const retainedFiles = sql`(${status} = 'resolved' and ${outcome} = 'blocked'
     and ${evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
     and ${evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
     and ${evidence}#>>'{automaticRecovery,replay}' = 'blocked'
     and ${evidence}#>>'{automaticRecovery,runId}' = ${evidence}->>'runId'
+    and (${activeSave} or ${afterSave}))`;
+  return sql<boolean>`(${evidence} ? 'systemRecovery' and ${evidence}->'siblingWorkspaceRecovery' is null
     and ${evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
     and ${evidence}#>>'{systemRecovery,sourceRunId}' = ${evidence}->>'runId'
-    and ${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running'))`;
+    and (${adoptedExport} or ${retainedFiles}))`;
 }
 
 export function blockerHoldCondition() {
@@ -38,14 +51,20 @@ export function blockerHoldCondition() {
  * start bound: a scheduled save may have no attempt and no deadline. */
 export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionIds: string[]) {
   // The recovery services themselves import the issue reader.
-  const { savedWorkRecoveryPending } = await import("./recovery/assigned-work-invariant.js");
+  const { savedWorkRecoveryPending, SAVED_WORK_RECOVERY_START_BOUND_MS } = await import("./recovery/assigned-work-invariant.js");
+  const { isExhaustedStopProofWait, readSystemRecovery, stopProofRearmsSpent } = await import("./system-recovery-state.js");
   const { terminalWorkspaceRunStates, workspaceRecoverySourceEligible } = await import("./workspace-recovery-source.js");
   const { evidence } = issueRecoveryActions;
+  const now = new Date();
+  const nowMs = now.getTime();
   const rows = await db.select({ issueId: issueRecoveryActions.sourceIssueId, actionId: issueRecoveryActions.id,
     runId: heartbeatRuns.id, sourceFinishedAt: heartbeatRuns.finishedAt,
-    state: sql<"scheduled" | "running">`${evidence}#>>'{systemRecovery,state}'`,
-    nextAttemptAt: sql<unknown>`${evidence}#>'{systemRecovery,nextAttemptAt}'`,
+    systemRecovery: sql<unknown>`${evidence}->'systemRecovery'`,
+    stopProofRecovery: sql<unknown>`${evidence}->'stopProofRecovery'`,
     activeAt: sql<unknown>`${evidence}->'systemRecoveryActiveAt'`,
+    checkKind: sql<string | null>`${evidence}#>>'{freshContinuationCheck,kind}'`,
+    checkAt: sql<unknown>`case when coalesce(${evidence}#>>'{freshContinuationCheck,sourceRunId}', ${evidence}->>'runId') = ${evidence}->>'runId'
+      then ${evidence}#>'{freshContinuationCheck,nextCheckAt}' end`,
   }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
     eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${evidence}->>'runId'`))))
     // The old run can still owe files after reassignment, but it cannot do the new owner's work.
@@ -53,10 +72,52 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
       savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
-  const now = new Date();
-  const epoch = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
-  return rows.filter(row => savedWorkRecoveryPending({ ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) }, now))
-    .map(row => row.issueId);
+  const backedOff: { issueId: string; runId: string }[] = [];
+  const saving = rows.filter(row => {
+    const recovery = readSystemRecovery(row);
+    if (!recovery) return false;
+    const check = row.checkKind === "exact_recovery_pending" && typeof row.checkAt === "number" && Number.isSafeInteger(row.checkAt)
+      ? row.checkAt : null;
+    if (recovery.state === "exhausted") {
+      // A pending same-source check is work in its own right, even after the last re-arm.
+      // Between checks only an unconfirmed stop with remaining attempts can cover the hold.
+      return (check !== null && check > nowMs)
+        || (row.checkKind !== "person_owned" && isExhaustedStopProofWait(recovery) && !stopProofRearmsSpent(row));
+    }
+    if (recovery.state === "complete") {
+      // Fork: a completed save's hourly back-off covers only until it is due.
+      // It neither extends the save budget nor gets the exact-recovery start window.
+      if (row.checkKind === "backoff") {
+        const due = typeof row.checkAt === "string" && /^\d+$/.test(row.checkAt) ? Number(row.checkAt) : row.checkAt;
+        if (typeof due === "number" && Number.isSafeInteger(due) && due > nowMs) backedOff.push(row);
+        return false;
+      }
+      // The save ended. Give only its due continuation the ordinary start window, measured from due time.
+      return check !== null && check <= nowMs && nowMs - check < SAVED_WORK_RECOVERY_START_BOUND_MS;
+    }
+    if (recovery.state === "awaiting_evidence" && (recovery.deadlineAt === null || recovery.deadlineAt <= nowMs)) return false;
+    // The disposition worker can keep checking an idle save. Its checks are not save progress.
+    return savedWorkRecoveryPending({ ...row, state: recovery.state, nextAttemptAt: recovery.nextAttemptAt,
+      activeAt: typeof row.activeAt === "number" && Number.isFinite(row.activeAt) ? row.activeAt : null }, now);
+  }).map(row => row.issueId);
+  return backedOff.length ? [...saving, ...await failureOwnedBlocks(db, companyId, backedOff)] : saving;
+}
+
+/** Fork: the scheduled check continues a task only while the run's failure still owns its Blocked status. A person or another
+ * decision can block the task anew meanwhile. That block is not the check's to lift, so it must show. The check asks the same. */
+async function failureOwnedBlocks(db: Db, companyId: string, waiting: { issueId: string; runId: string }[]) {
+  const { failureOwnsBlock } = await import("./fresh-continuation-eligibility.js");
+  const { evidence } = issueRecoveryActions;
+  const rows = await db.select({ run: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt },
+    issue: { id: issues.id, status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId,
+      blockedTransitionAt: issues.blockedTransitionAt }, hold: issueRecoveryActions,
+  }).from(issueRecoveryActions).innerJoin(issues, and(eq(issues.companyId, companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, waiting.map(row => row.runId)),
+      or(sql`${evidence}->>'runId' = ${heartbeatRuns.id}::text`, sql`${evidence}->>'sourceRunId' = ${heartbeatRuns.id}::text`)))
+    // The tasks' ids let the index on company and source task serve this.
+    .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, waiting.map(row => row.issueId))));
+  return rows.filter(row => failureOwnsBlock(rows.filter(other => other.issue.id === row.issue.id && other.run.id === row.run.id)
+    .map(other => other.hold), row.issue, row.run)).map(row => row.issue.id);
 }
 
 // The summary projection and the direct probe need only existence. The graph
@@ -68,7 +129,8 @@ export function hasOpenRecovery(companyId: SQL, issueId: SQL) {
 
 export function blockerHoldFields() {
   return {
-    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()} or ${savingFiles()}, false)`,
+    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+    fileHold: sql<boolean>`coalesce(${savingFiles()}, false)`,
     // The correction runs on the maker's originating task, not this blocked one.
     makerHeld: sql<boolean>`coalesce(${and(
       eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.status, "active"),

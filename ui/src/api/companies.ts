@@ -109,6 +109,7 @@ export const companiesApi = {
         | "budgetMonthlyCents"
         | "defaultDecisionOwnerUserId"
         | "budgetOwnerUserId"
+        | "serviceAccountUserIds"
         | "requireBoardApprovalForNewAgents"
         | "instructionsPrefix"
         | "interactionResolverGovernance"
@@ -118,6 +119,9 @@ export const companiesApi = {
       >
     >,
   ) => api.patch<Company>(`/companies/${companyId}`, data),
+  /** Only a signed-in owner of the company or an instance admin may change it; the server refuses everyone else. */
+  setPrimaryAgentsCrossCompany: (companyId: string, enabled: boolean) =>
+    api.put<Company>(`/companies/${companyId}/primary-agents-cross-company`, { enabled }),
   updateBranding: (companyId: string, data: UpdateCompanyBranding) =>
     api.patch<Company>(`/companies/${companyId}/branding`, data),
   stopStatus: (companyId: string) =>

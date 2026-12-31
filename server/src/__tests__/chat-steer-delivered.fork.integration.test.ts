@@ -120,7 +120,13 @@ const support = await getEmbeddedPostgresTestSupport();
     const [left] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
     const matches = scenario === "single" || scenario === "merged" || scenario === "active";
     expect(await acknowledged(f.runId, f.first)).toBe(matches ? "acknowledged" : undefined);
-    expect(saved!.resultJson?.automaticSteeringSends).toEqual([{ ...attempt, state: matches ? "acknowledged" : "pending" }]);
+    const sends = (saved!.resultJson?.automaticSteeringSends ?? []) as Array<typeof attempt>;
+    expect(sends[0]).toEqual({ ...attempt, state: matches ? "acknowledged" : "pending" });
+    // While the turn is live the second message is sent into it as well: nothing holds it behind the first's unanswered steer.
+    // This database holds no provider session, so each of those sends is rejected, and none is ever settled as the first one's.
+    const later = sends.slice(1);
+    if (scenario === "active") expect(later.length > 0 && later.every(send => send.commentId === f.second && send.state === "rejected")).toBe(true);
+    else expect(later).toEqual([]);
     expect(left!.status).toBe(matches && scenario !== "merged" ? "cancelled" : "deferred_issue_execution");
     if (scenario === "merged") expect(queuedCommentIdsFromWakePayload(left!.payload)).toEqual([f.second]);
     expect(await acknowledged(f.runId, f.second)).toBeUndefined();

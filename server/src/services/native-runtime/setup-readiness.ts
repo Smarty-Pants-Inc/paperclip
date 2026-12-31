@@ -17,7 +17,7 @@ import { hasSshTunnelSpec } from "@paperclipai/adapter-utils/ssh-runner-tunnel";
 import { createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
 import { setupProbeFailure } from "./setup-probe-failure.js";
 import { resolvePaperclipRunnerNativeProviderInput } from "./provider-profile.js";
-import { providerPackPathForEnvironment } from "./provider-pack-path.js";
+import { providerPackPathForEnvironment, runnerBinaryPathForEnvironment } from "./provider-pack-path.js";
 
 
 const PROBE_TRANSPORT_ENV_KEYS = ["PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"];
@@ -128,7 +128,7 @@ async function probeRemoteNativeCodex(options: {
   const remoteWorkspace = posix.join(remoteFilesystemRoot, "workspace");
   const remoteCodexNpmSpec = options.piLaunch ? null : process.env.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC?.trim() || null;
   const remoteCodexBinary = options.piLaunch ? null : remoteCodexNpmSpec ? posix.join(remoteRoot, "harnesses", "codex", "node_modules", ".bin", "codex") : posix.join(remoteRoot, "bin", "codex");
-  const explicitRunner = process.env.PAPERCLIP_RUNNER_REMOTE_BINARY_PATH?.trim() || null;
+  const explicitRunner = runnerBinaryPathForEnvironment(target.environmentId) ?? null;
   const controllerRunnerBinary = await resolveRemotePaperclipRunnerBinary({ runner, remoteCwd: target.remoteCwd, configuredPath: explicitRunner });
   const artifacts = createRemoteNativeArtifactPreparation({ target, runner, remoteBinary, controllerRunnerBinary, remoteRuntimeRoot: remoteRoot, remoteCodexBinary,
     targetPlatformArtifactVerified: true,

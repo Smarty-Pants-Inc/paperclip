@@ -67,9 +67,10 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
       // run this process executes.
       return { settled: false, reason: "current_boot_owns_run" };
     }
-    // The terminal borrower is not the owner of the save. Let release retry it through its original deadline.
+    // Fork: the release worker may still be saving the newest turn even
+    // without a borrower. A Stop cuts short only its own run's close.
     const owed = readWarmCloseOwed(lease);
-    if (owed?.borrowedCloseBootId && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > context.now.getTime())
+    if (owed && (owed.borrowedCloseBootId || run?.status !== "cancelled") && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > context.now.getTime())
       return { settled: false, reason: "predecessor_close_pending" };
     const kept = await keptByAnotherObligation(tx, lease);
     if (kept) return { settled: false, reason: kept };

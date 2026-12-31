@@ -78,6 +78,8 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
+  // The last scroll left a pinned reader short of the bottom, inside the pin threshold.
+  const pinnedGapRef = useRef(false);
   // The same fact for the rows below: a reader who is not following keeps the work they are reading drawn.
   const [readerAway, setReaderAway] = useState(false);
   const setPinned = useCallback((value: boolean) => {
@@ -251,8 +253,10 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       setPinned(true);
       hidePill();
     }
-    if (pinnedRef.current) scrollToBottom();
-    else {
+    if (pinnedRef.current) {
+      scrollToBottom();
+      pinnedGapRef.current = false;
+    } else {
       const top = el.getBoundingClientRect().top;
       const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
       if (delta) el.scrollTop += delta;
@@ -314,6 +318,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       return;
     }
     setPinned(pinned);
+    pinnedGapRef.current = pinned && ref.current.scrollHeight - top - ref.current.clientHeight > 0;
     if (pinned) upwardIntent.current = false;
     if (pinned && moved && !scrollingUp && readerGesture.current === null) endReaderInput();
     rememberAnchor(moved);
@@ -417,19 +422,24 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.
-  // History status can insert or remove a row without changing contentKey.
-  // Reconcile that layout in this commit, before the browser paints it.
+  // The observer above reports every size change before paint, so a commit that
+  // changes no size reads no layout here for a reader who follows the bottom: only a
+  // position to open, a hash target to reach and the reader's own send do. A reader
+  // who holds a place reconciles on every content change, as before, because rows can
+  // move without the thread's size changing. So does a pinned reader whom the last scroll left
+  // short of the bottom (until the reconcile closes the gap), and any browser without an observer.
   useLayoutEffect(() => {
     if (!navigation.ready) return;
     const el = ref.current;
+    let reconcile = false;
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
       initialPositionApplied.current = false;
       pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
+      reconcile = true;
     }
     const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
-    if (el && el.clientHeight > 0 && navigation.ready &&
-      (!initialPositionApplied.current || (target && el.contains(target)))) {
+    if (el && (!initialPositionApplied.current || (target && el.contains(target))) && el.clientHeight > 0) {
       const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
       if (top !== null) {
         el.scrollTop = top;
@@ -438,19 +448,24 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
         pendingHashTarget.current = null;
       }
       initialPositionApplied.current = true;
+      reconcile = true;
     }
     if (followKey && followedKey.current !== followKey) {
       followedKey.current = followKey;
       // Near latest (measured before it was added), the reader's own send is still followed.
       if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) setPinned(true);
+      reconcile = true;
     }
-    reconcileContent();
-  }, [contentKey, followKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
-    reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+    if (reconcile || !pinnedRef.current || pinnedGapRef.current || typeof ResizeObserver === "undefined") reconcileContent();
+  }, [contentKey, followKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+
+  // History status can insert or remove a row that the observer above does not watch.
+  useLayoutEffect(reconcileContent, [scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error]);
 
   useLayoutEffect(() => {
     const el = ref.current;
-    if (keyboardTranscript && el && el.clientHeight > 0 && navigation.ready && navigation.pathname) {
+    // The viewport height is the observer's last report: no layout is read here.
+    if (keyboardTranscript && el && (clientHeightRef.current ?? 0) > 0 && navigation.ready && navigation.pathname) {
       return detailEntry?.register(el, navigation.pathname, entryFocusBlocked);
     }
   }, [contentKey, detailEntry, entryFocusBlocked, navigation.pathname, navigation.ready, keyboardTranscript]);

@@ -102,6 +102,7 @@ export interface Agent {
   avatarUrl?: string;
   status: AgentStatus;
   lifecycleState?: AgentLifecycleState;
+  lifecycleHolds?: string[];
   lifecycleVersion?: number;
   lifecycleError?: string | null;
   /** Agent detail: ISO timestamp while a retry after an environment provisioning failure is scheduled. */
@@ -135,8 +136,8 @@ export interface AgentDetail extends Agent {
   access: AgentAccessState;
   /**
    * True when the agent is live and an active member of the company holds it as their primary agent, so the server
-   * refuses to rename it for anyone but an instance admin. Absent from a restricted view (a peer agent without
-   * configuration read access).
+   * refuses to rename it, also for a signed-in instance admin. For the implicit local board its own choice does not
+   * count. Absent from a restricted view (a peer agent without configuration read access).
    */
   nameFixed?: boolean;
 }

@@ -3,6 +3,7 @@ import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from
 import { unionAll } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { isCanonicalUuid } from "../database-id-filter.js";
 import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { createActivityDetailsRedactor } from "./activity-log.js";
 import { badRequest } from "../errors.js";
@@ -24,6 +25,8 @@ export interface AgentActionAuditFilters {
   cursor?: string;
   limit: number;
   dashboardUserId?: string | null;
+  /** Fork: a key or an assistant connection of that person asks: their link thread stays out. */
+  actsForPerson?: boolean;
 }
 
 type CursorValue = { createdAt: string; id: string };
@@ -121,7 +124,7 @@ export function agentActionAuditService(db: Db) {
       const cursor = decodeCursor(filters.cursor);
       if (filters.cursor && !cursor) throw badRequest("Invalid audit cursor");
       const conditions = [eq(activityLog.companyId, filters.companyId),
-        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
+        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId, { actsForPerson: filters.actsForPerson }),
         // Connection content deletion case rows (content-deletion-case.ts) carry a connection's full id and its case
         // task; like case rows, they are not company activity.
         sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`];
@@ -161,14 +164,15 @@ export function agentActionAuditService(db: Db) {
       if (page.length === 0) {
         return { items: [], nextCursor: null };
       }
+      // Fork: a row keeps the id its caller used, which can be a task's number. It is listed, without a link.
       const commentEntityIds = [...new Set(page
-        .filter((row) => row.entityType === "issue_comment")
+        .filter((row) => row.entityType === "issue_comment" && isCanonicalUuid(row.entityId))
         .map((row) => row.entityId))];
       const issueEntityIds = [...new Set(page
-        .filter((row) => row.entityType === "issue")
+        .filter((row) => row.entityType === "issue" && isCanonicalUuid(row.entityId))
         .map((row) => row.entityId))];
       const documentEntityIds = [...new Set(page
-        .filter((row) => row.entityType === "issue_document")
+        .filter((row) => row.entityType === "issue_document" && isCanonicalUuid(row.entityId))
         .map((row) => row.entityId))];
       const fallbackRunIds = [...new Set(page
         .filter((row) => row.responsibleUserId == null && row.runId != null)
