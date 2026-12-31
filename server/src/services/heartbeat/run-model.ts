@@ -1,5 +1,6 @@
-import { sql } from "drizzle-orm";
-import { heartbeatRuns } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
+import { agents, heartbeatRuns, issues } from "@paperclipai/db";
+import type { ModelMaker } from "./run-slot-settings.js";
 import type { RunModel, RunReasoningEffort } from "@paperclipai/shared";
 
 const savedModel = sql`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,model}'`;
@@ -20,6 +21,39 @@ export const runModelColumn = sql<RunModel | null>`case
   when jsonb_typeof(${savedModel}) = 'string' and ${savedModelName} ~ '[^[:space:]]'
     then jsonb_build_object('name', ${savedModelName}, 'source', 'launch')
   else null end`.as("runModel");
+
+/** For slot admission, with the run's agent and (if any) task joined. Use the same evidence as the live run card.
+ * Until launch, only the task's actual assignee gets its overrides (heartbeat.ts). A Pi provider prefix does not
+ * change a model's maker. Only fall back to a harness with a known default when no model was selected. */
+export function runModelMakerSql() {
+  const r = heartbeatRuns, a = agents, i = issues;
+  const task = sql`case when ${i.assigneeAgentId} = ${r.agentId} then ${i.assigneeAdapterOverrides}->'adapterConfig' end`;
+  const provider = sql`coalesce((${task})->>'provider', ${a.adapterConfig}->>'provider', 'codex')`;
+  const acpx = sql`coalesce((${task})->>'acpxAgent', ${a.adapterConfig}->>'acpxAgent', 'claude')`;
+  // The card's two paths, read just once each for the whole running set under the admission lock.
+  const recorded = sql`(select case
+    when jsonb_typeof(reported) = 'string' and reported #>> '{}' ~ '[^[:space:]]' then reported #>> '{}'
+    when jsonb_typeof(saved) = 'string' and saved #>> '{}' ~ '[^[:space:]]' then saved #>> '{}' end
+    from (select ${reportedModel} as reported, ${savedModel} as saved offset 0) profile)`;
+  const model = sql`coalesce(
+    case when ${r.status} <> 'queued' or ${r.startedAt} is not null then coalesce(
+      ${recorded}, nullif(nullif(trim(${r.usageJson}->>'model'), ''), 'unknown'),
+      nullif(trim(${r.contextSnapshot}#>>'{aiRouterSelection,runtimeConfig,model}'), '')) end,
+    nullif(trim((${task})->>'model'), ''), nullif(trim(${a.adapterConfig}->>'model'), ''),
+    case ${a.adapterType} when 'claude_local' then 'claude' when 'codex_local' then 'gpt'
+      when 'paperclip_runner' then case ${provider}
+        when 'codex' then 'gpt' when 'claude_managed' then 'claude' when 'aws_agentcore' then 'claude'
+        when 'acpx' then case ${acpx} when 'claude' then 'claude' when 'codex' then 'gpt' end end end)`;
+  return modelMakerSql(model);
+}
+
+export function modelMakerSql(model: SQL) {
+  // Evaluate the model once, not once per pattern: the saved launch profile can be large.
+  return sql<ModelMaker | null>`(select case
+    when name ~ '(^|/|[.])(?:anthropic[.])?(claude|opus|sonnet|haiku|fable|mythos)([^[:alnum:]]|$)' then 'claude'
+    when name ~ '(^|/)(gpt|chatgpt|codex|o[1-9])([^[:alnum:]]|$)' then 'gpt'
+    end from (select lower(trim(${model})) as name offset 0) selected_model)`;
+}
 
 /** The effort labels a provider measurement may report. */
 export const REASONING_EFFORT_LABELS = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;

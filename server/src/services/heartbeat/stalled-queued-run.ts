@@ -1,7 +1,8 @@
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 import type { HeartbeatQueueDependencies } from "./queue.js";
-import { reservedRunSql, serverRunLimit } from "./run-slot-admission.js";
+import { modelLimitedRunsSql, reservedRunSql, serverRunLimit } from "./run-slot-admission.js";
+import { runSlotShare } from "./run-slot-settings.js";
 
 export const QUEUED_RUN_STALLED_CODE = "queued_run_stalled";
 export const QUEUED_RUN_STALLED_MESSAGE =
@@ -13,8 +14,8 @@ type StalledRunLifecycle = Pick<HeartbeatQueueDependencies,
 // Under a server limit another run's start is not an offer to a run the limit holds, so only a run the limit
 // does not hold (a reserved run: reservedRunSql) can be passed over. The same clause guards detection and cancellation.
 export function stalledRunServerLimitClause(runId: SQLWrapper) {
-  return serverRunLimit() === null ? sql.empty()
-    : sql` and ${runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${reservedRunSql()})`;
+  if (serverRunLimit() !== null) return sql` and ${runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${reservedRunSql()})`;
+  return runSlotShare() === null ? sql.empty() : sql` and ${runId} not in (${modelLimitedRunsSql()})`;
 }
 
 export function stalledRunUnchangedCondition(fence: { version: string; attachedWakes: number }) {

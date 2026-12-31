@@ -36,6 +36,16 @@ async function put(path: string, value: unknown) {
   await writeFile(path, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
 }
 
+/** What stands unanswered behind the finished turn, in order. A probe is the barrier that a relaunch queues for itself. */
+const BEHIND_THE_TURN: Record<string, string[]> = {
+  "owed nothing": [], "owed close": ["close"], "owed close, then a probe": ["close", "probe"], "owed probe, then a close": ["probe", "close"],
+  "owed probe alone": ["probe"], "owed close behind an answered probe": ["probe answered", "close"], "owed close, stopped by a person": ["close", "probe"],
+  "refused: two closes": ["close", "close"], "refused: a probe between two closes": ["close", "probe", "close"],
+  "refused: a close passed over": ["close", "probe answered"], "refused: an open turn": ["turn", "close", "probe"],
+  "refused: a waiting Stop before the probe": ["close", "stop", "probe"], "refused: a waiting Stop behind the probe": ["close", "probe", "stop"],
+  "refused: another conversation": ["close", "probe"],
+};
+
 // The boundary under test is admission of the suspend-only relaunch, before the provider connects.
 // The sandbox uses real files and processes in the disposable workspace, including runnerd reap-lineage.
 const suite = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary()) ? describeEmbeddedPostgres : describe.skip;
@@ -51,7 +61,8 @@ suite("published idle turn after a failed transfer", () => {
     "exact repeat", "shorter repeat", "shorter transfer only", "shorter private repeat", "older private repeat",
     "exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
-    "generation changed after admission", "reconnected", "reconnected with other work", "reconnect count regressed"])(
+    "generation changed after admission", "reconnected", "reconnected with other work", "reconnect count regressed",
+    ...Object.keys(BEHIND_THE_TURN)])(
     "admits only the matching predecessor: %s", async fault => {
       const { companyId, agentId, runtimeRoot } = environment.current;
       const { db, issueId, runId: priorId, native } = await environment.seedRun(randomUUID());
@@ -106,8 +117,12 @@ suite("published idle turn after a failed transfer", () => {
       const plane = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), identity,
         expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
       plane.queueCommand("turn.start", {});
+      const behind = BEHIND_THE_TURN[fault] ?? [];
+      behind.forEach((step, index) => step === "turn" || step === "stop" ? plane.queueCommand(`turn.${step === "turn" ? "start" : "stop"}`, {})
+        : plane.queueCommand("runner.drain", {}, `command_${step === "close" ? "close_drain" : "resume_probe"}_${index}`));
       const control = { ...plane.store.state, ackedSourceSeq: fault === "cursor" ? 2 : 1,
-        commands: plane.store.state.commands.map(command => ({ ...command, status: "completed" })),
+        commands: plane.store.state.commands.map((command, index) => index > 0 && !behind[index - 1]!.endsWith("answered")
+          ? command : { ...command, status: "completed" }),
         committedEvents: [{ eventType: "run.terminal", sourceSeq: 1, sourceEventId: randomUUID(),
           priority: 0, deliveryCount: 1, logicalEffectCount: 1, envelope: identity }] };
       const durable = captureLegacyDurablePrpCheckpoint(JSON.stringify(control), { runId: priorId, runnerInstanceId, normalizedSessionId }, artifact);
@@ -223,7 +238,7 @@ suite("published idle turn after a failed transfer", () => {
           independentControlCommands: true, incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false,
           runnerWebSocketIngress: true },
         async getRunnerIngressEndpoint({ path }) {
-          await db.update(nativeRunFinalizations).set({ controllerGeneration: 1 }).where(eq(nativeRunFinalizations.runId, runId));
+          if (!fault.startsWith("owed ")) await db.update(nativeRunFinalizations).set({ controllerGeneration: 1 }).where(eq(nativeRunFinalizations.runId, runId));
           changedGeneration = true;
           return { kind: "authenticated_websocket", websocketUrl: `wss://example.invalid${path}`, generation: randomUUID(),
             secretHeaders: [], refresh: async () => { throw new Error("unexpected connection"); }, close: async () => {} };
@@ -292,9 +307,15 @@ suite("published idle turn after a failed transfer", () => {
           },
         },
       };
-      const recovery = await inspectRemoteWarmSessionRecovery({ db, execution, target, identity, readControlState: () => control,
+      const inspection = inspectRemoteWarmSessionRecovery({ db, execution, target, identity,
+        readControlState: () => fault.endsWith("another conversation") ? { ...control, identity: { ...identity, normalizedSessionId: randomUUID() } } : control,
         matchesExecution: saved => saved.binding.runId === priorId && saved.session.normalizedSessionId === normalizedSessionId,
         loadCheckpoint: () => checkpoint, canReuseProcess: () => true });
+      if (fault.startsWith("refused: ")) {
+        await expect(inspection).rejects.toThrow("warm_recovery_refused=journal_unsettled");
+        return;
+      }
+      const recovery = await inspection;
       expect(recovery).not.toBeNull();
       const prepare = createRunnerdBackend({ db, execution, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: binary, runnerRemoteProviderPackPath: pack, runnerExecutionTarget: target,
@@ -340,12 +361,20 @@ suite("published idle turn after a failed transfer", () => {
         expect(result.recovered).toBe(false);
         expect(String(result.cause)).toContain("native_runner_checkpoint_owner_lost");
         expect(launches).toBe(0);
+      } else if (fault.startsWith("owed ")) {
+        // The relaunch queues its own probe behind what is owed, and the journal is read once more right at the launch.
+        expect(recovery!.reuseProcess).toBe(behind.length === 0);
+        const backend = await prepare, stopped = fault.endsWith("stopped by a person");
+        if (stopped) await db.update(heartbeatRuns).set({ resultJson: { nativeCancellation: { requested: true } } }).where(eq(heartbeatRuns.id, runId));
+        const result = await backend.recoverSession!(checkpoint, { signal: new AbortController().signal });
+        expect(launches, String(result.cause)).toBe(stopped ? 0 : 1);
+        if (stopped) expect(String(result.cause)).toContain("current_run_not_admitted");
       } else if (fault === "exact" || fault === "reconnected") await expect(prepare).resolves.toHaveProperty("recoverSession");
       else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
       expect(verifiedExit).toBe(true);
       expect(transfers).toBe(1);
       expect(transferError).toBe(fault === "local setup error" ? "ENOTDIR" : "Boat sync command failed (exit 2, timedOut false)");
-      expect(admissions).toBe(fault === "exact" || fault === "reconnected" || fault === "generation changed after admission" ? 1 : 0);
+      expect(admissions).toBe(fault === "exact" || fault === "reconnected" || fault === "generation changed after admission" || fault.startsWith("owed ") ? 1 : 0);
       expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(fault === "one turn behind" ? previousHistory : history);
       expect(await readFile(join(stateDir, transcript), "utf8")).toBe(liveHistory);
     }, 30_000);

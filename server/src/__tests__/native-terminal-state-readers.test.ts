@@ -73,6 +73,9 @@ const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: strin
   ["services/native-runtime/native-run-finalizer.ts", "const terminalState = applyNativeAcceptedOutcome(acceptedOutcome, terminal).runTerminalState;", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/native-provider-failure-evidence.ts", "terminal.turnTerminalState !== \"failed\" || terminal.runTerminalState !== \"failed\") return null;", "reads the committed turn failure itself, which decides the accepted outcome"],
   ["services/heartbeat/run-completion.ts", "adapterResult.nativeFinalization.terminal.runTerminalState;", "adapter result terminal, already effective (the executor applies the accepted outcome)"],
+  ["services/heartbeat/run-completion.ts", "if (issueId && livenessRun.runtimeMode === \"native\" && adapterResult.nativeFinalization?.terminal.runTerminalState === \"succeeded\"", "adapter result terminal, already effective (the executor applies the accepted outcome)"],
+  ["services/native-runtime/native-failed-workspace-recovery.ts", "inArray(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson, \"turnTerminalState\"), [\"interrupted\", \"cancelled\"]),", "reads the effective outcome (accepted outcome applied)"],
+  ["services/native-runtime/native-session-executor.ts", "const programEnded = !runnerLost && !sandboxDiskFull && terminal.runTerminalState === \"failed\" && !terminalFailureOutcome.errorCode", "decides only the text of an error; a run with an accepted outcome keeps it"],
 ];
 
 function sourceFiles(dir: string): string[] {

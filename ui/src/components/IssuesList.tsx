@@ -2311,6 +2311,7 @@ function StreamlinedIssuesList({
                   const issueProject = issue.projectId ? projectById.get(issue.projectId) ?? null : null;
                   const parentIssue = issue.parentId ? issueById.get(issue.parentId) ?? null : null;
                   const issueBadge = issueBadgeById?.get(issue.id);
+                  const waiting = issueWaitingOf(liveIssueIds, issue.id);
                   const isMutedIssue = mutedIssueIds?.has(issue.id) === true;
                   const assigneeUserProfile = issue.assigneeUserId
                     ? companyUserProfileMap.get(issue.assigneeUserId) ?? null
@@ -2476,11 +2477,12 @@ function StreamlinedIssuesList({
                             ) : null}
                           </span>
                         ) : undefined}
+                        metadataWithTitle={Boolean(waiting?.modelWait)}
                         metadata={rowPresentation === "task" ? (
                           <InboxIssueMetaLeading
                             issue={issue}
                             isLive={liveIssueIds?.has(issue.id) === true}
-                            waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                            waiting={waiting}
                             subtreeLiveCount={subtreeLiveCounts.get(issue.id) ?? 0}
                             showStatus={false}
                             showIdentifier={false}
@@ -2518,7 +2520,7 @@ function StreamlinedIssuesList({
                             <InboxIssueMetaLeading
                               issue={issue}
                               isLive={liveIssueIds?.has(issue.id) === true}
-                            waiting={issueWaitingOf(liveIssueIds, issue.id)}
+                              waiting={waiting}
                               subtreeLiveCount={subtreeLiveCounts.get(issue.id) ?? 0}
                               showStatus={visibleIssueColumnSet.has("status") && availableIssueColumnSet.has("status")}
                               showIdentifier={visibleIssueColumnSet.has("id") && availableIssueColumnSet.has("id")}

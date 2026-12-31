@@ -15,6 +15,10 @@
 // interaction results linked to them. It clears Google connections' health text and strips their catalog entries
 // after 30 days, or at once for a removed connection, and it drops a revoked Google grant's OAuth details at once.
 //
+// Until the saves of whole conversations (native_harness_backups, and each server's own folder of them) and the history
+// store lose deleted content as well, this stays off on every server of another org: what it called deleted would still
+// be there.
+//
 // Nobody turns this on, on any server of ours, without the product owner's word in the register. Turning it on is an
 // exception to the product owner's rule that a trace is never deleted or altered.
 // Nobody removes or revokes the Google Workspace connection 34fa0e0f without the product owner's word.

@@ -16,6 +16,7 @@ import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { seedIssueChatBootstrap } from "@/lib/issueChatBootstrapCache";
 import { prefetchIssueChatHistory } from "@/lib/issue-chat-history-queries";
 import { useIssueNavigationPrefetch } from "@/hooks/useIssueNavigationPrefetch";
+import { waitingRun } from "@/fixtures/modelWait";
 import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
 import { useIssueChatBinding } from "@/components/chat/ExternallyConnectedTaskBanner";
 import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
@@ -526,6 +527,15 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(requests.filter((r) => r.includes("/queued-comments"))).toHaveLength(0);
     expect(requests.filter((r) => r.includes("/chat-binding"))).toHaveLength(0);
     expect(requests.filter((r) => r.includes("/email/tasks/"))).toHaveLength(0);
+  });
+
+  it("explains a model wait in the task header", async () => {
+    liveState.issue = { ...BASE_ISSUE, status: "in_progress", executionRunId: RUN_ID };
+    liveState.liveRuns = [{ ...waitingRun(ISSUE_UUID), id: RUN_ID, agentId: AGENT.id }];
+    await act(async () => { root.render(renderPage()); });
+    await settleUi(8);
+    const header = container.querySelector('[data-testid="issue-header-waiting"]');
+    expect(header?.textContent).toBe("Waiting for a free place on Claude");
   });
 
   it("does not poll runs?view=recent or queued-comments every 1s when WebSocket is connected", async () => {

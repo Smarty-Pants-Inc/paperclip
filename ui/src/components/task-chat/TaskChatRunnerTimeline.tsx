@@ -188,7 +188,7 @@ function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expande
     <div className="flex min-w-0 flex-col gap-2" data-testid="task-chat-turn-timeline" data-work-disclosure={fold ? "" : undefined}>
       {fold && !full && <ActivityDisclosureButton expanded={expanded} controls={controls} onToggle={() => {
         updateExpanded(!expanded);
-        if (!expanded) history?.inspect();
+        if (!expanded) history?.inspect(history.runId);
       }}>
         <CompletedActivityLabel icon={Terminal} label={label!} />
       </ActivityDisclosureButton>}

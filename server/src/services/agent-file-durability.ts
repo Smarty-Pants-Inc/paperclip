@@ -8,6 +8,7 @@ import { Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
 import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { HttpError, notFound, unprocessable } from "../errors.js";
+import { shareAgentForCopy } from "../lib/agent-start-gate.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
@@ -398,6 +399,7 @@ export async function withSharedAgentFileProjectionRead<T>(
     }
   }
   const outcome: SharedProjectionReadOutcome<T> = await db.transaction(async (tx) => {
+    await shareAgentForCopy(tx, owner.id);
     const [current] = await tx
       .select()
       .from(agents)

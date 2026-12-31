@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { workSignalDebug } from "./work-signal-debug.js";
+import { outsideDatabaseRequestFence } from "./request-fence.js";
 
 // Hints about existing durable queues; process-local by default, with optional
 // commit-bound PostgreSQL notifications during controller replacement. No SQL
@@ -13,7 +14,8 @@ type Transaction = {
 };
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
   reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean;
-  notificationDefaults?: NotificationDefaults };
+  notificationDefaults?: NotificationDefaults; outbox?: Outbox };
+type Outbox = { active(): boolean; add(payloads: Iterable<string>): void };
 type NotificationDefaults = { publishes: (topic: string) => boolean; accepts: (topic: string, role: string) => boolean };
 type RegisteredTopic = { payload?: "batch"; selfDelivery?: boolean; accepts: (receiver: string) => boolean };
 type Batch = { chunks: string[][]; lastBytes: number; baseBytes: number };
@@ -42,6 +44,7 @@ function install(connection: Connection, context: Context) {
   connection.transaction = async function (callback, ...options) {
     // Nested savepoints belong to the outermost transaction. Even a released
     // savepoint must not wake a consumer before its parent commits.
+    let afterCommit: { outbox: Outbox; payloads: string[] } | undefined, committing = false;
     const state = context.transaction ?? { topics: new Set<string>(), hints: new Map<string, Set<string>>(), unscoped: new Set<string>(), uncertain: false };
     try {
       let level: Context | undefined;
@@ -52,7 +55,10 @@ function install(connection: Connection, context: Context) {
         try {
           const value = await callback(tx);
           current.ended = true;
-          if (!context.transaction) await flushNotifications(tx, context.scope, current.pending!);
+          if (!context.transaction) {
+            afterCommit = await flushNotifications(tx, context.scope, current.pending!);
+            committing = true;
+          }
           return value;
         } finally { current.ended = true; }
       }, ...options);
@@ -62,8 +68,11 @@ function install(connection: Connection, context: Context) {
       if (context.transaction) context.settled?.push(...level?.settled ?? []);
       else for (const [topic, hint] of level?.settled ?? []) publish(context.scope, topic, "settled", hint === undefined ? undefined : new Set([hint]));
       if (!context.transaction) context.scope.transactions.delete(state);
+      afterCommit?.outbox.add(afterCommit.payloads);
       return result;
     } catch (error) {
+      // The answer to COMMIT can be lost although it went through. A hint too many only makes somebody look.
+      if (committing) afterCommit?.outbox.add(afterCommit.payloads);
       if (!context.transaction) {
         // An XID is known before the first opted-in write can execute. If
         // acquisition itself failed there cannot be a corresponding write.
@@ -139,21 +148,26 @@ export async function withDatabaseWorkStatement<T extends postgres.Row[]>(
     // In postgres.js 3.4.9 Connection.execute sets Query.state before Bind
     // serializes text parameters. Capture just that PID, never the query or
     // the rest of the connection state. Missing identity fails closed in SQL.
+    const outbox = activeOutbox(scope);
+    const payloads = notificationPayloads(scope, pending);
     let query: postgres.PendingQuery<T>;
     const pidOfQuery = () => {
       const pid = (query as { state?: { pid: number } | null })?.state?.pid;
       return pid && Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff ? pid : undefined;
     };
     let boundPid: number | undefined;
-    query = execute(notificationPayloads(scope, pending), {
+    query = execute(outbox ? [] : payloads, {
       toString() {
         boundPid ??= pidOfQuery();
         return String(boundPid ?? 0);
       },
     });
     try {
-      return await query;
+      const rows = await query;
+      outbox?.add(payloads);
+      return rows;
     } catch (error) {
+      if (!(error instanceof postgres.PostgresError)) outbox?.add(payloads);
       // A server error aborts the statement. Losing the socket does not.
       const pid = boundPid ?? pidOfQuery();
       if (pid && !(error instanceof postgres.PostgresError)) {
@@ -236,11 +250,96 @@ function notificationPayloads(scope: Scope, pending: Map<string, PendingNotifica
       : batch ? batch.chunks.map(chunk => hintedNotification(scope, topic, chunk)) : hintedNotifications(scope, topic, hints));
 }
 
-async function flushNotifications(connection: Connection, scope: Scope, pending: Map<string, PendingNotification>): Promise<void> {
+/** Sends what belongs into this commit, and returns the hints that go out after it. */
+async function flushNotifications(connection: Connection, scope: Scope, pending: Map<string, PendingNotification>) {
   if (pending.size === 0) return;
-  const payloads = notificationPayloads(scope, pending);
-  await connection.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, payload)
-    from jsonb_array_elements_text(${JSON.stringify(payloads)}::jsonb) as notification(payload)`);
+  const outbox = activeOutbox(scope);
+  // A batch carries data, not only "look here". It stays in the commit.
+  const data = outbox ? new Map([...pending].filter(([, { batch }]) => batch)) : pending;
+  if (data.size > 0) await connection.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, payload)
+    from jsonb_array_elements_text(${JSON.stringify(notificationPayloads(scope, data))}::jsonb) as notification(payload)`);
+  return outbox && data.size < pending.size
+    ? { outbox, payloads: notificationPayloads(scope, new Map([...pending].filter(([, { batch }]) => !batch))) } : undefined;
+}
+
+const activeOutbox = (scope: Scope) => scope.outbox?.active() ? scope.outbox : undefined;
+const OUTBOX_INTERVAL_MS = 10, OUTBOX_STATEMENT_PAYLOADS = 1_000, OUTBOX_MAX_PAYLOADS = 20_000;
+
+/**
+ * Fork: send hints after their commit, not in it. A transaction that notifies takes one lock of the whole
+ * database cluster at its commit and holds it until the WAL is on disk, so all such commits go one after the
+ * other and none shares a flush: about one commit per flush, however many write. Here a server collects the
+ * hints of its finished transactions and sends them at most every 10 ms in one statement that writes nothing
+ * else, so the lock is held for microseconds.
+ *
+ * A server that dies between a commit and its hint loses that hint, never the row. So `active` must be true only
+ * while other servers would notice this server's end and then reconcile (reconcileDatabaseWorkNotifications).
+ * Otherwise, and without this call, hints stay in the commit.
+ */
+export function sendDatabaseWorkHintsAfterCommit(owner: object, options: {
+  active: () => boolean;
+  send: (payloads: string[]) => Promise<unknown>;
+  onError?: (error: unknown) => void;
+}): { flush(): Promise<void>; stop(): Promise<void> } {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope) throw new Error("Database work notifications require createDb");
+  if (scope.outbox) throw new Error("Database work hints already go out after the commit");
+  // The same words said twice within 10 ms are one hint. The order is kept.
+  let queued = new Set<string>(), sending: Promise<void> | undefined, timer: ReturnType<typeof setTimeout> | undefined;
+  let lastAt = 0, failures = 0, stopped = false;
+  function schedule() {
+    if (stopped || timer || sending || queued.size === 0) return;
+    const wait = failures > 0 ? Math.min(1_000, 25 * 2 ** failures) : Math.max(0, lastAt + OUTBOX_INTERVAL_MS - Date.now());
+    // A timer keeps the context it was made in. This one serves no single request.
+    timer = outsideDatabaseRequestFence(() => setTimeout(() => { timer = undefined; void flush(); }, wait));
+  }
+  function flush(): Promise<void> {
+    if (sending) return sending;
+    if (queued.size === 0) return Promise.resolve();
+    clearTimeout(timer); timer = undefined;
+    const batch = [...queued].slice(0, OUTBOX_STATEMENT_PAYLOADS);
+    for (const payload of batch) queued.delete(payload);
+    lastAt = Date.now();
+    sending = Promise.resolve().then(() => outsideDatabaseRequestFence(() => options.send(batch))).then(() => { failures = 0; }, error => {
+      failures++;
+      queued = new Set([...batch, ...queued]);
+      try { options.onError?.(error); } catch { /* diagnostics cannot stop the hints */ }
+    }).finally(() => { sending = undefined; schedule(); });
+    return sending;
+  }
+  const outbox: Outbox = {
+    active: () => !stopped && options.active(),
+    add(payloads) {
+      for (const payload of payloads) queued.add(payload);
+      // A commit that was on its way when this server stopped: send at once, as well as it still can.
+      if (stopped) { void flush(); return; }
+      // The database has been away for long: "look at everything of this queue" says it all.
+      if (queued.size > OUTBOX_MAX_PAYLOADS) queued = new Set([...new Set([...queued].map(payload => JSON.parse(payload).topic as string))]
+        .map(topic => notification(scope, topic)));
+      schedule();
+    },
+  };
+  scope.outbox = outbox;
+  return {
+    flush,
+    async stop() {
+      stopped = true;
+      // From here on hints go into their commit again. What is still queued goes out now.
+      if (scope.outbox === outbox) scope.outbox = undefined;
+      clearTimeout(timer); timer = undefined;
+      for (let round = 0; round < 25 && (sending || queued.size > 0) && failures < 3; round++) await (sending ?? flush());
+    },
+  };
+}
+
+/** After a statement that has committed by itself, when databaseWorkCommitNotification gave it nothing to send. */
+export function sendCommittedDatabaseWorkHint(owner: object, topic: string, hint?: string): void {
+  const scope = contexts.get(owner)?.scope;
+  if (!scope || !notifies(scope, topic)) return;
+  const payload = hint === undefined ? notification(scope, topic) : hintedNotification(scope, topic, [hint]);
+  // Not `active` again: it may have changed since the statement was told to send nothing.
+  if (scope.outbox) scope.outbox.add([payload]);
+  else void Promise.resolve(scope.root.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, ${payload})`)).catch(() => undefined);
 }
 
 export const DATABASE_WORK_NOTIFICATION_MAX_BYTES = 1024;
@@ -366,9 +465,11 @@ export async function notifyDatabaseWorkOnCommit(connection: object, topic: stri
   notifyAtCommit(context, topic, undefined);
 }
 
+/** The hint a single statement sends in its own commit. Null when nobody listens, or when hints go out after the commit:
+ * then call sendCommittedDatabaseWorkHint once the statement is through. */
 export function databaseWorkCommitNotification(owner: object, topic: string): string | null {
   const scope = contexts.get(owner)?.scope;
-  return scope && notifies(scope, topic) ? notification(scope, topic) : null;
+  return scope && notifies(scope, topic) && !activeOutbox(scope) ? notification(scope, topic) : null;
 }
 
 export function publishDatabaseWorkSettled(owner: object, topic: string, hint?: string): void {
@@ -411,13 +512,15 @@ function receivedHints(value: unknown): ReadonlySet<string> | undefined {
   if (!Array.isArray(value) || value.length === 0 || !value.every(hint => typeof hint === "string")) return undefined;
   return new Set(value);
 }
-/** Reconnect can lose hints. Reconstruct existing durable queues once; no poll. */
-export function reconcileDatabaseWorkNotifications(owner: object): void {
+/** Reconnect can lose hints. Reconstruct existing durable queues once; no poll. `everything`: a reconnect hint lets a queue
+ * look only for rows that changed. A hint can also be about another row (a finished task frees the one that waits for it), so
+ * after a server took unsent hints with it, each queue is read whole. */
+export function reconcileDatabaseWorkNotifications(owner: object, { everything = false } = {}): void {
   const scope = contexts.get(owner)?.scope;
   if (scope) for (const topic of scope.listeners.keys()) {
     if (!accepts(scope, topic)) continue;
     if (workSignalDebug.enabled) workSignalDebug.event(topic, "notification_reconnect");
-    const hint = scope.reconnectHints?.get(topic);
+    const hint = everything ? undefined : scope.reconnectHints?.get(topic);
     publish(scope, topic, "settled", hint === undefined ? undefined : new Set([hint]));
   }
 }

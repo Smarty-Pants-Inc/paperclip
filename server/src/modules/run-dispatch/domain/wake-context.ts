@@ -160,6 +160,11 @@ export function wakeChatConversationsConflict(existing: unknown, incoming: unkno
   return existingId !== null && incomingId !== null && existingId !== incomingId;
 }
 
+/** A run that only tells a task's agent that a child is stuck. Unlike a mention, it is for whoever has the task now. */
+export const isRefusalRelayContext = (context: Record<string, unknown>): boolean => Boolean(context.childIssueId)
+  && context.statusDecisionSource === "native_status_decision" && context.wakeReason === "issue_commented"
+  && [context[WAKE_COMMENT_IDS_KEY] ?? []].flat().every(id => id === context.commentId);
+
 /**
  * `allowedWakeReasons` is the issue-tree-control module's own set of wake
  * reasons that excuse an interaction wake. This file stays free of service

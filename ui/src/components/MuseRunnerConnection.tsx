@@ -1,11 +1,13 @@
 import { describeError } from "@/api/errors";
 import { Bot } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
 import type { MuseConnection, MusePairing, MuseAttestStopInput, MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
+import { companyPauseControl } from "@/lib/agent-status-presentation";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { formatDateTime } from "@/lib/utils";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
@@ -21,6 +23,7 @@ export interface MuseConnectionDetailsProps {
   offline?: boolean;
   onTest: () => void;
   onRepair: () => void;
+  companyPause?: ReturnType<typeof companyPauseControl>;
   onPause: () => void;
   onDisconnect: () => void;
   onRefresh: () => void;
@@ -29,7 +32,7 @@ export interface MuseConnectionDetailsProps {
 }
 
 /** The settings view uses the same connection evidence as the invitation. */
-export function MuseConnectionDetails({ connection, pairing, busy, error, offline = false, onTest, onRepair, onPause, onDisconnect, onRefresh, onAttest, onAttestDetectorCleanup }: MuseConnectionDetailsProps) {
+export function MuseConnectionDetails({ connection, pairing, busy, error, offline = false, onTest, onRepair, companyPause, onPause, onDisconnect, onRefresh, onAttest, onAttestDetectorCleanup }: MuseConnectionDetailsProps) {
   const b = connection.binding;
   const [attestation, setAttestation] = useState<MuseAttestStopInput | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -125,11 +128,12 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
     <div className="flex flex-wrap items-center gap-2">
       {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
       <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>
-      {connection.agentStatus !== "paused" && connection.agentStatus !== "terminated" && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
+      {connection.agentStatus !== "terminated" && (companyPause ? companyPause.action === "pause" : connection.agentStatus !== "paused") && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
       {live && <Button type="button" variant="outline" disabled={busy} onClick={onDisconnect}>Disconnect</Button>}
       <Button type="button" variant="ghost" disabled={busy} onClick={onRefresh}>Refresh</Button>
       <Button type="button" asChild variant="ghost"><a href="https://muse.ai" target="_blank" rel="noopener noreferrer">Open Muse</a></Button>
     </div>
+    {companyPause && <p role="status" className="text-sm text-muted-foreground">{companyPause.note}</p>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </div>;
 }
@@ -137,6 +141,11 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
 export function MuseRunnerConnection({ companyId, agentId }: { companyId?: string; agentId?: string }) {
   const cache = useQueryClient();
   const muse = useMuseConnection(companyId, agentId);
+  // Connection status alone doesn't distinguish an agent pause from the company stop.
+  const { data: agent } = useQuery({ ...companyAgentsQuery(companyId!),
+    enabled: Boolean(companyId && agentId && muse.state.data?.agentStatus === "paused"),
+    select: roster => roster.find(row => row.id === agentId),
+  });
   const pause = useMutation({ mutationFn: () => agentsApi.pause(agentId!, companyId), onSuccess: () => {
     void muse.refresh(); void cache.invalidateQueries({ queryKey: queryKeys.agents.detail(agentId!) });
     if (companyId) void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
@@ -148,6 +157,6 @@ export function MuseRunnerConnection({ companyId, agentId }: { companyId?: strin
   return <MuseConnectionDetails key={muse.identity.userId} connection={muse.state.data} pairing={muse.pairing} offline={muse.state.isError}
     busy={muse.pair.isPending || muse.verify.isPending || muse.revoke.isPending || muse.attest.isPending || muse.attestDetector.isPending || pause.isPending}
     error={error ? describeError(error).body : undefined} onTest={() => { if (muse.binding) muse.verify.mutate(muse.binding); }} onRepair={muse.repair}
-    onPause={() => pause.mutate()} onDisconnect={() => { if (muse.binding) muse.revoke.mutate(muse.binding); }}
+    companyPause={agent && companyPauseControl(agent)} onPause={() => pause.mutate()} onDisconnect={() => { if (muse.binding) muse.revoke.mutate(muse.binding); }}
     onRefresh={() => { void muse.state.refetch(); }} onAttest={input => muse.attest.mutate(input)} onAttestDetectorCleanup={input => muse.attestDetector.mutate(input)} />;
 }

@@ -1,4 +1,6 @@
+import { stoppedTurnNote } from "../native-runtime/cap-start.fork.js"; // Fork: see there.
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { mergeAsksForNew } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -2017,6 +2019,9 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // Fork: a waiting run that was only to answer, because its task was blocked, may work once the blockers are done.
+  if (incoming.wakeReason === "issue_blockers_resolved")
+    for (const key of ["dependencyBlockedInteraction", "unresolvedBlockerIssueIds", "unresolvedBlockerCount", "unresolvedBlockerSummaries"]) delete merged[key];
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
@@ -2042,6 +2047,7 @@ export function mergeCoalescedContextSnapshot(
     incoming.forceFreshSession === true
   ) {
     merged.forceFreshSession = true;
+    mergeAsksForNew(merged, existing, incoming); // Fork: a new conversation that was asked for wins.
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
@@ -3158,6 +3164,8 @@ export async function buildPaperclipWakePayload(input: {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
     ...(nativeStatusRetry ? { nativeStatusRetry: { ...nativeStatusRetry, hasUnseenAttachments: !!retryAttachment } } : {}),
+    ...(input.contextSnapshot.source === "issue.monitor" && input.contextSnapshot.monitorEvent
+      ? { monitorEvent: input.contextSnapshot.monitorEvent } : {}),
     runnerLost: issueId && input.agentId
       ? await previousRunnerLoss(input.db, { companyId: input.companyId, agentId: input.agentId, issueId }) : null,
     executionContinuation: resolvedExecutionContinuation ?? null,
@@ -3206,6 +3214,8 @@ export async function buildPaperclipWakePayload(input: {
       : [],
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
+    // Fork: other agents' answers that waited until a person continued a refused task (refused-task-hold.fork.ts).
+    ...(Array.isArray(input.contextSnapshot.savedInteractionIds) ? { savedInteractionIds: input.contextSnapshot.savedInteractionIds } : {}),
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
@@ -3240,7 +3250,9 @@ export async function buildPaperclipWakePayload(input: {
               input.contextSnapshot.livenessContinuationInstruction,
             ),
           }
-        : null,
+        // Fork: the turn before was stopped, and this run has taken the place of its continuation.
+        : await stoppedTurnNote(input.db, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId,
+          freshSession: input.contextSnapshot.forceFreshSession === true }),
     interactionKind,
     interactionStatus,
     interactionId,
@@ -3386,6 +3398,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         workMode: issues.workMode,
         reviewPolicy: issues.reviewPolicy,
         priority: issues.priority,
+        visibility: issues.visibility,
         projectId: issues.projectId,
         projectWorkspaceId: issues.projectWorkspaceId,
         executionWorkspaceId: issues.executionWorkspaceId,
@@ -3440,6 +3453,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       workMode: checkedOut.workMode,
       reviewPolicy: checkedOut.reviewPolicy,
       priority: checkedOut.priority,
+      visibility: checkedOut.visibility,
       projectId: checkedOut.projectId,
       projectWorkspaceId: checkedOut.projectWorkspaceId,
       executionWorkspaceId: checkedOut.executionWorkspaceId,

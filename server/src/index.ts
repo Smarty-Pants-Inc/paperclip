@@ -86,6 +86,7 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
+import { registerGitHubWatches } from "./services/github-wake.fork.js";
 import {
   coordinationDeadlinesService,
   RoutineBatchRunFailedError,
@@ -178,6 +179,7 @@ import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { PROCESS_PROFILE_DIR_ENV, startProcessProfileTrigger } from "./process-profile-trigger.js";
+import { startMallocTrim } from "./services/malloc-trim.fork.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -1271,8 +1273,13 @@ async function startServerWithDatabaseTeardown(
   const eventLoopStallMonitor = startEventLoopStallMonitor({
     log: (stall) => logger.warn({ eventLoopStall: stall }, `event loop blocked for ${stall.stallMs} ms (likely ${stall.likelyCause})`),
   });
+  const stopMallocTrim = startMallocTrim(server);
+  const stopProcessMonitors = () => {
+    stopMallocTrim();
+    eventLoopStallMonitor.stop();
+  };
   // A failed startup closes the listener without the ordered shutdown path.
-  server.once("close", () => eventLoopStallMonitor.stop());
+  server.once("close", stopProcessMonitors);
   // Where the processor time and heap go, on the operator's request: off unless
   // the operator names a directory; no signal and no port (process-profile-trigger.ts).
   const processProfileTrigger = startProcessProfileTrigger({ dir: process.env[PROCESS_PROFILE_DIR_ENV],
@@ -2311,6 +2318,8 @@ async function startServerWithDatabaseTeardown(
           }
         },
       });
+      trackHeartbeatSchedulerWork(registerGitHubWatches(db, deliveryWork,
+        () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped && readTaskDrain(new Date()) === null).ready);
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
         tickAgentTimers: async (signal, canContinue) => {
@@ -2509,7 +2518,7 @@ async function startServerWithDatabaseTeardown(
   ) => {
     const shutdownStartedAt = Date.now();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
-    eventLoopStallMonitor.stop();
+    stopProcessMonitors();
     const nativeHandOffStartedAt = Date.now();
     const nativeHandOff = volumeFreeRunHandover && runStartHandover && handOffNativeRunsForShutdown
       ? handOffNativeRunsForShutdown(signal).then(runIds => {

@@ -187,14 +187,13 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     const noticeHasVisibleQueue = sql<boolean>`coalesce(${visibleQueueState.ok}, false)`;
     // Fork: read the settled wakes first, once, and join their tasks, conversations and receipts to them by key.
     // The conditions below look far more selective to the planner than they are. Joined freely, it reads every wake
-    // again for each conversation, or pairs every wake with every receipt of the company. MATERIALIZED keeps the
-    // read apart from the joins. One task's wakes are few and indexed, so that scope reads the table directly.
+    // again for each conversation, or pairs every wake with every receipt of the company. OFFSET 0 keeps the read
+    // apart from the joins without forcing every settled payload into a temporary file. One task uses its own index.
     const settledWakes = scope?.issueId ? chatActions : new Subquery(sql`
-      with settled_wakes as materialized (
-        select * from ${chatActions}
-        where ${chatActions.kind} = 'inbound_wakeup' and ${chatActions.status} in ('processed', 'failed')
-          ${scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``}
-      ) select * from settled_wakes`, getTableColumns(chatActions), getTableName(chatActions)) as unknown as typeof chatActions;
+      select * from ${chatActions}
+      where ${chatActions.kind} = 'inbound_wakeup' and ${chatActions.status} in ('processed', 'failed')
+        ${scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``}
+      offset 0`, getTableColumns(chatActions), getTableName(chatActions)) as unknown as typeof chatActions;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
     return db
@@ -268,6 +267,12 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           eq(owner.companyId, chatActions.companyId),
           sql`${owner.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
           sql`${agentWakeupRequests.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
+          // Without a visible queued notice, only an unstarted deferred owner can qualify.
+          // Screen a company sweep against possible receipts before probing each comment;
+          // the exact publication, outbound link and removal tests still decide below.
+          scope && !scope.issueId ? sql`((${owner.runId} is null and ${owner.status} = 'deferred_issue_execution')
+            or ${payloadCommentId} in (select comment_id from chat_publications
+              where company_id = ${scope.companyId} and state = 'published' and idempotency_key like 'wake:%:queued:%'))` : undefined,
           or(
             and(
               isNull(owner.runId),

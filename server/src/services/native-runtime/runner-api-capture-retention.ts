@@ -44,7 +44,11 @@ export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Pro
   return Number(row?.bytes ?? 0);
 }
 
-export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, neededBytes: number, now = new Date()) {
+/**
+ * Fork: a save that broke off keeps a whole response's room and names no file. Give that room back, also where stored
+ * responses are never deleted, or such saves would fill the limit for good.
+ */
+export async function releaseStaleRunnerApiCaptureReservations(tx: Db, companyId: string, now = new Date()): Promise<number> {
   const released = await tx.delete(runnerApiResponseReservations).where(and(
     eq(runnerApiResponseReservations.companyId, companyId),
     isNull(runnerApiResponseReservations.assetId),
@@ -53,7 +57,11 @@ export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, n
     sql`not exists (select 1 from heartbeat_runs run where run.id = ${runnerApiResponseReservations.runId}
       and run.status in (${activeRunStatusList()}))`,
   )).returning({ bytes: runnerApiResponseReservations.reservedBytes });
-  let reclaimedBytes = released.reduce((sum, row) => sum + row.bytes, 0);
+  return released.reduce((sum, row) => sum + row.bytes, 0);
+}
+
+export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, neededBytes: number, now = new Date()) {
+  const reclaimedBytes = await releaseStaleRunnerApiCaptureReservations(tx, companyId, now);
   const [pending] = await tx.select({ bytes: sql<string>`coalesce(sum(${runnerApiResponseReservations.reservedBytes}), 0)` })
     .from(runnerApiResponseReservations).where(and(
       eq(runnerApiResponseReservations.companyId, companyId), isNotNull(runnerApiResponseReservations.pendingDeleteObjectKey),
