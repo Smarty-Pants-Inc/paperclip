@@ -31,6 +31,13 @@ document.querySelector("iframe").srcdoc = srcdoc;
 document.getElementById("same").textContent = srcdoc === "<p>Pack 2 boxes</p>" ? "Slip is ready" : "Slip changed";
 </script>`;
 
+// A script that writes its page letter by letter and in pieces, with words and signs that also occur in tags.
+const LETTERS = `<script>
+for (const letter of "<h2>Directory</h2><ul><li>Lin</li><li>k, if a < b</li></ul>") document.write(letter);
+document.write('<label>Surname <input value="'); document.write('Link'); document.write('"></label>');
+document.write('<p id="word">The word srcdoc'); document.write(' stays</p><'); document.write('p id="end">5 <'); document.write(' 6</p>');
+</script>`;
+
 async function json(response: APIResponse) {
   expect(response.ok(), `${response.status()}: ${await response.text()}`).toBe(true);
   return response.json();
@@ -80,6 +87,16 @@ for (const [form, viewport] of [["desktop", DESKTOP], ["phone", PHONE]] as const
     await expect(report.getByLabel("Invoice")).toHaveValue("INV-1042");
     expect(await report.locator("#note").textContent()).toBe("Sources, docs: a, b");
     await expect(report.frameLocator('iframe[title="Written slip"]').getByText("Pack 3 boxes")).toBeVisible();
+  });
+
+  test(`a file that writes itself letter by letter keeps its names (${form})`, async ({ page, request }) => {
+    await page.setViewportSize(viewport);
+    const report = await openReport(page, request, LETTERS);
+    await expect(report.getByLabel("Surname")).toHaveValue("Link", { timeout: 30_000 });
+    await expect(report.getByRole("heading", { name: "Directory" })).toBeVisible();
+    await expect(report.getByRole("listitem")).toHaveText(["Lin", "k, if a < b"]);
+    expect(await report.locator("#word").textContent()).toBe("The word srcdoc stays");
+    expect(await report.locator("#end").textContent()).toBe("5 < 6");
   });
 
   test(`a file may keep an inner frame's page in a variable of that name (${form})`, async ({ page, request }) => {

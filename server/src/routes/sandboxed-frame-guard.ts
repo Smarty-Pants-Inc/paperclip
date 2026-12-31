@@ -18,19 +18,15 @@
  * XML may not declare entities or default attributes: both add names that are
  * not in its text.
  *
- * `document.write` joins its pieces, so a name can lie across two of them. In
- * the document's own stream a piece stays as it is, unless it completes a name
- * that the text before it began; then the name's last letter is escaped.
- * - `ends` holds the names the text so far may have begun, five characters each.
- * - `kept` holds those begun by pieces with tags. Such a piece can run a script
- *   that writes in between, and the next piece still follows its end.
- * - What stands right behind a script's end tag continues what that script
- *   wrote. If it could complete a name, a space sets it apart. `loose`: an end
- *   tag was cut or holds quotes, so every tag's end counts from there on.
- * Pieces for any other document get a space on both sides.
+ * `document.write` joins its pieces, so a script can write a tag bit by bit.
+ * The tag of a frame or a link is held back until it is complete: every piece
+ * that reaches the parser ends outside of such a tag, and `clean` sees the tag
+ * whole. Everything else goes on at once and unchanged. A tag that its script
+ * never completes is not written.
  *
  * The document may overwrite any built-in later. Everything a check relies on
- * is therefore captured first. Returns `clean` for the first document.
+ * is therefore captured first. Returns the function that writes the first
+ * document, which is whole and needs nothing held back.
  *
  * Kept as text: it is sent to the browser, and a compiler must not touch it.
  */
@@ -39,27 +35,26 @@ export const SANDBOXED_FRAME_GUARD = String.raw`(function guard(closed) {
   function method(fn) { return bind.call(call, fn); }
   var lower = method(String.prototype.toLowerCase), find = method(String.prototype.indexOf), slice = method(String.prototype.slice);
   var opening = '<meta http-equiv="x-dns-prefetch-control" content="off"><script>(' + method(Function.prototype.toString)(guard) + ")(" + closed + ")<\/script>";
-  var SPACE = " \t\n\f\r", ESCAPES = { c: "\\u0063", C: "\\u0043", k: "\\u006b", K: "\\u004b" };
+  var SPACE = " \t\n\f\r", ESCAPES = { c: "\\u0063", C: "\\u0043" };
   function lowered(html) {
     var low = lower(html);
     if (low.length !== html.length) { low = ""; for (var i = 0; i < html.length; i++) { var c = lower(html[i]); low += c.length === 1 ? c : "?"; } }
     return low;
   }
-  function escaped(letter) { return ESCAPES[letter] || "_"; }
   function rename(html, from, to, matches) {
     var out = "", start = 0, at = 0, low = lowered(html);
     while ((at = find(low, from, at)) >= 0) {
       var end = at + from.length;
-      if (matches(low, at, end)) { out += to ? slice(html, start, at) + to : slice(html, start, end - 1) + escaped(html[end - 1]); start = end; }
+      if (matches(low, at, end)) { out += to ? slice(html, start, at) + to : slice(html, start, end - 1) + ESCAPES[html[end - 1]]; start = end; }
       at += from.length;
     }
     return out + slice(html, start);
   }
   function isAttribute(html, at, end) {
     while (end < html.length && find(SPACE, html[end]) >= 0) end++;
-    return !(at > 0 && html[at - 1] === ".") && (end === html.length || html[end] === "=");
+    return !(at > 0 && html[at - 1] === ".") && html[end] === "=";
   }
-  function isTag(html, at, end) { return end === html.length || find(SPACE + "/>", html[end]) >= 0; }
+  function isTag(html, at, end) { return end < html.length && find(SPACE + "/>", html[end]) >= 0; }
   function isPrefixedTag(html, at, end) {
     while (at > 0 && html[at - 1] !== "<" && find(SPACE + "/>", html[at - 1]) < 0) at--;
     return html[at - 1] === "<" && isTag(html, at, end);
@@ -69,54 +64,32 @@ export const SANDBOXED_FRAME_GUARD = String.raw`(function guard(closed) {
     html = rename("" + html, "srcdoc", "", isAttribute);
     return closed ? rename(rename(html, "<link", "<meta", isTag), ":link", ":meta", isPrefixedTag) : html;
   }
-  var NAMES = closed ? ["srcdoc", "<link"] : ["srcdoc"], NONE = "     ", ends = "", kept = "", loose = false;
-  // Does the text from "at" on complete a name of which "from" letters stand before it?
-  function completes(low, at, name, from) {
-    var end = at + name.length - from;
-    return slice(low, at, end) === slice(name, from) && (name === "srcdoc" ? isAttribute : isTag)(low, at, end);
-  }
-  // The name that the text's end begins, padded to five characters.
-  function begun(low) {
-    for (var n = 0; n < NAMES.length; n++) for (var from = NAMES[n].length - 1; from > 0; from--) {
-      if (low.length >= from && slice(low, -from) === slice(NAMES[n], 0, from)) return slice(NONE + slice(NAMES[n], 0, from), -5);
+  var HELD = closed ? ["iframe", "link"] : ["iframe"];
+  // Is the tag still open at the text's end? "at" is right behind its name. Read as the browser reads it.
+  function unfinished(low, at) {
+    var state = "between", quote = "";
+    for (; at < low.length; at++) {
+      var c = low[at], space = find(SPACE, c) >= 0;
+      if (state === "quoted") { if (c === quote) state = "between"; }
+      else if (c === ">") return false;
+      else if (state === "equals") { if (c === '"' || c === "'") { state = "quoted"; quote = c; } else if (!space) state = "value"; }
+      else if (state === "value") { if (space) state = "between"; }
+      else if (c === "/") state = "between";
+      else if (state === "name") { if (c === "=") state = "equals"; }
+      else if (!space) state = "name";
     }
-    return "";
+    return true;
   }
-  function add(list, entry) {
-    for (var i = 0; i < list.length; i += 5) if (slice(list, i, i + 5) === entry) return list;
-    return list + entry;
-  }
-  function setApart(html, piece) {
-    var low = lowered(html), out = "", start = 0, at = 0, tag = -1, sure = !(piece && loose);
-    while ((tag = sure ? find(low, "<\/script", at) : at) >= 0 && (at = find(low, ">", tag) + 1) > 0) {
-      var name = slice(low, tag, at), left = low.length - at, apart = false;
-      // Quotes may hold a ">" of their own: from there on look behind each one.
-      if (find(name, '"') >= 0 || find(name, "'") >= 0 || find(name, "=") >= 0) sure = false;
-      for (var n = 0; n < NAMES.length; n++) {
-        if (left > 0 && left < NAMES[n].length && find(NAMES[n], slice(low, at), 1) > 0) apart = true;
-        for (var from = 1; from < NAMES[n].length; from++) if (completes(low, at, NAMES[n], from)) apart = true;
-      }
-      if (apart) { out += slice(html, start, at) + " "; start = at; }
+  // Where the first tag begins that has to be held back, or the text's length.
+  function whole(low) {
+    for (var at = find(low, "<"); at >= 0; at = find(low, "<", at + 1)) for (var n = 0; n < HELD.length; n++) {
+      var name = HELD[n], end = at + 1 + name.length;
+      if (low.length <= end ? slice(low, at + 1) === slice(name, 0, low.length - at - 1)
+        : slice(low, at + 1, end) === name && find(SPACE + "/", low[end]) >= 0 && unfinished(low, end)) return at;
     }
-    if (!piece) return out + slice(html, start);
-    // An end tag that this piece leaves open goes on in the next one.
-    for (at = 0; (tag = find(low, ">", at)) >= 0;) at = tag + 1;
-    if (!sure || find(low, "</", at) >= 0 || slice(low, -1) === "<") loose = true;
-    return out + slice(html, start);
+    return low.length;
   }
-  function continued(html) {
-    var low = lowered(html), before = ends + kept + NONE, next = "";
-    for (var i = 0; i < before.length; i += 5) for (var n = 0; n < NAMES.length; n++) for (var from = 1; from < NAMES[n].length; from++) {
-      if (slice(before, i + 5 - from, i + 5) !== slice(NAMES[n], 0, from) || !completes(low, 0, NAMES[n], from)) continue;
-      var end = NAMES[n].length - from;
-      html = slice(html, 0, end - 1) + escaped(html[end - 1]) + slice(html, end);
-      low = lowered(html);
-    }
-    for (i = 0; i < before.length; i += 5) next = add(next, begun(slice(before, i, i + 5) + low));
-    ends = next;
-    if (find(low, "<") >= 0) kept = add(kept, begun(low));
-    return html;
-  }
+  var write = method(Document.prototype.write);
   function remove(owner, name) {
     if (!owner || !(name in owner)) return;
     delete owner[name];
@@ -135,26 +108,26 @@ export const SANDBOXED_FRAME_GUARD = String.raw`(function guard(closed) {
     };
   });
   if (window.trustedTypes) {
-    var own = document, direct = false;
+    var held = new WeakMap(), get = method(WeakMap.prototype.get), set = method(WeakMap.prototype.set);
+    var running = method(Object.getOwnPropertyDescriptor(Document.prototype, "currentScript").get);
     ["write", "writeln"].forEach(function (name) {
-      var write = method(Document.prototype.write);
       Document.prototype[name] = function () {
-        var text = "";
+        var text = "", script = running(document);
         for (var i = 0; i < arguments.length; i++) text += arguments[i];
         if (name === "writeln") text += "\n";
-        direct = this === own;
-        try { write(this, text); } finally { direct = false; }
+        var before = get(held, this);
+        if (before && before.script === script) text = before.text + text;
+        var end = whole(lowered(text));
+        // A script in this piece writes in between: it starts with nothing held, and leaves nothing.
+        set(held, this, null);
+        try { write(this, slice(text, 0, end)); }
+        finally { set(held, this, end < text.length ? { text: slice(text, end), script: script } : null); }
       };
     });
     trustedTypes.createPolicy("default", {
       createHTML: function (html, type, sink) {
-        var stream = direct;
-        direct = false;
-        if (find(lower(sink), "srcdoc") >= 0) return opening + setApart(clean(html));
-        html = rename(rename(clean(html), "<!entity", "<!removed", always), "<!attlist", "<!removed", always);
-        if (find(sink, "Document write") !== 0) return html;
-        html = setApart(html, true);
-        return stream ? continued(html) : " " + html + " ";
+        if (find(lower(sink), "srcdoc") >= 0) return opening + clean(html);
+        return rename(rename(clean(html), "<!entity", "<!removed", always), "<!attlist", "<!removed", always);
       },
       createScript: function (code) { return code; },
       createScriptURL: function (url) { return url; }
@@ -176,5 +149,5 @@ export const SANDBOXED_FRAME_GUARD = String.raw`(function guard(closed) {
       });
     });
   }).observe(document, { childList: true, subtree: true });
-  return clean;
+  return function (html) { write(document, clean(html)); };
 })`;
