@@ -1,5 +1,6 @@
 import type { Query, QueryClient } from "@tanstack/react-query";
 import type { LiveEvent } from "@paperclipai/shared";
+import { isTerminalRunStatus } from "./heartbeat-run-cache";
 import { taskChatFirstFrameRef } from "./persisted-query-cache";
 import { readAgainAfterInFlightRead } from "./reread-after-joined-invalidation";
 
@@ -8,7 +9,7 @@ import { readAgainAfterInFlightRead } from "./reread-after-joined-invalidation";
  * between. A chat on the page is read again when the line opens (`LiveUpdatesProvider`). This does the same for the
  * chat reads that were not there yet: under way, waiting for their chat to come onto the page, or still to arrive.
  */
-type Line = { openedAt: number; changedAt: Map<unknown, number>; due: WeakSet<Query> };
+type Line = { openedAt: number; changedAt: Map<unknown, number>; endedAt: Map<unknown, number>; due: WeakSet<Query> };
 const lines = new WeakMap<QueryClient, Line>();
 /** How many chats on the page have their first picture. It waits for nothing here: a read is repeated once it is there. */
 let pictures = 0;
@@ -37,7 +38,7 @@ export function chatPictureShown(client: QueryClient) {
 export function readChatsAgainAfterOpen(client: QueryClient, openedAt: number) {
   const cache = client.getQueryCache();
   const known = lines.get(client);
-  const line: Line = { openedAt, changedAt: new Map(), due: known?.due ?? new WeakSet() };
+  const line: Line = { openedAt, changedAt: new Map(), endedAt: known?.endedAt ?? new Map(), due: known?.due ?? new WeakSet() };
   lines.set(client, line);
   if (!known) cache.subscribe((event) => {
     const line = lines.get(client)!;
@@ -52,9 +53,19 @@ export function readChatsAgainAfterOpen(client: QueryClient, openedAt: number) {
   }
 }
 
-/** The line says that a task has changed. Its early answer can still be on its way, with no read there yet to mark as old. */
+/** The line says that a task has changed, or that a run is over. An answer asked for before that can still be on its way. */
 export function noteChatChange(client: QueryClient, { type, payload }: LiveEvent) {
-  if (type === "activity.logged" || type === "heartbeat.run.status") lines.get(client)?.changedAt.set(payload.issueId ?? payload.entityId, Date.now());
+  const line = lines.get(client);
+  if (type === "activity.logged" || type === "heartbeat.run.status") line?.changedAt.set(payload.issueId ?? payload.entityId, Date.now());
+  if (type === "heartbeat.run.status" && isTerminalRunStatus(String(payload.status))) line?.endedAt.set(payload.runId, Date.now());
+}
+
+/** An answer about a task's runs, without those that have ended since it was asked for: they must not come back as live. */
+export function withoutEndedRuns<T>(client: QueryClient, answer: T, requestedAt: number): T {
+  const endedAt = lines.get(client)?.endedAt;
+  const hasEnded = (run: unknown) => (endedAt?.get((run as { id?: string } | null | undefined)?.id) ?? -1) >= requestedAt;
+  if (Array.isArray(answer)) return answer.some(hasEnded) ? answer.filter((run) => !hasEnded(run)) as T : answer;
+  return hasEnded(answer) ? null as T : answer;
 }
 
 /** An early answer for this task, known by these refs, has arrived. It can be older than the line, or than the last change. */

@@ -1,7 +1,7 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { IssueChatBootstrap, IssueRecentComments } from "@paperclipai/shared";
 import type { RunForIssue } from "@/api/activity";
-import { readChatAgainIfOld } from "./chat-read-gap.fork";
+import { readChatAgainIfOld, withoutEndedRuns } from "./chat-read-gap.fork";
 import { markIssueReadComment } from "./issue-queued-comment-queue";
 import type { ActiveRunForIssue, LiveRunForIssue } from "@/api/heartbeats";
 import { seedIssueIdBatch } from "@/hooks/useIssueIdBatches";
@@ -135,9 +135,9 @@ export function seedIssueChatBootstrap(
     );
     seedKey(queryClient, queryKeys.issues.interactions(ref), item.interactions, requestedAt, true);
     seedKey(queryClient, queryKeys.issues.attachments(ref), item.attachments, requestedAt, true);
-    seedKey(queryClient, queryKeys.issues.liveRuns(ref), item.liveRuns, requestedAt, true);
+    seedKey(queryClient, queryKeys.issues.liveRuns(ref), withoutEndedRuns(queryClient, item.liveRuns, requestedAt), requestedAt, true);
     // `null` is an answer: the task has no active run.
-    seedKey(queryClient, queryKeys.issues.activeRun(ref), item.activeRun, requestedAt, true);
+    seedKey(queryClient, queryKeys.issues.activeRun(ref), withoutEndedRuns(queryClient, item.activeRun, requestedAt), requestedAt, true);
   }
   // Plan document and work-product projections, refreshed only when empty or stale and never with older responses.
   seedIssueDetailProjections(queryClient, item.issue, item.ref, requestedAt);
