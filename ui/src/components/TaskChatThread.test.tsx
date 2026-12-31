@@ -5977,7 +5977,7 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     return container.textContent?.split(text).length! - 1;
   }
 
-  const continuation = "The agent goes on by itself as soon as there is a free place.";
+  const continuation = "A new turn is planned.";
   const previous = { ...nativeRunningRun(), runId: "run-1", status: "succeeded", finishedAt: "2026-08-25T18:01:00.000Z" };
   const next = { ...nativeRunningRun(), runId: "next", retryOfRunId: previous.runId, status: "scheduled_retry",
     startedAt: null, createdAt: previous.finishedAt };

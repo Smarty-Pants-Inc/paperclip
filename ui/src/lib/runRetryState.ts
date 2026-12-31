@@ -22,7 +22,7 @@ export type RunRetryStateSummary = {
 };
 
 export const TOOL_CALL_LIMIT = "pi_tool_call_limit_reached";
-export const CONTINUATION_WAIT_LABEL = "The agent goes on by itself as soon as there is a free place.";
+export const CONTINUATION_WAIT_LABEL = "A new turn is planned.";
 
 export function isContinuationReason(reason: string | null | undefined) {
   return reason === "max_turns_continuation" || reason === TOOL_CALL_LIMIT;

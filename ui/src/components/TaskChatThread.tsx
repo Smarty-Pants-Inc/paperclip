@@ -5184,7 +5184,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // The run list the page polls carries the freshest execution projection;
   // the live-run record can hold its first value for the whole run.
   const projectedExecution = (liveRun ? linkedRunMetaById.get(liveRun.id)?.execution : undefined) ?? liveRun?.execution ?? null;
-  const liveExecution = liveRun?.status === "running" && projectedExecution?.phase === "retry_scheduled" ? null : projectedExecution;
+  const liveExecution = liveRun?.status === "running" && (projectedExecution?.phase === "queued" ||
+    (projectedExecution?.phase === "retry_scheduled" && projectedExecution.cause !== "resume_preparation_failed")) ? null : projectedExecution;
   const tailEnded = tailEntries.some((entry) => entry.kind === "run_terminal") || liveExecution?.phase === "finishing";
   // A slot reserved at send time for one of this run's own opening inputs is not a steer.
   const tailBeforeTurn = !!liveRun && (!paperclipRunnerTail || !steeringSlotsByRun.get(tailRunId ?? "")?.some(slot =>
@@ -6112,7 +6113,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return CONTINUATION_WAIT_LABEL;
   }, [continuationRun, currentUserId, queuedMessageQueue, openingInputsByRun, commentsById]);
-  const statusLine = continuationRun && !stoppingReply ? <TaskChatStatusLine
+  // Nothing is planned any more after a Pause or a Stop, or once the run has ended: a late read of the list may still say so.
+  const continuationOver = Boolean(composerPause) || (!!continuationRun && props.interruption?.observedRunId === continuationRun.runId &&
+    (props.interruption.observedRunPersonStopped || isTerminalRunStatus(props.interruption.observedRunStatus ?? "")));
+  const statusLine = continuationRun && !stoppingReply ? continuationOver ? null : <TaskChatStatusLine
     clockKey={continuationRun.runId} startedAtMs={null} agent={agentMap?.get(continuationRun.agentId)} agentName={continuationRun.agentName}
     state={{ label: continuationLabel, working: false }}
   /> : (answeredInputOwnsStatus ? null : visibleRunStatusLine) ?? (admittedStatusPending || queuedBehindFinish ? <TaskChatStatusLine
