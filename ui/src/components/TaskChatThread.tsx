@@ -4763,7 +4763,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         }
         return finals;
       });
-      const answerMatches = matchRunAnswers(segmentFinals.flat(),
+      const runFinals = segmentFinals.flat();
+      const answerMatches = matchRunAnswers(runFinals,
         runSavedComments(source.id, answerCommentsByRun.get(source.id) ?? [], meta?.resultJson, nativeReplyKeysByCommentId),
         companyPrefix);
       const replyByItem = new Map<string, typeof projectedComments[number]>();
@@ -4867,13 +4868,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 (toMs(comment.createdAt) >= segment.startMs && toMs(comment.createdAt) < segment.endMs))))
             .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[0];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
-          // A steering anchor puts an accepted response wake here too. With no saved reply and no
-          // authored final in any slot, its whole-run answer below must still render (#26319).
-          if (saved || final || !sourceAcceptedResponseWake || authoredFinals.some(authored => normalizedMessageText(authored?.text))) {
+          if (saved || final || !sourceAcceptedResponseWake) {
             const nativeItemId = final?.nativeItemId ?? nativeReplyKeysByCommentId.get(saved?.id ?? "")?.itemId;
             return saved ? { ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, saved.id),
               atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
           }
+          // The presentation comment may belong to an earlier input. In an empty last slot
+          // use the accepted answer, unless this very text already has a final or saved row.
+          // Real finals above keep their own occurrences, even when the words are identical.
+          if (!lastSegment) return undefined;
+          const text = normalizedMessageText(sourceAcceptedResponseWake.summary);
+          if (runFinals.some(item => normalizedMessageText(item.text) === text) ||
+              sourceReplies.some(comment => !progressCommentIds.has(comment.id) && normalizedMessageText(comment.body) === text)) {
+            return undefined;
+          }
+          return paperclipRunnerFinalResponse(parsedSource, { runId: source.id, agentName: meta?.agentName });
         }
         if (sourceYielded) {
           if (!sourceYieldedResponse) return undefined;
