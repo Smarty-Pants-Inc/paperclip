@@ -6,6 +6,7 @@ import {
   heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues,
 } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
 import { issueService } from "../services/issues.js";
@@ -71,6 +72,62 @@ describe("answered card delivery across admission and recovery", () => {
     };
     return { companyId, agentId, issueId, userId, card, sourceRunId, heartbeat, delivery, wake, notices, register, prepare };
   }
+
+  it.each([
+    ["keeps the answer on its own wake behind a queued successor", false],
+    ["reuses a durable wake receipt instead of issuing a duplicate continuation", true],
+  ] as const)("%s", async (_title, existing) => {
+    const f = await seed();
+    const { companyId, agentId, issueId } = f;
+    const queued = randomUUID(), key = `question-response:${f.card.id}`;
+    const [receipt] = await db.insert(agentWakeupRequests).values({
+      companyId, agentId, source: "automation", reason: "issue_commented", status: "queued",
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      idempotencyKey: existing ? key : null, payload: { issueId },
+    }).returning();
+    // The runtime is selected when a queued run actually starts.
+    await db.insert(heartbeatRuns).values({ id: queued, companyId, agentId, issueId, status: "queued",
+      invocationSource: "automation", responsibleUserId: f.userId, wakeupRequestId: receipt!.id,
+      contextSnapshot: { issueId, taskId: issueId, ...(existing ? { interactionId: f.card.id } : {}) } });
+    await db.update(agentWakeupRequests).set({ runId: queued }).where(eq(agentWakeupRequests.id, receipt!.id));
+    await db.update(issues).set({ executionRunId: queued }).where(eq(issues.id, issueId));
+    const service = questionResponseDeliveryService(db, { heartbeat: f.heartbeat });
+    const outcome = await service.deliver(f.card.id);
+    if (existing) {
+      expect(outcome).toMatchObject({ status: "fallback_queued", mode: "coalesced", targetRunId: queued });
+      expect((await f.wake()).id).toBe(receipt!.id);
+    } else {
+      // Interaction wakes do not coalesce with another queued message.
+      expect(outcome).toMatchObject({ status: "fallback_queued", mode: "wake_fallback", targetRunId: null });
+      expect(await f.wake()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await f.heartbeat.cancelRun(queued);
+    }
+    const wake = await f.wake();
+    const runId = wake.runId!;
+    expect(runId).toBeTruthy();
+    if (!existing) expect(runId).not.toBe(queued);
+    expect(await f.delivery()).toMatchObject({ status: "fallback_queued", targetTurnId: null });
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
+      .where(eq(heartbeatRuns.id, runId));
+    const prepared = await f.prepare(runId);
+    expect(prepared.executionContinuation?.humanResponses?.filter(answer => answer.id === f.card.id)).toHaveLength(1);
+
+    // The provider's durable acceptance, not queue admission, acknowledges the answer.
+    const sourceInstanceId = randomUUID(), turnId = randomUUID();
+    const prpEvent = { runId, turnId, sourceInstanceId, sourceSeq: 1, sourceEventId: randomUUID(),
+      sourceKind: "runner", eventType: "turn.accepted", payload: { turnId } };
+    const accept = () => appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: prpEvent.eventType,
+      payload: { prpEvent }, nativeSource: { sourceInstanceId, sourceSeq: 1,
+        sourceEventId: prpEvent.sourceEventId, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+    await accept();
+    const delivered = await f.delivery();
+    expect(delivered).toMatchObject({ status: "delivered", targetRunId: runId, targetTurnId: turnId, acknowledgedAt: expect.any(Date) });
+    await accept();
+    await service.deliver(f.card.id);
+    expect(await f.delivery()).toEqual(delivered);
+    expect(await f.wake()).toEqual(wake);
+    expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.sourceEventId, prpEvent.sourceEventId))).toHaveLength(1);
+  });
 
   it.each(["bootstrap", "resume", "turn", "admitted", "undispatched"])("rebuilding the same run after late registration: %s", async proof => {
     const f = await seed();
