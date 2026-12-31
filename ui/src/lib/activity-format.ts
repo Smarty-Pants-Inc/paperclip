@@ -22,6 +22,12 @@ interface ActivityFormatOptions {
   currentUserId?: string | null;
 }
 
+// A live run uses this marker to respect a person's block. The accompanying
+// issue.updated already describes the status change in the activity list.
+export function isActivityListEntry(event: { entityType: string; action: string }): boolean {
+  return event.entityType !== "issue" || event.action !== "issue.blocked_by_person";
+}
+
 const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.created": "created",
   "issue.updated": "updated",
