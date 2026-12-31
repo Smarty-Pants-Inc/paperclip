@@ -137,7 +137,7 @@ import {
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -469,7 +469,7 @@ import {
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
 } from "../services/issues.js";
-import { assertNoPersonMessageWaits, isPersonMessageWaits } from "../services/person-message-waits.fork.js";
+import { assertNoPersonMessageWaits, giveTaskBack, isPersonMessageWaits } from "../services/person-message-waits.fork.js";
 import {
   loadParentChainWith,
   placeTaskParent,
@@ -6535,6 +6535,8 @@ export function issueRoutes(
     return decision.allowed;
   }
 
+  /** Fork: the task that a request has taken for its run on the way. */
+  const takenBy = new WeakMap<Request, Parameters<typeof giveTaskBack>[1]>();
   /**
    * Fork: asked early, so that a change that is going to be refused stops no run and takes no task. The answer that counts is given where the change is
    * saved, with the task locked. So a reading that fails here refuses nothing.
@@ -6685,6 +6687,7 @@ export function issueRoutes(
       runId,
       ...(options.leaveFree ? [{ leaveFree: true }] : []),
     );
+    if ("taken" in ownership && ownership.taken) takenBy.set(req, { companyId: issue.companyId, issueId: issue.id, runId });
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
       await logActivity(db, {
@@ -24635,6 +24638,13 @@ export function issueRoutes(
     });
 
     res.json({ ok: true });
+  });
+
+  // Fork: a request that is refused for a person's message gives the task back that it has just taken.
+  router.use(async (error: unknown, req: Request, _res: Response, next: NextFunction) => {
+    const taken = takenBy.get(req);
+    if (taken && isPersonMessageWaits(error)) await giveTaskBack(db, taken).catch(err => logger.warn({ err, issueId: taken.issueId }, "failed to give a task back after a refusal"));
+    next(error);
   });
 
   return router;
