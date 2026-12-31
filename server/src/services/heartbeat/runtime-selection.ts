@@ -686,14 +686,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // Fork: the current request is the one that the continuation names. The newest message can be one that its sender stopped:
       // that is told with a note, and is nothing that this turn has to fulfil.
       const currentRequest = executionContinuation?.objectiveSource;
-      const latestComment = executionContinuation?.objective === NO_REQUEST_LEFT ? undefined
+      const latestComment = executionContinuation?.objective === NO_REQUEST_LEFT || (currentRequest && currentRequest.kind !== "comment") ? undefined
         : executionContinuation?.messages.findLast(
           (message) =>
             message.authorType === "user" &&
             !message.createdByRunId &&
             !message.deleted &&
             message.body.trim().length > 0 &&
-            (currentRequest?.kind !== "comment" || message.id === currentRequest.id),
+            (!currentRequest || message.id === currentRequest.id),
         );
       const latestRequest = latestComment?.body;
       // The same comment can arrive both ways: the wake's inline copy is cut to 4,000 characters
