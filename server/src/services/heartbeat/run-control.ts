@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPauseRetrySql, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
@@ -2845,6 +2845,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
           options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
           options.preservePauseDeferred ? sql`not ${keptWhilePausingSql}` : undefined,
+          options.preservePauseDeferred ? sql`not ${keptPauseRetrySql}` : undefined,
           // A person's chat receipt or Interrupt queue waiting when any temporary pause stops the agent resumes
           // through its own path once the pause lifts (pause-turn-before-cancel.ts).
           options.preservePauseDeferred ? sql`not ${keptPersonPauseMessageSql}` : undefined,

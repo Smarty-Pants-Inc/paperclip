@@ -238,6 +238,7 @@ import {
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+  buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
   isDependencyResolvedWakePayload,
   isOwedDependencyWake,
@@ -6973,6 +6974,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A new edge can commit after the outbox read. This is the last
             // task lock before both receipts are skipped and no run is queued.
             if (admission?.removal) await settleRemovalReadiness(tx as unknown as Db, admission.removal, issue.id, "pending");
+            // The same blocked cycle must not start an independent run ahead of the
+            // saved Retry. Keep its own admission (including the authority recheck).
+            if (opts.taskRetryRequestId && !durableRequest && !personRetryQuestionSource?.automatic) {
+              const key = buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id,
+                blockerIssueIds: dependencyReadiness.blockerIssueIds, blockedTransitionAt: issue.blockedTransitionAt });
+              await tx.update(agentWakeupRequests).set({
+                payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{retryBlockerKey}', to_jsonb(${key}::text))`,
+              }).where(and(eq(agentWakeupRequests.id, opts.taskRetryRequestId),
+                eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+                sql`${agentWakeupRequests.payload}->>'retryBlockerKey' is distinct from ${key}`));
+            }
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,

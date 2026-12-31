@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, type heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
@@ -277,6 +277,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     .select({
       id: agentWakeupRequests.id,
       status: agentWakeupRequests.status,
+      reason: agentWakeupRequests.reason,
       idempotencyKey: agentWakeupRequests.idempotencyKey,
       requestedAt: agentWakeupRequests.requestedAt,
       // A person's Stop covers this exact ready cycle even after the wake
@@ -295,11 +296,28 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     .where(
       and(
         eq(agentWakeupRequests.companyId, input.companyId),
-        inArray(agentWakeupRequests.idempotencyKey, lookupKeys),
+        or(
+          inArray(agentWakeupRequests.idempotencyKey, lookupKeys),
+          // An explicit Retry waiting on this exact cycle owns the next attempt.
+          // Its admission still checks authority. A cancelled or declined Retry,
+          // an older cycle or a different assignee must not suppress a wake.
+          input.blockerIssueIds.length ? and(
+            eq(agentWakeupRequests.reason, "task_retry"),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${input.dependentIssueId}`,
+            sql`${agentWakeupRequests.payload}->>'retryBlockerKey' = ${cycleKey}`,
+            sql`${agentWakeupRequests.payload}#>>'{taskRetry,generationId}' = ${agentWakeupRequests.id}::text`,
+            sql`((${agentWakeupRequests.status} = 'deferred_issue_execution' and
+                coalesce(${agentWakeupRequests.payload}#>>'{executionWait,reason}', '') in ('', 'agent.not_invokable', 'company.inactive'))
+              or (${agentWakeupRequests.status} = 'coalesced' and ${agentWakeupRequests.runId} is not null))`,
+            sql`exists (select 1 from issues task where task.id = ${input.dependentIssueId}
+              and task.company_id = ${agentWakeupRequests.companyId} and task.assignee_agent_id = ${agentWakeupRequests.agentId})`,
+          ) : undefined,
+        ),
       ),
     );
 
   const covering = rows.find((row) =>
+    (row.reason === "task_retry" && row.idempotencyKey?.startsWith("task-retry:")) ||
     (row.stopped && (row.idempotencyKey === cycleKey || !blockedTransitionAt || row.requestedAt >= blockedTransitionAt)) ||
     wakeCoversIssueBlockersResolvedReadyState(row, {
       cycleKey,
