@@ -1,5 +1,5 @@
 import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
@@ -82,19 +82,23 @@ export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<
     || identity.issueId !== binding.issueId || identity.agentId !== binding.agentId || identity.sessionId !== run.nativeSessionId
     || typeof checkpoint?.sessionId !== "string" || !checkpoint.sessionId
     || typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId) return null;
+  if (await previousStartCrashed(db, binding, run.nativeSessionId)) return null;
+  return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
+}
+
+export async function previousStartCrashed(db: Pick<Db, "select">, binding: RunBinding, nativeSessionId: string) {
   const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
-    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, nativeSessionId),
     sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
       where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) return null;
-  return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
+  return previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
 }
 
 /** Admission holds the task lock. Serialize the handoff with a session reset;
  * a historical checkpoint alone must never grant a wake. */
-export async function crashSourceStillSaved(tx: Db, binding: RunBinding) {
+export async function crashSourceStillSaved(tx: Pick<Db, "select">, binding: RunBinding) {
   const [saved] = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions).innerJoin(heartbeatRuns, and(
     eq(heartbeatRuns.companyId, agentTaskSessions.companyId), eq(heartbeatRuns.agentId, agentTaskSessions.agentId),
     eq(heartbeatRuns.id, agentTaskSessions.lastRunId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
@@ -103,6 +107,30 @@ export async function crashSourceStillSaved(tx: Db, binding: RunBinding) {
     eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, binding.issueId),
     eq(agentTaskSessions.lastRunId, binding.runId))).for("share", { of: agentTaskSessions });
   return Boolean(saved);
+}
+
+/** Fork: a start that got no answer from Pi while it opened the task's saved conversation. Its own hold names that
+ * conversation, also once somebody closed the hold. A second such start in a row has no `crashSession`, and a later
+ * run or a reset moves the saved pointer: neither is one. Nor is a start that was stopped, or one after which another
+ * agent worked on the task. For the person's own next run, never the system's recovery. */
+export async function unansweredPiStart(db: Pick<Db, "select">, binding: RunBinding): Promise<CrashSession | null> {
+  const [row] = await db.select({ saved: sql<CrashSession>`${issueRecoveryActions.evidence}->'crashSession'` }).from(issueRecoveryActions)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.runId, binding.runId),
+      eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.phase, "terminal_failure"),
+      sql`${nativeRunFinalizations.failureDetail}#>>'{providerCrash,failedStage}' in ('initialize', 'thread_open')`,
+      sql`${nativeRunFinalizations.failureDetail}->'providerEventsExist' = 'false'::jsonb`))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
+      sql`not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'startupCancellation', 'cancelledByUserId', 'cancellation'], false)`,
+      sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${binding.companyId} and other.native_issue_id = ${binding.issueId}
+        and other.agent_id <> ${binding.agentId} and other.created_at >= ${heartbeatRuns.createdAt})`))
+    .innerJoin(agentTaskSessions, and(eq(agentTaskSessions.companyId, binding.companyId), eq(agentTaskSessions.agentId, binding.agentId),
+      eq(agentTaskSessions.taskKey, binding.issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
+      eq(agentTaskSessions.lastRunId, binding.runId),
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${issueRecoveryActions.evidence}#>>'{crashSession,nativeSessionId}'`))
+    .where(and(eq(issueRecoveryActions.companyId, binding.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
+      eq(issueRecoveryActions.returnOwnerAgentId, binding.agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->>'runId' = ${binding.runId}`)).limit(1);
+  return row?.saved ?? null;
 }
 
 /** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
@@ -131,6 +159,25 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
     || typeof saved.providerSessionId !== "string" || !saved.providerSessionId) return null;
   return { ...binding, sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
     sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
+}
+
+/** The same for a run that the system's pass did not deliver: a message or a Retry of the person that start acted for,
+ * or an agent's comment for that same person. Never with another person's words in it. */
+export async function personsPiCrash(db: Db, binding: RunBinding, failedRunId: unknown): Promise<KeptPiCrash | null> {
+  if (typeof failedRunId !== "string") return null;
+  const context = heartbeatRuns.contextSnapshot, person = heartbeatRuns.responsibleUserId;
+  const [own] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.agentId, binding.agentId),
+    sql`${context}->'forceFreshSession' is distinct from 'true'::jsonb`,
+    sql`exists (select 1 from heartbeat_runs failed where failed.company_id = ${binding.companyId} and failed.id::text = ${failedRunId}
+      and failed.responsible_user_id = ${person})`,
+    sql`not exists (select 1 from agent_wakeup_requests asked where asked.company_id = ${binding.companyId} and asked.id = ${heartbeatRuns.wakeupRequestId}
+      and asked.requested_by_actor_type = 'user' and asked.requested_by_actor_id is distinct from ${person})`,
+    sql`not exists (select 1 from ${issueComments} where ${issueComments.companyId} = ${binding.companyId}
+      and ${issueComments.issueId} = ${binding.issueId} and ${issueComments.authorType} = 'user' and ${issueComments.authorUserId} is distinct from ${person}
+      and (${issueComments.id}::text = ${context}->>'wakeCommentId' or ${context}->'wakeCommentIds' ? ${issueComments.id}::text))`));
+  const saved = own && await unansweredPiStart(db, { ...binding, runId: failedRunId });
+  return saved ? { ...binding, ...saved, sourceRunId: failedRunId } : null;
 }
 
 /**

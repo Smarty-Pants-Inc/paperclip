@@ -154,7 +154,7 @@ export function CompanySettings() {
 
   const emergencyStopMutation = useMutation({
     mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
-    onSuccess: () => {
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     },
   });
@@ -602,7 +602,7 @@ export function CompanySettings() {
           isRefreshing={stopStatusQuery.isFetching}
           error={
             emergencyStopMutation.error
-              ? describeError(emergencyStopMutation.error).body
+              ? `${stopStatusQuery.data.emergencyStopped ? "" : "The STOP did not go through. Agents may still be working. Press Emergency STOP again. "}${describeError(emergencyStopMutation.error).body}`
               : emergencyResumeMutation.error
                 ? describeError(emergencyResumeMutation.error).body
                 : null

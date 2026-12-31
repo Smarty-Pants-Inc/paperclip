@@ -84,6 +84,14 @@ describe("runRetryState", () => {
     });
   });
 
+  it("does not call a tool-limit continuation a retry in the run history", () => {
+    const run = { retryOfRunId: "previous", scheduledRetryReason: "pi_tool_call_limit_reached" };
+    expect(describeRunRetryState({ ...run, status: "scheduled_retry" })).toMatchObject({
+      badgeLabel: "Continuation scheduled", detail: "Tool call limit reached",
+    });
+    expect(describeRunRetryState({ ...run, status: "running" })?.badgeLabel).toBe("Continued run");
+  });
+
   it("describes max-turn continuation retries distinctly", () => {
     expect(
       describeRunRetryState({

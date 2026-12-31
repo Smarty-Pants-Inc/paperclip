@@ -587,7 +587,9 @@ async function promoteDeferredWake(
   }
 
   const { contextSnapshot: promotedContextSnapshot, taskKey: promotedTaskKey } = enrichPromotedWakeContext({
-    contextSnapshot: promotedContextSeed,
+    // The start of an answered confirmation takes its task out of review, as it does when the turn had ended before the answer.
+    contextSnapshot: currentIssue.status === "in_review" && !currentIssue.conversationAgentId && promotedPayload.mutation === "interaction"
+      && promotedContextSeed.interactionKind === "request_confirmation" ? { ...promotedContextSeed, mutation: "interaction" } : promotedContextSeed,
     reason: promotedReason,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,

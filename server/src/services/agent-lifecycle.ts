@@ -183,6 +183,6 @@ export async function applyAgentBudgetHoldInTransaction(tx: Db, companyId: strin
   return updated;
 }
 
-export function fenceActiveCompanyAgentStopsInTransaction(tx: Db, companyId: string, status: "paused" | "archived") {
-  return fenceActiveCompanyStops(tx, createAgentLifecycleEffects(), companyId, status);
+export function fenceActiveCompanyAgentStopsInTransaction(tx: Db, companyId: string, status: "paused" | "archived", agentId?: string) {
+  return fenceActiveCompanyStops(tx, createAgentLifecycleEffects(), companyId, status, agentId);
 }
