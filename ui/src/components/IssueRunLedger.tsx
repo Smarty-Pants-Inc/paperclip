@@ -25,6 +25,7 @@ import {
 } from "../api/heartbeats";
 import { useToastActions } from "../context/ToastContext";
 import { cn, relativeTime } from "../lib/utils";
+import { activityListEntries } from "../lib/activity-format";
 import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { describeRunRetryState } from "../lib/runRetryState";
@@ -673,7 +674,7 @@ export function IssueRunLedgerContent({
       });
     }
     if (canRenderActivityEvents) {
-      for (const event of activityEvents ?? []) {
+      for (const event of activityListEntries(activityEvents ?? [])) {
         items.push({
           kind: "activity",
           id: event.id,

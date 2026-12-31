@@ -1,0 +1,1 @@
+{ "name": "e2e-block-as-person-plugin", "version": "0.0.1", "private": true, "type": "module", "paperclipPlugin": { "manifest": "./manifest.js", "worker": "./worker.js" } }

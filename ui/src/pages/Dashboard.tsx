@@ -12,6 +12,7 @@ import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dashboardApi } from "../api/dashboard";
 import { activityApi } from "../api/activity";
+import { activityListEntries } from "../lib/activity-format";
 import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
 import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
@@ -430,7 +431,10 @@ function DashboardContent() {
     () => withTaskSummaries(recentIndexRows, mergedRecentSummaries),
     [recentIndexRows, mergedRecentSummaries],
   );
-  const recentActivity = useMemo(() => (activity ?? []).slice(0, 10), [activity]);
+  const recentActivity = useMemo(
+    () => activityListEntries(activity ?? []).slice(0, DASHBOARD_ACTIVITY_LIMIT),
+    [activity],
+  );
 
   useEffect(() => {
     for (const timer of activityAnimationTimersRef.current) {

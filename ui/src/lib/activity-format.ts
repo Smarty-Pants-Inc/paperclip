@@ -22,6 +22,31 @@ interface ActivityFormatOptions {
   currentUserId?: string | null;
 }
 
+type ListedEvent = { entityType: string; entityId: string; action: string; details?: ActivityDetails };
+
+/** The task and the time of the block that a row speaks of, or null. Each new block has its own time. */
+function blockKey(event: ListedEvent, blockedAt: unknown): string | null {
+  return typeof blockedAt === "string" ? `${event.entityId} ${blockedAt}` : null;
+}
+
+/**
+ * The rows that an activity list shows. A person's block saves two: the status change, and a mark that a live run reads
+ * (the server's person-block.fork.ts). The mark is left out only where another row in the list says "blocked" for the
+ * same block, or where the mark itself says that the block is not new. It stays where the status change has no details,
+ * as for a person who may only view, or does not name the status, as after a plugin's update.
+ */
+export function activityListEntries<T extends ListedEvent>(events: readonly T[]): T[] {
+  const isMark = (event: T) => event.entityType === "issue" && event.action === "issue.blocked_by_person";
+  if (!events.some(isMark)) return [...events];
+  const told = new Set(events.map((event) => event.action === "issue.updated" && event.details?.status === "blocked"
+    ? blockKey(event, asRecord(asRecord(event.details.changes)?.blockedTransitionAt)?.to) : null));
+  return events.filter((event) => {
+    if (!isMark(event) || !event.details) return true;
+    const block = blockKey(event, event.details.blockedAt);
+    return block !== null && !told.has(block);
+  });
+}
+
 const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.created": "created",
   "issue.updated": "updated",
@@ -51,6 +76,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.monitor_recovery_issue_created": "created monitor recovery for",
   "issue.monitor_escalated_to_board": "escalated monitor for",
   "issue.commented": "commented on",
+  "issue.blocked_by_person": "blocked",
   "issue.deleted": "deleted",
   "issue.successful_run_handoff_required": "flagged missing next step on",
   "issue.successful_run_handoff_resolved": "recorded next step chosen on",
@@ -168,6 +194,7 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.monitor_recovery_issue_created": "created a monitor recovery issue",
   "issue.monitor_escalated_to_board": "requested user input on a monitor",
   "issue.deleted": "deleted the issue",
+  "issue.blocked_by_person": "blocked the issue",
   "issue.successful_run_handoff_required": "Run finished without a clear next step",
   "issue.successful_run_handoff_resolved": "Next step chosen",
   "issue.successful_run_handoff_escalated": "Run finished without a next step - recovery escalated",

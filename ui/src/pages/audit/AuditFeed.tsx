@@ -20,7 +20,7 @@ import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
-import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
+import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb, activityListEntries } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
@@ -487,6 +487,8 @@ export function AuditFeed({
     const visible = hasBasicPage ? pages.filter((page) => page.accessTier !== "full") : pages;
     return visible.flatMap((page) => page.items);
   }, [feed.data, hasBasicPage]);
+  // Keep CSV availability tied to the original rows, not the display list.
+  const displayItems = useMemo(() => activityListEntries(items), [items]);
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
   const accessTier =
@@ -803,7 +805,7 @@ export function AuditFeed({
           onRetry={feedView.retry}
           retrying={feedView.isFetching}
         />
-      ) : items.length === 0 ? (
+      ) : displayItems.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center gap-3 py-14 text-center">
             <ScrollText className="h-10 w-10 text-muted-foreground/40" />
@@ -829,7 +831,7 @@ export function AuditFeed({
       ) : (
         <div className="border-y border-border">
           <ul className={cn("divide-y divide-border")} aria-label="Audit activity">
-            {items.map((record) => (
+            {displayItems.map((record) => (
               <AuditRow
                 key={record.id}
                 record={record}
