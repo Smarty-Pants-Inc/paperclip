@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { setDatabaseWorkReconnectHint, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -74,6 +75,24 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(reads).toEqual([]);
     peers = []; changed();
     await vi.waitFor(() => expect(reads).toEqual(["all"]), { timeout: RUN_START_HANDOVER_RENEW_MS + 5_000 });
+  }, 30_000);
+  it("asks again when the database was too slow to know, and reads nothing if the other server is alive after all", async () => {
+    const bootId = randomUUID(), reads: string[] = [];
+    await here.insert(controllerInstances).values({ bootId, processSpace: "p", pid: 1, leaseExpiresAt: new Date(), dispatchingAt: new Date(),
+      dispatchLeaseExpiresAt: new Date(Date.now() - 1_000) });
+    subscribeDatabaseWork(here, "thing", (event, hints) => { if (event === "settled") reads.push(hints ? "hint" : "all"); });
+    // The table stands still while the question is asked. The lease is renewed right after.
+    let release!: () => void;
+    const still = here.transaction(async tx => {
+      await tx.execute(sql`lock table controller_instances in access exclusive mode`);
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    peers = [lease(bootId)]; changed(); peers = []; changed();
+    await new Promise(resolve => setTimeout(resolve, RUN_START_HANDOVER_RENEW_MS + 2_500));
+    release(); await still;
+    await here.update(controllerInstances).set({ dispatchLeaseExpiresAt: new Date(Date.now() + 60_000) }).where(eq(controllerInstances.bootId, bootId));
+    await new Promise(resolve => setTimeout(resolve, RUN_START_HANDOVER_RENEW_MS + 2_000));
+    expect(reads).toEqual([]);
   }, 30_000);
   it("tells the other server of a turn's events after their insert, by the task's name", async () => {
     const [companyId, agentId, issueId, runId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
