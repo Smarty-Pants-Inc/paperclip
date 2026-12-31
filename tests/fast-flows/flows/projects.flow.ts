@@ -5,7 +5,7 @@ import { button, dialog, readsWhy, visible, type Make, type PaperclipFlow, type 
 const NAME = {
   create: /Create project/, search: /Search projects/, pin: (p: string) => `Pin ${p}`, unpin: (p: string) => `Unpin ${p}`,
   menu: 'Workspace navigation', newTask: 'New Task', createTask: 'Create task', assignee: 'Select assignee', nobody: 'No assignee', message: 'editable markdown', searchTasks: 'Search tasks...',
-  board: 'Board view', list: 'List view', archive: 'Archive project', unarchive: 'Unarchive project', confirm: 'Confirm',
+  board: 'Board view', list: 'List view', archive: 'Archive project', unarchive: 'Unarchive project', confirm: 'Confirm', noMatch: 'No projects match your search.', notFound: 'Project not found',
 };
 const COVERS = { list: ['pages/Projects.tsx', 'components/ProjectsToolbar.tsx'], one: ['pages/ProjectDetail.tsx', 'components/IssuesList.tsx'] };
 const names = async (x: X): Promise<string[]> => (await x.stored(`/api/companies/${x.company.id}/projects`)).map((p: any) => p.name);
@@ -65,8 +65,11 @@ const pinned: Steps = async (x) => {
 const someoneElses: Steps = async (x) => {
   await x.go('/projects');
   await x.step('not in the list', async () => { await x.see(x.project.name); await gone(x, 'Salaries'); });
-  await x.step('nor by a search', async () => { await x.main.getByPlaceholder(NAME.search).fill('sal'); await gone(x, 'Salaries'); });
-  await x.step('nor by its address', async () => { await x.go(`/projects/${x.extra.hidden.id}`); await gone(x, 'Salaries'); });
+  await x.step('nor by a search', async () => { await x.main.getByPlaceholder(NAME.search).fill('sal'); await x.see(NAME.noMatch); await gone(x, 'Salaries'); });
+  await x.step('nor by its address', async () => {
+    const [answer] = await Promise.all([x.browser.waitForResponse({ method: 'GET', url: new RegExp(`/api/projects/${x.extra.hidden.id}(\\?|$)`) }), x.go(`/projects/${x.extra.hidden.id}`)]);
+    expect(answer.status).toBe(404); await expect(x.main.getByRole('alert', visible)).toContainText(NAME.notFound); await gone(x, 'Salaries');
+  });
   expect((await x.stored(`/api/projects/${x.extra.hidden.id}`)).name).toBe('Salaries');
   expect((await x.mine(`/api/companies/${x.company.id}/projects`)).map((p: any) => p.name)).toEqual([x.project.name]);
 };

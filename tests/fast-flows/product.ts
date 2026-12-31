@@ -30,6 +30,8 @@ export interface X extends World, Stage {
   out(path: string, as?: 'nobody'): Promise<void>;
   // the text stands in the main part of the page
   see(text: string | RegExp): Promise<void>;
+  // the server's administrator, for what somebody else does meanwhile
+  admin: Api;
   // what the server has stored, read as its administrator, whoever sits in front of the screen
   stored(path: string): Promise<any>;
   // what the server gives this person
@@ -368,6 +370,6 @@ export const product: Product<World, X> = {
   other: otherLook,
   stage: (made, world, kit) => {
     const main = kit.screen.getByRole('main'), admin = new Api(made.people.admin), prefix = world.company.issuePrefix;
-    return { ...world, ...kit, prefix, main, go: (to) => kit.go(`/${prefix}${to}`), out: kit.go, see: (text) => expect(main.getByText(text, visible).first()).toBeVisible(), stored: (to) => admin.get(to), mine: (to) => new Api(made.people[kit.person]).get(to) };
+    return { ...world, ...kit, prefix, main, admin, go: (to) => kit.go(`/${prefix}${to}`), out: kit.go, see: (text) => expect(main.getByText(text, visible).first()).toBeVisible(), stored: (to) => admin.get(to), mine: (to) => new Api(made.people[kit.person]).get(to) };
   },
 };
