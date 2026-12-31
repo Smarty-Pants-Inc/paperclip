@@ -76,10 +76,16 @@ export function earlierCallNeverRan(call: EarlierCall): boolean {
 
 export const FAILED_CALL_NOT_REPEATED = "failed_call_not_repeated";
 
-/** What an exact repeat of a call that failed or never ended, and may have run, reads instead of an empty result. */
-export function failedCallNotRepeatedMessage(call: EarlierCall): string | null {
+/**
+ * What an exact repeat of a call that failed or never ended, and may have run, reads instead of an empty result.
+ * `approvalNow` is today's explanation when the limit is gone but the call needs an approval meanwhile: this row can't ask for one.
+ */
+export function failedCallNotRepeatedMessage(call: EarlierCall, approvalNow: string | null = null): string | null {
   if (["authorized", "executing"].includes(call.status) && call.approvalState === "not_required" && call.resultSummary == null) {
     return "This exact call was already sent in this run and has no result yet: it is still running, or it was cut off. It was NOT sent again, because it may go through. Look whether it did. If it did not, send it with changed arguments, for example one word more in its text.";
+  }
+  if (refusedByOwnLimit(call) && approvalNow) {
+    return `This call was refused by Paperclip's own limit and was NOT sent. Now it needs an approval: ${approvalNow} Send it with changed arguments, for example one word more in its text; then the approval is asked for.`;
   }
   if (refusedByOwnLimit(call)) {
     return `This call was refused by Paperclip's own limit and was NOT sent. The earlier error: ${call.errorMessage ?? "Tool access rate limit exceeded."} Send exactly the same call again later.`;

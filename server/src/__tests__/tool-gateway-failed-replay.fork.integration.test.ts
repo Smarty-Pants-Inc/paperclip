@@ -157,6 +157,20 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     expect(f.server.state.saved).toEqual(["first note", "second note"]);
   }, 40_000);
 
+  it("says today's rule when the limit that had refused it is gone but the call is forbidden or needs an approval by now", async () => {
+    const f = await fixture();
+    const [limit] = await db.insert(toolPolicies).values({ companyId: f.companyId, name: "One save a minute", policyType: "rate_limit", priority: 0,
+      selectors: { riskLevel: "write" }, config: { rateLimit: { limit: 1, windowSeconds: 3600 } } }).returning();
+    await f.save("first note");
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 429 });
+    await db.update(toolPolicies).set({ name: "Ask first", policyType: "require_approval", config: {} }).where(eq(toolPolicies.id, limit!.id));
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/was NOT sent\. Now it needs an approval.*changed arguments/s) });
+    await expect(f.save("second note, changed")).rejects.toMatchObject({ reasonCode: expect.stringMatching(/approval/) });
+    await db.update(toolPolicies).set({ name: "No saving", policyType: "block" }).where(eq(toolPolicies.id, limit!.id));
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 403, message: expect.not.stringContaining("own limit") });
+    expect(f.server.state.saved).toEqual(["first note"]);
+  }, 40_000);
+
   it("never takes the other side's 'too many requests' for Paperclip's own limit, not even after that limit had refused it", async () => {
     const f = await fixture();
     await f.save("a note");
