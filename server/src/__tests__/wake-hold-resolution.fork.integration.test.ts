@@ -171,7 +171,7 @@ describe("wakes behind a resolved execution-recovery hold", () => {
     // The task still waits for a person's Retry, so the wake stays saved; but the
     // person's card must name the parked wake instead of leaving it silent.
     expect(after.status, "a person-owned Retry hold does not start the wake automatically").toBe("deferred_issue_execution");
-    expect(blocker?.nextAction, "the person's card names the parked wake").toMatch(/1 saved wake is waiting for this task/i);
+    expect(blocker?.nextAction, "the person's card names the parked wake").toMatch(/1 saved wake is on hold for this task/i);
     expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, f.issueId),
       inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"])))).toHaveLength(0);
   }, 60_000);
