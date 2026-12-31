@@ -3,7 +3,9 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void | number>; versioned?: boolean }) {
+export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void | number>; versioned?: boolean;
+  /** Told of an object's request, and of a write once more when half of it is here and when it is stored but not answered. The store waits. */
+  onRequest?: (request: { method: string; key: string; at: 'start' | 'half' | 'stored' }) => Promise<void> }) {
   const versioned = options?.versioned === true;
   const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string; versionId: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
@@ -44,9 +46,11 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       }
       const nullVersion = options?.workspaceSnapshots && req.method === 'DELETE' && url.searchParams.get('versionId') === 'null';
       if (!key || [...url.searchParams.keys()].some(name => name !== 'x-id' && !(nullVersion && name === 'versionId'))) throw new Error('Unknown S3 fixture operation/query');
+      await options?.onRequest?.({ method: req.method!, key, at: 'start' });
       if (req.method === 'PUT') {
-        const chunks: Buffer[] = []; let length = 0;
-        for await (const chunk of req) { length += chunk.length; if (length > 17 * 1024 * 1024) throw new Error('S3 fixture object too large'); chunks.push(Buffer.from(chunk)); }
+        const chunks: Buffer[] = []; let length = 0, half = false;
+        for await (const chunk of req) { length += chunk.length;
+          if (!half && length * 2 >= Number(req.headers['content-length'] ?? Infinity)) { half = true; await options?.onRequest?.({ method: 'PUT', key, at: 'half' }); } if (length > 17 * 1024 * 1024) throw new Error('S3 fixture object too large'); chunks.push(Buffer.from(chunk)); }
         let bytes = Buffer.concat(chunks);
         if (req.headers['content-encoding'] === 'aws-chunked') bytes = decodeMaintenanceAwsChunks(bytes);
         else if (req.headers['content-encoding']) throw new Error('Unknown S3 fixture content framing');
@@ -61,7 +65,8 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         const total = [...objects.values()].reduce((sum, object) => sum + object.bytes.length, 0) - (previous?.bytes.length ?? 0) + bytes.length;
         if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 2048) throw new Error('S3 fixture storage bound exceeded');
         const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream'), versionId: randomUUID() };
-        objects.set(key, object); res.setHeader('ETag', object.etag); if (versioned) res.setHeader('x-amz-version-id', object.versionId); reply(200); return;
+        objects.set(key, object); await options?.onRequest?.({ method: 'PUT', key, at: 'stored' });
+        res.setHeader('ETag', object.etag); if (versioned) res.setHeader('x-amz-version-id', object.versionId); reply(200); return;
       }
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
