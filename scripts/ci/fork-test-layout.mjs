@@ -89,7 +89,8 @@ function upstreamStates(paths) {
   return states;
 }
 
-const unitShaped = added.filter(({ path }) => classify(path) === "unit-shaped");
+// Only a regular file can be upstream's: a link with the same text can point to another file here.
+const unitShaped = added.filter(({ path, state }) => classify(path) === "unit-shaped" && state.startsWith("100 "));
 const fromUpstream = upstreamRef && unitShaped.length ? upstreamStates(unitShaped.map(({ path }) => path)) : new Map();
 const candidates = unitShaped.filter(({ path, state }) => fromUpstream.get(path)?.size && !fromUpstream.get(path).has(state))
   .map(({ path }) => path);
@@ -141,10 +142,11 @@ function history() {
       const edges = graph.get(commit);
       if (!existing && upstream.has(commit)) changed.add(path);
       if (!edges || (existing && beforeBase.has(commit))) continue;
-      // Like git log -- <path>, follow an identical parent alone: the other side was dropped.
-      const same = [...edges].find(([, diff]) => !diff.has(path));
-      if (same) {
-        seen.add(same[0]);
+      // Like git log -- <path>, follow an identical parent alone: the other side was dropped. When several are
+      // identical, any of them can hold a new file's way to upstream; a case is counted on the first only.
+      const same = [...edges].filter(([, diff]) => !diff.has(path)).map(([parent]) => parent);
+      if (same.length) {
+        for (const parent of existing ? same.slice(0, 1) : same) seen.add(parent);
         continue;
       }
       // Follow both sides of a resolution. For a new file, stop at an addition or type

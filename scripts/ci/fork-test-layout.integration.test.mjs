@@ -106,13 +106,21 @@ test("states from upstream's merges and side branches count too", (t) => {
 
 test("the kind of file counts: a link, or upstream's folder of that name, is no copy", (t) => {
   const { upstream, fork, judge } = repositories(t);
-  upstream.commit("a test and a folder", { "server/src/linked.test.ts": "elsewhere.ts", "server/src/folder.test.ts/note": "text" });
-  mkdirSync(path.join(fork.cwd, "server/src"), { recursive: true });
+  for (const repo of [upstream, fork]) {
+    mkdirSync(path.join(repo.cwd, "server/src"), { recursive: true });
+    symlinkSync("elsewhere.ts", path.join(repo.cwd, "server/src/same-link.test.ts"));
+  }
+  upstream.commit("a test, a folder and a link", { "server/src/linked.test.ts": "elsewhere.ts", "server/src/folder.test.ts/note": "text", "server/src/elsewhere.ts": "upstream's" });
   symlinkSync("elsewhere.ts", path.join(fork.cwd, "server/src/linked.test.ts"));
-  fork.commit("a link and a file", { "server/src/folder.test.ts": "text" });
+  // The last link is upstream's letter for letter, but here it leads to the fork's own cases.
+  fork.commit("two links and a file", { "server/src/folder.test.ts": "text", "server/src/elsewhere.ts": "ours" });
   const run = judge(...upstreamHead);
   assert.equal(run.status, 1, run.stderr);
-  assert.deepEqual(run.lines.slice(0, 2), ["REFUSE unit-shaped\tserver/src/folder.test.ts", "REFUSE unit-shaped\tserver/src/linked.test.ts"]);
+  assert.deepEqual(run.lines.slice(0, 3), [
+    "REFUSE unit-shaped\tserver/src/folder.test.ts",
+    "REFUSE unit-shaped\tserver/src/linked.test.ts",
+    "REFUSE unit-shaped\tserver/src/same-link.test.ts",
+  ]);
 });
 
 test("after a merge of upstream: its files pass, a changed one is named, the fork's own is refused", (t) => {
@@ -226,6 +234,74 @@ for (const first of ["fork", "upstream"]) {
     assert.equal(run.lines[0], "PASS upstream-changed\tboth.test.ts");
   });
 }
+
+// Both sides of a merge can hold the same state of upstream's file. Either can be the way that leads back to upstream.
+const sameOnBothSides = {
+  "a copy, then a merge of upstream": ({ fork, merge }) => {
+    fork.commit("copy", { "new.test.ts": "upstream's" });
+    merge();
+  },
+  "a merge of upstream, taken back and put in again, then a second one": ({ upstream, fork, merge }) => {
+    merge();
+    fork.git("revert", "-n", "-m", "1", "HEAD");
+    fork.commit("take it back", {});
+    fork.git("revert", "-n", "HEAD");
+    fork.commit("put it in again", {});
+    upstream.commit("something else", { "more.txt": "more" });
+    merge();
+  },
+  "a copy on one line, a merge of upstream on it, then the join with the other line": ({ fork, merge }) => {
+    fork.git("checkout", "-q", "-b", "other");
+    fork.commit("copy", { "new.test.ts": "upstream's" });
+    merge();
+    fork.git("checkout", "-q", "-");
+    fork.commit("something of this line's own", { "line.txt": "line" });
+    fork.git("merge", "-q", "--no-ff", "-m", "join", "other");
+  },
+};
+for (const [name, arrive] of Object.entries(sameOnBothSides)) {
+  test(`an upstream test that the fork adapts passes: ${name}`, (t) => {
+    const { upstream, fork, judge } = repositories(t);
+    upstream.commit("add", { "new.test.ts": "upstream's" });
+    fork.commit("the fork's own work", { "own.txt": "own" });
+    const merge = () => {
+      fork.git("fetch", "-q", upstream.cwd, "master");
+      fork.git("merge", "-q", "--no-ff", "-m", "upstream", "FETCH_HEAD");
+    };
+    arrive({ upstream, fork, merge });
+    fork.commit("adapt", { "new.test.ts": "adapted" });
+    const run = judge(...upstreamHead);
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.lines[0], "PASS upstream-changed\tnew.test.ts");
+  });
+}
+
+test("an old branch can't bring back the fork's own deleted test because upstream has another of that name", (t) => {
+  const { upstream, fork, judge } = repositories(t);
+  upstream.commit("add", { "same.test.ts": "upstream's" });
+  fork.commit("add our own", { "same.test.ts": "ours" });
+  fork.git("branch", "old");
+  const base = fork.commit("delete it", { "same.test.ts": null });
+  fork.git("checkout", "-q", "old");
+  fork.commit("change it on the old branch", { "same.test.ts": "ours, changed" });
+  fork.git("checkout", "-q", "-");
+  assert.throws(() => fork.git("merge", "-q", "old"), { status: 1 });
+  fork.commit("keep the old branch's", { "same.test.ts": "ours, changed" });
+  const run = judge(...upstreamHead, "--base", base);
+  assert.equal(run.status, 1, run.stderr);
+  assert.equal(run.lines[0], "REFUSE unit-shaped\tsame.test.ts");
+});
+
+test("a file that upstream got by a rename counts as upstream's under its new name", (t) => {
+  const { upstream, fork, judge } = repositories(t);
+  upstream.commit("add", { "old.test.ts": "one line\nand another\n" });
+  upstream.git("mv", "old.test.ts", "renamed.test.ts");
+  upstream.commit("rename", {});
+  fork.commit("copy", { "renamed.test.ts": "one line\nand another\n" });
+  const run = judge(...upstreamHead);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.lines[0], "PASS upstream\trenamed.test.ts");
+});
 
 test("a rename of an existing test is not an addition; a new path cannot inherit an upstream name", (t) => {
   const { upstream, fork, judge } = repositories(t);
