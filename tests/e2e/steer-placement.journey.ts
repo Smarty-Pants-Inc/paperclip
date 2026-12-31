@@ -221,12 +221,16 @@ test("a text sent after a card was answered joins the running reply", async ({ p
     await expect.poll(async () => (await waiting())[0]?.source?.kind, { timeout: 15_000 }).toBe("interaction");
     await chat.send(text);
     await chat.expectSteered(runs[0].id);
-    // The server names the original run; the provider saw these words on the start and the steer, respectively.
-    const brought = readFileSync(join(chat.dir, "provider.log"), "utf8").split("\n")
-      .filter(line => line.includes(" brought: ")).map(line => line.replace(/^\d+ /, ""));
-    expect(brought).toEqual([`turn/start brought: ${question}`, `turn/steer brought: ${text}`]);
     expect(await placements(page)).toEqual({ text: ["feed"] });
     await expect(page.getByTestId("task-chat-history-content").getByText("Checking the plan now.")).toHaveCount(1);
+    // The provider got the question with the start of that run, and then one steer: the person's words once, and nothing else
+    // but the note that Paperclip marks as its own.
+    const log = readFileSync(join(chat.dir, "provider.log"), "utf8").split("\n").map(line => line.replace(/^\d+ /, ""));
+    expect(log.filter(line => line.includes(" brought: "))).toEqual([`turn/start brought: ${question}`, `turn/steer brought: ${text}`]);
+    const steer = "turn/steer input: ";
+    const steers = log.filter(line => line.startsWith(steer)).map(line => JSON.parse(line.slice(steer.length)));
+    expect(steers).toEqual([[{ type: "text", text: expect.any(String), text_elements: [] }]]);
+    expect(steers[0][0].text.replace(/\n\n\[Paperclip note, not from the person: [^\]]*\]$/, "")).toBe(text);
   } finally {
     await chat.stop();
   }
