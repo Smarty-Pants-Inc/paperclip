@@ -105,8 +105,13 @@ export function pendingCleanupDeadlineSql(now = Date.now()) {
 
 // Use the lease's own company at each read and write: a sweep can span a Resume.
 export function pendingCleanupBackoffMsSql(backoffMs: number) {
-  if (backoffMs <= EMERGENCY_STOP_RETRY_MS) return sql`${backoffMs}::bigint`;
-  return sql`case when exists (
+  if (backoffMs <= 4_000) return sql`${backoffMs}::bigint`;
+  // Only the short initial series of stop-only checks after a save. The sweep's
+  // existing escalation and persisted cooldown still apply if the box hangs.
+  return sql`case when ${environmentLeases.metadata}#>>'{sandboxStopAndRetain,savedWorkspace}' = 'true'
+    and ${pendingCleanupAttemptsSql()} < ${PENDING_CLEANUP_SWEEP_ATTEMPT_CAP} then 4000
+    when ${backoffMs}::bigint <= ${EMERGENCY_STOP_RETRY_MS} then ${backoffMs}::bigint
+    when exists (
     select 1 from companies c where c.id = ${environmentLeases.companyId}
       and c.status = 'paused' and c.pause_reason = 'emergency_stop'
   ) then ${EMERGENCY_STOP_RETRY_MS}::bigint else ${backoffMs}::bigint end`;

@@ -326,7 +326,7 @@ export async function reapIdlePredecessor(runner: CommandManagedRuntimeRunner, i
  * False whenever that is not shown for every Runner: nothing else on the sandbox is stopped.
  */
 export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
-  runtimeRoot: string }): Promise<boolean> {
+  runtimeRoot: string; requiredRunId?: string }): Promise<boolean> {
   const refusal = await sandboxRunnerLineageRefusal(input);
   // The files stay held and the save is tried again later. The log names the step that refused and, for a
   // reap, runnerd's own reason and the processes it still saw, so a refusal that repeats can be read.
@@ -338,9 +338,12 @@ export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: stri
 type LineageRefusal = { step: string; runnerPid?: number; runId?: string | null; reason?: string | null; remaining?: number[] };
 
 async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
-  runtimeRoot: string }): Promise<LineageRefusal | null> {
+  runtimeRoot: string; requiredRunId?: string }): Promise<LineageRefusal | null> {
   const read = await readRunnerStarts(input.runner, input.runtimeRoot);
   if (!read) return { step: "runner_record_unreadable" };
+  // Old sessions alone cannot attest the writer of a particular save.
+  if (input.requiredRunId && !read.starts.some(start => start.holder.runId === input.requiredRunId))
+    return { step: "writer_record_missing" };
   const live = read.starts.filter(start => start.boot === read.current);
   if (!live.length) return null;
   // Never stop the Runner of a run that has not ended.

@@ -81,6 +81,11 @@ export const systemRecoverySchema = z.object({
     refusal: recoveryRefusalSchema.optional().catch(undefined),
   }).nullable(),
   preservationOperationIds: z.array(z.string().uuid()),
+  // One committed remote capture and the exact stop-only request made on its reopened lease.
+  savedStop: z.object({
+    leaseId: z.string().uuid(), requestId: z.string().uuid(), operationId: z.string().uuid(),
+    proof: z.enum(["lineage_ended", "needs_recapture", "after_stop"]),
+  }).optional(),
   freshAttemptRunId: z.string().uuid().nullable(),
   /** The workspace capture policy this generation saves with. Absent on
    * generations written before the field existed; those used version 1. */
@@ -227,6 +232,8 @@ export function stopProofRearmPending(state: SystemRecoveryState, evidence: Reco
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
   // R53: a refused Git-state Retry already restored the saved files; only a message continues.
   if (evidence?.gitStateRestored !== undefined) return GIT_STATE_RESTORED_TEXT;
+  if (state.failure?.cause?.label === "saved_stop_pending")
+    return "A copy of the files was saved, but the computer's stop could not be confirmed. Press Retry to check again.";
   // Another Retry cannot release a copyback owner that stopped without reporting.
   if (state.failure?.code === "copyback_stop_unconfirmed")
     return "Recovery of saved work is waiting for the previous server's file copy to stop. "
