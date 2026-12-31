@@ -823,6 +823,10 @@ export interface IssueExecutionPolicy {
 }
 
 export interface IssueExecutionMonitorState {
+  github?: {
+    booking: string; agentId: string; responsibleUserId: string | null;
+    bookedAt: number; nextPollAt: number; seen: string[];
+  };
   status: IssueExecutionMonitorStateStatus;
   nextCheckAt: string | null;
   lastTriggeredAt: string | null;

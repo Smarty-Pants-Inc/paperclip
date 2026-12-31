@@ -172,6 +172,7 @@ function derivePersistedMonitorState(input: {
   if (nextCheckAt) {
     return {
       status: "scheduled",
+      ...(fromState?.github ? { github: fromState.github } : {}),
       nextCheckAt,
       lastTriggeredAt,
       attemptCount,
@@ -1199,6 +1200,9 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
         patch.monitorNotes = input.policy.monitor.notes ?? null;
         patch.monitorScheduledBy = input.policy.monitor.scheduledBy;
         targetMonitorState = buildScheduledMonitorState(currentMonitorState, input.policy.monitor);
+        if (!input.monitorExplicitlyUpdated && currentMonitorState?.github) {
+          targetMonitorState.github = currentMonitorState.github;
+        }
       }
     }
   } else if (previousPolicy?.monitor) {
