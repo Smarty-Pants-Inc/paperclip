@@ -839,10 +839,55 @@ test("What can't be read says so, and every other way in ends at the right home"
     }, "The live event has reached the page").toPass({ timeout: 20_000 });
     await answers.deliver();
     await opened("Poppy");
+
+    // The list is slow, and the agent gets a new name before it becomes the main agent.
+    const { id: sorrel } = await api<{ id: string }>(page, "POST", `${root(garden)}/agents`, {
+      name: "Fennel", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+    });
+    await leave();
+    answers = await hold(`**${root(garden)}/agents`, (_, count) => count === 0);
+    await start();
+    await expect.poll(answers.held).toBe(1);
+    seen.length = 0;
+    await api(page, "PATCH", `/api/agents/${sorrel}`, { name: "Sorrel" });
+    await expect(async () => {
+      await choose(poppy.id);
+      await choose(sorrel);
+      await expect.poll(() => seen.includes("event") && seen.lastIndexOf("list") > seen.indexOf("event"), { timeout: 3_000 }).toBe(true);
+    }, "The live event has reached the page").toPass({ timeout: 20_000 });
+    await answers.deliver();
+    await opened("Sorrel");
+    await page.unrouteAll({ behavior: "wait" });
+
+    // Something changes each time the page has asked. It never opens an answer that it knows is old, and says so in the end.
+    await leave();
+    let busy = true;
+    let title = 0;
+    let chosen = sorrel;
+    await page.route(question, async route => {
+      const response = await route.fetch();
+      if (busy) {
+        chosen = chosen === sorrel ? poppy.id : sorrel;
+        seen.length = 0;
+        await expect(async () => {
+          await api(page, "PATCH", `/api/agents/${juniper}`, { title: `Gardener ${title += 1}` });
+          await choose(chosen);
+          await expect.poll(() => seen.includes("event") && seen.lastIndexOf("list") > seen.indexOf("event"), { timeout: 3_000 }).toBe(true);
+        }).toPass({ timeout: 20_000 });
+      }
+      await route.fulfill({ response });
+    });
+    await start();
+    await expect(main.getByText("Couldn't load your main agent")).toBeVisible({ timeout: 90_000 });
+    await expect(page).toHaveURL(`/${garden.issuePrefix}`);
+    busy = false;
+    await button(page, "Retry").click();
+    await opened(chosen === sorrel ? "Sorrel" : "Poppy");
+    await page.unrouteAll({ behavior: "wait" });
     await leave();
     await choose(juniper);
     await back("Juniper");
-    await page.unrouteAll({ behavior: "wait" });
   });
 
   await test.step("Changing the organization in the list of them leads to the person's own chat there", async () => {
