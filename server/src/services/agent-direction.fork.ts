@@ -83,7 +83,7 @@ export async function saveRefusedAgentDirection(tx: Db, run: typeof heartbeatRun
   const { explicitUserContinuation: _spent, ...context } = parseObject(run.contextSnapshot);
   await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null, updatedAt: now,
     payload: withQueuedCommentIdsInWakePayload({ ...payload, _paperclipWakeContext: context,
-      executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery", message: "Waiting for execution recovery. The message is saved." } }, [...along, commentId]),
+      executionWait: { ...parseObject(run.resultJson?.executionWait), reason: "execution_recovery", message: "The message is saved and waiting. It has no answer yet." } }, [...along, commentId]),
   }).where(eq(agentWakeupRequests.id, wake.id));
   return wake.id;
 }
