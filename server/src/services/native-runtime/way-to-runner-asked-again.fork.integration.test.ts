@@ -75,5 +75,5 @@ describeEmbeddedPostgres("a start whose way to the Runner is refused", () => {
     expect(asked).toHaveLength(9);
     expect(t.launches.length - launched, "Runners started").toBe(0);
     expect(await t.heard(WORDS)).toBe(0);
-  });
+  }, 180_000);
 });

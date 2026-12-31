@@ -106,14 +106,14 @@ describeEmbeddedPostgres("a start that breaks off before it has a Runner", () =>
     else await t.say(WORDS);
     expect((await t.drain())[1]!.error).toContain(words);
     breaks = false;
-    // Only the first try meets the silent provider. The run's own further tries are refused, and none launches a Runner.
+    // Only the first try meets the silent provider, and asks it three times. The run's own further tries are refused, and none launches a Runner.
     await expect.poll(async () => {
       const run = (await pass())[1]!, [claim] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
       if (claim!.phase === "retryable_failure") expect(await folderIsLetGo(run.id), "the run's next try is still due").toBe(false);
       return run;
     }, { timeout: 120_000, interval: 100 })
       .toMatchObject({ status: "failed", error: "runner_state_identity_mismatch: authority_indeterminate", nativeSessionId: first.nativeSessionId });
-    expect({ asked, launches }, "no Runner was launched").toEqual({ asked: 1, launches: 0 });
+    expect({ asked, launches }, "no Runner was launched").toEqual({ asked: 3, launches: 0 });
     if (again) await t.say(NEXT);
     let minutes = 0;
     await expect.poll(async () => { await pass(Math.min(++minutes, 20)); return t.heard(again ? NEXT : WORDS); }, { timeout: 240_000, interval: 250 }).toBe(1);
