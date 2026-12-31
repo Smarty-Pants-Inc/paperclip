@@ -8,8 +8,8 @@ import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
-import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import type { StorageService } from "../../storage/types.js";
@@ -34,6 +34,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import { measureNativeCloseWait } from "./native-close-timing.js";
 import { canonicalNativeJson } from "./canonical.js";
 import { hasWorkSinceIdleSave } from "./native-idle-turn-launch.js";
+import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import type { NativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
@@ -309,6 +310,47 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     return { id: ref.id, companyId: ref.companyId, scopeDigest: ref.scopeDigest, manifestSha256, objectKey: ref.objectKey,
       byteSize: ref.byteSize, versionId, etag };
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
+}
+
+/** The caller verified these bytes. Check the capture time, not the end of the upload or the run's bookkeeping.
+ * A turn can be followed by another turn, a steering acknowledgement (item.completed), or a last tool result.
+ * Count work on the conversation even when a later run did it. The close itself can add Runner lifecycle events. */
+export async function isCurrentWarmTurnBackup(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; normalizedSessionId: string; runnerInstanceId: string;
+  controllerBootId: string; controllerGeneration: number; scopeDigest: string; manifestSha256: string; completedAt: Date; backupId?: string;
+}): Promise<boolean> {
+  const { companyId, runId, completedAt } = input;
+  if (!Number.isFinite(completedAt.getTime())) return false;
+  const [last] = await db.select({ type: heartbeatRunEvents.eventType, source: heartbeatRunEvents.sourceInstanceId,
+    pending: sql<boolean>`(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,awaitingProviderTurn}') = 'true'
+      or (${heartbeatRunEvents.payload} #>> '{prpEvent,payload,providerTerminalObserved}') = 'false'` })
+    .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+      inArray(heartbeatRunEvents.eventType, ["turn.submitted", "turn.accepted", "turn.started", "turn.completed", "turn.cancelled", "turn.interrupted", "turn.failed"])))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (!last || last.pending || last.source !== input.runnerInstanceId || !["turn.completed", "turn.cancelled"].includes(last.type)) return false;
+  const [later] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId)).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRuns.companyId, companyId),
+      or(eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), eq(heartbeatRunEvents.sourceInstanceId, input.runnerInstanceId)),
+      gte(heartbeatRunEvents.createdAt, completedAt),
+      or(inArray(heartbeatRunEvents.eventType, [...PROVIDER_WORK_EVENT_TYPES, "turn.steer", "turn.cancelled", "turn.interrupted", "tool.execution.progressed"]),
+        and(isNotNull(heartbeatRunEvents.sourceEventId), notInArray(heartbeatRunEvents.eventType,
+          ["runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped", "runner.disconnected"])))))
+    .limit(1);
+  if (later) return false;
+  const [current] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId))
+    .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .innerJoin(nativeRunResults, eq(nativeRunResults.id, nativeRunFinalizations.resultId))
+    .where(and(scope(input), eq(nativeHarnessBackups.issueId, input.issueId), eq(nativeHarnessBackups.runId, runId),
+      input.backupId ? eq(nativeHarnessBackups.id, input.backupId) : undefined, gte(nativeHarnessBackups.createdAt, completedAt),
+      eq(nativeHarnessBackups.status, "current"), eq(nativeHarnessBackups.manifestSha256, input.manifestSha256),
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+      eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), eq(heartbeatRuns.runnerInstanceId, input.runnerInstanceId),
+      eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.finishedAt), eq(nativeRunResults.schemaStatus, "accepted"),
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId), eq(nativeRunFinalizations.controllerGeneration, input.controllerGeneration),
+      isNull(nativeRunFinalizations.leaseOwner))).limit(1);
+  return !!current;
 }
 
 interface TurnEndKeep {
