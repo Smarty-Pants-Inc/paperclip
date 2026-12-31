@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRunEvents, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import {
   readCompletedAssistantMessageCandidate,
@@ -7,12 +7,29 @@ import {
   type RunPresentationDecision,
 } from "./heartbeat-run-summary.js";
 
-/** Off by default. The same deployment setting enables final prose and pre-card display text. */
+/** On: every final beside an own card is posted. Off by default for a final written before the card; a final after it is always the answer. */
 export const CHAT_PROSE_BESIDE_CARD_ENV = "PAPERCLIP_CHAT_PROSE_BESIDE_CARD";
 
 export function chatProseBesideCardEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env[CHAT_PROSE_BESIDE_CARD_ENV]?.trim().toLowerCase();
   return value === "1" || value === "true" || value === "on";
+}
+
+/** What the agent wrote before a card that stopped its turn is posted, unless the deployment says no: nothing else shows it. */
+export function chatCommentaryBeforeCardEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[CHAT_PROSE_BESIDE_CARD_ENV] === undefined || chatProseBesideCardEnabled(env);
+}
+
+/** Whether a card this run put up still waits: also the kinds that have no provider prompt (a checkbox confirmation, verdicts, suggested tasks). */
+export async function runHasOwnWaitingCard(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string }) {
+  const [card] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issueThreadInteractions.sourceRunId), eq(heartbeatRuns.companyId, issueThreadInteractions.companyId),
+      eq(heartbeatRuns.agentId, issueThreadInteractions.createdByAgentId)))
+    .where(and(eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId),
+      eq(issueThreadInteractions.sourceRunId, input.runId), eq(issueThreadInteractions.status, "pending"),
+      inArray(issueThreadInteractions.kind, ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"]),
+      sql`coalesce(${issueThreadInteractions.payload}->'target'->>'key', '') <> 'native_completion_review'`)).limit(1);
+  return Boolean(card);
 }
 
 export const COMMENTARY_BEFORE_OWN_CARD = "commentary_before_own_card";

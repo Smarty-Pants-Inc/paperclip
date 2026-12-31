@@ -15,6 +15,7 @@ import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embed
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../../modules/run-dispatch/index.js";
 import { createPostgresWakeQueueAdapter } from "../../modules/wake-queue/adapters/postgres.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { preparePredecessorRetirementFallback, releaseUnchangedFallbackWorkspace } from "../heartbeat/predecessor-retirement-fallback.js";
 import { proveRemoteWorkspaceUnchanged, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-proof.js";
 import { readRemoteWorkspaceWriterHold, remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -268,6 +269,69 @@ describe("an ended native writer whose save was not recorded still gets a system
     const saveFirst = await failAndSettle("save_first");
     expect(saveFirst).toEqual(releaseFirst);
   });
+
+  it("a save that lands while the run is still running still leaves the same continuation", async () => {
+    const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+    const error = new NativePredecessorRetirementUnprovenError(f.predecessorRunId, f.providerLeaseId,
+      new Error("runner_port_holder_owner_not_settled"));
+    expect(await preparePredecessorRetirementFallback(db, f.run, error))
+      .toMatchObject({ providerWorkStarted: false, replacedProviderLeaseIds: [f.providerLeaseId] });
+    expect(await endUnstartedNativeCoordinator(db, f.run)).toBe(true);
+    // The failure path's save (heartbeat.ts, allowPreterminal) lands before failRun writes the failed status.
+    const retained = await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true });
+    expect(retained).toBeTruthy();
+    const running = await readRun(f);
+    expect(running.status).toBe("running");
+    expect(running.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: f.finishedAt, errorCode: "adapter_failed",
+      error: RETIREMENT_FAILURE, resultJson: { ...PROMOTED_RECORD, ...running.resultJson } }).where(eq(heartbeatRuns.id, f.runId));
+
+    expect(await release(f)).toBe(false);
+
+    const holds = await holdsOf(f);
+    expect(holds.map(hold => hold.fingerprint).sort()).toEqual([`native-continuation:${f.runId}`, `native-workspace:${f.runId}`]);
+    const continuation = holds.find(hold => hold.fingerprint === `native-continuation:${f.runId}`)!;
+    expect(continuation).toMatchObject({ status: "active", returnOwnerAgentId: f.run.agentId,
+      cause: "native_continuation_requires_reconciliation", evidence: { runId: f.runId, nativeFailureBlock: { runId: f.runId } } });
+    const save = holds.find(hold => hold.fingerprint === `native-workspace:${f.runId}`)!;
+    expect(save).toMatchObject({ status: "resolved", ownerType: "system" });
+    expect(readSystemRecovery(save.evidence)).toMatchObject({ sourceRunId: f.runId, state: "scheduled" });
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked" });
+  });
+
+  // A person's message can begin a start before the server has closed the record of the one that fell before it.
+  it.each([["the release lands first", "release_first", "the failure"], ["the save lands first", "save_first", "the failure"],
+    ["a person has set the task to Blocked since", "save_first", "a person"]] as const)(
+    "goes on after a second failed start while the record of the first one is still open: %s", async (_label, order, blockedBy) => {
+      const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+      // A turn of this task was accepted once. Since then only a proof says who set a Blocked, not its hour.
+      await db.update(issues).set({ lastStatusDecisionId: randomUUID() }).where(eq(issues.id, f.issueId));
+      const at = new Date(f.finishedAt.getTime() - 60_000);
+      const [first] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.run.agentId, issueId: f.issueId, nativeIssueId: f.issueId, status: "failed",
+        runtimeMode: "native", invocationSource: "assignment", contextSnapshot: { issueId: f.issueId }, createdAt: at, startedAt: at, finishedAt: at,
+        errorCode: "native_continuation_requires_reconciliation" }).returning();
+      const [open] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog", status: "active", ownerType: "agent",
+        ownerAgentId: f.run.agentId, returnOwnerAgentId: f.run.agentId, cause: "native_session_interrupted", fingerprint: `earlier:${first!.id}`, evidence: { runId: first!.id },
+        nextAction: "Resume the exact persisted native session on the same heartbeat run." }).returning();
+      const failed = await failBeforeProviderWork(f);
+      await db.update(heartbeatRuns).set({ errorCode: "native_continuation_requires_reconciliation" }).where(eq(heartbeatRuns.id, f.runId));
+      expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
+      if (order === "release_first") expect(await release(f)).toBe(false);
+      expect(await preserveNativeFailedWorkspace(db, failed, { allowPreterminal: true })).toBeTruthy();
+      if (order === "save_first") expect(await release(f)).toBe(false);
+      // The saving of its files is over.
+      const save = (await holdsOf(f)).find(hold => hold.fingerprint === `native-workspace:${f.runId}`)!;
+      await db.update(issueRecoveryActions).set({ evidence: { ...save.evidence, systemRecovery: { ...save.evidence.systemRecovery as object, state: "complete" } } }).where(eq(issueRecoveryActions.id, save.id));
+      if (blockedBy === "a person") await db.update(issues).set({ statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, f.issueId));
+      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked" });
+
+      const decided = await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId, trigger: "held_recovery" });
+      if (blockedBy === "a person") return expect(decided).toEqual({ kind: "person_owned", reason: "blocked_by_another_decision" });
+      expect(decided).toMatchObject({ kind: "continued", delivery: "recorded" });
+      expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).not.toBe("blocked");
+      // The first start's record says as little of this as before.
+      expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, open!.id)))[0]!.evidence).toMatchObject({ runId: first!.id });
+    });
 
   it("control: a save already continued is still the run's incident, so a later release writes no second continuation", async () => {
     const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });

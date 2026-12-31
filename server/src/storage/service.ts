@@ -124,6 +124,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
           contentLength: byteSize,
           signal: input.signal,
           ...("sourceFile" in input && input.sourceFile ? { sourceFile: input.sourceFile } : {}),
+          ...("storeSum" in input && input.storeSum && input.sourceFile ? { storeSha256: input.sha256 } : {}),
         });
       } catch (error) {
         await cleanupStorageFailure(signal => provider.deleteObject({ objectKey, signal }));
@@ -139,7 +140,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
         byteSize,
         sha256: "sha256" in input ? input.sha256 : hashBuffer(input.body),
         originalFilename: input.originalFilename,
-        ...(receipt ? { integrity: receipt.integrity } : {}),
+        ...(receipt ? { integrity: receipt.integrity, ...(receipt.stored ? { stored: receipt.stored } : {}) } : {}),
       };
     },
 
@@ -151,7 +152,8 @@ export function createStorageService(provider: StorageProvider): StorageService 
 
     async headObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
-      return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal }));
+      return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal,
+        ...(options?.versionId !== undefined ? { versionId: options.versionId } : {}), ...(options?.storeSum ? { storeSum: true } : {}) }));
     },
 
     async deleteObject(companyId: string, objectKey: string, options) {

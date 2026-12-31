@@ -403,6 +403,9 @@ export interface ExecuteNativeSessionOptions {
   /** Abort admission while waiting for prior cleanup in the same domain. */
   signal?: AbortSignal;
   startup?: { deadlineAtMs: number; signal: AbortSignal };
+  /** Fork: a person's Stop while the provider is being started. The driver ends the start itself, and this waits for that, so
+   * nothing unwinds beside a Runner that still starts. */
+  stopStart?: AbortSignal;
   /** Internal test seam; production bounds checkpoint persistence to 30 seconds. */
   checkpointTimeoutMs?: number;
   /** Internal test seam; production uses the fixed 120-second platform policy. */
@@ -661,6 +664,9 @@ async function settlesWithin(
     removeAbort();
   }
 }
+
+/** Fork: see `stopStart`. */
+const withStopStart = (signal: AbortSignal, stop: AbortSignal | undefined) => stop ? AbortSignal.any([signal, stop]) : signal;
 
 async function runAbortableOperationWithin<T>(input: {
   timeoutMs: number;
@@ -2973,7 +2979,7 @@ export async function executeNativeSession(
             timeoutError: () => new NativeProviderRecoveryDeadlineError(recoveryTimeoutMs),
             operation: async (signal) => {
               const recover = () => options.backend.recoverSession!(providerRecoveryCheckpoint, {
-                signal,
+                signal: withStopStart(signal, options.stopStart),
                 normalizeReplayPayload: options.controlPlane.normalizeReplayPayload?.bind(options.controlPlane),
               });
               const first = await recover();
@@ -3114,7 +3120,7 @@ export async function executeNativeSession(
         timeoutMs: recoveryTimeoutMs,
         timeoutMessage: `native session replacement bootstrap timed out after ${recoveryTimeoutMs}ms`,
         operation: (signal) => {
-          const abortableReplacementInput = { ...replacementInput, signal };
+          const abortableReplacementInput = { ...replacementInput, signal: withStopStart(signal, options.stopStart) };
           return options.backend.openReplacementSession
             ? options.backend.openReplacementSession(
                 abortableReplacementInput,
@@ -3151,7 +3157,7 @@ export async function executeNativeSession(
       operation: (signal) =>
         options.backend.openSession({
           ...bootstrapInput,
-          signal,
+          signal: withStopStart(signal, options.stopStart),
         }),
       onLateResolution: (lateSession) =>
         disposeUnadmittedSession(

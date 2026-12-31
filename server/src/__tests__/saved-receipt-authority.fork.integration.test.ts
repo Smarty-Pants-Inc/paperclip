@@ -153,7 +153,10 @@ describe("authority for a saved recovery request", () => {
     const answer = f.saved.find(row => row.payload?.interactionId)!;
     const waits = async () => {
       expect(f.readBy()).toEqual([]);
-      expect((await f.delivery()).status).toBe("held");
+      // A run that a person's block cancelled before it started keeps its mark on the answer. Its author's next message takes it back.
+      const kept = await f.delivery();
+      if (kept.status === "reserved") expect((await f.runs()).find(run => run.id === kept.targetRunId)).toMatchObject({ status: "cancelled", errorCode: "issue_blocked" });
+      else expect(kept.status).toBe("held");
       expect((await f.receipts()).find(row => row.id === answer.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
         idempotencyKey: answer.idempotencyKey, payload: { ...answer.payload, executionWait: savedAnswerWait } });
       expect((await f.runs()).filter(run => run.wakeupRequestId === answer.id && run.status !== "cancelled")).toEqual([]);

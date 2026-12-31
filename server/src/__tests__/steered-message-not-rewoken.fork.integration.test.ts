@@ -9,6 +9,8 @@ import {
   agents, agentWakeupRequests as wakes, authUsers, companies, companyMemberships, createDb,
   heartbeatRunEvents, heartbeatRuns as runs, issueComments, issues, issueThreadInteractions, type Db,
 } from "@paperclipai/db";
+import { selectPaperclipPromptSections } from "@paperclipai/adapter-utils/server-utils";
+import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { nativeQuestionSourceCommentId } from "../services/native-runtime/native-question-source.js";
@@ -324,7 +326,7 @@ describe("a message steered into the live run is not the next run's wake comment
     const mWakeIds = Array.isArray(mWakePayload.wakeCommentIds) ? mWakePayload.wakeCommentIds : [];
     const mInBWakeIds = a.contextWakeIds.includes(messageId) || a.payloadWakeIds.includes(messageId);
     const mOwnPendingWake = mWake?.status === "deferred_issue_execution" &&
-      (mWakePayload.wakeCommentId === messageId || mWakeIds.includes(messageId));
+      (mWakePayload.commentId === messageId || mWakePayload.wakeCommentId === messageId || mWakeIds.includes(messageId));
     const mRunContext = (mRun?.contextSnapshot ?? {}) as Record<string, unknown>;
     const mRunWakeIds = Array.isArray(mRunContext.wakeCommentIds) ? mRunContext.wakeCommentIds : [];
     process.stdout.write(`CONTROL_NO_STEER ${JSON.stringify({ cardId: card.id, messageId, wakeId: a.answerWake?.id ?? null,
@@ -341,11 +343,31 @@ describe("a message steered into the live run is not the next run's wake comment
     expect(a.wakePayload.interactionId).toBe(card.id);
     if (a.runB) expect(a.context.interactionId).toBe(card.id);
     expect(mInBWakeIds || mOwnPendingWake || Boolean(mRun)).toBe(true);
-    // The card's own source was not a steer, so the answer still carries it as fresh input, as before.
+    // The run's reply beside the card has answered the card's own source, so the answer doesn't bring that message a second time.
     expect(card.sourceCommentId).toBeTruthy();
     expect({ payloadWakeIds: a.payloadWakeIds, payloadWakeCommentId: a.payloadWakeCommentId,
-      nestedWakeIds: a.nestedWakeIds, payloadSource: a.wakePayload.sourceCommentId ?? null }).toEqual({
-      payloadWakeIds: [card.sourceCommentId], payloadWakeCommentId: card.sourceCommentId,
-      nestedWakeIds: [card.sourceCommentId], payloadSource: card.sourceCommentId });
+      nestedWakeIds: a.nestedWakeIds }).toEqual({ payloadWakeIds: [], payloadWakeCommentId: null, nestedWakeIds: [] });
+    // The answer goes first, and the message then has a turn of its own. Both runs do their work here, with a stand-in for the agent program.
+    const told: string[] = [];
+    registerServerAdapter({ type: "steer_model", supportsLocalAgentJwt: false, execute: async ({ context, onMeta }) => {
+      const { wakePrompt, taskContextNote } = selectPaperclipPromptSections(context, { resumedSession: false });
+      const prompt = `${wakePrompt}\n\n${taskContextNote}`;
+      told.push(prompt);
+      await onMeta?.({ adapterType: "steer_model", command: "steer_model", prompt });
+      return { exitCode: 0, signal: null, timedOut: false, provider: "test", model: "test", usageBasis: "per_run", usage: { inputTokens: 20, outputTokens: 2 } };
+    }, testEnvironment: async () => ({ adapterType: "steer_model", status: "pass", checks: [], testedAt: new Date().toISOString() }) });
+    stopTaskDrain();
+    try {
+      await db.update(agents).set({ adapterType: "steer_model" }).where(eq(agents.id, f.agentId));
+      const heartbeat = heartbeatService(db);
+      for (let round = 0; round < 3; round += 1) {
+        await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+        await heartbeat.drainActiveRunExecutions();
+      }
+    } finally {
+      startTaskDrain({});
+      unregisterServerAdapter("steer_model");
+    }
+    expect(told.map((prompt) => [prompt.includes("Blue"), /New comments in order:[^]*Now finish the draft/.test(prompt)])).toEqual([[true, false], [false, true]]);
   }, 90_000);
 });
