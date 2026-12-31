@@ -578,7 +578,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   if (!resetTaskSession && taskSession && issueRef && agent.adapterType === "paperclip_runner" && isNativeSessionId(taskSessionId)
     && await stalledSessionNeedsReset(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, sessionId: taskSessionId,
-      currentRunId: run.id, person: input.config.responsibleUserId ?? null })) {
+      currentRunId: run.id, person: input.config.responsibleUserId ?? null, context })) {
     resetTaskSession = true;
     sessionResetReasons.push("The stalled conversation could not be verified for this person.");
   }

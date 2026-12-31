@@ -2581,7 +2581,37 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await activeHolds(t)).toMatchObject([{ nextAction: expect.stringContaining("A message from Avery continues it.") }]);
     const next = await t.openTurn(t.avery, "Please go on.");
     await expectSameConversation(t, next);
-    // His message keeps its own turn.
+    // His message keeps its own turn, and has it after hers.
     expect(await t.delivered(theirs.id)).toEqual([]);
+    let open = next;
+    for (let turns = 0; turns < 3 && !(await t.delivered(theirs.id)).length; turns++) {
+      await t.hold();
+      await t.endTurn(await turnOf(t, open));
+      t.working.push((async () => { for (let i = 0; i < 12 && (await t.read(open)).status !== "running"; i++) { await t.workers(); void t.drain(); } })());
+      open = await t.opened("the next run has an open turn");
+    }
+    expect(await t.delivered(theirs.id)).toEqual([open]);
+    expect((await t.read(open)).responsibleUserId).toBe(t.blake);
+  });
+
+  for (const writer of ["Avery", "Blake"] as const) scenario(`the conversation of a stalled turn is still Avery's after a start of hers fell behind it and she stopped the next try: ${writer} writes`, async () => {
+    const t = await task();
+    await heldTask(t);
+    await t.falling(true);
+    await t.commentOnPage(t.avery, "Please go on.");
+    t.working.push(t.drain());
+    await waitForCondition("her start has begun", async () => (await t.runs())[2]?.status === "running", 20_000);
+    // The server tries once more by itself. She stops that before it begins.
+    closeProcessRunAdmission();
+    for (let i = 0; i < 12 && (await t.runs()).length < 4; i++) { await t.workers(); await t.drain(); }
+    const [, , fallen, again] = await t.runs();
+    expect([fallen, again]).toMatchObject([{ status: "failed", nativeSessionId: t.first.nativeSessionId }, { status: "queued", responsibleUserId: t.avery }]);
+    expect((await t.stop(again!.id, t.avery)).status).toBe(200);
+    await t.falling(false);
+    resetProcessRunAdmissionForTests();
+    const next = await t.openTurn(writer === "Avery" ? t.avery : t.blake, "What about May?");
+    if (writer === "Avery") return expectSameConversation(t, next);
+    expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
+    expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
   });
 });

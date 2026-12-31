@@ -11,7 +11,6 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { logger } from "../../middleware/logger.js";
 import { logActivity } from "../activity-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -23,7 +22,7 @@ import { reusableSandboxKeptAfterReplacement } from "../reusable-sandbox-kept-ma
 import { sandboxSeenDestroyed } from "../reusable-sandbox-resume-replacement.js";
 import { savedFallenStart } from "./fallen-start.fork.js";
 import { historyStoreStaysAhead } from "./history-step-back.fork.js";
-import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { failedAtRunnerStageUpload, launchedForSql, NATIVE_RESUME_CANDIDATE_WINDOW, RUN_STALLED_CODE, wroteAllMessages } from "./kept-restart-source.fork.js";
 import { LAST_SAVED_TURN_KEY, lastSavedTurnPersonNotice, onlyAfterUnfinishedRun, type LastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
 import { letGoOfUnsavedWarmSession, remoteRunnerStateDirectory, retireWarmSessionInReplacedSandbox, scopedRunnerdStateRoot } from "./native-session-executor.js";
@@ -248,7 +247,7 @@ export async function turnBeforeWantsALook(db: Db, { companyId, agentId, issueId
  * never ended, it is in no save, and its Runner's files are cut off at any point, so nobody opens them. The run after it used to
  * ask for a new conversation, only because the turn before had not ended. This finds the last saved turn it can go on from
  * instead. Proof is the provider's own record of that restart, or the sandbox's own uptime, read against the moment when the turn itself began.
- * Only for the person the cut turn acted for, and never with a save that the server has already refused.
+ * Only for the person the cut turn acted for, after a stall for the one its hold names, and never with a save that the server has already refused.
  * No file may be missing on its disk.
  *
  * A start that went back and failed before its turn left the cut turn as the newest one. The next start decides again here, also
@@ -267,7 +266,9 @@ export async function crashedTurn(db: Db, input: Session & { runId: string; cont
   const kept = context.forceFreshSession !== true;
   if (!kept && !onlyAfterUnfinishedRun(context) || context.refusedBackupSourceRunId) return null;
   const earlier = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, driver: heartbeatRuns.driverKind,
-    actedFor: heartbeatRuns.responsibleUserId,
+    // The hold of a stalled turn keeps the conversation for the person it was started for, also when somebody else wrote into that turn. Their
+    // words are in the cut turn, not in the save.
+    actedFor: sql<string | null>`case when ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = ${RUN_STALLED_CODE} then ${launchedForSql} else ${heartbeatRuns.responsibleUserId} end`,
     turn: sql<string | null>`(select turn.event_type from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id and turn.run_id = heartbeat_runs.id
       and turn.event_type in (${sql.join(TURN_EVENTS.map(type => sql`${type}`), sql`, `)})
       and coalesce(turn.payload#>>'{error,code}', turn.payload#>>'{prpEvent,payload,error,code}', '') <> ${ONLY_THE_CONNECTION} order by turn.seq desc limit 1)`,
@@ -379,15 +380,11 @@ async function restartedWithEveryFile({ lease, environment, target, inspect, sig
   }
 }
 
-/** The conversation can hold what was read with that person's access. The words count too, not only who sent them on. */
+/** The conversation can hold what was read with that person's access. */
 async function actsForTheSamePerson(db: Db, input: { companyId: string; runId: string; context: Record<string, unknown> }, actedFor: string | null): Promise<boolean> {
   const { companyId, runId, context } = input;
   const [run] = await db.select({ actsFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  if (!run || run.actsFor !== actedFor) return false;
-  const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])].filter((id): id is string => typeof id === "string" && id.length > 0);
-  if (!ids.length) return true;
-  const written = await db.select({ by: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids)));
-  return written.every(({ by }) => by === null || by === actedFor);
+  return run !== undefined && run.actsFor === actedFor && await wroteAllMessages(db, companyId, context, actedFor);
 }
 
 /** The decision of `crashedTurn`, once the start has found nothing else that asks for a new conversation. */

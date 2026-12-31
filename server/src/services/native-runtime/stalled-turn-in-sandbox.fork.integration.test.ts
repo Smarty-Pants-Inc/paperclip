@@ -6,7 +6,8 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
+import { authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -25,9 +26,10 @@ describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () =>
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
 
   boxIt.each([
-    ["one server", false, false, false], ["one server, which goes in the middle of the stop", false, true, false],
-    ["several servers, and the one with the run goes in the middle of the stop", true, true, false], ["one server, and the Runner is frozen", false, false, true],
-  ])("leaves the last good save, and its person's message goes on from there: %s", async (_name, several, goes, frozen) => {
+    ["one server", false, false, false, false], ["one server, which goes in the middle of the stop", false, true, false, false],
+    ["several servers, and the one with the run goes in the middle of the stop", true, true, false, false], ["one server, and the Runner is frozen", false, false, true, false],
+    ["one server, and somebody else had written into the turn", false, false, false, true],
+  ])("leaves the last good save, and its person's message goes on from there: %s", async (_name, several, goes, frozen, joined) => {
     Object.assign(process.env, { PAPERCLIP_CROSS_PROCESS_WORK: String(several), PAPERCLIP_SERVER_ROLE: several ? "controller" : "all", HEARTBEAT_SCHEDULER_ENABLED: "true",
       PAPERCLIP_STALLED_RUN_STOP_MINUTES: "0.5" });
     t = await sandboxConversation(fixture);
@@ -51,6 +53,16 @@ describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () =>
       return run !== undefined && (await db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
         .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, run.id)))).filter(event => event.type === "item.delta").length >= 20;
     }, 120_000);
+    // Their words are in the turn that stalls, and the run acts for them from then on. The conversation stays its person's.
+    const colleague = randomUUID();
+    if (joined) {
+      const now = new Date();
+      await db.insert(authUsers).values({ id: colleague, name: "Colleague", email: `${colleague}@example.test`, emailVerified: true, createdAt: now, updatedAt: now });
+      await db.insert(companyMemberships).values({ companyId, principalId: colleague, principalType: "user", status: "active", membershipRole: "admin" });
+      const sent = await fetch(`${await first.serve()}/api/issues/${issueId}/comments`, { method: "POST", headers: { "content-type": "application/json", "x-test-user": colleague }, body: JSON.stringify({ body: "And May?" }) });
+      expect(sent.status, await sent.text()).toBe(201);
+      await waitForCondition("the colleague's message is steered into the turn", async () => (await runs())[1]!.responsibleUserId === colleague, 25_000);
+    }
     if (several) await servers[1]!.work();
     const [good, stalled] = await runs(), saved = [{ runId: good!.id, status: "current" }];
     const stop = async () => (await runs())[1]!.resultJson?.stallTurnStop as { settlement?: { settled: boolean } } | undefined;
@@ -82,12 +94,18 @@ describeEmbeddedPostgres("a turn that stalls in a sandbox and never ends", () =>
     expect(await runs(), "nothing goes on by itself").toHaveLength(2);
 
     void servers[0]!.say("Please go on.").catch(() => undefined);
-    await pass(async () => (await runs()).length > 2 && !["queued", "running"].includes((await runs()).at(-1)!.status), 200_000);
-    const answered = await runs(), last = (await t.heard()).at(-1)!, opens = await t.opens();
-    expect(answered.map(run => run.status), await seen()).toEqual(["succeeded", "cancelled", "succeeded"]);
-    expect(opens.at(-1), await seen()).toEqual({ event: "resume", thread: opens[0]!.thread });
+    // The colleague's message has a turn of its own after that.
+    const ending = joined ? 4 : 3;
+    await pass(async () => (await runs()).length >= ending && !["queued", "running"].includes((await runs()).at(-1)!.status), 200_000);
+    const answered = await runs(), asked = (await t.heard()).find(turn => turn.text?.includes("Please go on.")), opens = await t.opens();
+    expect(answered.map(run => run.status), await seen()).toEqual(["succeeded", "cancelled", "succeeded", ...(joined ? ["succeeded"] : [])]);
+    expect(opens.at(joined ? 2 : -1), await seen()).toEqual({ event: "resume", thread: opens[0]!.thread });
     // From the last good turn: it doesn't know the stalled one, so it is told, and the files of that one are there.
-    expect(last).toMatchObject({ before: 1, files: ["march.txt"], text: expect.stringContaining("Please go on.") });
+    expect(asked).toMatchObject({ before: 1, files: ["march.txt"], text: expect.stringContaining("Please go on.") });
+    if (joined) {
+      const mays = (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.body, "And May?")))).map(comment => comment.id);
+      expect(answered.slice(2).map(run => [run.responsibleUserId, queuedCommentIdsFromRunContext(run.contextSnapshot).includes(mays[0]!)]), await seen()).toEqual([[t.owner, false], [colleague, true]]);
+    }
     expect((await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))))[0]!.status).toBe("done");
     const told = (await db.select().from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId))).orderBy(asc(issueComments.createdAt)))
       .filter(comment => comment.authorType === "system").map(comment => comment.body);

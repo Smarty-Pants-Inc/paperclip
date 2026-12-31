@@ -20,6 +20,8 @@ export const RUN_STALLED_CODE = "run_stalled";
  * message, a Retry, a handover or the stop itself ends them. The sweep of executions that cannot be recovered leaves them alone. */
 export const STALL_HOLD_CAUSES = ["stalled_conversation_kept", "stalled_stop_unsettled"] as const;
 export const stoppedAsStalled = (run: { status: string; errorCode: string | null }) => run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE;
+/** Whose conversation a run is: the person it was launched for, as its hold names them. A steer from someone else moves the run's responsible user, never this record. */
+export const launchedForSql = sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{paperclipSecretIdentity,responsibleUserId}'`;
 
 export function failedAtRunnerStageUpload(run: { errorCode: string | null; error?: string | null }): boolean {
   return run.errorCode === "native_session_interrupted" && isRunnerStageUploadFailure(run.error ?? "");
@@ -239,23 +241,34 @@ export function stalledStopUnderWay(run: StoppedRun, action: { cause: string; ev
 export const stalledStopProven = (run: Pick<StoppedRun, "status" | "errorCode" | "resultJson">) =>
   stoppedAsStalled(run) && record(record(run.resultJson?.stallTurnStop).settlement).settled === true;
 
+/** Whether every message that a run carries is from this person or from no person. The words count too, not only who sent them on. */
+export async function wroteAllMessages(db: Pick<Db, "select">, companyId: string, context: Record<string, unknown>, person: string | null): Promise<boolean> {
+  const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId])].filter((id): id is string => typeof id === "string" && id.length > 0);
+  if (!ids.length) return true;
+  const written = await db.select({ by: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids)));
+  return written.every(({ by }) => by === null || by === person);
+}
+
 /** A handover ends the task's hold, not the privacy of the conversation. When the task comes back,
  * the task pointer can still name the run *before* the stall. Check the last writer of this agent's
  * own session, not the latest run of the task (which can be another agent's). */
 export async function stalledSessionNeedsReset(db: Db, input: {
-  companyId: string; agentId: string; issueId: string; sessionId: string; currentRunId: string; person: string | null;
+  companyId: string; agentId: string; issueId: string; sessionId: string; currentRunId: string; person: string | null; context: Record<string, unknown>;
 }) {
   const { companyId, agentId, issueId, sessionId } = input;
   const [last] = await db.select({
     id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode,
     stalled: sql<boolean>`${heartbeatRuns.resultJson} ? 'stallTurnStop'`,
-    owner: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{paperclipSecretIdentity,responsibleUserId}'`,
+    owner: launchedForSql,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
     eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId), ne(heartbeatRuns.id, input.currentRunId),
-    sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb`))
+    sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb`,
+    // A start that fell before its turn left the conversation as the stall did, and it is still the same person's.
+    or(notInArray(heartbeatRuns.status, ["failed", "cancelled", "interrupted", "timed_out"]), sql`${heartbeatRuns.resultJson} ? 'stallTurnStop'`,
+      sql`exists (select 1 from heartbeat_run_events turn where turn.company_id = heartbeat_runs.company_id and turn.run_id = heartbeat_runs.id and turn.event_type ~ '^turn[.]')`)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (!last?.stalled) return false;
-  const otherPerson = !input.person || input.person !== last.owner;
+  const otherPerson = !input.person || input.person !== last.owner || !await wroteAllMessages(db, companyId, input.context, last.owner);
   if (!stoppedAsStalled(last)) {
     if (!otherPerson) return false;
     const [held] = await db.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
