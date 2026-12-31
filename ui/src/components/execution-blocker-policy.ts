@@ -55,4 +55,10 @@ export function isConversationRecovery(presentation: TaskInterruptionPresentatio
       || ["failed", "cancelled", "timed_out", "interrupted", "scheduled_retry"].includes(observedStatus ?? ""));
 }
 
+/** A wait for a computer is not a failure to recover from. The server's sentence for it names the sandbox provider. */
+export const isComputerWait = (presentation?: TaskInterruptionPresentation | null) =>
+  presentation?.retryWait?.reason === "environment_provider_wait";
+export const retryWaitText = (presentation: TaskInterruptionPresentation) => isComputerWait(presentation)
+  ? "Waiting for a computer. The agent starts automatically as soon as there is one." : presentation.retryWait!.message;
+
 export { isObservedPersonStop, isStoppedAcceptedConfirmation };
