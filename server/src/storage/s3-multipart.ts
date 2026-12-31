@@ -1,6 +1,7 @@
 import { AbortMultipartUploadCommand, CompleteMultipartUploadCommand, CreateMultipartUploadCommand, UploadPartCommand, type S3Client } from "@aws-sdk/client-s3";
 import { sendThroughStorageOutage } from "./storage-unavailable.js";
 import { recordStorageBackoff, recordStorageBlock, recordStoragePart, recordStorageThrottle, withStorageRequestStats } from "./request-stats.js";
+import { AsyncResource } from "node:async_hooks";
 import { once } from "node:events";
 import { OutgoingMessage } from "node:http";
 import { open, stat, type FileHandle } from "node:fs/promises";
@@ -325,11 +326,12 @@ class FilePartBody extends Readable {
       }
       await new Promise<void>(resolve => { this.#wake = resolve; });
       this.#wake = undefined;
-      if (!this.#stopped) recordStorageBlock();
     }
   }
 
   async #sendTo(request: OutgoingMessage) {
+    // The request calls back outside of the save that watches this upload, so the word is tied to that save here.
+    const taken = AsyncResource.bind(recordStorageBlock);
     for (let sent = 0; sent < this.#length;) {
       const block = await this.#nextBlock();
       // A part settled during that wait has already given its blocks back.
@@ -342,8 +344,10 @@ class FilePartBody extends Readable {
       if (this.#stopped || request.destroyed) return;
       for (let offset = 0; offset < count; offset += FILE_PART_SLICE_BYTES) {
         block.writes++;
-        request.write(block.bytes.subarray(offset, Math.min(offset + FILE_PART_SLICE_BYTES, count)), () => {
+        request.write(block.bytes.subarray(offset, Math.min(offset + FILE_PART_SLICE_BYTES, count)), error => {
           if (--block.writes) return;
+          // Also for the last blocks, for which no read waits any more.
+          if (!error && !this.#stopped) taken();
           if (block.settled) { if (block.reuse) returnFileBlock(block.bytes); } else this.#wake?.();
         });
       }

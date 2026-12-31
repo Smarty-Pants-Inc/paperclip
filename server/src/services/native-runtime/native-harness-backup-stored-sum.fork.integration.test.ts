@@ -94,8 +94,9 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
   }, 60_000);
 
   it("goes on with a slow upload for as long as the store takes bytes, and ends one that stands still", async () => {
-    // All 17 MiB are one part, so nothing is answered before its last byte. At 2 MiB a second that takes longer than the limit.
-    const f = await fixture(), kept = randomBytes(LARGE), limitMs = 5_000, bytesPerMs = 2 * 1024 * 1024 / 1000;
+    // All 17 MiB are one part, so nothing is answered before its last byte, and that takes much longer than the limit. This slow,
+    // the last blocks alone take longer than the limit, too: nothing is read from the file any more while they go out.
+    const f = await fixture(), kept = randomBytes(LARGE), limitMs = 5_000, bytesPerMs = 0.6 * 1024 * 1024 / 1000;
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FILE_PART_MIB", "128");
     let first = 0, last = 0;
     f.store.taking = async (taken, part) => {
@@ -110,7 +111,7 @@ describeEmbeddedPostgres("a saved conversation and the store's own SHA-256 of it
     await expect(f.save(randomBytes(LARGE), f.storage, limitMs)).rejects.toThrow("native_harness_storage_upload_stalled");
     expect(await f.statuses()).toEqual(["current", "pending"]);
     expect((await f.restored()).equals(kept)).toBe(true);
-  }, 60_000);
+  }, 120_000);
 
   it.each([["whole", 200_000], ["in parts", LARGE]])("refuses a sealed file that changed on this server before it was sent: %s", async (_how, size) => {
     const f = await fixture(), kept = randomBytes(1000);
