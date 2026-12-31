@@ -153,6 +153,12 @@ export const agentWakeupRequests = pgTable(
         sql`${table.requestedByActorType} = 'system' AND ${table.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
       )
       .concurrently(),
+    // Wake diagnostics look for a task in four payload fields. Nearly every request names it in
+    // issueId, which has its own index. This one holds only the requests that name a task anywhere else.
+    otherTaskIdx: index("agent_wakeup_requests_other_task_idx")
+      .using("gin", sql`(array[left(${table.payload} ->> 'taskId', 36), left(${table.payload} -> '_paperclipWakeContext' ->> 'issueId', 36), left(${table.payload} -> '_paperclipWakeContext' ->> 'taskId', 36)])`)
+      .where(sql`(${table.payload} ->> 'taskId') <> coalesce(${table.payload} ->> 'issueId', '') OR (${table.payload} -> '_paperclipWakeContext' ->> 'issueId') <> coalesce(${table.payload} ->> 'issueId', '') OR (${table.payload} -> '_paperclipWakeContext' ->> 'taskId') <> coalesce(${table.payload} ->> 'issueId', '')`)
+      .concurrently(),
     companyIdempotencyKeyIdx: index("agent_wakeup_requests_company_idempotency_key_idx")
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} IS NOT NULL`)
