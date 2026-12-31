@@ -70,7 +70,7 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       }
       if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
-      if (req.method === 'HEAD' && headFailure) { reply(headFailure); return; }
+      if (req.method === 'HEAD' && headFailure && askedVersion === null) { reply(headFailure); return; }
       if (req.method === 'GET') await options?.beforeGet?.(key);
       const object = objects.get(key);
       if (!object || askedVersion !== null && askedVersion !== object.versionId) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
@@ -94,7 +94,9 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
       if (!res.headersSent) { res.setHeader('content-type', 'application/xml'); reply(501, '<Error><Code>NotImplemented</Code></Error>'); } else res.destroy();
     }
   });
-  return { server, failHeads: (status: number | undefined) => { headFailure = status; },
+  return { server,
+    /** Fail the question what the store would serve now. The one for a saved version is a save's own proof (native-harness-backup-stored-sum). */
+    failHeads: (status: number | undefined) => { headFailure = status; },
     /** Keep idle connections open, and drop one as soon as a HEAD arrives on it again. */
     dropReusedConnections: (drop: boolean) => { dropReused = drop; server.keepAliveTimeout = drop ? 120_000 : 5_000; },
     snapshot: () => ({ boundary: 'Actual AWS SDK HTTP; bounded in-memory S3 protocol fixture, no IAM/SigV4/provider durability proof', requests: requests.map(request => ({ ...request })), errors: [...errors],
