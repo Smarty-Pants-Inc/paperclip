@@ -1,11 +1,14 @@
 import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { agents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { candidate, moveCheckpoint } from "./checkpoint-move.fork.js";
+import { bounded } from "./checkpoint-restore.fork.js";
+import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 
@@ -49,6 +52,33 @@ describe("manual checkpoint movement", () => {
     for (const r of rows) hash.update(JSON.stringify([r.company, r.issue, r.id, r.part, r.stamp, r.payload]) + "\n");
     return { companyId: t.companyId, runId: id, contentSha256: hash.digest("hex") };
   }
+  // The independent attestation covers the original stored text. A
+  // round trip preserves bytes and timestamps, not the old encryption.
+  async function contents(id: string, includeHeader = true) {
+    const rows = await t.db.execute<{ part: string; stamp: string; material: Record<string, unknown> }>(sql`
+      select part, updated_at::text as stamp, material from native_runner_checkpoints
+      where run_id=${id}::uuid order by part collate "C"`);
+    const reader = createLocalEncryptedCipher("read");
+    return rows.filter(row => includeHeader || row.part !== "header").map(({ part, stamp, material }) => {
+      const plain = reader.decryptBytes(material);
+      try {
+        return { part, stamp, opened: createHash("sha256").update(plain).digest("hex"),
+          sealed: createHash("sha256").update(String(material.ciphertext)).digest("hex") };
+      } finally { plain.fill(0); }
+    });
+  }
+  async function expectResealed(id: string, before: Awaited<ReturnType<typeof contents>>) {
+    const after = await contents(id, before.some(row => row.part === "header"));
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.length).toBe(before.length);
+    for (const [n, row] of after.entries()) {
+      const prior = before[n]!;
+      expect(row.part).toBe(prior.part);
+      expect(row.stamp).toBe(prior.stamp);
+      expect(row.opened === prior.opened).toBe(true);
+      expect(row.sealed === prior.sealed, row.part === "header" ? "header changed" : "old ciphertext copied").toBe(row.part === "header");
+    }
+  }
   async function close(id: string, task: string) {
     await t.db.execute(sql`update issues set status='done', completed_at=now()-interval '4 days' where id=${task}::uuid`);
     await t.db.execute(sql`update heartbeat_runs set finished_at=now()-interval '4 days' where id=${id}::uuid`);
@@ -78,6 +108,7 @@ describe("manual checkpoint movement", () => {
       tasks.push(task);
     }
     const original = await t.turns();
+    const journals = await Promise.all(entries.map(e => contents(e.runId)));
     const dry = await launch("dry", t.companyId).done;
     expect(dry.output).toContain('"eligible":10');
     expect((await (await move(entries, false)).done).code).toBe(0);
@@ -94,10 +125,43 @@ describe("manual checkpoint movement", () => {
       await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, task));
       expect((await server.wake(task)).status).toBe("succeeded");
       expect((await t.turns()).at(-1)).toMatchObject({ thread: original[i]!.thread, before: 1 });
-      expect(await comparison(entries[i]!.runId)).toEqual(entries[i]);
+      await expectResealed(entries[i]!.runId, journals[i]!);
       await server.pause();
     }
   }, 600_000);
+
+  it("restores every archived part in a process with only the new write key", async () => {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController();
+    const entry = await saved(server, t.issueId);
+    const before = await contents(entry.runId, false);
+    const run = await bounded(t.db, tx => candidate(tx, entry.companyId, entry.runId, 3));
+    // This fixture's reader was created with the first synthetic key. Hold
+    // the header until preflight has finished, then change the writer before
+    // the first piece is sealed. No replacement provider or test hook.
+    const previous = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+    let moving!: Promise<number>;
+    try {
+      await t.db.transaction(async tx => {
+        await tx.execute(sql`select 1 from native_runner_checkpoints where run_id=${entry.runId}::uuid and part='header' for update`);
+        moving = moveCheckpoint(t.db, run, 3, entry.contentSha256, true);
+        await Promise.race([
+          expect.poll(async () => (await tx.execute(sql`select 1 from pg_stat_activity
+            where pg_backend_pid()=any(pg_blocking_pids(pid))`)).length, { timeout: 30_000, interval: 25 }).toBeGreaterThan(0),
+          moving.then(() => { throw new Error("move did not wait for the header"); }),
+        ]);
+        vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+      });
+      expect(await moving).toBe(before.length);
+      expect(await parts(entry.runId)).toEqual(["header", "moved"]);
+      // The retained header is deliberately still sealed with the old key.
+      const restored = await launch("restore", t.companyId).done;
+      expect(restored.code, restored.output).toBe(0);
+      await expectResealed(entry.runId, before);
+    } finally {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", previous);
+    }
+  }, 240_000);
 
   it("survives sender termination, a later save, reopening and deletion while storage is busy", async () => {
     t = await sandboxConversation(fixture);
@@ -197,6 +261,7 @@ describe("manual checkpoint movement", () => {
     await t.db.update(nativeRunFinalizations).set({ failureCode: null }).where(eq(nativeRunFinalizations.runId, runId));
     const [header] = await t.db.execute(sql`select material, updated_at::text, xmin::text from native_runner_checkpoints
       where run_id=${runId}::uuid and part='header'`);
+    const original = await contents(runId);
     const preview = await (await move([entry], false)).done;
     expect(preview.code, preview.output).toBe(0);
     expect(await comparison(runId)).toEqual(entry);
@@ -208,6 +273,6 @@ describe("manual checkpoint movement", () => {
     expect(JSON.stringify(after) === JSON.stringify(header)).toBe(true);
     const restored = await launch("restore", t.companyId).done;
     expect(restored.code, restored.output).toBe(0);
-    expect(await comparison(runId)).toEqual(entry);
+    await expectResealed(runId, original);
   }, 240_000);
 });
