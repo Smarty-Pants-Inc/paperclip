@@ -23,6 +23,11 @@ export function getsThrough(box: number, outer: Socket): boolean {
   outer.once("close", () => known.delete(outer));
   return true;
 }
+let deaf: (() => boolean) | null = null;
+/** Call it before the pipes are laid: it closes the Runner's ears before the server gets what the Runner says here. */
+export function hearsUntilDeaf(outer: Socket, inner: Socket): void {
+  inner.on("data", () => { if (deaf?.()) outer.unpipe(inner).pause(); });
+}
 function breakWay(box: number) {
   broken.add(box);
   // An error ends both halves, as `startBox` has it.
@@ -139,6 +144,9 @@ export function lostSight(boxes: Map<string, Box>, shared: string, home: string)
       asked = [];
       for (const { pid } of boxes.values()) breakWay(pid);
     },
+    /** From the last of the failing turns on, nothing that the server says reaches the Runner. What the Runner says still arrives. */
+    deafen: () => { deaf = () => !existsSync(join(shared, "fail-next")); },
+    hear: () => { deaf = null; for (const { pid } of boxes.values()) for (const outer of connected.get(pid) ?? []) outer.resume(); },
     restore: () => { for (const { pid } of boxes.values()) broken.delete(pid); },
     /** How often the server has asked since then, and how long after its first question the latest one came. */
     looks: () => asked.length,

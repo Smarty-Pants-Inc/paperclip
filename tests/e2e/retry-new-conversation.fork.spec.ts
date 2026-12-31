@@ -11,7 +11,7 @@ const WORDS = "Retry may start a new conversation: after a failed reply this age
   + "Your messages stay here. In a new conversation the agent gets the first and latest messages again, but not everything it did before.";
 
 /** A task whose last try failed, in a conversation that was saved. Only this history is written here: the server decides and says the rest. */
-async function failedTry(page: Page, request: APIRequestContext, status: "blocked" | "todo", scenario?: "computer" | "rejected" | "access" | "policy") {
+async function failedTry(page: Page, request: APIRequestContext, status: "blocked" | "todo", scenario?: "computer" | "rejected" | "access" | "policy" | "handed on") {
   const company = await json(await request.post("/api/companies", { data: { name: `Retry words ${randomUUID()}` } }));
   const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
     name: "Alpha", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
@@ -58,6 +58,20 @@ async function failedTry(page: Page, request: APIRequestContext, status: "blocke
       await sql`update heartbeat_runs set driver_kind = 'pi_rpc', result_json = ${sql.json(result)}
         where company_id = ${company.id} and id = ${run}`;
     }
+    // Somebody gave the task to another agent, and its try failed, too. Alpha's own last run is still the old one.
+    if (scenario === "handed on") {
+      const other = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
+        name: "Beta", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+      } }));
+      await sql`insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, native_issue_id, driver_kind, runtime_mode, responsible_user_id,
+          invocation_source, trigger_detail, status, error, error_code, context_snapshot, created_at, started_at, finished_at)
+        values (${randomUUID()}, ${company.id}, ${other.id}, 'issue', ${task.id}, ${task.id}, 'codex_app_server', 'native', 'local-board', 'assignment',
+          'system', 'failed', 'Native session failed', 'adapter_failed', ${sql.json(context)}, now() + interval '1 second', now() - interval '30 seconds', now())`;
+      await sql`update agents set status = 'idle', lifecycle_state = 'ready', lifecycle_holds = '[]', lifecycle_error = null, lifecycle_operation = null
+        where company_id = ${company.id} and id = ${other.id}`;
+      await sql`update issues set assignee_agent_id = ${other.id} where company_id = ${company.id} and id = ${task.id}`;
+    }
     if (scenario === "rejected") {
       const profile = { nativeExecutionInput: { provider: { model: "gpt-5.1-codex-mini" } } };
       await sql`update heartbeat_runs set error_code = 'native_provider_model_rejected', runner_profile_json = ${sql.json(profile)}
@@ -77,7 +91,7 @@ async function failedTry(page: Page, request: APIRequestContext, status: "blocke
     expect(response.ok(), "the task route accepted the press").toBe(true);
     expect(presses).toHaveLength(1);
   };
-  return { submit, companyId: company.id, parentPage: `/${company.issuePrefix}/issues/${parent?.identifier}`, root: `/${company.issuePrefix}`, taskPage: `/${company.issuePrefix}/issues/${task.identifier}`, runPage: `/${company.issuePrefix}/agents/${agent.id}/runs/${run}`,
+  return { submit, taskId: task.id as string, companyId: company.id, parentPage: `/${company.issuePrefix}/issues/${parent?.identifier}`, root: `/${company.issuePrefix}`, taskPage: `/${company.issuePrefix}/issues/${task.identifier}`, runPage: `/${company.issuePrefix}/agents/${agent.id}/runs/${run}`,
     atTask: new RegExp(`/issues/(${task.identifier}|${task.id})`), presses };
 }
 
@@ -219,6 +233,35 @@ test("a card for a failed run says it at the first press, and the second one ret
   await page.screenshot({ path: info.outputPath("card.png") });
   expect(presses, "nothing has started yet").toEqual([]);
   await submit(() => retry.click());
+});
+
+// A warning there would name a Retry that can't start, and in the Inbox it would send the person to the other agent's try.
+test("when the task has gone on to another agent, one press in a list brings the server's reason", async ({ page, request }, info) => {
+  const { root, presses, submit } = await failedTry(page, request, "todo", "handed on");
+  const reason = page.getByText("This attempt was already replaced, so Retry did not start new work.").first();
+  await page.goto(`${root}/inbox/all`);
+  const row = page.locator("div.group").filter({ hasText: "Alpha" }).filter({ has: page.getByRole("button", { name: "Retry", exact: true }) });
+  await submit(() => row.getByRole("button", { name: "Retry", exact: true }).filter({ visible: true }).click({ timeout: 30_000 }));
+  await expect(reason).toBeVisible();
+  await expect(page).toHaveURL(/\/(inbox\/all|issues\?view=everything)$/);
+  await page.screenshot({ path: info.outputPath("row.png") });
+  presses.length = 0;
+  await page.goto(`${root}/decisions?view=all`);
+  await submit(() => page.getByRole("button", { name: /^Retry( run)?$/ }).first().click({ timeout: 30_000 }));
+  await expect(reason).toBeVisible();
+  await expect(page.getByText("Retry may start a new conversation")).toHaveCount(0);
+  await page.screenshot({ path: info.outputPath("card.png") });
+});
+
+test("a card for a held task says at the first press that the hold stops Retry", async ({ page, request }, info) => {
+  const { root, taskId, presses } = await failedTry(page, request, "todo");
+  await json(await request.post(`/api/issues/${taskId}/tree-holds`, { data: { mode: "pause", reason: "Wait for the new figures" } }));
+  await page.goto(`${root}/decisions?view=all`);
+  await page.getByRole("button", { name: /^Retry( run)?$/ }).first().click({ timeout: 30_000 });
+  await expect(page.getByText(/^Retry is unavailable\. This task is on hold/).first()).toBeVisible();
+  await expect(page.getByText("Retry may start a new conversation")).toHaveCount(0);
+  expect(presses).toHaveLength(1);
+  await page.screenshot({ path: info.outputPath("held.png") });
 });
 });
 }

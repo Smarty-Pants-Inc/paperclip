@@ -87,6 +87,8 @@ export function useBrokenOffTask() {
       expect((await runs()).map(run => run.status), await report()).toEqual(["succeeded", "failed", "failed"]);
     } else {
       await t.failNext(...ends);
+      // The server asks the Runner to put the conversation to sleep as soon as it hears of the failure. Here the Runner is gone before that.
+      if (where === "unsaved") talk.sight.deafen();
       await say("Check May.");
       if (where === "unsaved") {
         // Let the first failure save normally. Only the second one loses its sandbox.
@@ -101,6 +103,7 @@ export function useBrokenOffTask() {
               eq(heartbeatRunEvents.eventType, "turn.failed"))).limit(1);
           if (!end) return false;
           talk.stopRunner();
+          talk.sight.hear();
           return true;
         }, { timeout: 120_000, interval: 20 }).toBe(true);
         await Promise.all([lost, quiet(3)]);

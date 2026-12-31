@@ -12,8 +12,12 @@ async function offerFor(issueId: string, runId: string) {
   return interruption?.observedRunId === runId && !interruption.retryAction ? interruption : null;
 }
 
+/** What a list says before its press. Nothing where the task shows another attempt, none or a hold: the server
+ * refuses that press and says why, so a warning would only keep the answer back. */
 export async function retryConversationWarning(issueId: string, runId: string) {
-  const offer = await offerFor(issueId, runId);
+  const { interruption } = await issuesApi.get(issueId);
+  if (interruption?.observedRunId !== runId || interruption.retryRefusal) return undefined;
+  const offer = interruption.retryAction ? null : interruption;
   return offer?.retryConversation?.message ?? (offer?.canRetry ? undefined : uncertain);
 }
 
