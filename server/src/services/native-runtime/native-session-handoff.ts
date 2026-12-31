@@ -10,7 +10,7 @@ import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitize
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { SAVED_CONVERSATION_LOST_HANDOFF, savedConversationWasLost } from "./unread-saved-conversation.fork.js";
-import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF, NOT_CONTINUED_HANDOFF } from "./unsaved-last-turn.fork.js";
+import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_AND_FILES_HANDOFF, UNSAVED_LAST_TURN_HANDOFF, NOT_CONTINUED_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 import { heldAndNotSettled, pendingAnswerDelivery } from "../question-response-delivery.js";
 
@@ -95,6 +95,12 @@ export async function buildNativeSessionHandoff(input: {
   missing?: { runIds: string[]; commentIds: string[]; cardIds: string[]; ownCardIds: string[]; since: Date; /** The newest of them was ended before it had an answer: what it had said until then counts as well. */ unfinished?: boolean };
   /** Fork: the server began this conversation, because the saved one could not go on. */
   notContinued?: boolean;
+  /** Fork: this start left the last turn's unsaved files behind. */
+  lastTurnUnsaved?: boolean;
+  /** Fork: and that turn's files were left behind. */
+  lastFilesUnsaved?: boolean;
+  /** Fork: that turn was left without its end being known. What it wrote last can lie on its old computer only, whatever was saved before. */
+  lastTurnLeft?: boolean;
 }): Promise<string | null> {
   const { db, companyId, issueId, agentId, missing } = input;
   const [issue] = await db.select({
@@ -284,9 +290,9 @@ export async function buildNativeSessionHandoff(input: {
   // Ours: the runner prepends the handoff to a fresh session's first turn. Mask it like every other provider-facing copy
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
-  const why = !missing && await lastTurnWasNotSaved(db, input) ? UNSAVED_LAST_TURN_HANDOFF
+  const why = !missing && input.lastFilesUnsaved ? UNSAVED_LAST_TURN_AND_FILES_HANDOFF : !missing && (input.lastTurnUnsaved || await lastTurnWasNotSaved(db, input)) ? UNSAVED_LAST_TURN_HANDOFF
     : !missing && await savedConversationWasLost(db, input) ? SAVED_CONVERSATION_LOST_HANDOFF : !missing && input.notContinued ? NOT_CONTINUED_HANDOFF : undefined; // Fork
-  return renderNativeSessionHandoff({ why, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
+  return renderNativeSessionHandoff({ why: input.lastTurnLeft ? why?.replace("The task and its files are the same;", "The task is the same;") : why, missingTurns: missing !== undefined, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),
       // The row past the window is not missing when it is the original request, already included.

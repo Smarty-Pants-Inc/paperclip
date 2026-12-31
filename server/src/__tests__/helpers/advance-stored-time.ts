@@ -46,7 +46,8 @@ async function moveStoredTime(db: Db, ms: number, betweenStarts: boolean) {
     from information_schema.columns c join information_schema.tables t on t.table_name = c.table_name and t.table_schema = c.table_schema
     where c.table_schema = 'public' and t.table_type = 'BASE TABLE' and c.data_type = 'timestamp with time zone' and c.is_generated = 'NEVER'`)];
   const tables = new Map<string, string[]>();
-  for (const { table, column } of columns) tables.set(table, [...tables.get(table) ?? [], column]);
+  // An environment keeps its times: a start takes another updated_at there for a change of the settings, which nobody made.
+  for (const { table, column } of columns) if (table !== "environments") tables.set(table, [...tables.get(table) ?? [], column]);
   await db.transaction(async tx => {
     await tx.execute(sql`set local session_replication_role = replica`);
     await tx.execute(sql`set local lock_timeout = '150ms'`);

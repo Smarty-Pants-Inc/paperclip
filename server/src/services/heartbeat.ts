@@ -60,6 +60,9 @@ import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork
 import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
 import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
 import { isLostSave, isUnreadSave } from "./native-runtime/unread-saved-conversation.fork.js";
+import { settlePreviousTurn } from "./previous-turn-gate.fork.js";
+import { executionRetryAttemptCount } from "./execution-recovery-attempt.js";
+import { PREVIOUS_TURN_WAIT_RETRY_REASON } from "./previous-turn-wait.fork.js";
 import { carriesPersonsRetry } from "./saved-conversation-refused.fork.js";
 import { ownSaveNeverOpens, readFreshWorkspaceReadiness, conversationLeftByRetry, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
@@ -659,6 +662,7 @@ import {
   environmentRuntimeService,
   replacedUnsavedWriter,
   replacementLeftUnsavedTurn,
+  writerLeftByEarlierStart,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
 import { awaitEnvironmentPluginWorker, prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
@@ -2745,6 +2749,22 @@ export function heartbeatService(
       const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
       const sessionCodec = getAdapterSessionCodec(agent.adapterType);
       const issueId = readNonEmptyString(context.issueId);
+      // Fork: before anything chooses a folder. No start, a message's neither, begins beside an earlier turn that can still be at work.
+      if (issueId && agent.adapterType === "paperclip_runner" && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery) {
+        const waits = executionRetryAttemptCount(run, PREVIOUS_TURN_WAIT_RETRY_REASON);
+        const settled = await timePreparation("workspace_selection", () => settlePreviousTurn(db, { run, issueId, waits,
+          inspect: lease => environmentRuntime.inspectLeaseResource?.(lease.id), sendStop: lease => environmentRuntime.sendOrderedStop(lease) }));
+        // As a person's Retry does there. One that is tied to a certain conversation keeps it.
+        if (settled && context.requireSameSession !== true && parseObject(context.preTurnRetrySession).personRetry !== true) {
+          delete context.preTurnRetrySession;
+          context.forceFreshSession = true;
+        }
+        if (settled === "unsaved") context.unsavedOwnerHandoffRunId = run.id; // The page then says that the last turn couldn't be saved.
+        // And the agent hears that an earlier turn had begun this work, so that nothing goes out twice (run-preparation.ts).
+        if (settled) context.earlierTurnLeft = { runId: run.id, saved: settled === "saved" };
+        // In a chat, what the person wrote during the wait has a turn of its own behind this one. It isn't history yet, or it is heard twice.
+        if (waits > 0 && preparedConversation.conversation) context.leavesWaitingMessages = true;
+      }
       const runWorkspaceAndContextWave = () =>
         settleWorkspaceAndContextWave({
           loadWorkspaceSelection: () =>
@@ -4087,7 +4107,8 @@ export function heartbeatService(
         // A last turn that was never saved comes first: the person has to be told that it is missing.
         const unsaved = await replacedUnsavedWriter(db, acquired, agent.id, pin);
         const left = unsaved ? null : await conversationLeftByRetry(db, run, acquired, pin, failedStart, assignedRoot);
-        const reset = unsaved ? "missing" : left ?? await retiredOpeningReset(db, run, acquired, pin, failedStart, assignedRoot);
+        const reset = unsaved ? "missing" : left ?? (await retiredOpeningReset(db, run, acquired, pin, failedStart, assignedRoot)
+          || await writerLeftByEarlierStart(db, acquired, agent.id, pin));
         if (reset) {
           delete context.preTurnRetrySession;
           Object.assign(context, freshAfterUnfinishedRun(context)); // Nobody asked for it: the turn is only not saved.

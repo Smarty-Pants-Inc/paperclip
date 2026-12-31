@@ -21,6 +21,8 @@ import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { currentMissingSave, tellMissingSave } from "../remote-workspace-missing-save.fork.js";
 import { readFreshWorkspaceReadiness, recordVerifiedRetryWorkspace, type ContinuationReadiness } from "../fresh-workspace-continuation.js";
 import { readTaskRetryIntent } from "../task-retry.js";
+import { executionRetryAttemptCount } from "../execution-recovery-attempt.js";
+import { PREVIOUS_TURN_WAIT_RETRY_REASON } from "../previous-turn-wait.fork.js";
 import type { RetrySandboxPolicy } from "../reusable-sandbox-resume-replacement.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
@@ -143,7 +145,7 @@ export class RetryWorkspaceRefused extends Error {}
  * that is tied to the old conversation after a failed start, once that backup is proven to be unusable: each refusal is
  * a failed start again, so it would never end. An automatic Retry can be refused. Undefined: this run is no Retry.
  */
-async function retrySandboxPolicy(db: Db, run: typeof heartbeatRuns.$inferSelect,
+export async function retrySandboxPolicy(db: Db, run: typeof heartbeatRuns.$inferSelect,
   context: Record<string, unknown>): Promise<RetrySandboxPolicy | undefined> {
   const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : null;
   const requestId = text(context.taskRetryRequestId), previousRunId = text(context.previousRunId);
@@ -167,6 +169,7 @@ async function retrySandboxPolicy(db: Db, run: typeof heartbeatRuns.$inferSelect
     .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
       eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId))).limit(1);
   return { sourceRunId: previousRunId, tied,
+    previousTurnWaits: executionRetryAttemptCount(run, PREVIOUS_TURN_WAIT_RETRY_REASON), // Fork
     saved: saved?.sessionId && saved.writerRunId ? { sessionId: saved.sessionId, writerRunId: saved.writerRunId } : null,
     mayGiveUpConversation: person && (context.forceFreshSession === true || tied) && !run.nativeSessionId };
 }

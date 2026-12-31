@@ -92,6 +92,7 @@ import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { PreviousTurnAtWorkError, PREVIOUS_TURN_PENDING_CODE, RETRY_SANDBOX_STOP_ORDERED_CODE } from "../previous-turn-wait.fork.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import {
   RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE,
@@ -2870,7 +2871,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
       (outerErr instanceof EnvironmentRunError && outerErr.cause instanceof OutdatedSandboxTurnNotEndedError
-        && outerErr.cause.stopOrdered ? "retry_sandbox_stop_ordered" : null) ??
+        ? outerErr.cause.stopOrdered ? RETRY_SANDBOX_STOP_ORDERED_CODE : PREVIOUS_TURN_PENDING_CODE
+        : outerErr instanceof PreviousTurnAtWorkError ? outerErr.code : null) ??
       reusableSandboxResumeFailure?.code ??
       remoteWorkspaceRestoreFailure?.code ??
       pluginWorkerUnavailableFailure?.code ??

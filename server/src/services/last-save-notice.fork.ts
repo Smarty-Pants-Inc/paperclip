@@ -75,11 +75,14 @@ export async function sayWhatFilesTheTurnHas(db: Db, input: { companyId: string;
 }
 
 /** What the agent hears in the turn that the notice is about, also when a start of that turn failed before. */
-export async function filesNotBroughtOver(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown> }): Promise<string | null> {
+export async function filesNotBroughtOver(db: Pick<Db, "select">, input: { companyId: string; issueId: string; context: Record<string, unknown>;
+  /** This start left an earlier turn's unsaved files behind. */
+  leftUnsaved?: boolean }): Promise<string | null> {
+  const said = "The files changed after the last save were not brought over; do again what you need.";
+  if (input.leftUnsaved) return said;
   // Only a continuation that a person asked for is about files that were given up.
   const continues = input.context.explicitUserContinuation as { previousRunId?: unknown } | null | undefined;
   if (!continues) return null;
-  const said = "The files changed after the last save were not brought over; do again what you need.";
   // Its prompt is written before the folder stands, so the person's notice can still be owed.
   const [owed] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
     eq(issueRecoveryActions.sourceIssueId, input.issueId), sql`${issueRecoveryActions.evidence} ? ${OWED_KEY}`)).limit(1);

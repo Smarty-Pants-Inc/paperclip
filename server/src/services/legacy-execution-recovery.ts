@@ -1,3 +1,4 @@
+import { isPreviousTurnWaitCode } from "./previous-turn-wait.fork.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { invalidatePendingPreparationContinuationCache } from "./deferred-execution-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -144,7 +145,7 @@ export function legacyExecutionNeedsReconciliation(
       || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE
       || run.errorCode === REPOSITORY_BUSY_CODE || run.errorCode === REPOSITORY_NOT_WRITABLE_CODE
       // Fork: a start that only asked for the stop of the old sandbox.
-      || run.errorCode === "retry_sandbox_stop_ordered") &&
+      || isPreviousTurnWaitCode(run.errorCode)) &&
       evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
   // A server restart or replacement stopped this setup before dispatch: no
   // provider action happened, so there is nothing to reconcile. Its

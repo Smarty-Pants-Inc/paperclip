@@ -1,4 +1,5 @@
 import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
+import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
 import { setupWaitCards } from "./setup-wait.fork.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
@@ -26,6 +27,7 @@ import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeV
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
+import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-error.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -56,7 +58,7 @@ import {
   isSuppressedDispositionRepairRun,
 } from "./task-retry-eligibility.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
-  RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
+  PREVIOUS_TURN_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import type {
   IssueListInterruptionSubphase,
   ObservedPhaseAttributes,
@@ -90,7 +92,7 @@ import {
 // Fork: built when asked, not while the files load: opened in some orders, these reasons are not there yet.
 const resourceWaitRetryReasons = () => new Set<string>([WORKSPACE_BUSY_RETRY_REASON, AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
-  AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON]);
+  AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, PREVIOUS_TURN_WAIT_RETRY_REASON]);
 
 // A due same-run resume dispatches within seconds; past this, offer Retry.
 const NATIVE_RESUME_DISPATCH_GRACE_MS = 2 * 60_000;
@@ -141,6 +143,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   previousSessionUnconfirmed?: boolean;
   environmentProviderWaitName?: string | null;
   savedConversationWait?: string | null;
+  previousTurnAtWork?: boolean; // Fork
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -405,6 +408,11 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     const failed = input.failureRun === undefined ? (input.run?.status === "failed"
       && (!owed || (input.run.createdAt ?? input.run.finishedAt ?? new Date(0)) >= owed.createdAt) ? input.run : undefined)
       : input.failureRun;
+    // Fork: no further start is planned here, so a sandbox that could not be started again needs one more press. That holds for the start that
+    // Retry is about, also when the person's message came after it was planned and so names no failure of its own above.
+    const start = failed ?? (input.run?.status === "failed" ? input.run : undefined);
+    if (start?.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE && !presentation.retryWait)
+      presentation = { ...presentation, retryWait: { reason: REUSABLE_SANDBOX_RESUME_FAILED_CODE, message: PREVIOUS_TURN_WORDS.pressAgain } };
     if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
@@ -660,6 +668,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
       message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
+  // Fork: a Retry that waits for an earlier turn in its sandbox. Nobody has to press anything.
+  if (run.status === "scheduled_retry" && run.scheduledRetryReason === PREVIOUS_TURN_WAIT_RETRY_REASON && !system)
+    return { ...base, state: "working", canRetry: false,
+      retryWait: { reason: PREVIOUS_TURN_WAIT_RETRY_REASON, message: run.previousTurnAtWork ? PREVIOUS_TURN_WORDS.waitingForStop : PREVIOUS_TURN_WORDS.waiting } };
   if (run.status === "scheduled_retry" && resourceWaitRetryReasons().has(run.scheduledRetryReason ?? "") && !system)
     return { ...base, state: "working" };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON && !system
@@ -1526,7 +1538,10 @@ export async function taskInterruptionPresentations(
     return issue.status === "blocked" && presentation?.state === "failed" && presentation.canRetry && presentation.observedRunId
       ? [{ issueId: issue.id, runId: presentation.observedRunId }] : [];
   }));
-  for (const [issueId, setupWait] of setupWaits) result.set(issueId, { ...result.get(issueId)!, setupWait });
+  for (const [issueId, setupWait] of setupWaits) {
+    const shown = result.get(issueId)!; // Fork: this card says by itself how the task goes on.
+    result.set(issueId, { ...shown, ...(shown.retryWait?.reason === REUSABLE_SANDBOX_RESUME_FAILED_CODE ? { retryWait: undefined } : {}), setupWait });
+  }
   await emitTaskInterruptionFailures({
     db,
     companyId,

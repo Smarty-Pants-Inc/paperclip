@@ -1,3 +1,5 @@
+import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
+import { isPreviousTurnWaitCode, PREVIOUS_TURN_WAIT_CODES } from "../previous-turn-wait.fork.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, NATIVE_TURN_START_REFUSED_ACTION, NATIVE_TURN_START_REFUSED_TITLE } from "../native-runtime/native-turn-start-refusal.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
@@ -87,9 +89,6 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   context_window_exhausted: "Context window full — session reset",
 };
 
-export const RETRY_SANDBOX_STOP_ACTION = "Paperclip asked the sandbox service to stop the previous session and keep its disk. "
-  + "Press Retry again to continue.";
-
 /** Public failure copy is classified, never a provider's diagnostic or URL. */
 export function classifiedRunFailure(run: {
   errorCode?: string | null;
@@ -117,7 +116,7 @@ export function classifiedRunFailure(run: {
     detail: "The agent's machine could not be started or resumed. No agent work started. Your message is saved." };
   if (code === "previous_session_unconfirmed") return { code, title: "Couldn't confirm the previous session stopped",
     detail: "The previous session could not be confirmed stopped, so no new agent work started. Your message is saved." };
-  if (code === "retry_sandbox_stop_ordered") return { code, title: "Stop requested for the previous session", detail: RETRY_SANDBOX_STOP_ACTION };
+  if (isPreviousTurnWaitCode(code)) return { code, title: PREVIOUS_TURN_WORDS.title, detail: PREVIOUS_TURN_WORDS.run }; // Fork
   const notice = WORKSPACE_SCAN_NOTICES[code] ?? SETUP_FAILURE_NOTICES[code];
   return { code, title: STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[code]
     ?? notice?.title ?? STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE[code] ?? "The agent's run failed",
@@ -160,8 +159,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
 };
 
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
-  retry_sandbox_stop_ordered: { title: "Stop requested for the previous session", body: RETRY_SANDBOX_STOP_ACTION,
-    nextAction: RETRY_SANDBOX_STOP_ACTION, tone: "warning" },
+  ...Object.fromEntries(PREVIOUS_TURN_WAIT_CODES.map(code => [code, { title: PREVIOUS_TURN_WORDS.title, body: PREVIOUS_TURN_WORDS.run,
+    nextAction: PREVIOUS_TURN_WORDS.run, tone: "warning" as const }])), // Fork
   [NATIVE_TURN_START_REFUSED]: { title: NATIVE_TURN_START_REFUSED_TITLE, body: NATIVE_TURN_START_REFUSED_ACTION,
     nextAction: "Change the task's mode or choose another agent, then press Retry.", tone: "danger" },
   runner_revision_mismatch: {
@@ -636,8 +635,10 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     ? { title: input.sourceRun.savedFilesMissing.title, nextAction: savedFilesMissingText(input.sourceRun.savedFilesMissing) }
     : knownNotice && input.nextAction ? { ...knownNotice, nextAction: input.nextAction } : knownNotice;
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
+  // Fork: the sandbox could not be started again, and no further start is planned.
+  const pressAgain = input.sourceRun?.errorCode === "reusable_sandbox_resume_failed" && !retriesItself && !input.nextAction;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
-    ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
+    ? { ...scanNotice, nextAction: pressAgain ? PREVIOUS_TURN_WORDS.pressAgain : scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
   const connectionFailure = failure && !input.nextAction && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
@@ -649,7 +650,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     : null;
   const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
     ...workspaceScan,
-    body: retriesItself
+    body: pressAgain ? workspaceScan.nextAction : retriesItself
       ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
       : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
     tone: "danger" as const,

@@ -4,7 +4,7 @@ import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.
 import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { verifiedWorkspaceRepairReceipt } from "./workspace-recovery-receipt.js";
 import { persistActivity } from "./activity-log.js";
@@ -682,9 +682,25 @@ export async function readFreshWorkspaceReadiness(db: Db, run: Pick<typeof heart
         sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' = 'evaluate'`));
       return null;
     };
+    // Fork: the saved folder that such a start never had is still the right one: no other task's, no sandbox in use there, and its save can be had.
+    // At the person's second press a save that no sandbox takes counts as gone (savedWorkspaceStored), so the task doesn't ask for it for ever.
+    const ownFolderMissed = async () => {
+      if (!await endedBeforeItsFolder(db, source, issueId)) return false;
+      const retry = !intent.initiatedBy;
+      const own = await ownSavedRemoteWorkspace(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id, source, retry });
+      if (own) return sourceAllowsOwnFolder(db, source, own);
+      // The folder that a project's tasks share is no single task's own. Only its save counts.
+      const [project] = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata }).from(issues)
+        .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId)))
+        .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(executionWorkspaces.mode, "shared_workspace"), isNotNull(executionWorkspaces.projectWorkspaceId)));
+      const snapshotId = readRemoteWorkspaceAuthority(project?.metadata)?.snapshotId;
+      if (!project || !snapshotId) return false;
+      const { savedWorkspaceStored } = await import("./remote-workspace-snapshot-storage.js");
+      return savedWorkspaceStored(db, { companyId: run.companyId, issueId, workspaceId: project.id, snapshotId, retry });
+    };
     // Fork: a refused start sent nothing to the provider, so there is nothing to keep apart.
     if (intent.strategy !== "fresh_isolated_workspace" && source.status === "failed"
-      && (source.errorCode === NATIVE_TURN_START_REFUSED || retryGoesOnWithout(source.error) || await endedBeforeItsFolder(db, source, issueId)
+      && (source.errorCode === NATIVE_TURN_START_REFUSED || retryGoesOnWithout(source.error) || await ownFolderMissed()
         || await startCouldNotReadSave(db, source))) return asMessage();
     if (intent.strategy !== "fresh_isolated_workspace") {
       // The fresh-continuation fallback already fenced the source's workspace at

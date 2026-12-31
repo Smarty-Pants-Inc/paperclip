@@ -21,6 +21,8 @@ type SetupWait = {
   personMessage: boolean;
   /** Set when Paperclip stopped trying. */
   stoppedAt?: string;
+  /** What Retry does now, when it goes on without the task's last save (last-save-notice.fork.ts). The next start by itself still takes it. */
+  retryLeaves?: string;
 };
 export type SetupWaitCard = NonNullable<TaskInterruptionPresentation["setupWait"]>;
 
@@ -47,6 +49,11 @@ export const setupWaitLeftText = (wait: SetupWait) => `${wait.missing === "compu
   wait.personMessage ? " Your message is saved." : ""} Look at the task to decide how it goes on.`;
 
 export function setupWaitCard(wait: SetupWait, personBlocked = false): SetupWaitCard {
+  const card = waitingCard(wait, personBlocked);
+  return wait.retryLeaves && card.state === "waiting" ? { ...card, message: `${card.message} ${wait.retryLeaves}` } : card;
+}
+
+function waitingCard(wait: SetupWait, personBlocked: boolean): SetupWaitCard {
   if (personBlocked) return { state: "blocked", title: "This task is blocked",
     message: `Nothing starts until it’s unblocked.${wait.personMessage ? " Your message is saved." : ""}` };
   if (wait.missing === "workspace") {

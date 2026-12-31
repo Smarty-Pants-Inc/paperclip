@@ -59,6 +59,8 @@ export interface RetrySandboxPolicy {
   mayGiveUpConversation: boolean;
   /** It is tied to the old conversation. Then it gives it up only when that one is proven to be unusable. */
   tied: boolean;
+  /** How often this Retry already waited for the earlier turn in its sandbox (`previous-turn-wait.fork.ts`). */
+  previousTurnWaits?: number;
   /** The task's saved conversation and the run that wrote it last. The new lease names both when the conversation was
    * left behind, so that a next Retry, which can be tied to it again after a failed start, does not look for it there. */
   saved: { sessionId: string; writerRunId: string } | null;
@@ -290,8 +292,7 @@ export async function reusableSandboxReplacementPlan(input: {
   if (input.failedRetryResume?.canStop && input.unretiredOwnerRunId && backup !== "current") {
     if (stoppedByRetry(lease)) return "keep";
     const turn = await nativeTurnState(db, lease.companyId, input.unretiredOwnerRunId);
-    if (turn === "pending") return null;
-    if (turn === "gave_up") return "stop";
+    if (turn !== "ended") return "stop"; // When it is sent is the caller's: a turn with an open end gets its 90 seconds first.
   }
   if (backup === "unsaved_owner") {
     // Fork: a spent export is not a warm close still paying. The result

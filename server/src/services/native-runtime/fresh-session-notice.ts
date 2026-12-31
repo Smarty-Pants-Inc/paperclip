@@ -7,6 +7,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { keyValueRow, runLinkRow } from "../recovery/notice-format.js";
 import { nativeFreshSessionMarker } from "./continued-session.js";
+import { UNSAVED_LAST_TURN_REASON } from "./unsaved-last-turn.fork.js";
 
 /** Ours: the run keeps the selection's own code (session-continuity.ts); the person reads what it means. */
 const PLAIN_REASONS: Readonly<Record<string, string>> = {
@@ -41,8 +42,10 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
   const { issue, run } = input;
   const freshContinuity = parseObject(parseObject(run.runnerProfileJson).sessionContinuity);
   const namedFresh = freshContinuity.freshWithPriorConversation === true;
-  const sections: NonNullable<IssueCommentMetadata["sections"]> = namedFresh || input.reason ? [{ title: "Conversation", rows: [
-    keyValueRow("Reason", reasonForPerson(namedFresh ? String(freshContinuity.reason) : input.reason!)),
+  // Fork: a last turn that was never saved comes first here too, as in the notice's own text. The page shows this row, not that text.
+  const unsaved = parseObject(run.contextSnapshot).unsavedOwnerHandoffRunId === run.id;
+  const sections: NonNullable<IssueCommentMetadata["sections"]> = namedFresh || unsaved || input.reason ? [{ title: "Conversation", rows: [
+    keyValueRow("Reason", unsaved ? UNSAVED_LAST_TURN_REASON : reasonForPerson(namedFresh ? String(freshContinuity.reason) : input.reason!)),
     runLinkRow("Run", { id: run.id, status: run.status, agentId: run.agentId }),
   ] }] : [];
   const [marker] = await tx.select({ id: issueComments.id, metadata: issueComments.metadata }).from(issueComments).where(and(

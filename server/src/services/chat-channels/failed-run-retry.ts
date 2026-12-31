@@ -1,3 +1,4 @@
+import { isPreviousTurnWaitCode } from "../previous-turn-wait.fork.js";
 import { hasCommittedNativeControllerContainment } from "../native-runtime/native-failed-run-owner-release.js";
 import { nativeEffectiveTerminal } from "../native-runtime/native-accepted-outcome.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -311,7 +312,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       (run.issueId === null || run.issueId === validation.issueId) &&
       (run.contextSnapshot?.taskId === undefined || run.contextSnapshot.taskId === validation.issueId) &&
       Object.keys(validation).every(key => ["reason", "issueId"].includes(key));
-    const setupFailed = run.errorCode === "setup_failed" || run.errorCode === "retry_sandbox_stop_ordered";
+    const setupFailed = run.errorCode === "setup_failed" || isPreviousTurnWaitCode(run.errorCode);
     const setupPreparation = setupFailed && typeof run.error === "string" &&
       run.error.trim().length > 0 && validation === undefined;
     const workspacePreparation = allowWorkspacePreparation && (workspaceValidation || setupPreparation) &&

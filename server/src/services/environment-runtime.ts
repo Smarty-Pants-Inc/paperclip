@@ -1,3 +1,4 @@
+import { ORDERED_STOP_MS, PREVIOUS_TURN_LEFT_AFTER_WAITS, PREVIOUS_TURN_STOP_AFTER_WAITS } from "./previous-turn-wait.fork.js";
 import { keepSandboxForHomeLeftOut, letHomeLeftOutGo } from "./home-left-out.fork.js";
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -880,7 +881,7 @@ export class RunnerHarnessBackupUnavailableError extends Error {
 export class OutdatedSandboxTurnNotEndedError extends Error {
   constructor(providerLeaseId: string, readonly stopOrdered: boolean) {
     super(`outdated_sandbox_turn_not_ended: the last turn in sandbox "${providerLeaseId}" is not proven to have ended yet`
-      + (stopOrdered ? ". A stop was requested with the disk kept. Press Retry again to continue." : ""));
+      + (stopOrdered ? ". A stop was requested with the disk kept." : ""));
     this.name = "OutdatedSandboxTurnNotEndedError";
   }
 }
@@ -954,6 +955,35 @@ export async function replacedUnsavedWriter(db: Db, lease: EnvironmentLease, age
         if (nativeHarnessBackupProvenUnusable(error)) return null;
         throw error;
       }) === "unsaved_owner");
+}
+
+/** Fork: the same when an earlier start left that sandbox for good and then failed before it opened anything. The next start is still tied to
+ * the conversation, but its own sandbox did not replace the one that was left, so nobody brings the conversation there: `missing` when its
+ * last turn or that turn's files were never saved, `moved` when both were, but only for the sandbox that was left. Only a person's Retry gives a conversation up like that: any
+ * other start waits for a save that does not open now (unread-saved-conversation.fork.ts). */
+export async function writerLeftByEarlierStart(db: Db, lease: EnvironmentLease, agentId: string, pin: Record<string, unknown>): Promise<false | "missing" | "moved"> {
+  const { companyId, heartbeatRunId: runId, issueId } = lease;
+  if (pin.personRetry !== true || !runId || !issueId || !lease.provider || !lease.providerLeaseId || pin.receivingRunId !== runId || pin.driverKind !== "pi_rpc" ||
+    typeof pin.lastRunId !== "string" || typeof pin.sessionId !== "string" || typeof pin.id !== "string") return false;
+  const kept = sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}`;
+  const [left, other] = await db.select({ lease: environmentLeases }).from(environmentLeases)
+    .innerJoin(agentTaskSessions, and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
+      eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.id, pin.id), eq(agentTaskSessions.lastRunId, pin.lastRunId),
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${pin.sessionId}`))
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId), eq(environmentLeases.provider, lease.provider),
+      eq(environmentLeases.heartbeatRunId, pin.lastRunId), ne(environmentLeases.providerLeaseId, lease.providerLeaseId),
+      sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`, sql`${kept}->>'disposition' = 'retire'`,
+      sql`${kept}->>'replacementLeaseId' <> ${lease.id}`)).limit(2);
+  if (!left || other) return false;
+  if (await writerTurnSaved(db, toEnvironmentLeaseSnapshot(left.lease), pin.lastRunId) === false
+    || await abandonedWorkspaceFilesHeldOnLease(db, left.lease)) return "missing";
+  if ((lease.metadata?.sandboxLeaseAcquisition as { outcome?: unknown } | undefined)?.outcome === "replacement") return false;
+  // A save that opens for another sandbox takes the conversation there, so nobody gives it up. One that can't be read now is waited for as well.
+  const save = await reusableSandboxBackupState(db, toEnvironmentLeaseSnapshot(left.lease), pin.lastRunId).catch(error => {
+    if (nativeHarnessBackupProvenUnusable(error)) return null;
+    throw error;
+  });
+  return save !== "current" && "moved";
 }
 
 /** For the notice only: this run's sandbox replaced one with the last turn of the task's conversation, and that turn was
@@ -1757,6 +1787,8 @@ function detachExecParent(value: StartupSpanContext): StartupSpanContext {
 function createSandboxEnvironmentDriver(
   db: Db,
   options: {
+    /** Fork: sends a stop that was just ordered. */
+    sendStop?: (lease: typeof environmentLeases.$inferSelect) => Promise<boolean>;
     pluginWorkerManager?: PluginWorkerManager;
     readOnlyInspection?: boolean;
     pluginWorkerReadyTimeoutMs?: number;
@@ -2613,8 +2645,16 @@ function createSandboxEnvironmentDriver(
           if (!row || !statuses.includes(row.status) || row.heartbeatRunId !== lease.heartbeatRunId
             || row.provider !== lease.provider || row.providerLeaseId !== lease.providerLeaseId || stoppedByRetry(row)
             || reusableSandboxKeptAfterReplacement(row)) return false;
-          return Boolean(await prepareUnconfirmedSourceSandboxStop(db, row, { [STOPPED_BY_RETRY_KEY]: { runId: input.heartbeatRunId } }));
+          const ordered = await prepareUnconfirmedSourceSandboxStop(db, row, { [STOPPED_BY_RETRY_KEY]: { runId: input.heartbeatRunId } });
+          if (ordered) await options.sendStop?.(ordered); // Fork: now, not with the next clean-up.
+          return Boolean(ordered);
         };
+        const destroyedAtProvider = (lease: EnvironmentLease) => sandboxSeenDestroyed(lease, () => pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease")
+          ? pluginWorkerManager!.call(pluginProvider.resolved.plugin.id, "environmentInspectLease", {
+              driverKey: parsed.config.provider, companyId: input.companyId, environmentId: input.environment.id,
+              issueId: input.issueId, config: workerConfig, providerLeaseId: lease.providerLeaseId!,
+              leaseMetadata: lease.metadata ?? {},
+            }, 15_000) : undefined);
         if (input.retry && input.adapterType === "paperclip_runner") {
           for (const lease of reusableCandidateLeases) {
             if (reusableExistingLeases.includes(lease) || !reusableLeaseCanBeCleanedUp(lease)) continue;
@@ -2632,12 +2672,19 @@ function createSandboxEnvironmentDriver(
                 // A turn that could not be closed there has to have ended first, as for a sandbox that still fits. A
                 // destroy would have ended it, a kept sandbox does not.
                 const unretiredRunId = readReplaceBeforeReuseMarker((current ?? lease).metadata)?.predecessorRunId;
+                const [stored] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
                 // Once a Retry has ordered the stop there, no later one waits for that turn again.
-                const turn = unretiredRunId && !stoppedByRetry(current ?? lease) ? await nativeTurnState(db, input.companyId, unretiredRunId) : "ended";
+                // Fork: nor is anything at work in a sandbox that is proven stopped.
+                const turn = unretiredRunId && !stoppedByRetry(current ?? lease) && !(stored && hasRemoteTerminationReceipt(stored)) ? await nativeTurnState(db, input.companyId, unretiredRunId) : "ended";
                 if (turn !== "ended") {
-                  const ordered = turn === "gave_up" && await orderStop(lease, ["released", "retained"]);
-                  if (!turnNotEnded || !ordered) turnNotEnded = new OutdatedSandboxTurnNotEndedError(lease.providerLeaseId!, ordered);
-                  return void untouchedLeases.push(lease);
+                  // Fork: nothing is at work in a sandbox that the provider sees destroyed. It is an ordinary lost one, as for any other start.
+                  if (await destroyedAtProvider(lease)) return;
+                  const waits = input.retry!.previousTurnWaits ?? 0;
+                  const ordered = (turn === "gave_up" || waits >= PREVIOUS_TURN_STOP_AFTER_WAITS) && await orderStop(lease, ["released", "retained"]);
+                  if (ordered || waits < PREVIOUS_TURN_LEFT_AFTER_WAITS) {
+                    if (!turnNotEnded || !ordered) turnNotEnded = new OutdatedSandboxTurnNotEndedError(lease.providerLeaseId!, ordered);
+                    return void untouchedLeases.push(lease);
+                  }
                 }
                 sparedLeases.push(lease);
                 if (answer === "given_up") sparedWithout = true;
@@ -2832,9 +2879,14 @@ function createSandboxEnvironmentDriver(
             });
             if (plan !== "stop") return plan;
             const deadline = warmSaveDeadline(reusableLease);
-            if (!deadline || deadline.getTime() > Date.now() || await obsoleteBoxHoldsWarmSession(db, reusableLease)) {
+            if (await obsoleteBoxHoldsWarmSession(db, reusableLease)) {
               throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: reusableLease.providerLeaseId!,
                 retryNotBefore: deadline, cause });
+            }
+            // Fork: a save or an end that can still come gets as long as an earlier turn does. The stop keeps the disk, so nothing is lost by it.
+            const mayStillCome = !deadline || deadline.getTime() > Date.now() || Boolean(unretiredOwner?.predecessorRunId) && await nativeTurnState(db, input.companyId, unretiredOwner!.predecessorRunId!) === "pending";
+            if (mayStillCome && (input.retry?.previousTurnWaits ?? 0) < PREVIOUS_TURN_STOP_AFTER_WAITS) {
+              throw new OutdatedSandboxTurnNotEndedError(reusableLease.providerLeaseId!, false);
             }
             throw new OutdatedSandboxTurnNotEndedError(reusableLease.providerLeaseId!, await orderStop(reusableLease, ["released", "retained"]));
           };
@@ -2929,7 +2981,7 @@ function createSandboxEnvironmentDriver(
               // Fork: a failed resume cannot waive the outstanding writer's save.
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
-            // TRIAL: a person's Retry can order the stop here; every other start stays as in 18.
+            // Fork: only a person's Retry can order the stop here.
             replacementPlan = input.retry ? await afterFailedResume(error) : await planFor(false);
             // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then given up with its disk.
             // A wake that timed out can have started it all the same, so it owes a stop like any other that is given up.
@@ -2952,12 +3004,7 @@ function createSandboxEnvironmentDriver(
             replacementReason = "resume_failed";
           }
           let destroyed: Promise<boolean> | undefined;
-          const seenDestroyed = () => destroyed ??= sandboxSeenDestroyed(reusableLease, () => pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease")
-            ? pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentInspectLease", {
-                driverKey: parsed.config.provider, companyId: input.companyId, environmentId: input.environment.id,
-                issueId: input.issueId, config: workerConfig, providerLeaseId: reusableLease.providerLeaseId!,
-                leaseMetadata: reusableLease.metadata ?? {},
-              }, 15_000) : undefined);
+          const seenDestroyed = () => destroyed ??= destroyedAtProvider(reusableLease);
           // Fork: a sandbox that is not proven gone is asked again, for ten minutes at most, while only it holds something of the conversation.
           let waitIsOver = false;
           const waitForSandbox = async (isStillNeeded?: () => Promise<boolean>) => {
@@ -3018,7 +3065,7 @@ function createSandboxEnvironmentDriver(
             waitWhenUnread();
             const backup = input.adapterType === "paperclip_runner" && !givenUp
               ? await reusableSandboxBackupState(db, reusableLease, unretiredOwner?.predecessorRunId) : "current";
-            // TRIAL, variant A: 18's question comes first. What the provider sees destroyed needs no stop and no proof.
+            // Fork: this question comes first. What the provider sees destroyed needs no stop and no proof.
             const goneForGood = confirmedAbsent && await seenDestroyed();
             const givenUpPlan = givenUp && !goneForGood ? await afterFailedResume(new Error(replacementReason ?? "not_found")) : null;
             // The deadline can pass during the resume call. Revalidate the
@@ -5489,6 +5536,7 @@ export function environmentRuntimeService(
     createLocalEnvironmentDriver(db),
     createSshEnvironmentDriver(db),
     createSandboxEnvironmentDriver(db, {
+      sendStop: lease => sendOrderedStop(lease),
       pluginWorkerManager,
       readOnlyInspection: options.readOnlyInspection,
       pluginWorkerReadyTimeoutMs: options.pluginWorkerReadyTimeoutMs,
@@ -5575,6 +5623,20 @@ export function environmentRuntimeService(
       sql`${environmentLeases.metadata}->${intentKey} = ${JSON.stringify(leaseSnapshot.metadata?.[intentKey])}::jsonb`,
     )).returning(), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined });
     return claimed ? { snapshot: toEnvironmentLeaseSnapshot(claimed), attemptId } : null;
+  }
+
+  /** Fork: one attempt, right now, on a stop that was ordered and waits for the clean-up, which makes the later ones. True once the
+   * provider has confirmed it. */
+  async function sendOrderedStop(lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "heartbeatRunId">): Promise<boolean> {
+    const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId),
+      eq(environmentLeases.status, "pending_cleanup")));
+    if (!row?.heartbeatRunId || !hasStopOnlyCleanup(row) || row.metadata?.pendingCleanupInFlight === true
+      || !await allowLegacyShutdownWorkspaceCleanup(db, row, new Date())) return false;
+    const claim = await claimStopOnlyCleanup(row, toEnvironmentLeaseSnapshot(row), row.heartbeatRunId);
+    if (!claim) return false;
+    const environment = row.environmentId ? await environmentsSvc.getById(row.environmentId).catch(() => null) : null;
+    return runClaimedStopOnlyCleanup(claim, environment, { deadlineAt: performance.now() + ORDERED_STOP_MS }).then(stopped => stopped?.status === "released",
+      error => { logger.info({ err: error, leaseId: row.id }, "an ordered sandbox stop is not confirmed yet"); return false; });
   }
 
   /** Makes a claimed stop-only attempt and settles it by that attempt id only. A failed or timed-out call
@@ -5850,6 +5912,8 @@ export function environmentRuntimeService(
         leaseContext,
       };
     },
+
+    sendOrderedStop,
 
     /** One targeted stop-only attempt on a finished predecessor's newest pending stop (#22515). The caller
      * claims inside its short fence and commits before `confirmClaimedStopOnly` makes the provider call. */

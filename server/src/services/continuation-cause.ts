@@ -1,3 +1,4 @@
+import { PREVIOUS_TURN_WAIT_CODES } from "./previous-turn-wait.fork.js";
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { readRunFailureCause } from "@paperclipai/shared";
@@ -121,6 +122,7 @@ export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+  ...PREVIOUS_TURN_WAIT_CODES, // Fork
 ] as const;
 
 export function isWaitRetryFailureCode(code: string | null | undefined): boolean {

@@ -1,3 +1,4 @@
+import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
 import { brandChipBadge } from "./status-colors";
 import { uiStyle } from "./ui-refresh";
 import { formatDateTime } from "./utils";
@@ -39,6 +40,7 @@ const RETRY_REASON_LABELS: Record<string, string> = {
   workspace_busy: "Waiting for workspace",
   runtime_update_wait: "Waiting for computer update",
   runner_revision_wait: "Waiting for Runner update",
+  previous_turn_wait: PREVIOUS_TURN_WORDS.title, // Fork
   environment_provider_wait: "Waiting for sandbox provider",
   interaction_continuation_infra_retry: "Temporary interruption",
   native_safe_replacement: "Fresh session continuation",

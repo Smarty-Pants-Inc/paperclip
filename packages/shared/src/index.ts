@@ -3296,6 +3296,7 @@ export * from "./agent-interaction-permissions.js";
 export * from "./run-failure-cause.js";
 export * from "./run-diagnostics.js";
 export * from "./unrecovered-files-notice.js";
+export * from "./previous-turn-words.js"; // Fork
 export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,
