@@ -28,9 +28,11 @@ export function eventLine(watch: Watch, observation: Observation, missingTooLong
 // candidate as git does, scoped to the waiting assignee and responsible user.
 // A short name must be unambiguous among *that principal's* installations.
 async function loginFor(db: Db, issue: Principal, repository: string, signal: AbortSignal): Promise<Login | Observation> {
-  const { companyId, assigneeAgentId: agentId, responsibleUserId, id: issueId } = issue;
+  const { companyId, assigneeAgentId: agentId, responsibleUserId } = issue;
   if (!agentId) return unreadable;
-  const context = { agentId, responsibleUserId, issueId };
+  // Without the task: a signed-in account's use is recorded with a reference to
+  // it, and that record would wait for the lock this very booking holds.
+  const context = { agentId, responsibleUserId };
   const qualified = repository.includes("/");
   const candidates = new Set<string>();
   if (qualified) candidates.add(repository);

@@ -430,6 +430,24 @@ describe("GitHub events on native one-shot monitors", () => {
     expect(event(await w.read())).toBe("acme/widget#2 was merged");
   });
 
+  it("books with a signed-in GitHub account without waiting for the lock it holds itself", async () => {
+    const secret = await secretService(db).create(companyId, { name: randomUUID(), provider: "local_encrypted", value: "fixture-acme" });
+    await db.update(toolConnections).set({ credentialPolicy: "per_agent", config: { sourceTemplateKey: "github", connectionMethodKey: "oauth" } })
+      .where(eq(toolConnections.id, connectionId));
+    await db.update(connectionGrants).set({ kind: "agent", subjectAgentId: agentId, isDefault: false,
+      providerTenant: { github: { userId: "1", login: "worker", installationCount: 1, repositoryCount: 1 } } as never,
+      credentialSecretRefs: [{ secretId: secret.id, configPath: "oauth.access_token" }],
+    }).where(eq(connectionGrants.connectionId, connectionId));
+    const w = await waiter();
+    pulls.set(1, "MERGED");
+    const start = Date.now();
+    const receipt = await w.book(["acme/widget#1", "acme/widget#2"]);
+    expect(Date.now() - start).toBeLessThan(3_000);
+    expect(JSON.stringify(receipt)).toContain("widget#1 was merged");
+    await w.release(); pulls.set(2, "MERGED"); await tick();
+    expect(event(await w.read())).toBe("acme/widget#2 was merged");
+  }, 30_000);
+
   it("discards an answer when the grant was revoked during the read", async () => {
     const w = await waiter();
     await w.book(["widget#4"]); await w.release();
