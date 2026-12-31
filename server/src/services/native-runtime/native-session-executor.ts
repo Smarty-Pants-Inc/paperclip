@@ -11043,6 +11043,7 @@ async function restorePerTurnRunnerdController(input: {
     }
     const recovered = await resolveNativeControllerRecovery(input.db, {
       ...input.execution.binding, currentRunId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
+      folderRunId: reference.runId,
     });
     // Fork: a refused cold attach can rotate the physical Runner without
     // changing the provider writer. Never overwrite a different authority.
@@ -11071,6 +11072,7 @@ async function refreshFinishedPerTurnRunnerdProjection(
       [reference.runId, sourceRunId, input.execution.binding.runId]);
     const recovered = await resolveNativeControllerRecovery(tx as unknown as Db, {
       ...input.execution.binding, currentRunId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
+      folderRunId: reference.runId,
     });
     if ((recovered.kind !== "recoverable" && recovered.kind !== "suspended_model_follower") ||
         recovered.checkpoint.runId !== sourceRunId ||
