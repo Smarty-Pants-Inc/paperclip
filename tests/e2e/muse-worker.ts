@@ -15,7 +15,7 @@ export class MuseWorker {
   #loop: Promise<void> | undefined;
 
   constructor(readonly base: string, readonly headers: Record<string, string>, readonly bindingId: string,
-    readonly onWork: (work: { offer: Json; tool: (name: string, args: Json, afterSubmit?: (requestId: string) => Promise<void>) => Promise<Json> }) => Promise<void>) {}
+    readonly onWork: (work: { offer: Json; receipt: (requestId: string) => Promise<Json>; tool: (name: string, args: Json, afterSubmit?: (requestId: string) => Promise<void>) => Promise<Json> }) => Promise<void>) {}
 
   async #fetch(path: string, init: { method?: string; json?: unknown; form?: Record<string, string>; token?: boolean } = {}) {
     const response = await fetch(`${this.base}/api/muse/v1/${path}`, {
@@ -63,7 +63,8 @@ export class MuseWorker {
     if ((await this.#settle(assignmentId, { command: "accept" })).status !== "accepted") return;
     const tool = (name: string, args: Json, afterSubmit?: (requestId: string) => Promise<void>) =>
       this.#settle(assignmentId, { command: "tool", name, arguments: args }, afterSubmit);
-    await this.onWork({ offer, tool });
+    const receipt = (requestId: string) => this.#query({ query: "operation.receipt", assignmentId, requestId });
+    await this.onWork({ offer, tool, receipt });
     if (this.#stopped) return;
     const contract = offer.completionContract ?? {}, criteria: string[] = contract.criterionIds ?? ["objective"];
     const finish = await tool("paperclip_finish", { reportedWorkDisposition: "completed", summary: "Done by the worker.",

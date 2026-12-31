@@ -36,7 +36,7 @@ async function setup() {
     await expect.poll(async () => (await send("GET", `/agents/${agentId}`)).status, { timeout: 60_000 }).toBe("idle");
     return worker;
   };
-  return { send, task, start };
+  return { send, task, start, company, agentId };
 }
 
 test("an external agent hears that a tool request was refused, ends its turn and takes the next task", async ({ instance }) => {
@@ -91,15 +91,149 @@ test("a missing document and a conflicting title get public errors without chang
   }
 });
 
+function connect(home: string) {
+  const db = path.join(home, "instances/default/db");
+  const port = Number(fs.readFileSync(path.join(db, "postmaster.pid"), "utf8").split("\n")[3]);
+  const postgres = createRequire(path.resolve(import.meta.dirname, "../../packages/db/package.json"))("postgres");
+  return postgres({ host: "127.0.0.1", port, user: "paperclip", password: "paperclip", database: "paperclip", max: 1 });
+}
+
+async function failFirstWake(sql: ReturnType<typeof connect>, home: string) {
+  const db = path.join(home, "instances/default/db");
+  expect(fs.realpathSync((await sql`show data_directory`)[0].data_directory)).toBe(fs.realpathSync(db));
+  // Wake dispatch follows the commit. Fail the first dispatch only, not
+  // the idempotent repair that runs when the controller reopens the call.
+  await sql`create sequence wake_attempt`;
+  await sql`create function fail_first_wake() returns trigger language plpgsql as $$
+    begin
+      if nextval('wake_attempt') = 1 then raise exception 'private wake diagnostic'; end if;
+      return new;
+    end $$`;
+  await sql`create trigger fail_first_wake before insert on agent_wakeup_requests
+    for each row when (new.idempotency_key like 'created-child:%') execute function fail_first_wake()`;
+}
+
+test("a retry denied access to a saved child is not a refusal of the write", async ({ instance }) => {
+  const { task, start, send, company } = await setup();
+  const target = await send("POST", `/companies/${company.id}/agents`, {
+    name: "Second", role: "general", adapterType: "process", adapterConfig: { command: "/bin/true" },
+  });
+  const sql = connect(instance.home);
+  const args = { idempotencyKey: randomUUID(), title: "Follow up", description: "Check the result.", status: "todo", assigneeActorId: target.id };
+  let states: string[] | undefined;
+  let failure: unknown;
+  const worker = await start(async ({ tool, receipt }) => {
+    try {
+      await tool("create_task", args, async first => {
+        await expect.poll(async () => (await sql`select is_called from wake_attempt`)[0].is_called, { timeout: 30_000 }).toBe(true);
+        await send("POST", `/agents/${target.id}/terminate`, {});
+        expect((await send("GET", `/agents/${target.id}`)).status).toBe("terminated");
+        await tool("create_task", args, async retry => {
+          // Wait for both handlers and cross the bridge again, so an
+          // unprocessed retry cannot pass as an open receipt.
+          await expect.poll(async () => (await sql`select 1 from heartbeat_run_events
+            where payload->>'span'='tool.execute' and payload->>'operation'='create_task'
+            and payload->>'outcome'='failed'`).length, { timeout: 30_000 }).toBe(2);
+          expect((await tool("list_documents", {})).isError).toBe(false);
+          states = [(await receipt(first)).status, (await receipt(retry)).status];
+        });
+      });
+    } catch (error) { failure = error; }
+  });
+  try {
+    await failFirstWake(sql, instance.home);
+    await task("Create one follow-up.");
+    await expect.poll(() => {
+      if (failure) throw failure;
+      return states;
+    }, { timeout: 90_000 }).toBeDefined();
+    expect((await sql`select 1 from issues where title='Follow up'`).length).toBe(1);
+    expect(states).toEqual(["pending", "pending"]);
+  } finally {
+    await worker.stop();
+    await sql.end();
+  }
+});
+
+test("repeating the same invalid question gets an answer every time", async ({ instance }) => {
+  const { task, start, send } = await setup();
+  const wrong = { interactionKind: "questions", title: "Which?", prompt: "Which?", idempotencyKey: randomUUID(),
+    continuationPolicy: "wake_assignee", payload: { version: 1 } };
+  const answers: Json[] = [];
+  const worker = await start(async ({ offer, tool }) => {
+    if (!String(offer.text).includes("repeat")) return;
+    for (let i = 0; i < 3; i++) answers.push(await tool("request_human_input", wrong));
+  });
+  try {
+    const first = await task("Please repeat the question.");
+    await expect.poll(() => answers.length, { timeout: 60_000 }).toBe(3);
+    for (const answer of answers) expect(answer).toMatchObject({ status: "completed", isError: true });
+    expect(answers[0].result.error).toContain("Invalid tool input");
+    expect(answers[1].result.error).toContain("This exact call");
+    expect(answers[2].result.error).toContain("This call was not run");
+    const next = await task("Do this.");
+    await expect.poll(async () => (await send("GET", `/issues/${next}`)).status, { timeout: 60_000 }).toBe("done");
+    expect((await send("GET", `/issues/${first}`)).status).toBe("done");
+    expect(worker.errors).toEqual([]);
+  } finally {
+    await worker.stop();
+  }
+});
+
+test("input errors and reassignment checks before stop return public refusals", async ({ instance }) => {
+  const { task, start, send, company, agentId } = await setup();
+  const other = await send("POST", `/companies/${company.id}/issues`, { title: "Other", assigneeAgentId: agentId, status: "backlog" });
+  const missing = randomUUID();
+  const question = { interactionKind: "questions", title: "Which?", prompt: "Which?", continuationPolicy: "wake_assignee",
+    payload: { version: 1, questions: [{ id: "a", prompt: "Which?", selectionMode: "single", required: true,
+      options: [{ id: "x", label: "X" }, { id: "x", label: "Y" }] }] } };
+  const reassign = { assigneeActorId: agentId, expectedAssigneeActorId: agentId, expectedStatusVersion: 0, reason: "Change owner" };
+  const answers: string[] = [];
+  let current: Promise<string>;
+  let failure: unknown;
+  const worker = await start(async ({ tool }) => {
+    const calls: [string, Json, string][] = [
+      ["request_human_input", question, "options"],
+      ["request_human_input", { ...question, prompt: " " }, "tool_input_invalid"],
+      ["request_human_input", { ...question, interactionKind: "confirmation", targetRevisionId: missing, payload: {} }, "interaction_target_incomplete"],
+      ["create_task", { title: "Child", description: "Check", parentTaskId: missing }, "task_not_found"],
+      ["create_task", { title: "Child", description: "Check", assigneeActorId: agentId, assigneeUserId: "person" }, "Choose one"],
+      ["set_task_title", { title: "  ", onlyIfProvisional: false }, "title"],
+      ["set_task_monitor", { monitor: { nextCheckAt: "tomorrow noon", notes: "Check" } }, "nextCheckAt"],
+      ["submit_suggestion", { body: " " }, "nonempty body"],
+      ["reassign_task", { ...reassign, taskId: missing }, "task_not_found"],
+      ["reassign_task", { ...reassign, taskId: other.id, expectedStatusVersion: 999 }, "reassignment_conflict"],
+      ["reassign_task", { ...reassign, taskId: await current }, "reassignment_current_task"],
+    ];
+    try {
+      for (const [name, args, reason] of calls) {
+        const answer = await tool(name, { ...args, idempotencyKey: randomUUID() });
+        expect(answer.status, reason).toBe("completed");
+        expect(answer.isError, reason).toBe(true);
+        expect(answer.result.error).toContain(reason);
+        expect(answer.result.error).not.toContain('"code":');
+        answers.push(reason);
+      }
+    } catch (error) { failure = error; }
+  });
+  try {
+    current = task("Check input errors.");
+    const id = await current;
+    await expect.poll(() => {
+      if (failure) throw failure;
+      return answers;
+    }, { timeout: 60_000 }).toHaveLength(11);
+    await expect.poll(async () => (await send("GET", `/issues/${id}`)).status, { timeout: 60_000 }).toBe("done");
+    expect((await send("GET", `/issues/${other.id}`)).status).toBe("backlog");
+    expect(worker.errors).toEqual([]);
+  } finally {
+    await worker.stop();
+  }
+});
+
 test("a failed wake after create_task commits recovers the saved answer on restart", async ({ instance }) => {
   const { task, start, send } = await setup();
-  const db = path.join(instance.home, "instances/default/db");
-  function connect() {
-    const port = Number(fs.readFileSync(path.join(db, "postmaster.pid"), "utf8").split("\n")[3]);
-    const postgres = createRequire(path.resolve(import.meta.dirname, "../../packages/db/package.json"))("postgres");
-    return postgres({ host: "127.0.0.1", port, user: "paperclip", password: "paperclip", database: "paperclip", max: 1 });
-  }
-  let sql = connect();
+  let sql = connect(instance.home);
   const key = randomUUID();
   let answer: Json | undefined;
   let childId: string | undefined;
@@ -118,7 +252,7 @@ test("a failed wake after create_task commits recovers the saved answer on resta
         await instance.restart();
         // HTTP readiness precedes controller reattachment. Wait for this call's
         // mailbox notification before the worker requests its original receipt.
-        sql = connect();
+        sql = connect(instance.home);
         await expect.poll(async () => (await sql`select 1 from muse_mailbox_items
           where kind='operation_result' and "references"->>'requestId'=${requestId}`).length, { timeout: 90_000 }).toBe(1);
       });
@@ -128,17 +262,7 @@ test("a failed wake after create_task commits recovers the saved answer on resta
     }
   });
   try {
-    expect(fs.realpathSync((await sql`show data_directory`)[0].data_directory)).toBe(fs.realpathSync(db));
-    // Wake dispatch follows the commit. Fail the first dispatch only, not
-    // the idempotent repair that runs when the controller reopens the call.
-    await sql`create sequence wake_attempt`;
-    await sql`create function fail_first_wake() returns trigger language plpgsql as $$
-      begin
-        if nextval('wake_attempt') = 1 then raise exception 'private wake diagnostic'; end if;
-        return new;
-      end $$`;
-    await sql`create trigger fail_first_wake before insert on agent_wakeup_requests
-      for each row when (new.idempotency_key like 'created-child:%') execute function fail_first_wake()`;
+    await failFirstWake(sql, instance.home);
     await task("Please create a child.");
     await expect.poll(() => {
       if (failure) throw failure;
