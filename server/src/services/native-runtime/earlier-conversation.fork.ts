@@ -201,11 +201,12 @@ async function priorTurn(db: Db, input: Handoff) {
   const { lastTurnEvent } = await import("./last-saved-turn.fork.js");
   const { NATIVE_RESUME_CANDIDATE_WINDOW } = await import("./kept-restart-source.fork.js");
   const scope = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId), isNotNull(heartbeatRuns.startedAt));
+  // For a read-only file, submission alone need not hide the last turn. It still bars a restart (fellBeforeTurn).
   // Look at narrow rows before opening a checkpoint. An early failure may have no native session yet.
   const starts = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt, deleted,
     turn: lastTurnEvent, worked: sql<boolean>`exists (select 1 from heartbeat_run_events work
       where work.company_id = heartbeat_runs.company_id and work.run_id = heartbeat_runs.id and (
-        work.event_type in (${sql.join(NATIVE_SESSION_PROVIDER_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}, 'turn.submitted', 'turn.accepted', 'turn.steer')
+        work.event_type in (${sql.join(NATIVE_SESSION_PROVIDER_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}, 'turn.accepted', 'turn.steer')
         or work.event_type like 'tool.%' or work.event_type like 'semantic_tool.%' or work.event_type like 'item.%'))` })
     .from(heartbeatRuns).where(and(scope, or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, issueId)))))
     .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);

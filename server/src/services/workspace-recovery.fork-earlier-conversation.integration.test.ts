@@ -13,6 +13,7 @@ import { db, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspac
 import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 import { environmentService, toEnvironmentLease } from "./environments.js";
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "./environment-runtime.js";
+import { fellBeforeTurn } from "./native-runtime/last-saved-turn.fork.js";
 import { createNativeSessionHandoffLoader } from "./native-runtime/native-session-handoff.js";
 import { readVerifiedWorkspaceFile } from "./native-runtime/native-runner-file-handoff.js";
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
@@ -301,6 +302,26 @@ describe("a fresh conversation after retained workspace recovery", () => {
     expect(await readFile(next.file, "utf8")).toContain(kind === "answered" ? "indigo" : "violet");
     await next.cleanup();
   });
+
+  it.each(["answered", "cut"])("looks past submission alone for the %s file, not for a restart", async kind => {
+    const f = kind === "answered" ? await answered() : await cut();
+    const previousRunId = await opening(f, "turn.submitted");
+    const [start] = await db.select({ fellBeforeTurn }).from(heartbeatRuns).where(eq(heartbeatRuns.id, previousRunId));
+    expect(start?.fellBeforeTurn).toBe(false);
+    const next = await fresh(f, { previousRunId });
+    expect(next.prompt).toContain(next.file);
+    expect(await readFile(next.file, "utf8")).toContain(kind === "answered" ? "indigo" : "violet");
+    await next.cleanup();
+  });
+
+  it.each(["turn.accepted", "turn.started", "provider.event", "item.completed", "tool.execution.completed"])(
+    "stops at a submission with evidence of work: %s", async eventType => {
+      const f = await answered(), previousRunId = await opening(f, "turn.submitted");
+      await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: previousRunId, seq: 2, eventType });
+      const next = await fresh(f, { previousRunId });
+      expect(next.prompt).not.toContain(notice);
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+    });
 
   it("checks whom the real turn worked for, not just the named retry", async () => {
     const f = await answered(), previousRunId = await opening(f);
