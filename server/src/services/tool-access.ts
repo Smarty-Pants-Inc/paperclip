@@ -5906,9 +5906,8 @@ export function toolAccessService(
         });
       }
       if (existing.connectionPurpose === "ai" && (input.config || input.transportConfig || input.credentialRefs || input.credentialSecretRefs || (input.credentialPolicy && input.credentialPolicy !== existing.credentialPolicy))) throw badRequest("Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.");
-      const config = normalizeGoogleSheetsConnectionConfig(
-        memoryConnectionConfig(input.config ?? input.transportConfig ?? existing.config, managementContext, existing.config),
-      );
+      const requestedConfig = input.config ?? input.transportConfig;
+      const config = normalizeGoogleSheetsConnectionConfig(requestedConfig ?? existing.config);
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
         const app = getConnectableAppDefinition(config.sourceTemplateKey);
         if (app) normalizeConnectionMethodConfig(connectionMethodForConnection(app, { ...existing, config }), asRecord(config.methodConfig));
@@ -5939,9 +5938,9 @@ export function toolAccessService(
         stage: "company_only",
       });
       await managementContext?.reauthorize();
-      const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
+      const transportOverride = isGoogleSheetsConnectionConfig(config) ? undefined : input.transportConfig;
       const write = async (database: Db) => {
-        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
+        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig: transportOverride ?? config }, {
           supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
           kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
         });
@@ -5952,6 +5951,17 @@ export function toolAccessService(
           allowExistingToolConnectionReuse: true,
           db: database,
         });
+        // destinationsAfterSettingsChange holds the row lock. A replacement must use
+        // the marker now on that row, not the one read before waiting for the lock.
+        let savedConfig: Record<string, unknown> | undefined;
+        if (requestedConfig) {
+          const [current] = await database.select({
+            holdsMemory: sql<boolean>`${toolConnections.config}->'holdsMemory' = 'true'::jsonb`,
+            sourceTemplateKey: sql<string | null>`coalesce(${toolConnections.config}->>'sourceTemplateKey', ${toolConnections.transportConfig}->>'sourceTemplateKey')`,
+          }).from(toolConnections).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)));
+          if (!current) throw notFound("Tool connection not found");
+          savedConfig = memoryConnectionConfig(config, managementContext, current);
+        }
         return database
           .update(toolConnections)
           .set({
@@ -5960,8 +5970,7 @@ export function toolAccessService(
             status: input.status ?? existing.status,
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config,
-            transportConfig,
+            ...(savedConfig && { config: savedConfig, transportConfig: transportOverride ?? savedConfig }),
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,
