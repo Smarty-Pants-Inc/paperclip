@@ -1,0 +1,125 @@
+// Fork: a save can leave out what the folder's last whole save has. This file decides when: the server's setting, the base, its limits and
+// the question whether the store still has it. `beside` writes such a delta next to an ordinary whole save, only to be compared with it.
+import { and, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { executionWorkspaceSnapshots as snapshots, type Db } from "@paperclipai/db";
+import type { RemoteWorkspaceSource } from "@paperclipai/shared";
+import { logger } from "../middleware/logger.js";
+import { loadRemoteWorkspaceSnapshotRetention, loadWorkspaceDeltaSaves, type WorkspaceDeltaSaveConfig } from "../storage/config.js";
+import type { StorageService } from "../storage/types.js";
+import { DELTA_OVER_BYTES } from "./remote-workspace-transport.js";
+import { recordLostBase } from "./remote-workspace-lost-base.fork.js";
+import { baseReference, besideReference, isStoredWhole, uploadBesideDelta, type BesideDelta, type WorkspaceSnapshotRef } from "./remote-workspace-snapshot-storage.js";
+
+type Row = typeof snapshots.$inferSelect;
+type Folder = { companyId: string; workspaceId: string };
+/** What a save's list adds up to. A delta's own size says nothing about the folder. */
+export type FolderSize = { bytes: number; files: number };
+export type DeltaRule = WorkspaceDeltaSaveConfig & { mode: "beside" | "on"; /** Only the folder's size is recorded: every save stays whole. */ sizesOnly: boolean };
+
+/** The last two parts of a repository's address, whatever its host and form. */
+const repositoryName = (repoUrl: string) => repoUrl.toLowerCase().replace(/[?#].*$/u, "").replace(/\/+$/u, "").replace(/\.git$/u, "").split(/[/:]/u).slice(-2).join("/");
+/** This server deletes saves of the company itself, and it can't end a delta yet. */
+const cleansItself = (companyId: string) => { const { mode, excludedCompanyIds } = loadRemoteWorkspaceSnapshotRetention(); return mode === "on" && !excludedCompanyIds.includes(companyId); };
+
+/** The server's setting for one folder. It holds only if the company is listed and every repository of the folder is. */
+export function deltaRule(companyId: string, sources: Array<RemoteWorkspaceSource | { repositories?: Array<{ repoUrl: string }> }>): DeltaRule | null {
+  const config = loadWorkspaceDeltaSaves(), { mode, companyIds, repositories } = config;
+  if (mode === "off" || !companyIds.includes(companyId)) return null;
+  const names = sources.flatMap(source => ["repoUrl" in source ? source.repoUrl : [], (source.repositories ?? []).map(({ repoUrl }) => repoUrl)].flat()).map(repositoryName);
+  if (!repositories.includes("*") && (!names.length || !names.every(name => repositories.includes(name)))) return null;
+  return { ...config, mode, sizesOnly: cleansItself(companyId) };
+}
+
+/** Said once at the start of a server, for each listed company whose saves it deletes itself. */
+export function reportDeltaSaveSetting() {
+  const { mode, companyIds } = loadWorkspaceDeltaSaves(), cleaned = companyIds.filter(cleansItself);
+  if (mode !== "off" && cleaned.length) logger.warn({ mode, companyIds: cleaned },
+    "PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_DELTA is set, but this server also deletes old saves of these companies and can't end a delta yet, so their saves stay whole");
+}
+
+const own = (folder: Folder) => and(eq(snapshots.companyId, folder.companyId), eq(snapshots.executionWorkspaceId, folder.workspaceId));
+const read = async (db: Pick<Db, "select">, folder: Folder, id: string): Promise<Row | undefined> => (await db.select().from(snapshots).where(and(own(folder), eq(snapshots.id, id))))[0];
+/** The base that the folder's current save stands on, or could be. In `beside`, deltas go on from the base of the one before, as they would if they counted. */
+const baseOf = (rule: DeltaRule, current: Row) => rule.mode === "on" ? current.baseSnapshotId ?? current.id
+  : current.baseSnapshotId ? null : (current.metadata?.beside as BesideDelta | undefined)?.base.snapshotId ?? current.id;
+
+/**
+ * Asks the store for a base. One that is gone, or not as long as its row says, is asked for a second time a little later. Then it goes on record
+ * and into the log. The caller saves whole.
+ */
+export async function hasBase(input: Folder & { db: Db; storage: StorageService; runId: string; epoch: number }, base: WorkspaceSnapshotRef, beside = false): Promise<boolean> {
+  if (await isStoredWhole(input.storage, base)) return true;
+  await new Promise(resolve => setTimeout(resolve, 3_000));
+  if (await isStoredWhole(input.storage, base)) return true;
+  const { db, storage: _, ...found } = input;
+  if (!beside) await recordLostBase(db, { ...found, base });
+  logger.error({ ...found, snapshotId: base.id, objectKey: base.objectKey, beside }, "The store no longer has the whole save that a workspace's deltas need. This save is whole");
+  return false;
+}
+
+/** How long the start of a save can wait for the store's word about the base. */
+const BASE_ANSWER_MS = 15_000;
+/** Before the reservation, so that no lock waits for the store: the base, if the store has it now. `lost`: it doesn't. Without an answer the save is simply whole. */
+export async function findDeltaBase(input: Parameters<typeof askForBase>[0], rule: DeltaRule, currentId: string): ReturnType<typeof askForBase> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("remote_workspace_snapshot_base_unanswered")), BASE_ANSWER_MS); });
+  try { return await Promise.race([askForBase(input, rule, currentId), late]); } catch (error) {
+    logger.warn({ err: error, companyId: input.companyId, workspaceId: input.workspaceId, runId: input.runId }, "The store didn't say whether it has the whole save that a delta needs. This save is whole");
+    return { base: null, lost: false };
+  } finally { clearTimeout(timer); }
+}
+
+async function askForBase(input: Parameters<typeof hasBase>[0], rule: DeltaRule, currentId: string): Promise<{ base: WorkspaceSnapshotRef | null; lost: boolean }> {
+  const current = await read(input.db, input, currentId), id = current && baseOf(rule, current);
+  const base = id ? baseReference(await read(input.db, input, id)) : null;
+  return base && !await hasBase(input, base, rule.mode === "beside") ? { base: null, lost: true } : { base, lost: false };
+}
+
+/**
+ * In the transaction that reserves the save, under the workspace's lock: whether this save may leave files to the base. `on` takes only the
+ * folder's newest whole save. A base that a cleanup holds just now is passed over rather than waited for.
+ */
+export async function chooseDeltaBase(tx: Pick<Db, "select">, folder: Folder, rule: DeltaRule, currentId: string, base: WorkspaceSnapshotRef): Promise<boolean> {
+  const whole = and(own(folder), isNull(snapshots.baseSnapshotId), inArray(snapshots.status, ["committed", "superseded"]));
+  const [newest] = rule.mode === "on" ? await tx.select({ id: snapshots.id }).from(snapshots).where(whole).orderBy(desc(snapshots.generation)).limit(1) : [base];
+  const current = await read(tx, folder, currentId);
+  if (newest?.id !== base.id || !current || baseOf(rule, current) !== base.id) return false;
+  const [held] = await tx.select().from(snapshots).where(and(whole, eq(snapshots.id, base.id))).for("share", { skipLocked: true });
+  // Almost nothing can be left to the save of an empty or tiny folder, such as the one a task begins with.
+  if (!(((held?.metadata?.folder as FolderSize | undefined)?.bytes ?? 0) > DELTA_OVER_BYTES) || held!.metadata!.retirementActivityId || Date.now() - held!.createdAt.getTime() >= rule.maxAgeMs) return false;
+  const last = rule.mode === "on" ? current.baseSnapshotId ? current.byteSize : 0 : besideReference(current)?.byteSize ?? 0;
+  if (last! * 4 >= base.byteSize) return false;
+  const [named] = await tx.select({ deltas: count() }).from(snapshots).where(and(own(folder),
+    rule.mode === "on" ? eq(snapshots.baseSnapshotId, base.id) : sql`${snapshots.metadata}->'beside'->'base'->>'snapshotId' = ${base.id}`));
+  return named!.deltas < rule.maxSaves;
+}
+
+/** Whether a folder has lost more than half of its bytes or files since the save before. */
+export const hasShrunk = (now: FolderSize, before: unknown) => {
+  const { bytes, files } = (before ?? {}) as Partial<FolderSize>;
+  return typeof bytes === "number" && typeof files === "number" && (now.bytes * 2 < bytes || now.files * 2 < files);
+};
+
+/** The save before such a loss stays without an end date, with the base that it needs. This server's own cleanup reads the mark. */
+export async function keepBeforeShrink(tx: Pick<Db, "update">, before: Row) {
+  await tx.update(snapshots).set({ deleteAfter: null, metadata: sql`coalesce(${snapshots.metadata}, '{}'::jsonb) || '{"keptBeforeShrink": true}'::jsonb` })
+    .where(and(own({ companyId: before.companyId, workspaceId: before.executionWorkspaceId }), inArray(snapshots.id, [before.id, ...(before.baseSnapshotId ? [before.baseSnapshotId] : [])])));
+}
+
+/** How long the end of a turn can wait for this server to lay a delta beside a save. */
+const BESIDE_LIMIT_MS = 60_000;
+/** Lays the delta beside its whole save, which is committed by now. Whatever goes wrong is one line in the log. */
+export async function layDeltaBeside(input: Folder & { db: Db; storage: StorageService; saveId: string; base: WorkspaceSnapshotRef; parentId: string;
+  fetch: () => Promise<{ archivePath: string; manifestDigest: string; sha256: string; byteSize: number; cleanup: () => Promise<unknown> }> }): Promise<void> {
+  const { db, storage, base } = input, signal = AbortSignal.timeout(BESIDE_LIMIT_MS);
+  const lay = async () => {
+    const got = await input.fetch();
+    try {
+      const [row, parent] = [await read(db, input, input.saveId), await read(db, input, input.parentId)];
+      await uploadBesideDelta({ db, storage, row: row!, base, before: parent!.id === base.id ? null : besideReference(parent!),
+        archivePath: got.archivePath, manifestDigest: got.manifestDigest, expectedArchive: { sha256: got.sha256, byteSize: got.byteSize }, signal });
+    } finally { await got.cleanup(); }
+  };
+  await Promise.race([lay(), new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))])
+    .catch((error: unknown) => logger.warn({ err: error, companyId: input.companyId, workspaceId: input.workspaceId, snapshotId: input.saveId }, "No delta was laid beside this workspace save. The save itself is whole and in place"));
+}
