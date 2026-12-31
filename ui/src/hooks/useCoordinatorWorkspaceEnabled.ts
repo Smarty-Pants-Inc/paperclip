@@ -1,5 +1,6 @@
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 import { useWorkspacePreferenceQuery } from "./useWorkspacePreferenceQuery";
+import { useShortMenusFrom } from "./useShortMenus";
 import { workspacePreferencesApi } from "@/api/workspacePreferences";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -17,7 +18,9 @@ export function useCoordinatorWorkspaceEnabled() {
       client.setQueryData(queryKeys.workspacePreferences.mine(result.userId), result);
     },
   }, client);
-  const classicWorkspaceEnabled = !!userId && preference.isSuccess
+  // Fork: with the short menus there is no classic workspace. A saved choice for it stays saved.
+  const shortMenus = useShortMenusFrom(client);
+  const classicWorkspaceEnabled = !shortMenus && !!userId && preference.isSuccess
     && preference.data?.userId === userId && preference.data.coordinatorWorkspaceEnabled === false;
   return {
     enabled: !!contextClient && !classicWorkspaceEnabled,
