@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatMessageLinks, documentAnnotationCommentReactions, emailMessages, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -6,10 +6,13 @@ import { conflict, HttpError } from "../errors.js";
 import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { hasCommittedIssueDeliveryOwner } from "./conversation-owed-input.js";
+import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { deliveredQueuedCommentIds, personAuthorSql } from "./queued-comment-delivery.js";
 import { recordedUserStop } from "./run-cancellation.js";
+import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { deferredWorkIntentWait } from "./work-intent-outbox.js";
 
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "executionRunId">;
 /** What brings messages to an agent: a saved wake, or a run. `retry`: a person has asked for it. `starting`: a run at work whose turn hasn't begun. */
@@ -190,3 +193,27 @@ export async function assertNoPersonMessageWaits(db: Db, task: Task, change: Cha
   { code: REFUSED });
 }
 export const isPersonMessageWaits = (error: unknown) => error instanceof HttpError && record(error.details).code === REFUSED;
+
+/**
+ * Fork: this request took a free task for its run, and is then refused, because a person's message arrived in between. The task is given back, so that
+ * the message needn't wait until that run is over. What was put off behind the run starts now.
+ */
+export async function giveTaskBack(db: Db, { companyId, issueId, runId }: { companyId: string; issueId: string; runId: string }) {
+  await db.transaction(async tx => {
+    const holds = and(eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.checkoutRunId, runId), eq(issues.executionRunId, runId));
+    if (!(await tx.select({ id: issues.id }).from(issues).where(holds).for("no key update")).length) return;
+    await notifyRunDispatch(tx, { companyId, issueId });
+    await notifyDeferredExecutionEligibility(tx, { companyId });
+    await tx.update(issues).set({ checkoutRunId: null, executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: new Date() }).where(holds);
+    // Without a hold that it waits for, the worker for saved requests starts it.
+    const executionWait = deferredWorkIntentWait("wake_lost", "The run before it has given the task back.");
+    const waiting = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->'executionWait' is null`)).orderBy(asc(agentWakeupRequests.id)).for("update");
+    for (const { id } of waiting) {
+      await tx.update(agentWakeupRequests).set({ updatedAt: new Date(), payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ executionWait })}::jsonb` })
+        .where(eq(agentWakeupRequests.id, id));
+      await notifyDeferredExecutionWork(tx, { companyId, requestId: id, immediate: true });
+    }
+  });
+}
