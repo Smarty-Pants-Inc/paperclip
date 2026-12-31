@@ -31721,10 +31721,18 @@ describe("runnerd provider runtime wiring", () => {
       syncIn.mockClear();
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       expect(syncIn).not.toHaveBeenCalled();
+      // Fork: the receipt is written before the launch command goes out.
+      const receipt = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent").mockImplementation(async (_db, event) => {
+        expect(event.eventType).toBe("native.runner_launch_sent");
+        expect(remoteExecute.mock.calls.some(([command]) => command.args?.[2] === "paperclip-runner-launch")).toBe(false);
+        return { row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never;
+      });
+      onTestFinished(() => receipt.mockRestore());
       const launched = options.runnerProcessLauncher({
         command: "/controller/paperclip-runnerd", args: [], cwd: "/controller", environment: {},
       });
       await expect(launched.completion).rejects.toThrow("fixture_stop_after_launch_staging");
+      expect(receipt).toHaveBeenCalledTimes(1);
       if (homeMode === "isolated") {
         expect(syncIn).toHaveBeenCalledWith([expect.objectContaining({
           files: [expect.objectContaining({ sourcePath: join(home, "skills"), kind: "directory", mode: 0o700 })],
