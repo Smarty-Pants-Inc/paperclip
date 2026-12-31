@@ -508,6 +508,11 @@ export const issueExecutionStageSchema = z.object({
 
 export const issueExecutionMonitorPolicySchema = z.object({
   nextCheckAt: z.string().datetime(),
+  wakeWhen: z.array(z.string().trim().min(1).max(256)).min(1).max(10).optional(),
+  wakeBooking: z.object({
+    agentId: z.string().uuid(), userIds: z.array(z.string()),
+    event: z.string().optional(), bookedFor: z.string().datetime().optional(),
+  }).optional(),
   notes: z.string().max(500).optional().nullable().default(null),
   scheduledBy: z
     .enum(ISSUE_MONITOR_SCHEDULED_BY)
@@ -945,7 +950,10 @@ const createIssueBaseSchema = z.object({
   assigneeAdapterOverrides: issueAssigneeAdapterOverridesSchema
     .optional()
     .nullable(),
-  executionPolicy: issueExecutionPolicySchema.optional().nullable(),
+  // Only set_task_monitor resolves and authorizes event names under lock.
+  executionPolicy: issueExecutionPolicySchema.extend({
+    monitor: issueExecutionMonitorPolicySchema.omit({ wakeWhen: true, wakeBooking: true }).optional().nullable(),
+  }).optional().nullable(),
   executionWorkspaceId: z.string().guid().optional().nullable(),
   executionWorkspacePreference: z
     .enum(ISSUE_EXECUTION_WORKSPACE_PREFERENCES)

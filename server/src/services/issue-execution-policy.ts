@@ -389,6 +389,8 @@ export function normalizeIssueExecutionPolicy(input: unknown, generatedIds?: Set
   const monitor = parsed.data.monitor
     ? {
       nextCheckAt: parsed.data.monitor.nextCheckAt,
+      ...(parsed.data.monitor.wakeWhen ? { wakeWhen: parsed.data.monitor.wakeWhen } : {}),
+      ...(parsed.data.monitor.wakeBooking ? { wakeBooking: parsed.data.monitor.wakeBooking } : {}),
       notes: normalizeMonitorNotes(parsed.data.monitor.notes),
       scheduledBy: parsed.data.monitor.scheduledBy,
       kind: parsed.data.monitor.kind ?? null,
@@ -1142,9 +1144,10 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
     stagePatch.executionState !== undefined
       ? parseIssueExecutionState(stagePatch.executionState)
       : existingState;
-  const invalidReason = input.policy?.monitor
-    ? monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId)
-    : null;
+  const booking = input.policy?.monitor?.wakeBooking;
+  const invalidReason = booking && booking.agentId !== assigneeAgentId
+    ? "invalid_assignee"
+    : input.policy?.monitor ? monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId) : null;
 
   let targetMonitorState = currentMonitorState;
 

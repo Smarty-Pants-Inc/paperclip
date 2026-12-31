@@ -22,6 +22,7 @@ import {
 import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { advanceTaskMonitors } from "./issue-monitor-wake-when.fork.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import {
@@ -812,6 +813,7 @@ export async function cancelTask(
       .where(eq(issues.id, issue.id))
       .returning();
 
+    await advanceTaskMonitors(tx, updated!);
     if (input.reason?.trim()) {
       await tx.insert(issueComments).values({
         companyId: issue.companyId,

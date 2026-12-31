@@ -227,6 +227,7 @@ export function buildNativeContinuationPrompt(input: {
   const answersOnTheWay = asString(rawWake.answersOnTheWay, "").trim();
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+    ...(wake.monitorEvent ? { monitorEvent: wake.monitorEvent } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(savedFolderNotice ? { savedFolderNotice } : {}),
     // Fork: what the refused turns before this one had finished (native-provider-failure-evidence.ts).
