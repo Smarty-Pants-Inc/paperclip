@@ -23,6 +23,7 @@ import { reconcileRetainedNativeSessionCleanups } from "../native-runtime/retain
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
 import {
   ENVIRONMENT_CLEANUP_RETRY_MS,
+  FIRST_ORDINARY_TRY_AFTER_CHECKS_MS,
   PENDING_CLEANUP_ATTEMPTS_METADATA_KEY,
   PENDING_CLEANUP_SWEEP_ATTEMPT_CAP,
   STOP_CHECK_DELAYS_MS,
@@ -1681,7 +1682,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   ): Promise<{ attemptId: string; metadata: Record<string, unknown>; attempts: number } | null> {
     const countedAttempt = stopCheck === null || stopCheck === 0;
     const attempts = expectedAttempts + Number(countedAttempt);
-    const nextStopCheck = stopCheck !== null && stopCheck < STOP_CHECK_DELAYS_MS.length ? stopCheck + 1 : undefined;
+    const nextStopCheck = stopCheck !== null && stopCheck <= STOP_CHECK_DELAYS_MS.length ? stopCheck + 1 : undefined;
     const now = new Date();
     const attemptId = randomUUID();
     const controller = await currentControllerProcess();
@@ -2276,7 +2277,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         }
       }
       const delay = row.stopCheck === null ? Math.min(30 * 60_000, Math.max(30_000, backoffMs))
-        : STOP_CHECK_DELAYS_MS[row.stopCheck] ?? ENVIRONMENT_CLEANUP_RETRY_MS;
+        : STOP_CHECK_DELAYS_MS[row.stopCheck] ?? FIRST_ORDINARY_TRY_AFTER_CHECKS_MS;
       // Persist the cooldown independently of process memory. A crash before
       // this write leaves the bounded in-flight lease for a later sweep.
       const retryMs = escalated ? 30 * 60_000 : pendingCleanupBackoffMsSql(delay);

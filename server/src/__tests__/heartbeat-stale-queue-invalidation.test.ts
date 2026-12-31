@@ -651,10 +651,10 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
       expect(f.release).not.toHaveBeenCalled(); expect(f.destroy).not.toHaveBeenCalled(); expect(f.resume).not.toHaveBeenCalled();
     });
 
-    it("keeps all five ordinary attempts after the four unanswered stop checks", async () => {
+    it("keeps all five ordinary attempts, the first at its usual time, after the six unanswered stop checks", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       const f = await stopping("retry");
-      for (const [ms, next] of [[5_000, 10_000], [10_000, 20_000], [20_000, 40_000], [40_000, 40_000 + ordinary]] as const) {
+      for (const [ms, next] of [[5_000, 10_000], [10_000, 20_000], [20_000, 40_000], [40_000, 80_000], [80_000, 160_000], [160_000, ordinary]] as const) {
         expect(await nextEnvironmentCleanupAt(db)).toBe(f.first + ms);
         vi.setSystemTime(f.first + ms);
         expect(await sweep()).toMatchObject({ swept: 1, capped: 0 });
@@ -662,13 +662,13 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
           pendingCleanupController: { countedAttempt: false }, pendingCleanupRetryAfterMs: f.first + next });
       }
       for (let attempt = 1; attempt <= 5; attempt++) {
-        const due = Date.now() + ordinary;
+        const due = attempt === 1 ? f.first + ordinary : Date.now() + ordinary;
         expect(await nextEnvironmentCleanupAt(db)).toBe(due);
         vi.setSystemTime(due);
         expect(await sweep()).toMatchObject({ swept: 1, capped: attempt === 5 ? 1 : 0 });
         expect((await f.lease()).metadata).toMatchObject({ pendingCleanupRetryAttempts: attempt, pendingCleanupRetryCapWarned: attempt === 5 });
       }
-      expect(f.stop).toHaveBeenCalledTimes(10);
+      expect(f.stop).toHaveBeenCalledTimes(12);
       expect(await nextEnvironmentCleanupAt(db)).toBe(Date.now() + 30 * 60_000);
       expect(await heartbeat.getRun(f.next!.runId)).toMatchObject({ status: "queued", startedAt: null });
     }, 20_000);
