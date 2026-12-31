@@ -77,7 +77,7 @@ describe.skipIf(process.platform === "win32")("the finish save check runs the ca
   /** Refetch while the filter is still set, then unset both keys, leaving missing blobs with no promisor. */
   async function missingBlobsWithoutPromisor(name: string) {
     const { workspace } = await blobNoneClone(name);
-    await git(workspace, ["fetch", "--refetch", "origin"]);
+    await git(workspace, ["-c", "maintenance.auto=false", "fetch", "--refetch", "origin"]);
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
     await git(workspace, ["config", "--unset", "remote.origin.partialclonefilter"]);
     await portableOrigin(workspace);
@@ -172,7 +172,7 @@ describe.skipIf(process.platform === "win32")("the finish save check runs the ca
   it("passes check and capture after a real conversion that downloads every blob", async () => {
     const { workspace } = await blobNoneClone("converted");
     await git(workspace, ["config", "--unset", "remote.origin.partialclonefilter"]);
-    await git(workspace, ["fetch", "--refetch", "origin"]);
+    await git(workspace, ["-c", "maintenance.auto=false", "fetch", "--refetch", "origin"]);
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
     await portableOrigin(workspace);
     expect(await missingObjects(workspace)).toEqual([]);
@@ -235,7 +235,7 @@ describeEmbeddedPostgres("the finish hands back a missing-object refusal to a bl
     }
     const workspace = path.join(root, "workspace");
     await git(root, ["clone", "-q", "--filter=blob:none", `file://${origin}`, workspace]);
-    await git(workspace, ["fetch", "--refetch", "origin"]);
+    await git(workspace, ["-c", "maintenance.auto=false", "fetch", "--refetch", "origin"]);
     await git(workspace, ["config", "--unset", "remote.origin.promisor"]);
     await git(workspace, ["config", "--unset", "remote.origin.partialclonefilter"]);
     await git(workspace, ["remote", "set-url", "origin", "https://example.invalid/public/repo.git"]);
