@@ -196,9 +196,10 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
 
   // The server fell between saving the answer and asking for its delivery. By the time a worker takes it up, the turn of an
   // earlier comment has read the answer from the task.
-  boxIt.each(["at once", "while the agent is paused again", "after one more turn", "after one more turn, while the agent is paused again", "on two servers together"] as const)(
+  boxIt.each(["at once", "while the agent is paused again", "after one more turn", "after one more turn, while the agent is paused again", "on two servers together",
+    "a comment's turn asked", "a comment's turn asked, while the agent is paused again", "a comment's turn asked, after one more turn, while the agent is paused again"] as const)(
     "asks for no second turn when one had read the answer before the worker came: %s", async scenario => {
-      const { first, blocker } = await blockedTask();
+      const { first, blocker } = await blockedTask(scenario.startsWith("a comment's turn asked"));
       const card = await ask(first.id);
       await setAgent("paused");
       await expect(comment("Is March closed?", true)).rejects.toBeInstanceOf(PersistedExecutionWaitRefusal);
@@ -208,7 +209,7 @@ describeEmbeddedPostgres("a card answered on a blocked task, when the answer has
       await drain();
       expect({ heard: await heard(card.id), requests: await requests(card.id), delivery: await delivery(card.id) })
         .toEqual({ heard: 1, requests: [], delivery: { status: "pending", attempts: 0 } });
-      if (scenario.startsWith("after one more turn")) { await comment("And February?", true); await drain(); }
+      if (scenario.includes("after one more turn")) { await comment("And February?", true); await drain(); }
       const before = (await t.runs()).length, told = await heard(card.id);
       if (scenario === "on two servers together") {
         const peer = questionResponseDeliveryService(t.db, { heartbeat: t.heartbeat });

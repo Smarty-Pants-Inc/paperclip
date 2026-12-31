@@ -6932,10 +6932,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           })) return { kind: "deferred" as const };
           if (blockedInteractionWake) {
             // Fork: a finished turn can have read the answer from the task before anybody asked for its delivery. The request
-            // is then settled as it is made. A saved one is settled when its turn comes (wake-queue).
-            const heardBy = payload && !receiptRequest && !executionWaitRequestId && opts.idempotencyKey === `question-response:${payload.interactionId}`
-              ? await turnThatHeardAnswer(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, payload }) : null;
-            if (heardBy) {
+            // is then settled as it is made. One that a pause had saved is settled itself: a second row with its key would clash.
+            const answerKey = `question-response:${payload?.interactionId}`;
+            const heardBy = payload && !receiptRequest && (executionWaitRequestId || opts.idempotencyKey === answerKey)
+              ? await turnThatHeardAnswer(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, payload,
+                commentIds: queuedCommentIdsFromRunContext(enrichedContextSnapshot) }) : null;
+            if (heardBy && executionWaitRequestId) {
+              const settled = await tx.update(agentWakeupRequests).set({ status: "coalesced", runId: heardBy.id, finishedAt: new Date(),
+                error: null, updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, executionWaitRequestId),
+                eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+                eq(agentWakeupRequests.idempotencyKey, answerKey), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+                isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
+              if (settled.length) return { kind: "coalesced" as const, run: heardBy };
+            } else if (heardBy) {
               await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail,
                 reason, payload, status: "coalesced", coalescedCount: 1, runId: heardBy.id, finishedAt: new Date(),
                 requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
