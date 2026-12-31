@@ -2,7 +2,7 @@
 // window size and step.
 import { test } from '@e2e-dev/web';
 import { OPEN, OTHER } from './names.ts';
-import { atRest, watch } from './rest.ts';
+import { atRest, still, watch } from './rest.ts';
 import type { Flow, Made, Product, Stage, Unit } from './types.ts';
 
 // As a press on a link does: the page stays, only the address changes.
@@ -37,8 +37,10 @@ export function register<W, X>(product: Product<W, X>, flows: Map<string, Flow<X
         await act();
         if (!here) throw new Error('this step is on no page: the flow has not gone anywhere yet');
         await until(atRest, product.rest);
+        await browser.evaluate(still, product.moving);
         await app.screenshot(`${n} ${what}`);
         if (product.other) { await browser.evaluate(product.other); await app.screenshot(`${n} ${what}, ${OTHER}`); await browser.evaluate(product.other); }
+        await browser.evaluate(still);
       });
     };
     const kit: Stage = { app, screen, browser, role: unit.role, size: unit.size, person: unit.person, go, step };

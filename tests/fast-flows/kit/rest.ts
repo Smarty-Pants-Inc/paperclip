@@ -36,6 +36,19 @@ export const atRest = (rest: Rest) => new Promise<string>((done) => {
   look();
 });
 
+// Puts fixed words where a time or an id stands, for as long as a picture is taken; called without patterns, it puts back what was there.
+export const still = (moving?: [string, string][]) => new Promise<null>((done) => {
+  const w = window as any, put = (n: Text, from: string, to: string) => { if (n.data === from) n.data = to; };
+  for (const [n, was, now] of w.__still ?? []) put(n, now, was);
+  w.__still = [];
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = texts.nextNode() as Text | null; moving && n; n = texts.nextNode() as Text | null) {
+    const was = n.data, now = moving.reduce((s, [pattern, instead]) => s.replace(new RegExp(pattern, 'g'), instead), was);
+    if (now !== was) { w.__still.push([n, was, now]); n.data = now; }
+  }
+  requestAnimationFrame(() => requestAnimationFrame(() => done(null)));
+});
+
 // Between two flows of one page: notes the first one has left on the screen are closed, as a person would, because they lie over
 // buttons for seconds; no window is open any more; and nothing it has folded or half written is kept.
 export const clean = (rest: Rest) => new Promise<string>((done) => {

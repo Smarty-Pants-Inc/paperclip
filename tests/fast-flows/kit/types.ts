@@ -23,8 +23,9 @@ export interface Flow<X> {
 }
 
 // One flow for one role in one window size: what is run, counted and timed. It has a person, a world and a browser of its own, so
-// nothing that another flow did can reach it.
-export interface Unit { id: string; flow: string; role: string; size: string; person: string }
+// nothing that another flow did can reach it. Its three letters name its person and its company: they come from its own name, so
+// that they are the same in every run, whatever else runs.
+export interface Unit { id: string; flow: string; role: string; size: string; person: string; letters: string }
 // What one machine runs. `seconds` is the time it needs for its flows side by side, `work` all of them one after the other.
 export interface Share { units: Unit[]; seconds: number; work: number }
 
@@ -55,6 +56,9 @@ export interface Product<World = any, X = any> {
   // the page's other look (dark beside light), if it has one: runs in the page and changes over at once, without a fade; called
   // again, it changes back. Every state is photographed in both.
   other?: () => Promise<null>;
+  // what is different on each picture though nobody changed anything (a time, an id), and the words that stand there instead while
+  // the picture is taken
+  moving: [pattern: string, instead: string][];
   // what a flow gets besides the kit's own things
   stage(made: Made<World>, world: World, kit: Stage): X;
 }

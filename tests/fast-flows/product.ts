@@ -280,8 +280,6 @@ const pause = (ms: number) => new Promise((go) => setTimeout(go, ms));
 // ---- people and companies
 export const PASSWORD = 'only-for-this-run-1';
 const MEMBER: Record<string, string> = { administrator: 'owner', owner: 'owner', operator: 'operator', viewer: 'viewer' };
-// No Z: flows search for "zzz" where nothing is to be found, and the search also takes names that are only like it.
-const abc = 'BCDEFGHIJKLMNOPQRSTUVWXY', letters = (i: number) => [0, 1, 2].map((k) => abc[Math.floor(i / abc.length ** k) % abc.length]).join('');
 const sideBySide = async <T>(list: T[], n: number, does: (item: T) => Promise<unknown>) => { let i = 0; await Promise.all(Array.from({ length: n }, async () => { while (i < list.length) await does(list[i++]); })); };
 const email = (person: string) => `${person}@example.test`;
 
@@ -313,15 +311,15 @@ const memberOf = async (admin: Api, w: World, person: string) => (await members(
 
 async function make(state: string, jobs: Unit[], flows: Map<string, PaperclipFlow>, before?: Made<World>): Promise<Made<World>> {
   const admin = before ? new Api(before.people.admin) : await administrator(state), people: Record<string, Api> = {};
-  const worlds: Record<string, World> = { ...before?.worlds }, taken = Object.keys(worlds).length;
+  const worlds: Record<string, World> = { ...before?.worlds };
   // two parts of the app are switched off on a new server: work folders and chat with Slack
   if (!before) { await install(admin); await admin.patch('/api/instance/settings/experimental', { enableIsolatedWorkspaces: true, enableChatConnectors: true }); }
   // Companies one after another, so that every list of them has the same order in each run; what is in them side by side.
   const signing = sideBySide([...new Set(jobs.map((j) => j.person))], 4, async (p) => { people[p] = await signUp(p); });
   signing.catch(() => {});
   let turn: Promise<unknown> = Promise.resolve();
-  await sideBySide(jobs.map((j, i) => ({ j, i })), 6, async ({ j, i }) => {
-    const c = await (turn = turn.then(() => admin.post('/api/companies', { name: `${letters(taken + i + 700)} ${j.role} ${j.size}` }))) as World['company'];
+  await sideBySide(jobs, 6, async (j) => {
+    const c = await (turn = turn.then(() => admin.post('/api/companies', { name: `${j.letters} ${j.role} ${j.size}` }))) as World['company'];
     const w = worlds[j.id] = { role: j.role, size: j.size, company: { id: c.id, name: c.name, issuePrefix: c.issuePrefix }, extra: {} } as World;
     if (MEMBER[j.role] !== 'owner') await fill(admin, w);
   });
@@ -391,6 +389,19 @@ export const product: Product<World, X> = {
   rest: { main: 'main', loading: '\\bLoading\\b', placeholders: '[data-slot=skeleton],.animate-pulse,[aria-busy=true]', menu: 'nav:not([aria-label=breadcrumb]) a[href]', window: '[role=dialog],[role=alertdialog],[role=menu]', closeNote: 'button[aria-label="Dismiss notification"]', bare: `^${ASSISTANT}/|^${base}/(auth|cli-auth|mcp-connect|mcp-device|assistant-connections|chat-identity|board-claim)\\b` },
   arrived: (w, to) => [switched, to.startsWith(`/${w.company.issuePrefix}/`) ? w.company.issuePrefix : ''],
   other: otherLook,
+  moving: [
+    ['[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', '11111111-2222-4333-8444-555555555555'],
+    ['\\b(?=[a-f]*\\d)[0-9a-f]{8}\\b', '1a2b3c4d'],
+    // Dec 31, 2026 | Thursday, December 31 | 12/31/2026 | 12/31 | 2026-12-31
+    ['\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \\d{1,2}(?:, \\d{4})?\\b', 'Jan 5'],
+    ['\\b\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?\\b|\\b20\\d\\d-\\d\\d-\\d\\d(?:T[\\d:.]+Z)?', '1/5'],
+    ['\\b(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\\b', 'Monday'],
+    ['\\b\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s?[AP]M)?\\b', '9:30 AM'],
+    // 3m ago | 2 minutes ago | just now
+    ['\\b\\d+ ?(?:s|m|h|d|sec|min|second|minute|hour|day)s? ago\\b', 'just now'],
+    // how long something took: 850ms | 1.2s | 1m 4s
+    ['\\b(?:\\d+m )?\\d+(?:\\.\\d+)? ?(?:ms|s|sec|seconds?)\\b', '1s'],
+  ],
   stage: (made, world, kit) => {
     const main = kit.screen.getByRole('main'), admin = new Api(made.people.admin), prefix = world.company.issuePrefix;
     return { ...world, ...kit, prefix, main, admin, go: (to) => kit.go(`/${prefix}${to}`), out: kit.go, see: (text) => expect(main.getByText(text, visible).first()).toBeVisible(), stored: (to) => admin.get(to), mine: (to) => new Api(made.people[kit.person]).get(to), tries: async (method, to, data) => (await new Api(made.people[kit.person]).send(method, to, data)).status };
