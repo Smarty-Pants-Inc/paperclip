@@ -74,7 +74,7 @@ export async function startClosedTaskLog() {
     await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: task[which], approvalId: approval!.id });
     await log("approval", approval!.id, { type: "request_board_approval", reason: word(which, "note") });
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: f.projectId, sourceIssueId: task[which], mode: "isolated", strategyType: "git_worktree", name: "Workspace" } as never).returning({ id: executionWorkspaces.id });
-    await log("execution_workspace", workspace!.id, { changedKeys: ["status"], cleanupWarnings: [`Kept ${word(which, "folder")}`] });
+    await log("execution_workspace", workspace!.id, { changedKeys: ["cleanupReason", "status"], cleanupWarnings: [`Kept ${word(which, "folder")}`] });
     await log("company_skill_test_run", randomUUID(), { issueId: task[which], status: "succeeded", outputDocumentKey: word(which, "output") });
     await log("company_skill", randomUUID(), { sourceIssueId: task[which], name: `skill-${which}-${MARK}` });
   }

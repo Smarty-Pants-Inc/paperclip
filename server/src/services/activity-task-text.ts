@@ -37,6 +37,9 @@ const BELONGS_TO_A_TASK = [
 const NAMES_A_TASK = /(?:^|[a-z])(?:issue|task)ids?$/i;
 const HOLDS_WORDS = /title|name|label|text|body|snippet|excerpt|summary|quote|note|message|description|key|branch|path|reason|error|warning/i;
 const FACT = /^(?:[a-z0-9]+(?:[_.:][a-z0-9]+)*|\d{4}-\d{2}-\d{2}T[\d:.]+Z|[A-Z][A-Z0-9]*-\d+)$/;
+/** A list of the fields that somebody changed. It holds the product's own names for them, never what stands in them. */
+const LISTS_FIELDS = /^changed(?:Keys|Fields)$/;
+const FIELD = /^[a-z][A-Za-z0-9]*$/;
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 /**
@@ -51,9 +54,9 @@ function namedIds(value: unknown, linkedOnly: boolean, found = new Map<string, b
   return found;
 }
 
-/** The ids, numbers, times and codes of these details. Every other text is dropped. */
+/** The ids, numbers, times, codes and names of fields in these details. Every other text is dropped. */
 function factsOf(value: unknown, member = ""): unknown {
-  if (typeof value === "string") return isUuidLike(value) || (!HOLDS_WORDS.test(member) && FACT.test(value)) ? value : undefined;
+  if (typeof value === "string") return isUuidLike(value) || (LISTS_FIELDS.test(member) ? FIELD.test(value) : !HOLDS_WORDS.test(member) && FACT.test(value)) ? value : undefined;
   if (Array.isArray(value)) return value.map(entry => factsOf(entry, member)).filter(entry => entry !== undefined);
   if (!isObject(value)) return value;
   return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, factsOf(entry, key)] as const).filter(([, entry]) => entry !== undefined));

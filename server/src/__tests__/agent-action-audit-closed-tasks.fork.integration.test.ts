@@ -78,11 +78,11 @@ describe("the log of what agents did, for a reader who may open one task and not
     }
   });
 
-  it("an entry of another kind keeps ids and codes, and a name of its own", async () => {
+  it("an entry of another kind keeps ids, codes and the names of changed fields, and a name of its own", async () => {
     const [approval, workspace, run, skills] = (["approval", "execution_workspace", "company_skill_test_run", "company_skill"] as const).map(kind => (items: Item[]) => items.filter(item => item.entityType === kind));
     const items = itemsOf((await request(operator, "GET", `${list}?limit=200`)).text), isOpen = (item: Item) => JSON.stringify(item).includes(`open-`);
     expect(approval!(items).find(item => !isOpen(item))!.details).toEqual({ type: "request_board_approval" });
-    expect(workspace!(items).find(item => !isOpen(item))!.details).toEqual({ changedKeys: [], cleanupWarnings: [] });
+    expect(workspace!(items).find(item => !isOpen(item))!.details).toEqual({ changedKeys: ["cleanupReason", "status"], cleanupWarnings: [] });
     expect(run!(items).find(item => !isOpen(item))!.details).toEqual({ issueId: task.closed, status: "succeeded" });
     expect(skills!(items).map(item => item.details!.name).sort()).toEqual([`skill-closed-${MARK}`, `skill-open-${MARK}`]);
   });
