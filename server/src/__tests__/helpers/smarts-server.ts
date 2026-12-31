@@ -77,6 +77,15 @@ export class TestServer {
   health = async () => (await fetch(`${this.origin}/api/health`)).json() as Promise<Json>;
   smartsAre = (state: string | undefined) => until(`Smarts are ${state}`, async () => (await this.health()).smarts === state, 40_000);
 
+  /** The documents' process `pid` ends, and the next one is ready. Just after the end, the server can still call the old one ready. */
+  async readyAfter(pid: number) {
+    await until("another process for the documents", () => {
+      const now = this.process();
+      return now !== null && now.pid !== pid;
+    });
+    await this.smartsAre("ready");
+  }
+
   /** The documents' process, as the system sees it; null if there is none. */
   process(): { pid: number; env: string[]; peakMb: number; oomScoreAdj: number } | null {
     const pids = execFileSync("ps", ["-e", "-o", "pid=,ppid=,args="], { encoding: "utf8" }).split("\n").map((l) => l.trim().split(/\s+/))
