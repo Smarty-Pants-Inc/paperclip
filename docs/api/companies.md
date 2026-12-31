@@ -226,6 +226,30 @@ Board only. Aggregates native `tool.execute` run performance spans from the comp
 
 `scripts/tool-timing-report.mjs --company <id> [--api <url>]` prints this report as a table.
 
+## Get Tool Refusals
+
+```
+GET /api/companies/{companyId}/telemetry/tool-refusals?day=YYYY-MM-DD
+```
+
+Company agents and board members can read one UTC day. The response has `day` and `groups`.
+Each group gives the tool name, the API operation with placeholders (`route`), HTTP `status`,
+error `code`, refused `calls`, and affected `runs`. Route and status can be null. Codes come
+from a fixed list of gateway, runner bridge and API client reasons. Codes from tool replies
+or HTTP bodies, missing codes and unrecognized reasons count as `other`. One run can occur
+in more than one group.
+
+The server counts thrown errors and replies with `outcome: "failed"`, `isError: true` or
+`ok: false`. This does not change the timing report. It cannot see calls rejected locally
+before dispatch (such as a wrong field or a value above a schema maximum), or refusals in
+shell output (such as a public text check or `gh`). A read that is refused because its answer
+belongs to a person's private thread leaves no row. A call that a restart cut off, with an
+unknown outcome, is not a refusal.
+
+Counts use the UTC day of the refusal. They appear when the run's tool authority closes.
+A server crash loses open counts. A failed write drops that batch. A run that moves to
+another server or gets a replacement authority can count twice.
+
 ## Company Fields
 
 | Field | Type | Description |

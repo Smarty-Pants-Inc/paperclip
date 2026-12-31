@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentApiKeys,
   activityLog, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
-  instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, primaryAgentLinks, principalPermissionGrants, projects, userCompanyPreferences,
+  instanceUserRoles, issueAttachments, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, primaryAgentLinks, principalPermissionGrants, projects, userCompanyPreferences,
   connectionGrants, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -106,10 +106,10 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     try { json = JSON.parse(text); } catch { /* not JSON */ }
     return { status: response.status, text, json };
   }
-  const attach = async (issueId: string, text: string) => {
+  const attach = async (issueId: string, text: string, type = "text/plain", filename = "memo.txt") => {
     const form = new FormData();
     form.append("issueLevel", "true");
-    form.append("file", new Blob([text], { type: "text/plain" }), "memo.txt");
+    form.append("file", new Blob([text], { type }), filename);
     const response = await fetch(`${server.apiUrl}/api/companies/${w.companyId}/issues/${issueId}/attachments`, { method: "POST", headers: await signedIn(w.ada), body: form });
     expect(response.status, await response.clone().text()).toBe(201);
     return (await response.json() as { assetId: string }).assetId;
@@ -319,6 +319,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
 
     // From the ordinary run the thread is not there at all.
     expect.soft(await api("call_api", comments, { id: w.thread })).toMatchObject({ ok: false, status: 404 });
+    const elsewhere = authority;
     authority = await working(w.thread);
     const attachment = await attach(w.thread, `${w.secret} file`);
     const before = await files();
@@ -346,6 +347,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     expect.soft(await files()).toBe(before);
     const ben = await call(await signedIn(w.ben), `/api/issues/${w.thread}/comments`);
     expect.soft({ status: ben.status, thread: holds(ben.text) }).toEqual({ status: 404, thread: false });
+
+    // Everyone in the company reads the daily count of refused calls. It holds the ordinary run's refusal and no trace of the thread's.
+    const packed = await attach(w.thread, `${w.secret} packed`, "application/zip", "memo.zip");
+    const [{ attachmentId }] = await db.select({ attachmentId: issueAttachments.id }).from(issueAttachments).where(eq(issueAttachments.assetId, packed));
+    expect.soft(await api("call_api", "GET /api/attachments/{attachmentId}/content", { attachmentId }))
+      .toMatchObject({ ok: false, status: 200, error: "private_thread_response_requires_text_content" });
+    await Promise.all([elsewhere.close(), authority.close()]);
+    const counted = await call(await signedIn(w.ben), `/api/companies/${companyId}/telemetry/tool-refusals?day=${new Date().toISOString().slice(0, 10)}`);
+    expect.soft({ status: counted.status, groups: counted.json?.groups }).toEqual({ status: 200, groups: [{ tool: "call_api", route: comments, status: 404, code: "other", calls: 1, runs: 1 }] });
     await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, w.thread));
   }, 60_000);
 
