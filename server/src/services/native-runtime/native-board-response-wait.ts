@@ -25,8 +25,14 @@ import {
   selectHeartbeatRunFinalAgentMessage,
 } from "../heartbeat-run-summary.js";
 
-function boardReplyText(message: string | undefined, summary: string): string {
+function boardReplyText(message: string | undefined, summary: string, driverKind: string | null): string {
   if (!message) return summary.trim();
+  // These drivers send the answer as the final message. The report preview is cut
+  // before masking, so it can repeat the answer or end partway through a masked value.
+  if (driverKind === "muse_external" || driverKind === "openai_dot_mcp" || driverKind === "grok_bot_mcp") {
+    return message;
+  }
+  // Other drivers can ask a separate question in the report.
   const flat = (text: string) => text.replace(/\s+/g, " ").trim();
   if (flat(message).includes(flat(summary))) return message;
 
@@ -381,9 +387,8 @@ export async function readNativeBoardResponseWaitSource(
     return null;
   // Presentation only: completed prose never changes the receipt or its authority.
   const finalAgentMessage = await readBoundBoardFinal(db, binding, run.nativeSessionId, accepted.result.turnId);
-  // The final carries the answer; a question asked only in the summary must not be lost. The reply is posted masked
-  // as the run's events are (replyText); it is compared with the run's comments as written (sourceReplyText).
-  const sourceReplyText = boardReplyText(finalAgentMessage?.text, result.summary);
+  // Post the masked reply, but compare it with the run's comments as written.
+  const sourceReplyText = boardReplyText(finalAgentMessage?.text, result.summary, run.driverKind);
   return {
     source: {
       schema: "paperclip.native_board_response_wait.v1",
