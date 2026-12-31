@@ -96,6 +96,8 @@ export interface PersistedNativeSession {
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
   awaitingProviderTurn?: boolean;
+  /** Set by the session runtime, never by a driver: this run opened the conversation, and no turn is known to have reached it. */
+  awaitsOpening?: true;
 }
 
 export interface NativeSessionRecoveryResult {

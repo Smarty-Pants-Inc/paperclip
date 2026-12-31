@@ -14,7 +14,7 @@ const reasons = new Set([
   "external_chat_binding", "external_chat_answer", "task_watchdog", "liveness_continuation",
   "tree_hold", "skill_test", "execution_stage", "agent_message", "document_feedback", "stall",
   "answer_not_verified", "nothing_new", "too_large", "history_not_accounted",
-  "recovery_unproven", "recovery_too_large", "wake_details",
+  "recovery_unproven", "recovery_too_large", "wake_details", "conversation_unproven",
 ]);
 
 export function longWakeLabel(value: unknown) {
@@ -31,14 +31,18 @@ export type RecoverySnapshot = {
   all: string[];
   selected: string[];
   baseRunId?: string | null;
-  previous?: { receipt: unknown; succeeded: boolean };
+  /** `profile` is the previous run's runnerProfileJson. */
+  previous?: { profile: Record<string, unknown>; succeeded: boolean };
 };
 export type RecoveryForms = { bootstrap: Ledger; resume: Ledger; compact: boolean };
 export type NativeWakeReceipt = {
   reason: string | null;
+  /** What the conversation that the run was prepared for knew before it. */
   before: Ledger;
   prepared?: RecoveryForms;
+  /** The delivery note: the form of an opening that went out, and which of the run's openings that was (the first, if it does not say). */
   sent?: "fresh" | "long" | "short";
+  sentOf?: number;
 };
 
 function incomplete({ decision }: Outcomes[number]) {
@@ -53,26 +57,47 @@ function validLedger(value: unknown): value is Ledger {
       || credit === "told" || digest(parseObject(credit).told)));
 }
 
-// A failed turn can carry earlier proof but cannot add to it. Only a new
-// conversation discards that proof. Controls have no prepared task opening.
-function knownRecoveries(receipt: unknown, succeeded: boolean): Ledger | undefined {
-  const saved = parseObject(receipt);
-  const { before, sent } = saved;
+/**
+ * A run can open its task more than once: its server dies, and the next one goes on from the saved input, in the same
+ * conversation or in a new one. So each opening gets a number, and the run keeps whether it opened a new conversation.
+ * Both commit with the checkpoint that every opening waits for (paperclip-control-plane-port.ts): they cost no write of
+ * their own, and no opening goes out without them. A server that takes the run up and sends nothing changes neither.
+ * They stand beside the receipt in the run's profile, so that only the note itself ever writes to the receipt.
+ */
+const OPENINGS_KEY = "nativeWakeOpenings";
+export function countOpening(profile: Record<string, unknown>, conversation: "kept" | "new") {
+  const saved = readOpenings(profile);
+  return { [OPENINGS_KEY]: { count: saved.count + 1, ...(saved.anew || conversation === "new" ? { anew: true } : {}) } };
+}
+
+/** How many openings the run has begun to send, and whether one of them had a new conversation to go to. */
+export function readOpenings(profile: Record<string, unknown>) {
+  const { count, anew } = parseObject(profile[OPENINGS_KEY]);
+  return { count: typeof count === "number" ? count : parseObject(profile.nativeWake).sent === undefined ? 0 : 1, anew: anew === true };
+}
+
+// A failed turn can carry earlier proof but cannot add to it. Only a conversation
+// that starts over discards that proof. Controls have no prepared task opening.
+function knownRecoveries(profile: Record<string, unknown>, succeeded: boolean): Ledger | undefined {
+  const saved = parseObject(profile.nativeWake), openings = readOpenings(profile);
+  const { before, sent, sentOf = 1 } = saved, prepared = parseObject(saved.prepared);
   if (!validLedger(before)) return undefined;
-  if (!saved.prepared) return before;
-  // Even a failed attempt may have opened a replacement. Without a receipt
-  // we cannot attribute the earlier conversation's ledger to this one.
-  if (sent !== "fresh" && sent !== "long" && sent !== "short") return undefined;
-  if (!succeeded) return sent === "fresh" ? {} : before;
-  const prepared = parseObject(saved.prepared);
+  // Nothing from before the run counts for a new conversation. Nor for a saved one that got the long form although the
+  // short one was ready: the Runner could not prove that it still holds its last turns (prepareRetryInput).
+  const startsOver = openings.anew || sent === "fresh" || (sent === "long" && prepared.compact === true);
+  const known: Ledger = startsOver ? Object.fromEntries(Object.keys(before).map(key => [key, "new"])) : { ...before };
+  if (!saved.prepared) return known;
+  // Without a note of the last opening we cannot say what this conversation was
+  // told. The note of an earlier one speaks of that one, perhaps to another conversation.
+  if (sentOf !== openings.count || (sent !== "fresh" && sent !== "long" && sent !== "short")) return undefined;
+  if (!succeeded) return known;
   const shown = sent === "short" ? prepared.resume : prepared.bootstrap;
   if (typeof prepared.compact !== "boolean" || !validLedger(shown)) return undefined;
-  const known = { ...before };
   // A long opening settles its entire snapshot. A resumed full framing with
   // delta history also has the long renderer's bounded evidence section.
   if (sent !== "short" || !prepared.compact) {
     for (const key of Object.keys(known)) {
-      if (sent === "fresh" || known[key] === "new") known[key] = "settled";
+      if (known[key] === "new") known[key] = "settled";
     }
   }
   return Object.assign(known, shown);
@@ -82,7 +107,7 @@ export function recoveryPlan(snapshot: RecoverySnapshot | undefined, base: { id:
   // turn.started can establish the generation without proving acceptance.
   // In that case retain the ledger before that run, never the opening it attempted.
   const previous = base && snapshot?.baseRunId === base.id ? snapshot.previous : undefined;
-  const prior = previous && knownRecoveries(previous.receipt, previous.succeeded && base?.submitted === true);
+  const prior = previous && knownRecoveries(previous.profile, previous.succeeded && base?.submitted === true);
   const before: Ledger = {};
   const missing = new Set<string>();
   for (const key of snapshot?.all ?? []) {
@@ -147,12 +172,13 @@ export async function recordRecoveryDelivery(db: Db, binding: { companyId: strin
       await tx.execute(sql`select set_config('statement_timeout', least(${remaining}::int,
         (select nullif(setting::int, 0) from pg_settings where name = 'statement_timeout'))::text, true)`);
       if (expired || performance.now() >= deadline) return;
-      // Patch only this run's note on the current row, not a saved profile.
+      // Patch only this run's note on the current row, not a saved profile. It takes
+      // the place of an earlier opening's note, with the number of the opening it is about.
       await tx.update(heartbeatRuns).set({
-        runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWake,sent}', to_jsonb(${form}::text))`,
+        runnerProfileJson: sql`jsonb_set(jsonb_set(${heartbeatRuns.runnerProfileJson}, '{nativeWake,sent}', to_jsonb(${form}::text)),
+          '{nativeWake,sentOf}', coalesce(${heartbeatRuns.runnerProfileJson} #> ${`{${OPENINGS_KEY},count}`}::text[], '1'::jsonb))`,
       }).where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId),
-        sql`${heartbeatRuns.runnerProfileJson} #> '{nativeWake,prepared}' is not null`,
-        sql`${heartbeatRuns.runnerProfileJson} #> '{nativeWake,sent}' is null`));
+        sql`${heartbeatRuns.runnerProfileJson} #> '{nativeWake,prepared}' is not null`));
       if (expired || performance.now() >= deadline) tx.rollback();
     })]);
   } finally {

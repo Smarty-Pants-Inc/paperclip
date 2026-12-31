@@ -50,8 +50,12 @@ export function settingsChangeFixture() {
       namesResume?: boolean;
       /** While the program is being prepared: the run is the native executor's, and no turn is reserved yet. */
       whileOpening?: () => Promise<void>;
+      /** The turn is about to go out, and the provider has none of its text yet. */
+      beforeSubmit?: (runId: string) => Promise<void>;
       /** The provider has taken the text. Return a callback for the Runner's next startup checkpoint. */
-      onSubmit?: (runId: string) => Promise<() => void>;
+      onSubmit?: (runId: string) => Promise<() => void | Promise<void>>;
+      /** The turn that a lost server had sent still runs: who opens the saved session finds it there, and sends nothing. */
+      stillRuns?: boolean;
       /** The next turn is stopped at the tool-call limit: the Runner's notice, and the report the limit asks for. */
       stopsAtToolLimit?: boolean;
       /** The saved session was selected, and the program cannot open it. */
@@ -85,14 +89,17 @@ export function settingsChangeFixture() {
         let how: Turn["how"] = opened;
         let turn = Promise.withResolvers<string>();
         let turnId = "";
-        let onCheckpoint: (() => void) | undefined;
+        let onCheckpoint: (() => void | Promise<void>) | undefined;
         let fresh = opened === "opened", resumed = opened === "recovered";
         let refusal: string | null = null, asked = "";
+        let running: string | null = null;
+        if (gate.stillRuns && resumed) turn.resolve(running = turnId = randomUUID());
         return {
           identity: () => identity,
           capabilities: async () => capabilities,
           attachRun: async input => { identity = input.identity; },
           startTurn: async input => {
+            await gate.beforeSubmit?.(identity.runId);
             const answer = once(child, "message");
             child.send(envKey);
             const [message] = await answer as [{ value: string | null }];
@@ -146,6 +153,7 @@ export function settingsChangeFixture() {
               context: { usedTokens: gate.context, windowTokens: 400_000 } } });
             if (gate.says !== null) yield event(seq, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
             turn = Promise.withResolvers<string>();
+            running = null;
             yield event(seq + 1, "turn.completed", { status: "completed" });
           },
           result: async () => {
@@ -170,11 +178,12 @@ export function settingsChangeFixture() {
           snapshot: async options => {
             // Event-stream snapshots carry a signal; the post-submit one does not.
             if (!options && onCheckpoint) {
-              onCheckpoint();
+              const reached = onCheckpoint;
               onCheckpoint = undefined;
+              await reached();
             }
             return { backendKind: "mock", sessionId: "provider-thread", identity, providerSessionId: "provider-thread",
-              cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] };
+              cursor: null, activeTurnId: running, pendingRuntimeRequests: [], lineage: [] };
           },
           close: async () => {
             if (program.closed) return;

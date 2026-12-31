@@ -17,7 +17,7 @@ import { hasConversationContinuationPolicy } from "./conversation-continuation.j
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
-import type { RecoverySnapshot } from "./native-runtime/native-wake-receipt.fork.js";
+import { readOpenings, type RecoverySnapshot } from "./native-runtime/native-wake-receipt.fork.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
@@ -590,10 +590,12 @@ export async function buildExecutionContinuation(input: {
     cut: boolean; generationEvent: string | null; warmAttached: boolean }) => {
     const proven = new Map<string, string>();
     const delivered = run.opening && !run.cut ? object(run.profile.nativeDeliveredContinuationMessages) : {};
-    const bootstrap = run.cut ? {} : object(run.profile.nativeBootstrapDeliveredContinuationMessages);
+    const bootstrap = run.opening && !run.cut ? object(run.profile.nativeBootstrapDeliveredContinuationMessages) : {};
     const compact = typeof object(run.profile.nativeExecutionInput).continuationPrompt === "string";
-    const submittedForm = !compact || run.warmAttached ? "delivered" : !run.generationEvent ? "both"
-      : run.generationEvent === "session.started" ? "bootstrap" : "delivered";
+    // Fork: a thread that the run opened got the bootstrap, also from a second server that resumed it while it was still
+    // empty. Then the events before the first turn end with a resume, and only the run's own count of openings tells.
+    const openedAnew = readOpenings(run.profile).anew || (run.generationEvent === "session.started" && !run.warmAttached);
+    const submittedForm = openedAnew ? "bootstrap" : !compact || run.generationEvent || run.warmAttached ? "delivered" : "both";
     const receipt = submittedForm === "bootstrap" ? bootstrap : delivered;
     for (const [id, revision] of Object.entries(receipt)) {
       if (typeof revision === "string" && (submittedForm !== "both" || bootstrap[id] === revision)) proven.set(id, revision);
@@ -602,7 +604,7 @@ export async function buildExecutionContinuation(input: {
       ? new Set((object(run.envelope.resumeDelta).messages as unknown[]).map(owed => object(owed).id)) : null;
     // Fork: a run whose resume failed opened a new thread with the bootstrap. What it had carried forward for the old
     // thread proves nothing about the new one.
-    const replacedThread = run.generationEvent === "session.started" && !run.warmAttached;
+    const replacedThread = openedAnew;
     const forms = (submittedForm === "both" ? ["delivered", "bootstrap"] as const : [submittedForm] as const)
       .map(form => ({ whole: form === "bootstrap" ? bootstrap : delivered, history: run.opening && !run.cut ? readOpeningHistory(run.profile, form) : null }));
     const told = (id: string, revision: string) => forms.every(({ whole, history }) => whole[id] === revision
@@ -1106,7 +1108,7 @@ export async function buildExecutionContinuation(input: {
       selected: recoveryOutcomes.map(entry => revisions.get(entry.recoveryActionId)!),
       baseRunId: input.previousContextRunId,
       previous: sameGeneration && previousRun ? {
-        receipt: previousProfile.nativeWake,
+        profile: previousProfile,
         succeeded: !!accepted && previousRun.status === "succeeded" && !previousCut,
       } : undefined,
     });

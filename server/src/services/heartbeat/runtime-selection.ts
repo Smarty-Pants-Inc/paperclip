@@ -1380,6 +1380,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             // No new credit for a control. On failure the preceding proof is
             // still available separately from this run's attempted delivery.
             const control = submitsNoTaskOpening(context);
+            // The Runner can still send the long form in place of a short one that is ready: when it cannot prove what the conversation holds.
+            if ("continuationPrompt" in built && built.continuationPrompt) longWakeReason = "conversation_unproven";
             wakeByPrompt.set(built.task.prompt, {
               reason: !control && resumedSession && context.conversationMode !== true ? longWakeLabel(longWakeReason) : null,
               before: recoveries.before,

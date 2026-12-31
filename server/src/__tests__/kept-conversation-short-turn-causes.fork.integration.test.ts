@@ -311,6 +311,201 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await expectReplacementGetsText(t, replacement, text);
   }, 120_000);
 
+  // A server can die at any point while it opens a run's task. The next one takes the run up from its row alone, with the input
+  // saved there. It can find the conversation, or have to open a new one, and it can die as well.
+  type Row = Ran["row"];
+  type Death = "before the send" | "after the send" | "after the note";
+  type Step = readonly [death: Death, conversation: "there" | "gone"];
+
+  /** The run's row as the server left it. What that server still does in this process goes to its own row, not to the copy. */
+  async function diesAt(t: Seeded, death: Death, send: () => Promise<unknown>): Promise<Row> {
+    let left: Row | undefined;
+    const leave = async (runId: string) => { left = (await t.runs()).find(run => run.id === runId)!; };
+    if (death === "before the send") t.gate.beforeSubmit = leave;
+    else t.gate.onSubmit = async runId => {
+      if (death === "after the send") await leave(runId);
+      return async () => { if (death === "after the note") await leave(runId); };
+    };
+    try { await send(); } finally { delete t.gate.beforeSubmit; delete t.gate.onSubmit; }
+    return left!;
+  }
+
+  /** Another server finds the run in its queue, as `row` has it. */
+  async function takeUp(t: Seeded, row: Row): Promise<Ran> {
+    const profile = row.runnerProfileJson!;
+    const checkpoint = profile.sessionCheckpoint as { identity: { runId: string } };
+    const input = profile.nativeExecutionInput as { binding: { runId: string } };
+    const id = randomUUID(), leaseId = randomUUID();
+    const environment = row.contextSnapshot!.paperclipEnvironment as { id: string; leaseId: string };
+    const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, environment.leaseId));
+    await stillOpen(t);
+    await t.db.insert(heartbeatRuns).values({
+      id, companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, scopeKind: "issue", status: "queued",
+      runtimeMode: "native", nativeIssueId: row.nativeIssueId, nativeSessionId: row.nativeSessionId, driverKind: row.driverKind,
+      runnerInstanceId: randomUUID(), completionContractId: row.completionContractId, completionContractSha256: row.completionContractSha256,
+      contextSnapshot: { ...row.contextSnapshot, paperclipEnvironment: { ...environment, leaseId } },
+      // The provider's own snapshot keeps the leave to open a new conversation that the server gave with the saved one.
+      runnerProfileJson: { ...profile, sessionCheckpoint: { ...checkpoint, providerRecoveryPolicy: "allow_replacement_after_resume_failure",
+        identity: { ...checkpoint.identity, runId: id } }, nativeExecutionInput: { ...input, binding: { ...input.binding, runId: id } } },
+    });
+    await t.db.insert(environmentLeases).values({ id: leaseId, companyId: t.companyId, heartbeatRunId: id, issueId: t.issueId,
+      environmentId: environment.id, provider: lease!.provider, metadata: lease!.metadata });
+    await t.db.update(issues).set({ executionRunId: id }).where(eq(issues.id, t.issueId));
+    const server = t.startServer();
+    await server.resumeQueuedRuns();
+    await server.drainActiveRunExecutions();
+    const resumed = (await t.runs()).find(run => run.id === id)!;
+    expect(resumed, JSON.stringify([resumed.error, resumed.errorCode])).toMatchObject({ status: "succeeded" });
+    return { row: resumed, turn: t.turns.find(turn => turn.runId === id) ?? null, session: undefined } as Ran;
+  }
+
+  /** The database refuses each note of what was sent, and nothing else, until the returned call. */
+  async function refuseNotes(t: Seeded) {
+    const name = "refuse_notes_" + t.agentId.replaceAll("-", "");
+    await t.db.execute(sql.raw(`create sequence ${name}`));
+    await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$
+      begin
+        if current_query() like '%{nativeWake,sent}%' then perform nextval('${name}'); raise exception 'delivery note refused'; end if;
+        return new;
+      end $$`));
+    await t.db.execute(sql.raw(`create trigger ${name} before update of runner_profile_json on heartbeat_runs for each row
+      when (new.agent_id = '${t.agentId}') execute function ${name}()`));
+    return async () => {
+      await t.db.execute(sql.raw(`drop trigger ${name} on heartbeat_runs`));
+      const [attempt] = await t.db.execute(sql.raw(`select is_called from ${name}`));
+      return attempt!.is_called as boolean;
+    };
+  }
+
+  /**
+   * The conversation has been told a decision of 32,200 bytes, which no whole task can carry. The next message comes with a
+   * small one. Its run goes through these deaths. `holds` is what the conversation that is there in the end has got.
+   */
+  async function opensThrough(steps: readonly Step[], options: { goesOn?: boolean; refused?: boolean; change?: (t: Seeded) => Promise<unknown> } = {}) {
+    const { t, text } = await toldBeforeReplacement();
+    let holds = t.turns.map(turn => turn.message);
+    await decision(t, { row: (await t.runs()).at(-1)! } as Ran);
+    await options.change?.(t);
+    let row = await diesAt(t, steps[0]![0], () => say(t, "Now the red ones."));
+    if (steps[0]![0] !== "before the send") holds.push(t.turns.at(-1)!.message);
+    let last!: Ran, noteTried = false;
+    for (const [index, [, conversation]] of steps.entries()) {
+      const next = steps[index + 1]?.[0];
+      t.gate.losesSession = conversation === "gone";
+      t.gate.stillRuns = !next && options.goesOn;
+      const lift = !next && options.refused ? await refuseNotes(t) : null;
+      const go = async () => { last = await takeUp(t, row); };
+      if (next) row = await diesAt(t, next, go); else await go();
+      if (lift) noteTried = await lift();
+      Object.assign(t.gate, { losesSession: false, stillRuns: false });
+      if (conversation === "gone") { expect(last.turn!.how).toBe("opened"); holds = []; }
+      if (last.turn && next !== "before the send") holds.push(last.turn.message);
+    }
+    const shapes = [], why = [];
+    for (const message of ["And the shelves.", "And the trucks.", "And the windows."]) {
+      const ran = await say(t, message);
+      expectSameConversation(last, ran);
+      holds.push(ran.turn!.message);
+      shapes.push(`${short(ran) ? "short" : "long"}${ran.turn!.message.includes(text) ? " with it" : ""}`);
+      why.push(...await reasons(t, ran));
+    }
+    for (const part of [text, caution, "Now the red ones."]) expect(holds.filter(message => message.includes(part)), part.slice(0, 80)).not.toEqual([]);
+    expect(holds.some(message => "task" in JSON.parse(message)), "the whole task").toBe(true);
+    return { t, last, shapes, why, noteTried };
+  }
+
+  const TOLD = ["short", "short", "short"], NEW = ["short with it", "short", "short"], UNKNOWN = ["long", "short with it", "short"];
+  it.each([
+    [[["after the note", "there"]], "sends", TOLD],
+    [[["after the note", "gone"]], "sends", NEW],
+    [[["before the send", "there"]], "sends", TOLD],
+    [[["before the send", "gone"]], "sends", NEW],
+    [[["after the send", "there"]], "sends", TOLD],
+    [[["after the send", "gone"]], "sends", NEW],
+    [[["after the note", "there"], ["after the send", "there"]], "sends", TOLD],
+    [[["after the note", "gone"], ["after the note", "gone"]], "sends", NEW],
+    // The new conversation is there, and it can be empty: it still needs the whole task.
+    [[["after the note", "gone"], ["before the send", "there"]], "sends", NEW],
+    [[["after the note", "gone"], ["after the note", "there"]], "sends", NEW],
+    [[["after the note", "there"]], "goes on", TOLD],
+    [[["after the note", "gone"], ["after the note", "there"]], "goes on", NEW],
+    // Nobody can say which form went out last. That costs one long turn.
+    [[["after the send", "there"]], "goes on", UNKNOWN],
+    [[["after the note", "there"], ["after the send", "there"]], "goes on", UNKNOWN],
+  ] as ReadonlyArray<readonly [readonly Step[], "sends" | "goes on", string[]]>)("SERVERS: the run's server dies %j, the last one %s", async (steps, end, shapes) => {
+    const ran = await opensThrough(steps, { goesOn: end === "goes on" });
+    if (end === "goes on") expect(ran.last.turn, "nothing was sent").toBeNull();
+    expect(ran.shapes).toEqual(shapes);
+    expect(ran.why).toEqual(shapes === UNKNOWN ? ["recovery_unproven"] : []);
+  }, 120_000);
+
+  it.each(["there", "gone"] as const)("SERVERS: the next one's note is refused, so the first one's does not stand for it (conversation %s)", async conversation => {
+    const ran = await opensThrough([["after the note", conversation]], { refused: true });
+    expect(ran.shapes).toEqual(UNKNOWN);
+    expect(ran.why).toEqual(["recovery_unproven"]);
+    expect(ran.noteTried).toBe(true);
+  }, 120_000);
+
+  it.each([
+    [[["before the send", "there"]], ["assignment_changed"]],
+    [[["before the send", "gone"]], []], // a new conversation is long by nature
+    [[["before the send", "gone"], ["before the send", "there"]], ["assignment_changed"]],
+  ] as ReadonlyArray<readonly [readonly Step[], string[]]>)("SERVERS: the reason for a long turn outlives a death before the send %j", async (steps, why) => {
+    const ran = await opensThrough(steps, { change: t => issueService(t.db).update(t.issueId, { priority: "high" }) });
+    expect(short(ran.last)).toBeNull();
+    expect(ran.last.turn!.message).toContain("issue priority: high");
+    expect(await reasons(ran.t, ran.last)).toEqual(why);
+    expect(ran.shapes.filter(shape => shape.startsWith("long"))).toEqual([]);
+  }, 120_000);
+
+  // A restart in mid-turn, as most are: the turn is lost, the conversation is not. The next server has it go on, and tells the task no second time.
+  it("SERVERS: a turn that goes on after a restart keeps the note of its opening", async () => {
+    const { t } = await toldBeforeReplacement();
+    const row = await diesAt(t, "after the note", () => say(t, "Now the red ones."));
+    const profile = row.runnerProfileJson!;
+    const lost = { turnId: randomUUID(), fingerprint: JSON.stringify({ terminalState: "failed", result: null,
+      error: { code: "provider_turn_lost_on_restore", recoverable: true } }) };
+    const last = await takeUp(t, { ...row, runnerProfileJson: { ...profile,
+      sessionCheckpoint: { ...profile.sessionCheckpoint as object, driverKind: "pi_rpc", terminalTurns: [lost] } } });
+    expect(last.turn!.message).toContain("The process running the previous turn was lost");
+    expect(last.turn!.message).not.toContain("Now the red ones.");
+    for (const message of ["And the shelves.", "And the trucks."]) await expectEvidence(t, await expectNextShort(t, last, message));
+  }, 120_000);
+
+  // prepareRetryInput takes the short form out of the Runner's input, when the saved state can be from before the last turns.
+  it("SERVERS: the whole task sent where the short turn was ready is a new beginning", async () => {
+    const { t, text } = await toldBeforeReplacement();
+    const row = await diesAt(t, "before the send", () => say(t, "Now the red ones."));
+    const profile = row.runnerProfileJson!;
+    const last = await takeUp(t, { ...row, runnerProfileJson: { ...profile,
+      nativeExecutionInput: { ...profile.nativeExecutionInput as object, continuationPrompt: null } } });
+    expect(short(last)).toBeNull();
+    expect(last.turn!.how).toBe("recovered");
+    expect(await reasons(t, last)).toEqual(["conversation_unproven"]);
+    const told = [];
+    for (const message of ["And the shelves.", "And the trucks."]) told.push((await expectNextShort(t, last, message)).turn!.message.includes(text));
+    expect(told).toEqual([true, false]);
+  }, 120_000);
+
+  it("SERVERS: a person's message that the whole task shows shortened follows whole, also in a conversation that was found empty", async () => {
+    const { t, first } = await started();
+    t.gate.says = null; // no answer: the message is still open
+    const paste = `Count these: ${"b".repeat(120_000)} and no more.`;
+    await expectNextShort(t, first, paste);
+    let row = await diesAt(t, "before the send", () => say(t, "Now the red ones."));
+    t.gate.losesSession = true;
+    row = await diesAt(t, "before the send", () => takeUp(t, row));
+    t.gate.losesSession = false;
+    const last = await takeUp(t, row);
+    delete t.gate.says;
+    expect(short(last)).toBeNull();
+    expect(last.turn!.message).toContain("Count these: ");
+    expect(last.turn!.message).not.toContain(paste);
+    const next = await say(t, "And the doors.");
+    expectSameConversation(last, next);
+    expect(said(next)).toEqual([paste, "And the doors."]);
+  }, 120_000);
+
   it("a concurrent profile edit and the delivery note both survive", async () => {
     const { t, first } = await started();
     const id = await decision(t, first);
@@ -571,32 +766,9 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     };
     await say(t, "Now the red ones.");
     delete t.gate.whileOpening;
-    const row = saved!;
-    const profile = row.runnerProfileJson!;
-    const checkpoint = profile.sessionCheckpoint as { identity: { runId: string } };
-    const input = profile.nativeExecutionInput as { binding: { runId: string }; task: { prompt: string } };
+    const input = saved!.runnerProfileJson!.nativeExecutionInput as { task: { prompt: string } };
     expect(input.task.prompt).toContain("issue priority: high");
-    const id = randomUUID(), leaseId = randomUUID();
-    const environment = row.contextSnapshot!.paperclipEnvironment as { id: string; leaseId: string };
-    const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, environment.leaseId));
-    await stillOpen(t);
-    await t.db.insert(heartbeatRuns).values({
-      id, companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, scopeKind: "issue", status: "queued",
-      runtimeMode: "native", nativeIssueId: row.nativeIssueId, nativeSessionId: row.nativeSessionId, driverKind: row.driverKind,
-      runnerInstanceId: randomUUID(), completionContractId: row.completionContractId, completionContractSha256: row.completionContractSha256,
-      contextSnapshot: { ...row.contextSnapshot, paperclipEnvironment: { ...environment, leaseId } },
-      runnerProfileJson: { ...profile, sessionCheckpoint: { ...checkpoint, identity: { ...checkpoint.identity, runId: id } },
-        nativeExecutionInput: { ...input, binding: { ...input.binding, runId: id } } },
-    });
-    await t.db.insert(environmentLeases).values({ id: leaseId, companyId: t.companyId, heartbeatRunId: id, issueId: t.issueId,
-      environmentId: environment.id, provider: lease!.provider, metadata: lease!.metadata });
-    await t.db.update(issues).set({ executionRunId: id }).where(eq(issues.id, t.issueId));
-    const server = t.startServer();
-    await server.resumeQueuedRuns();
-    await server.drainActiveRunExecutions();
-    const resumed = (await t.runs()).find(run => run.id === id)!;
-    expect(resumed, JSON.stringify([resumed.error, resumed.errorCode])).toMatchObject({ status: "succeeded" });
-    const ran = { row: resumed, turn: t.turns.find(turn => turn.runId === id), session: undefined } as Ran;
+    const ran = await takeUp(t, saved!);
     expectSameConversation(first, ran);
     expect(JSON.parse(ran.turn!.message).task.prompt).toBe(input.task.prompt);
     expect(await reasons(t, ran)).toEqual(["assignment_changed"]);
