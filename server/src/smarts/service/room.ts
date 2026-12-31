@@ -35,26 +35,27 @@ import { deletesNothing, Known, reaches } from "./known.ts";
 import * as memory from "./memory.ts";
 import { metrics } from "./metrics.ts";
 import { type MissedEdits, Outbox } from "./packets.ts";
-import { BaseReplaced, type CommittedUpdate, CommitWithdrawn, DocumentClosed, type Outline, SLICE, type StoredUpdate, type SmartStore } from "./store.ts";
+import { type AgentVersion, BaseReplaced, type CommittedUpdate, CommitWithdrawn, DocumentClosed, NotOnThis, type Outline, SLICE, type StoredUpdate, type SmartStore } from "./store.ts";
 import { CLOSE, type Close, type May, sayRefused } from "./words.ts";
 
 export type Person = { id: string; name: string };
 
 /**
  * A connection of this service itself, which keeps its own copy of the documents
- * beside the room and writes for somebody (an agent). All of it is
- * called in the turn in which it happens, and must not throw.
+ * beside the room and writes for somebody (an agent: agent.ts). None of it may throw.
  */
 export type Keeper = {
-  /** Each saved edit, in order; `own`: it came from this connection. Nothing of it is sent on the connection besides. */
+  /** Each saved edit, in order, in the turn in which it was saved; `own`: it came from this connection. Nothing of it is sent on the connection besides. */
   saved: (docId: string, update: Uint8Array, by: string, own: boolean) => void;
   /**
    * Asked right before the edits of one message are written, when `saved` has told everything that is stored:
-   * may they still be saved? If not, none of them is.
+   * may they still be saved? If not, none of them is. No other save of this document is made until it has answered.
    */
-  may: () => boolean;
-  /** A save failed, and what became of it isn't known: its copy may lack something from here on. */
-  lost: (why: string) => void;
+  may: () => Promise<boolean>;
+  /** Nobody waits for the answer any more. Asked last thing before COMMIT too. */
+  late: () => boolean;
+  /** Saved in the same transaction as its edits. */
+  version: () => AgentVersion;
 };
 
 export type Conn = {
@@ -92,7 +93,7 @@ type PendingPush = { bytes: number; conn: Conn; reqId: number; docId: string; op
 
 /** What the front thread keeps of a document. `known`: what the log holds; null if that can't be told cheaply, undefined if not looked up yet. */
 type LiveDoc = { lastSeq: string; snapshotSeq: string; copyBytes: number; updatesSinceSnapshot: number; bytesSinceSnapshot: number; snapshotTimer: NodeJS.Timeout | null; due: boolean; notBefore: number; known: Known | null | undefined };
-type Presence = { clock: number; state: Record<string, unknown> | null; conn: Conn | null; from: Conn; version: number; encoded: Uint8Array };
+type Presence = { clock: number; state: Record<string, unknown> | null; conn: Conn | null; from: Conn; version: number; encoded: Uint8Array; movedAt: number };
 type Made = { state: Uint8Array; sv: Uint8Array; deletes: Uint8Array; structs: number };
 type Covered = { edits: number; bytes: number };
 type Pulled = { data: Uint8Array<ArrayBuffer>; sv: string };
@@ -189,6 +190,15 @@ export function newConn(ws: WebSocket, user: Person): Conn {
   };
   return conn;
 }
+
+const NO_SOCKET = { readyState: 3, OPEN: 1, bufferedAmount: 0, close() {}, terminate() {} } as unknown as WebSocket;
+const NO_OUTBOX = { request() {}, cursors() {}, edit() {}, since() {}, close() {} } as unknown as Outbox;
+/** An agent's, for one text of its. `answered`: what became of each of its edits, as a page is told. */
+export function newKeeper(agent: Person, keeper: Keeper, answered: (msg: Record<string, unknown>) => void): Conn {
+  return { id: randomUUID(), ws: NO_SOCKET, user: agent, awarenessClients: new Set(), keeper, outbox: NO_OUTBOX, editedAt: 0, send: answered };
+}
+/** What the pages are told about who made an edit. */
+export const agentName = (agentId: string | null) => (agentId ? `agent:${agentId}` : "");
 
 /** How long a base stays at hand after it was read or last asked for. */
 const BASE_MS = 2_000;
@@ -542,6 +552,30 @@ export class Room implements memory.Tenant {
     if (this.presence.size) conn.outbox.cursors();
     if (!this.editing) conn.send({ t: "editing", on: false, why: "no-room" });
     else if (!this.host && this.jobs === 0) setImmediate(() => memory.openAhead(() => this.openAgain()));
+  }
+
+  /** An agent's: it isn't there as a person is, and nothing is sent to it. */
+  enter(conn: Conn) {
+    this.conns.add(conn);
+  }
+
+  /** Somebody has it open. */
+  hasPeople() {
+    for (const c of this.conns) if (!c.keeper) return true;
+    return false;
+  }
+
+  /** In which lines a person's cursor stands that has moved within the last `ms`, with their names. */
+  cursors(part: string, ms: number): Map<string, string> {
+    const lines = new Map<string, string>();
+    const since = Date.now() - ms;
+    for (const { state, movedAt } of this.presence.values()) {
+      if (!state || movedAt < since) continue;
+      const name = String((state.user as { name?: string } | undefined)?.name ?? "Somebody");
+      const selected = Object.entries((state.selectionV2 ?? {}) as Record<string, unknown>).flatMap(([where, all]) => (where.startsWith(part) && Array.isArray(all) ? all : [])) as { type?: string; from?: { blockId?: string }; to?: { blockId?: string } | null }[];
+      for (const { type, from, to } of selected) if (type === "text") for (const at of [from, to]) if (at?.blockId) lines.set(at.blockId, name);
+    }
+    return lines;
   }
 
   /**
@@ -1130,14 +1164,15 @@ export class Room implements memory.Tenant {
   }
 
   private async commitBatch(all: PendingPush[]): Promise<void> {
+    if (all[0]?.conn.keeper?.late()) return void all.forEach((p) => this.nack(p.conn, p.reqId, "late"));
     // What is still this save's to answer. An edit set aside leaves it for good: it comes back through `pending`, in a later save.
     let batch = this.setHeldAside(all.filter((p) => !p.conn.cut));
     if (batch.length === 0) return;
     const effective: { p: PendingPush; doc: LiveDoc; stored: StoredUpdate }[] = [];
     const noEffect: PendingPush[] = [];
     try {
-      if (!(await this.open()) && !this.lost) {
-        // The client keeps these edits and sends them again once editing is on.
+      if (!(await this.open()) && !this.lost && !batch[0].conn.keeper) {
+        // The client keeps these edits and sends them again once editing is on. An agent's don't need the live documents: they are in the log.
         for (const p of batch) this.nack(p.conn, p.reqId, "no-room");
         return;
       }
@@ -1147,8 +1182,8 @@ export class Room implements memory.Tenant {
       batch = this.withoutReaders(batch);
       if (batch.length === 0) return;
       batch = this.withRoom(batch);
-      // Compared last, in the turn in which the save begins. No other save of this room comes in between: they are made one after the other.
-      if (batch[0]?.conn.keeper && !batch[0].conn.keeper.may()) {
+      // Compared last. No other save of this room comes in between: they are made one after the other.
+      if (batch[0]?.conn.keeper && !(await batch[0].conn.keeper.may())) {
         for (const p of batch) this.nack(p.conn, p.reqId, "changed");
         return;
       }
@@ -1157,7 +1192,7 @@ export class Room implements memory.Tenant {
         p.conn.editedAt = this.lastUsed;
         const doc = this.docs.get(p.docId)!;
         if (doc.known?.covers(p.update)) noEffect.push(p);
-        else effective.push({ p, doc, stored: { documentId: this.id, docId: p.docId, update: p.update, actorUserId: p.conn.user.id, connectionId: p.conn.id, opId: p.opId, yjsClientIds: p.clientIds } });
+        else effective.push({ p, doc, stored: { documentId: this.id, docId: p.docId, update: p.update, ...authorOf(p.conn), connectionId: p.conn.id, opId: p.opId, yjsClientIds: p.clientIds } });
       }
     } catch (err) {
       console.error(`[smarts ${this.id}] could not take edits`, err);
@@ -1168,13 +1203,15 @@ export class Room implements memory.Tenant {
     try {
       committed = await this.store.commit(
         effective.map((e) => e.stored),
-        () => effective.some(({ p: { conn } }) => conn.cut || conn.held?.() || conn.may?.().write === false),
+        () => effective.some(({ p: { conn } }) => conn.cut || conn.held?.() || conn.may?.().write === false || conn.keeper?.late()),
+        batch[0].conn.keeper?.version(),
       );
     } catch (err) {
       if (err instanceof CommitWithdrawn) {
         // Someone in this batch was cut, is held, or may only read, before it was committed: save everyone else's.
         return this.commitBatch(batch);
       }
+      if (err instanceof NotOnThis) return void batch.forEach((p) => this.nack(p.conn, p.reqId, err.why));
       if (err instanceof DocumentClosed) {
         // Locked or deleted in Paperclip, in order with the saves: this one came after it.
         const refused = new Set(effective.map((e) => e.p.group));
@@ -1260,10 +1297,7 @@ export class Room implements memory.Tenant {
     this.forgetDocs();
     // An edit may be stored though its save failed: only the answer was lost. It is never relayed, so whoever comes back must read it.
     this.dropStored();
-    for (const c of this.conns) {
-      c.keeper?.lost(error);
-      c.ws.close(CLOSE.notSaved.code, CLOSE.notSaved.say);
-    }
+    for (const c of this.conns) c.ws.close(CLOSE.notSaved.code, CLOSE.notSaved.say);
   }
 
   /** Looks up what the log holds of a document, before the first edit to it here. In the queue, so nothing is saved meanwhile. */
@@ -1393,8 +1427,8 @@ export class Room implements memory.Tenant {
 
   // ---- presence: each person's newest cursor ----
 
-  private setPresence(e: AwarenessEntry, from: Conn) {
-    this.presence.set(e.clientId, { clock: e.clock, state: e.state, conn: e.state === null ? null : from, from, version: ++this.presenceVersion, encoded: encodeEntry(e) });
+  private setPresence(e: AwarenessEntry, from: Conn, movedAt = Date.now()) {
+    this.presence.set(e.clientId, { clock: e.clock, state: e.state, conn: e.state === null ? null : from, from, version: ++this.presenceVersion, encoded: encodeEntry(e), movedAt });
   }
 
   /** What changed since this connection's last packet, as one message, or null. */
@@ -1438,7 +1472,8 @@ export class Room implements memory.Tenant {
       if (e.state !== null) e.state = { ...e.state, user: { ...user, name: conn.user.name } }; // as Paperclip knows them, not as the page says
       const curClock = cur?.clock ?? -1;
       if (curClock < e.clock || (curClock === e.clock && e.state === null && cur?.state !== null)) {
-        this.setPresence(e, conn);
+        const still = cur !== undefined && JSON.stringify(cur.state) === JSON.stringify(e.state);
+        this.setPresence(e, conn, still ? cur.movedAt : undefined);
         if (e.state === null) conn.awarenessClients.delete(e.clientId);
         else conn.awarenessClients.add(e.clientId);
         accepted = true;
@@ -1484,6 +1519,9 @@ export class Room implements memory.Tenant {
     }).catch(() => this.nack(conn, reqId, "seed mark failed"));
   }
 }
+
+/** A plugin has no name. */
+const authorOf = ({ user: { id } }: Conn) => (id.startsWith("agent:") ? { actorUserId: null, actorAgentId: id.slice(6) } : { actorUserId: id || null });
 
 function editMessage(docId: string, data: string, seq: number, by: string): string {
   return `{"t":"update","doc":${JSON.stringify(docId)},"data":"${data}","seq":"${seq}","by":${JSON.stringify(by)}}`;

@@ -18,6 +18,8 @@ export type FromService =
   | { t: "ready" }
   /** There is a finished version to save (smart_versions). */
   | { t: "version" }
+  /** There is one that an agent has made. The server which that agent runs in saves it, and this one only if that has died. */
+  | { t: "agent-version" }
   /** The answer to "finish". */
   | { t: "finished"; id: number }
   | { t: "failed"; why: string };

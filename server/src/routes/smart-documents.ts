@@ -3,12 +3,13 @@
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import { documents, issueAttachments, issueDocuments, smartDocuments, smartFiles, type Db } from "@paperclipai/db";
-import { newSmartOnTaskSchema, putSmartFileSchema, type OpenSmart, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
+import { issueDocumentKeySchema, newSmartOnTaskSchema, putSmartFileSchema, type OpenSmart, type SmartRefusal, type SmartRefusalCode, type SmartRights } from "@paperclipai/shared";
 import { z } from "zod";
 import { HttpError } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService, instanceSettingsService, issueService, logActivity } from "../services/index.js";
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
+import { openAsSmart } from "../smarts/existing.js";
 import { makeSmart } from "../smarts/make.js";
 import { passOn } from "../smarts/passthrough.js";
 import type { SmartsSupervisor } from "../smarts/supervisor.js";
@@ -25,6 +26,7 @@ const REFUSED = {
   failed: [503, "Smarts aren't working right now."],
   "no-file": [404, "This picture is no longer among the task's attachments."],
   "no-version": [404, "This version doesn't exist."],
+  "not-in-editor": [409, "This document can't be opened in the editor. You can go on reading and changing it as before."],
 } as const satisfies Record<SmartRefusalCode, readonly [number, string]>;
 const READ_ONLY = { code: "read-only", say: "You can read this document, but not change it." } as const;
 const LOCKED = { code: "locked", say: "This document is locked. You can read it, but not change it." } as const;
@@ -189,6 +191,36 @@ export function smartDocumentRoutes(db: Db, smarts: Pick<SmartsSupervisor, "addr
       details: { key: smart.key, documentId: smart.id, title: smart.title, format: "markdown", revisionNumber: 1, smart: true },
     });
     res.status(201).json(await describe(req, { smart, issue }));
+  });
+
+  // Asked when somebody opens a document that isn't a Smart yet. Whoever may not write in it, or can't, keeps today's view.
+  router.post("/issues/:id/documents/:key/smart", async (req, res) => {
+    if (!(await open(req, res))) return;
+    const issue = await getAccessibleResource(req, res, issuesSvc.getReadAccessContextById(String(req.params.id)), "Issue not found");
+    if (!issue) return;
+    if (!(await decideIssueAccess(access, req, issue, "issue:read")).allowed) {
+      res.status(404).json({ error: "Issue not found" });
+      return;
+    }
+    const key = issueDocumentKeySchema.safeParse(String(req.params.key).trim().toLowerCase());
+    const [doc] = !key.success ? [] : await db.select({ id: documents.id, title: documents.title, lockedAt: documents.lockedAt, key: issueDocuments.key, issueId: issueDocuments.issueId })
+      .from(issueDocuments).innerJoin(documents, eq(documents.id, issueDocuments.documentId)).where(and(eq(issueDocuments.issueId, issue.id), eq(issueDocuments.key, key.data)));
+    if (!doc) return refuse(res, "not-found");
+    const rights = await rightsOf(req, { smart: doc, issue });
+    if (rights.why) {
+      res.status(403).json({ code: rights.why.code, error: rights.why.say } satisfies SmartRefusal);
+      return;
+    }
+    const smart = await openAsSmart(db, { issueId: issue.id, key: doc.key, userId: req.actor.userId! });
+    if (!smart) return refuse(res, "not-in-editor");
+    if (smart.made) {
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,
+        action: "issue.smart_opened", entityType: "issue", entityId: issue.id, details: { key: doc.key, documentId: doc.id, title: doc.title },
+      });
+    }
+    res.json(await describe(req, { smart: doc, issue }));
   });
 
   // Counters of the documents' process: how long saves take, how much memory it counts. No names, titles or ids.

@@ -4,10 +4,11 @@
 //   GET /documents/<id>/history    versions, from the log of edits
 //   GET /documents/<id>/at/<seq>   the document as it was
 //   GET /metrics                   counters
+//   POST /documents/<id>/text      an agent's text (agent.ts)
 //   WS  /documents/<id>/live       the live connection
 //
 // It listens on 127.0.0.1 only and answers nobody but the server that started it
-// (SECRET_HEADER). For the first three, that server has asked about the person.
+// (SECRET_HEADER). For all but the live connection, that server has asked about the person or the agent.
 // For a live connection this program asks Paperclip itself, as the person: at the
 // opening, while it is open, and for each edit (access.ts).
 import { timingSafeEqual } from "node:crypto";
@@ -20,6 +21,7 @@ import { WebSocketServer } from "ws";
 
 import { type FromService, SECRET_HEADER, type ToService } from "../messages.ts";
 import { Access } from "./access.ts";
+import { type AgentText, AgentTexts } from "./agent.ts";
 import { Door, type SignIn } from "./door.ts";
 import { Finisher } from "./finish.ts";
 import { History } from "./history.ts";
@@ -34,6 +36,11 @@ import { CLOSE, type May } from "./words.ts";
 const PAGE = "page";
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const LIVE = new RegExp(`^/documents/(${UUID})/live$`);
+const TEXT = new RegExp(`^/documents/(${UUID})/text$`);
+/** The largest text Paperclip takes, as JSON: a letter takes at most 6 bytes there. */
+const TEXT_BYTES = 4 * 1024 * 1024;
+/** Whoever opens a document waits so long for a text that was saved outside the editor to come onto its page. */
+const CATCH_UP_MS = 5_000;
 const READ = new RegExp(`^/documents/(${UUID})/(history|at)(?:/(\\d{1,18}))?$`);
 /** Everything has to be saved and closed this long after a stop. The server waits 5 seconds. */
 const STOP_MS = 4_500;
@@ -125,22 +132,18 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     return room;
   };
 
-  const finisher = new Finisher({
-    store,
-    page: PAGE,
-    settled: async (documentId) => rooms.get(documentId)?.settled(),
-    withRight: async (work) => {
-      opening += 1;
-      try {
-        await store.right.take();
-        return await work();
-      } finally {
-        opening -= 1;
-        if (rooms.size === 0) letGoOfRight();
-      }
-    },
-    tell: () => tell({ t: "version" }),
-  });
+  const withRight = async <T>(work: () => Promise<T>): Promise<T> => {
+    opening += 1;
+    try {
+      await store.right.take();
+      return await work();
+    } finally {
+      opening -= 1;
+      if (rooms.size === 0) letGoOfRight();
+    }
+  };
+  const finisher = new Finisher({ store, page: PAGE, settled: async (documentId) => rooms.get(documentId)?.settled(), withRight, tell: () => tell({ t: "version" }) });
+  const agents = new AgentTexts({ store, page: PAGE, roomFor, finisher, withRight, tell: () => tell({ t: "agent-version" }) });
   store.onSaved = (documentId, docId) => finisher.saved(documentId, docId);
   finish = (documentId) => finisher.finish(documentId);
 
@@ -156,6 +159,11 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
       res.end(JSON.stringify(body));
     };
     void (async () => {
+      const written = req.method === "POST" && isServer(req) ? req.url?.match(TEXT)?.[1] : undefined;
+      if (written) {
+        const { text, leftMs } = JSON.parse((await bodyOf(req)).toString("utf8")) as { text: AgentText; leftMs: number };
+        return json(200, stopping ? { saved: false, why: "no-room" } : await agents.write(written, text, leftMs));
+      }
       if (!isServer(req) || req.method !== "GET") return json(403, { code: "refused", error: "This address is for Paperclip's server only." });
       if (req.url === "/metrics") return json(200, { ...metrics.snapshot(), access: access.counters, memory: await memory.report() });
       const [, documentId, what, seq] = req.url?.match(READ) ?? [];
@@ -207,6 +215,8 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     }
     const known = await store.pool.query<{ version: number }>("select storage_version as version from smart_documents where document_id = $1", [documentId]);
     if (known.rows[0]?.version !== STORAGE_VERSION) return refuse(known.rows[0] ? 503 : 404, known.rows[0] && `it is stored in version ${known.rows[0].version}, which isn't known here`);
+    const lacks = await agents.catchUp(documentId, CATCH_UP_MS);
+    if (lacks) return refuse(503, lacks);
     const askedAt = Date.now();
     const answer = await door.ask(documentId, signIn);
     if (answer.is !== "yes") return refuse(503, "Paperclip's answer changed while it opened"); // the page asks why, and comes again
@@ -236,7 +246,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
       finisher.came(documentId, you.id);
       ws.on("close", (code, reason) => {
         room.leave(conn);
-        if (!stopping) void finisher.went(documentId, you.id, { left: LEFT(code, reason.toString()), typed: conn.editedAt > 0, empty: () => !rooms.get(documentId)?.conns.size });
+        if (!stopping) void finisher.went(documentId, you.id, { left: LEFT(code, reason.toString()), typed: conn.editedAt > 0, empty: () => !rooms.get(documentId)?.hasPeople() });
       });
       ws.on("error", () => ws.terminate());
     });
@@ -284,6 +294,17 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
   await finisher.catchUp();
   if (rooms.size === 0) letGoOfRight();
   tell({ t: "ready" });
+}
+
+async function bodyOf(req: http.IncomingMessage): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  let bytes = 0;
+  for await (const part of req) {
+    bytes += (part as Buffer).length;
+    if (bytes > TEXT_BYTES) throw new Error("this text is too large");
+    parts.push(part as Buffer);
+  }
+  return Buffer.concat(parts);
 }
 
 /** The ceiling is kept by counting (memory.ts). If the process grows past it all the same, it ends, and the server starts it again. */

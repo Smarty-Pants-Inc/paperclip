@@ -9,6 +9,7 @@ export function registerSmartDocumentOpenApiRoutes(register: RegisterRouteFn) {
   const add = (method: string, path: string, summary: string, description = ONLY_PEOPLE, body?: z.ZodTypeAny) =>
     register({ method, path, tags: ["smarts"], summary, description, ...(body ? { body } : {}) });
   add("post", "/api/issues/{id}/smarts", "Make a new Smart on a task", `${ONLY_PEOPLE} The key comes from the title; a number is added if it is taken or one of Paperclip's own.`, newSmartOnTaskSchema);
+  add("post", "/api/issues/{id}/documents/{key}/smart", "Open a document in the editor", `${ONLY_PEOPLE} The first time, its text becomes the page of a Smart; no new version is saved. With \`not-in-editor\` it stays as it is.`);
   add("get", "/api/smarts/{id}", "Get a Smart, its task, and what you may do");
   add("get", "/api/smarts/{id}/may", "Get what you may do with a Smart", `${ONLY_PEOPLE} The documents' process asks this as the person while a document is open, and before it saves an edit.`);
   add("get", "/api/smarts/{id}/history", "List the versions of a Smart");

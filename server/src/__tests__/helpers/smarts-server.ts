@@ -93,7 +93,7 @@ export class TestServer {
 
   async stop(signal: NodeJS.Signals = "SIGTERM") {
     const child = this.child;
-    if (!child || child.exitCode !== null) return;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
     const ended = new Promise((go) => child.once("exit", go));
     child.kill(signal);
     await ended;
@@ -219,6 +219,7 @@ export class Window {
   }
 
   request(msg: Json): Promise<Json> {
+    if (this.closed) return Promise.resolve({ t: "closed" }); // sent away in this very moment: nobody would answer
     const id = this.nextId++;
     return new Promise((go) => {
       this.waiting.set(id, go);

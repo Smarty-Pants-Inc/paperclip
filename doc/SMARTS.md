@@ -14,6 +14,11 @@ people write in it at the same time. It is off until the experimental setting
 | `server/src/smarts/service/finish.ts` | When a draft becomes a finished version |
 | `server/src/smarts/versions.ts` | Saves finished versions like any other write of a document |
 | `server/src/smarts/make.ts` | The one way to make a new Smart |
+| `server/src/smarts/existing.ts` | How a document that is there already becomes one, when somebody opens it |
+| `server/src/smarts/markdown/` | The converter: a text becomes a page, and a page a text |
+| `server/src/smarts/agent-writes.ts` | An agent's text on its way to the process, also from another server |
+| `server/src/smarts/service/agent.ts` | That text on the page: compared, made, and saved with its version |
+| `server/src/smarts/service/page-thread.ts` | The thread for work on a whole page, so that nobody's typing waits for it |
 | `server/src/routes/smart-documents.ts` | The addresses of one Smart, `/api/smarts/{id}` |
 | `packages/db/src/schema/smarts.ts` | Its tables. Only Paperclip's migrations create or change them |
 
@@ -32,11 +37,85 @@ people write in it at the same time. It is off until the experimental setting
   so a late save is refused. It is held only while a document is open.
 - **Locking and deleting are in one order with the saves.** Each save locks
   Paperclip's own row of the document and looks at it.
-- **Paperclip's ordinary way of writing refuses a Smart** (`409`), for people and
-  agents. Reading, locking and deleting work as for any document.
+- **A whole text that comes in by Paperclip's ordinary ways goes onto the page,**
+  never beside it: an agent's, a plugin's, or a person's from another program. See "An
+  agent writes". Bringing back an older version is refused to people so far (`409`).
+  Reading, locking and deleting work as for any document. With the switch off,
+  everybody writes as before.
 - **The way a draft is stored has a number,** `smart_documents.storage_version`.
   Raise it with a migration whenever an older service could not read or write the
   new form.
+
+## Markdown in and out
+
+A page keeps, for each line, how it was written in the text it came from
+(`markdown:sources` in the page itself). A line that still says the same goes out
+letter for letter as it came in, whatever happens around it. Only a changed line is
+written anew. A line counts as changed if something changed that Markdown can say:
+its words, kind, tick, cells or code language. Folding it doesn't count.
+
+What the editor has no block for, such as HTML, a file's header or a picture from
+another address, stands on the page as its source text (`smarty:source`). It is
+never run, and nothing is loaded for it.
+
+A document becomes a Smart when somebody opens it who may write in it
+(`POST /api/issues/{id}/documents/{key}/smart`). No new version is saved. It stays
+in today's view if it is locked, if somebody has an open comment in it, if
+Paperclip writes it itself, if nobody has said yet that its text may be trusted, if its
+page would take more than 2.5 MB, or if that page would not give back every letter.
+
+How large a page gets is reckoned from the text before anybody tries (`size.ts`): a
+thread that runs out of memory can take its whole process with it, and this one runs in
+Paperclip's own server.
+
+## An agent writes
+
+An agent reads the last finished version and sends back a whole text, by any of
+Paperclip's ways of writing a document. What happens then:
+
+1. **The server asks everything that can refuse it:** the agent's rights, its trust,
+   the newest version. Nothing after this refuses it but the process.
+2. **The process compares the text with the version it was made from**
+   (`compare.ts`), and makes only that difference on the page as it is now
+   (`change.ts`). What people have typed since stays.
+3. **It refuses, and saves nothing, if a line that the agent changes, moves or takes
+   out has been changed since that version,** or if somebody's cursor has moved in it
+   in the last 10 seconds. The agent is told which line.
+4. **It saves the edit and the agent's text as a finished version in one
+   transaction.** What people have typed and not finished isn't in that version.
+5. **The server makes that version a revision,** in one transaction with the log
+   entry, the end of approvals of the old text and the tool's receipt.
+
+- **After step 4 there are two answers:** "saved", and "not known, send the same call
+  again" (`saved: null`). The version carries a number of the call (`call_id`), so the
+  same call finds it and is never saved twice. If the agent's server dies in between,
+  the server with the process completes the version after 10 seconds.
+- **The whole way has 5 seconds.** The process saves nothing any more once nobody
+  waits for the answer.
+- **At most three such calls are under way in one server.** Each holds a database
+  connection while it waits; the others wait before they open one.
+- **A long text is never refused for its length.** What would be too large as a page of
+  lines goes there as one block of its source.
+- **If somebody's edit is saved while the agent's is on its way,** the two are compared
+  by the parts of the page they touch (`parts.ts`). With nothing in common the agent's
+  is saved as it is. Else it is made again.
+- **A lock first saves what agents were told is saved,** in its own transaction. A
+  document that isn't a Smart is locked as before.
+- **Always lock the task first, then the approval, then the document.** Never hold the
+  document's row while you wait for the process: its save needs it.
+
+### Several servers
+
+The process runs in one server. Another one finds it with a small question to all
+(`smarts.here`) and sends the text over the signed way between servers
+(`services/peer-ipc.ts`, `smarts.agent-text`). This kind of message may have 4 MB, so
+it is taken only exactly as our own sender sends it: signed with its length and with
+the receiver's own address, and without a header that something in between has added.
+
+The server with the pages needs an address for that: `PAPERCLIP_PEER_IPC_URL`, and, if
+that is a name and not a private IP, `PAPERCLIP_PEER_IPC_ALLOWED_ORIGINS` on all
+servers. Without them, agents in the other servers are told that their text isn't
+saved. A small message of another kind gets through all the same, so it proves nothing.
 
 ## Finished versions
 
@@ -63,8 +142,11 @@ a version was accepted while its author had the right to write. So a version is 
 made, in their name, if they have lost access since. If neither the text nor the title has changed, there is
 no new revision, because one would cancel an approval that waits. With a new
 revision, an approval of the old text ends in the same transaction. If a server on
-an older build has saved a text beside the draft, that text stays in the history,
-and the new revision says which one it replaces.
+an older build has saved a text beside the draft while somebody has it open, that text
+stays in the history, and the new revision says which one it replaces. A text that was
+saved while nobody had it open, or while Smarts were off, comes onto the page when the
+document is next used. While it can't, nobody is shown the older page. If it is in a line
+that somebody hadn't finished, theirs is finished first and replaces it.
 
 ## Running it
 

@@ -13764,7 +13764,7 @@ export function issueRoutes(
           nextBody: doc.body,
         });
 
-    await logActivity(db, {
+    if (!result.logged) await logActivity(db, {
       companyId: issue.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
@@ -13863,7 +13863,7 @@ export function issueRoutes(
     if (doc?.smart) await opts.smarts!.finish(doc.id);
   }
 
-  opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId }, write) => {
+  opts.smarts?.saveVersionsBy(createSmartVersionSaver(db, async ({ issueId, userId, agentId, runId }, write) => {
     const issue = await svc.getById(issueId);
     if (!issue) return;
     const referenceSummaryBefore = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
@@ -13871,7 +13871,9 @@ export function issueRoutes(
     if (!result) return;
     await afterIssueDocumentWrite({
       issue, result, referenceSummaryBefore, lapsed: result.lapsed,
-      actor: { actorType: "user", actorId: userId, sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "session" },
+      actor: agentId
+        ? { actorType: "agent", actorId: agentId, agentId, runId, agentApiKeyId: null, actorSource: "agent_jwt" }
+        : { actorType: "user", actorId: userId ?? "", sessionId: null, agentId: null, runId: null, agentApiKeyId: null, actorSource: "session" },
     });
   }, logger));
 
@@ -13924,7 +13926,7 @@ export function issueRoutes(
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
       });
-      await afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore });
+      await afterIssueDocumentWrite({ issue, actor, result, referenceSummaryBefore, lapsed: result.lapsed });
       const doc = result.document;
 
       res.status(result.created ? 201 : 200).json(doc);
@@ -14134,7 +14136,7 @@ export function issueRoutes(
           nextBody: result.document.body,
         });
 
-      await logActivity(db, {
+      if (!("logged" in result)) await logActivity(db, {
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,

@@ -30,8 +30,8 @@ export class History {
   async list(documentId: string, docId: string): Promise<Version[]> {
     const out: Building[] = [];
     for (let after = "0"; ; ) {
-      const { rows } = await this.store.pool.query<{ seq: string; actor_user_id: string; received_at: Date; restores: boolean }>(
-        `select seq, actor_user_id, received_at, op_id like '${RESTORES}%' as restores from smart_updates where document_id = $1 and part = $2 and seq > $3 order by seq limit ${PAGE_ROWS}`,
+      const { rows } = await this.store.pool.query<{ seq: string; by: string; received_at: Date; restores: boolean }>(
+        `select seq, coalesce(actor_user_id, 'agent:' || actor_agent_id, '') as by, received_at, op_id like '${RESTORES}%' as restores from smart_updates where document_id = $1 and part = $2 and seq > $3 order by seq limit ${PAGE_ROWS}`,
         [documentId, docId, after],
       );
       for (const r of rows) {
@@ -45,12 +45,14 @@ export class History {
         v.to = r.received_at.toISOString();
         v.last = at;
         v.edits += 1;
-        v.people.add(r.actor_user_id);
+        if (r.by) v.people.add(r.by);
       }
       if (rows.length < PAGE_ROWS) break;
       after = rows.at(-1)!.seq;
     }
-    const names = await this.store.namesOf([...new Set(out.flatMap((v) => [...v.people]))]);
+    const all = [...new Set(out.flatMap((v) => [...v.people]))], agents = all.filter((id) => id.startsWith("agent:"));
+    const names = await this.store.namesOf(all.filter((id) => !id.startsWith("agent:")));
+    if (agents.length) for (const [id, name] of Object.entries(await this.store.namesOfAgents(agents.map((id) => id.slice(6))))) names[`agent:${id}`] = name;
     return out.reverse().map(({ start: _s, last: _l, people, ...v }) => ({ ...v, people: [...people].map((id) => ({ id, name: names[id] ?? "Someone" })) }));
   }
 

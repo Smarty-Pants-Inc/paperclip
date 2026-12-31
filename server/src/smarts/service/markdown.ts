@@ -1,75 +1,19 @@
-// A Smart's title and text as Markdown, made from the stored draft alone: no
-// browser, no editor. One direction only: draft -> Markdown.
+// Blocks that people can put on a page and that Markdown has no form for, such
+// as a board or a card of a website: as the nearest thing Markdown can say. One
+// direction only. Everything else is the converter's (../markdown).
 import * as Y from "yjs";
-
-import { Sections, Turns } from "./sections.ts";
 
 type Delta = { insert: string; attributes?: Record<string, unknown> }[];
 type Column = { id: string; name: string; type: string; data?: { options?: { id: string; value: string }[] } };
 
-/** A block: in a live Yjs document, or (`Page`) what is kept of it. */
-type Block = { get: (key: string) => unknown; entries: () => Iterable<[string, unknown]> };
+type Block = Y.Map<unknown>;
 const get = (b: Block, key: string) => b.get(`prop:${key}`);
 const plain = (v: unknown): unknown => (v instanceof Y.AbstractType ? v.toJSON() : v);
-
-/** Words that were in a document that is gone: as Markdown, and as they were. */
-class Words {
-  readonly markdown: string;
-  private readonly words: string;
-  constructor(text: Y.Text) {
-    this.markdown = inline(text);
-    const words = text.toString();
-    this.words = words === this.markdown ? this.markdown : words; // most often one string does for both
-  }
-  toString = () => this.words;
-}
-/** Of each block, what is read below. */
-const READ = /^sys:(id|flavour|children)$|^prop:(text|title|type|checked|columns|cells|language|latex|caption|sourceId|url|view|source|size|range|displayMode)$|^prop:(rows|columns|cells)\./;
-/** A line of text with nothing inside it. Most blocks of a large page are one, so it is kept small. */
-class Line implements Block {
-  private readonly id: string;
-  private readonly flavour: unknown;
-  private readonly type: unknown;
-  private readonly checked: unknown;
-  private readonly text: string;
-  constructor(id: string, b: Block) {
-    this.id = id;
-    this.flavour = b.get("sys:flavour");
-    this.type = get(b, "type");
-    this.checked = get(b, "checked");
-    this.text = inline(get(b, "text"));
-  }
-  static is = (b: Block) => /^affine:(paragraph|list)$/.test(String(b.get("sys:flavour"))) && !(b.get("sys:children") as Y.Array<string> | undefined)?.length;
-  get = (key: string) => (key === "sys:id" ? this.id : key === "sys:flavour" ? this.flavour : key === "prop:type" ? this.type : key === "prop:checked" ? this.checked : key === "prop:text" ? this : undefined);
-  entries = () => [];
-  get markdown() {
-    return this.text;
-  }
-}
-/** What is kept of a page's blocks while it is read a section at a time (sections.ts). */
-class Page extends Map<string, Block> {
-  take(blocks: Y.Map<Y.Map<unknown>>, ids: Set<string>) {
-    for (const id of ids) {
-      const b = blocks.get(id);
-      if (!b) continue;
-      const has = this.get(id);
-      const mine = has instanceof Map ? has : new Map<string, unknown>();
-      this.set(id, Line.is(b) ? new Line(id, b) : mine);
-      for (const [k, v] of b.entries()) {
-        if (!READ.test(k)) continue;
-        // A large table's cells come in several sections.
-        if (k === "prop:cells") mine.set(k, Object.assign((mine.get(k) as object | undefined) ?? {}, plain(v)));
-        else mine.set(k, v instanceof Y.Text ? new Words(v) : plain(v));
-      }
-    }
-  }
-}
 
 /** Characters that would turn plain words into Markdown. */
 const escape = (s: string) => s.replace(/([\\`*_[\]])/g, "\\$1");
 
-export function inline(text: unknown): string {
-  if (text instanceof Words || text instanceof Line) return text.markdown;
+function inline(text: unknown): string {
   if (!(text instanceof Y.Text)) return typeof text === "string" ? escape(text) : "";
   let out = "";
   for (const { insert, attributes: a = {} } of text.toDelta() as Delta) {
@@ -99,30 +43,10 @@ function table(rows: string[][]): string {
 }
 
 /** `picture`: the address of a picture, by the editor's name for it. */
-export type Options = { picture: (key: string) => string };
+type Options = { picture: (key: string) => string };
 
-export function toMarkdown(doc: Y.Doc, options: Options): { title: string; body: string } {
-  const { title, pieces } = inPieces(doc.getMap<Y.Map<unknown>>("blocks"), options);
-  return { title, body: [...pieces].join("") };
-}
-
-/** The same from a stored update of any size, read a section at a time. */
-export async function largeToMarkdown(update: Uint8Array, options: Options): Promise<{ title: string; body: string }> {
-  const page = new Page();
-  await (await Sections.of(update)).each((blocks, ids) => page.take(blocks, ids));
-  const turns = new Turns();
-  const { title, pieces } = inPieces(page, options);
-  let body = "";
-  for (const p of pieces) {
-    body += p;
-    if (turns.due()) await turns.next();
-  }
-  return { title, body };
-}
-
-function inPieces(blocks: { get: (id: string) => Block | undefined; values: () => Iterable<Block> }, { picture }: Options): { title: string; pieces: Iterable<string> } {
-  const page = [...blocks.values()].find((b) => b.get("sys:flavour") === "affine:page");
-  if (!page) return { title: "", pieces: [] };
+/** This block with everything in it. */
+export function blockToMarkdown(blocks: Y.Map<Block>, block: Block, { picture }: Options): string {
   const kids = (b: Block) => ((plain(b.get("sys:children")) as string[] | undefined) ?? []).map((id) => blocks.get(id)).filter((c) => !!c);
 
   const database = (b: Block): string => {
@@ -207,19 +131,5 @@ function inPieces(blocks: { get: (id: string) => Block | undefined; values: () =
     return joined;
   };
 
-  const title = String(get(page, "title") ?? "").replace(/\s+/g, " ").trim();
-  const notes = kids(page).filter((b) => b.get("sys:flavour") === "affine:note" && get(b, "displayMode") !== "edgeless");
-  function* pieces() {
-    let first = true, before = false;
-    for (const note of notes) {
-      before = false;
-      for (const o of items(kids(note), "")) {
-        yield `${first ? "" : o.list && before ? "\n" : "\n\n"}${o.text}`;
-        before = o.list;
-        first = false;
-      }
-    }
-    if (!first) yield "\n";
-  }
-  return { title, pieces: pieces() };
+  return render([block], "").join("\n\n");
 }
