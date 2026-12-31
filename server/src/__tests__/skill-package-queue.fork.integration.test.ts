@@ -37,6 +37,7 @@ describe("skill package backpressure on the server", () => {
   const storage = createMaintenanceS3Boundary();
   let held: (() => void)[] | null = null;
   let refuseOnce: string | undefined;
+  const refused = new Set<string>();
   const manifests = new Map<string, string>();
   const activeManifests = new Set<string>();
   const queuedManifests = new Set<string>();
@@ -51,14 +52,21 @@ describe("skill package backpressure on the server", () => {
     }
     if (req.method === "GET" && path.includes("/skill-packages/")) {
       reads.push(path);
-      if (refuseOnce && path.endsWith(refuseOnce)) {
-        refuseOnce = undefined;
+      const slowDown = () => {
         res.writeHead(503, { "content-type": "application/xml" });
         res.end("<Error><Code>SlowDown</Code></Error>");
+      };
+      if (refuseOnce && path.endsWith(refuseOnce)) {
+        refuseOnce = undefined;
+        slowDown();
         return;
       }
       if (held && activeManifests.has(path)) {
-        held.push(serve);
+        held.push(() => refused.has(path) ? slowDown() : serve());
+        return;
+      }
+      if (refused.has(path)) {
+        slowDown();
         return;
       }
     }
@@ -304,13 +312,62 @@ describe("skill package backpressure on the server", () => {
     }
   }, 300_000);
 
+  async function startRun(skills: Awaited<ReturnType<typeof publish>>[]) {
+    const agent = await api("POST", `/companies/${company}/agents`, { name: "Writer " + number, role: "engineer",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "test-model" },
+      desiredSkills: skills.map(skill => skill.key), runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } });
+    const issue = await api("POST", `/companies/${company}/issues`, { title: "Write a note", description: "Write a note.",
+      status: "todo", assigneeAgentId: agent.id });
+    const runs = () => api<RunRow[]>("GET", `/issues/${issue.id}/runs`);
+    return { runs, ended: () => expect.poll(async () => ENDED.includes((await runs())[0]?.status ?? ""), { timeout: DEADLINE_MS }).toBe(true) };
+  }
+
+  it("says on the run that it waited for storage", async () => {
+    const skill = await publish(true);
+    reads.length = 0;
+    refused.add(skill.manifest);
+    try {
+      const run = await startRun([skill]);
+      // The S3 client sends a read three times. The fourth comes from the run's own wait for storage.
+      await expect.poll(() => reads.filter(path => path === skill.manifest).length, { timeout: DEADLINE_MS }).toBeGreaterThan(3);
+      refused.clear();
+      await run.ended();
+      const [row] = await run.runs();
+      expect(row!.status).toBe("succeeded");
+      const events = await api<{ message: string | null; payload: Record<string, unknown> | null }[]>("GET", `/heartbeat-runs/${row!.runId}/events`);
+      expect(events.filter(event => event.payload?.reason === "storage_outage_wait").map(event => event.payload!.recovered)).toEqual([true]);
+    } finally { refused.clear(); }
+  }, 300_000);
+
+  it("shares one read between a page and a run, and the run outlives the page's failure", async () => {
+    const shared = await publish(true), own = await publish(true);
+    activeManifests.clear();
+    for (const { manifest } of [shared, own]) activeManifests.add(manifest);
+    reads.length = 0;
+    held = [];
+    try {
+      const opened = page(shared.version);
+      await expect.poll(() => held?.length, { timeout: 20_000 }).toBe(1);
+      const run = await startRun([shared, own]);
+      // The run has come to its skills once it reads the one that no page has asked for.
+      await expect.poll(() => reads.filter(path => path === own.manifest).length, { timeout: DEADLINE_MS }).toBe(1);
+      expect(reads.filter(path => path === shared.manifest)).toHaveLength(1);
+      refused.add(shared.manifest);
+      release();
+      expect((await opened).status).toBe(503);
+      refused.clear();
+      await run.ended();
+      expect((await run.runs()).map(row => row.status)).toEqual(["succeeded"]);
+    } finally { refused.clear(); release(); }
+  }, 300_000);
+
   for (const [outcome, title] of [
     ["succeeded", "serves a run behind 32 waiting pages but still refuses another page"],
     ["cancelled", "drops a stopped run before its skill reaches storage"],
     ["failed", "ends a five-minute queue wait with the automatic storage retry code"],
   ] as const) {
     it(title, async () => {
-      const skill = await publish(true);
+      const skill = await publish(true), other = await publish();
       const { archive } = skill;
       const agent = await api("POST", `/companies/${company}/agents`, { name: "Writer " + number,
         role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "test-model" },
@@ -330,8 +387,8 @@ describe("skill package backpressure on the server", () => {
         }, { timeout: DEADLINE_MS }).toBe(true);
         const pending = await run();
         expect({ status: pending.status, error: pending.error }).toEqual({ status: "running", error: null });
-        // Even a reader of this very version must not hitch a ride on the run.
-        expect(await page(skill.version, AbortSignal.timeout(10_000))).toEqual({ status: 409, error: busy });
+        // The run's place beyond the limit opens none for a page that needs a read of its own.
+        expect(await page(other.version, AbortSignal.timeout(10_000))).toEqual({ status: 409, error: busy });
         if (outcome === "succeeded") refuseOnce = archive;
         if (outcome === "cancelled") await api("POST", "/heartbeat-runs/" + runId + "/cancel", {});
         if (outcome === "failed") {

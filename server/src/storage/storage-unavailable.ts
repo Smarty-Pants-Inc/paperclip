@@ -145,6 +145,36 @@ export function runSharedStorageWork<T>(work: () => Promise<T>): Promise<T> {
   return outageWaitScope.getStore() ? outageWaitScope.run({}, () => outageWaitOperation.run(null, work)) : outageWaitOperation.run(null, work);
 }
 
+/** One read that several callers wait for. No caller's stop ends it, and each caller hears that it waits for storage. */
+export function sharedStorageWait() {
+  type StorageWait = { purpose: string; waitedMs: number };
+  const callers = new Set<{ observer: StorageOutageWaitObserver; heard: StorageWait | null }>();
+  const observer: StorageOutageWaitObserver = {
+    waiting(wait) {
+      for (const caller of callers) { caller.heard = wait; notify(() => caller.observer.waiting(wait)); }
+    },
+    ended(wait) {
+      for (const caller of callers) if (caller.heard) { caller.heard = null; notify(() => caller.observer.ended(wait)); }
+    },
+  };
+  return {
+    run: <T>(work: () => Promise<T>): Promise<T> => outageWaitScope.getStore()
+      ? outageWaitScope.run({ observer }, () => outageWaitOperation.run(null, work)) : outageWaitOperation.run(null, work),
+    /** Returns the way out, for a caller that leaves or has its answer. */
+    join() {
+      const own = outageWaitScope.getStore()?.observer;
+      if (!own) return () => {};
+      const caller = { observer: own, heard: null as StorageWait | null };
+      callers.add(caller);
+      return () => {
+        if (!callers.delete(caller) || !caller.heard) return;
+        const heard = caller.heard;
+        notify(() => own.ended({ ...heard, recovered: false }));
+      };
+    },
+  };
+}
+
 export function endStorageOutageWaitOn(stop: AbortSignal): void {
   const current = outageWaitScope.getStore();
   if (current) outageWaitScope.enterWith({ ...current, stop: current.stop ? AbortSignal.any([current.stop, stop]) : stop });
