@@ -1271,6 +1271,7 @@ export const PERMISSION_KEYS = [
   // Fork: read (never change) another person's Mine inbox. Granted as data, never by default; only a
   // board user grants it. Unscoped (every member) or exactly { userId }; see inbox-read-grant-scope.ts.
   "inbox:read",
+  "run_slots:manage",
   "users:invite",
   "users:manage_permissions",
   "tasks:assign",
