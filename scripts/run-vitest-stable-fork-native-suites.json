@@ -116,5 +116,6 @@
   "server/src/services/native-runtime/pi-start-unanswered-message.fork.integration.test.ts",
   "server/src/services/native-runtime/second-start-after-fallen-opening.fork.integration.test.ts",
   "server/src/services/native-runtime/unheard-chat-messages.fork.integration.test.ts",
-  "server/src/services/native-runtime/retry-after-two-broken-turns.fork.integration.test.ts"
+  "server/src/services/native-runtime/retry-after-two-broken-turns.fork.integration.test.ts",
+  "server/src/services/native-runtime/second-start-on-another-server.fork.integration.test.ts"
 ]
