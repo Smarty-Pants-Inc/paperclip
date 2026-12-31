@@ -22,7 +22,7 @@ import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeHarnessBackupExpirationScope } from "../native-harness-backup-expiration-notifications.js";
-import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
+import { durableNativeHarnessStorage, UPLOAD_FAILED } from "./native-harness-backup-storage.js";
 import { isObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
 import type { StorageService } from "../../storage/types.js";
 import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
@@ -317,7 +317,7 @@ export function nativeHarnessBackupExpirationService(
         or(eq(nativeHarnessBackups.status, "retired"), lt(nativeHarnessBackups.createdAt, options.closedBefore))))
       .orderBy(asc(nativeHarnessBackups.id)).limit(options.maxEntries + 1);
     const assessments = await assessSessionRetention(db, candidates.slice(0, options.maxEntries)
-      .filter(candidate => candidate.survivingRunId && candidate.sessionId && !["retired", "pending", "superseded"].includes(candidate.status))
+      .filter(candidate => candidate.survivingRunId && candidate.sessionId && !["retired", "pending", "superseded", UPLOAD_FAILED].includes(candidate.status))
       .map(candidate => ({ key: candidate.id, scopeDigest: candidate.scopeDigest,
         identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null } })),
     { closedBefore: options.closedBefore, checkpoint: true });
@@ -334,7 +334,7 @@ export function nativeHarnessBackupExpirationService(
       }
       if (candidate.survivingRunId && !candidate.sessionId) continue;
       try {
-        if (candidate.status === "pending" || candidate.status === "superseded") {
+        if (candidate.status === "pending" || candidate.status === "superseded" || candidate.status === UPLOAD_FAILED) {
           if (await isObsoleteNativeHarnessBackup(db, candidate, options.closedBefore)) result.candidates++;
           continue;
         }
