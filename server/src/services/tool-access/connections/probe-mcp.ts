@@ -43,7 +43,7 @@ function sanitizeSuggestedServerName(raw: unknown): string | null {
 
 type ProbeDependencies = {
   assertRemoteEndpointAllowed: (config: Record<string, unknown>) => Promise<string>;
-  requestRemoteHttpEndpoint: (url: URL, init: RequestInit) => Promise<Response>;
+  requestRemoteHttpEndpoint: (url: URL, init: RequestInit, options?: { ownAddress?: boolean }) => Promise<Response>;
   discoverOAuthEndpoints: (
     connection: OAuthConnectionSettings,
     challenge?: string | null,
@@ -94,6 +94,7 @@ export function createGenericMcpProbe({
             { "MCP-Protocol-Version": protocolVersion, ...extraHeaders },
             { id, method, params },
           ),
+          { ownAddress: true },
         ),
       );
 
@@ -221,7 +222,7 @@ export function createGenericMcpProbe({
         headers: {},
         send: (init) =>
           withMcpConnectionFailure(() =>
-            requestRemoteHttpEndpoint(parsedEndpoint, init),
+            requestRemoteHttpEndpoint(parsedEndpoint, init, { ownAddress: true }),
           ),
       });
     } catch (error) {
