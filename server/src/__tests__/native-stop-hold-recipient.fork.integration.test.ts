@@ -223,6 +223,32 @@ describeAttentionEmbeddedPostgres("who receives a native Stop hold", () => {
     } }]);
   }
 
+  it.each([
+    ["Pause", "creator"],
+    ["Stop", "presser"],
+  ] as const)("after an unconfirmed Pi interrupt for %s, only the %s gets the fallback hold", async (way, recipient) => {
+    const { db } = h;
+    const f = await seed({ running: true });
+    // Start at the owning controller's fallback. Both actions recorded the same
+    // person Stop and owe the same board cancellation; only Pause names a tree hold.
+    const requestedAt = new Date().toISOString(), requestId = randomUUID();
+    await db.update(heartbeatRuns).set({ resultJson: {
+      personStop: { userId: f.presser, requestedAt },
+      personStopAttempts: [{ companyId: f.companyId, turnId: "turn-1", attemptId: randomUUID(),
+        state: "unconfirmed", fallback: "cancel_run", cancel: { requestId, userId: f.presser } }],
+      ...(way === "Pause" ? { treeHoldTurnStop: { holdId: randomUUID(), stoppedAt: requestedAt } } : {}),
+    } }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    const heartbeat = heartbeatService(db);
+    const run = await heartbeat.cancelRun(f.runId, "Cancelled by a board operator", {
+      cancellationRequestId: requestId, cancellationRequestedByUserId: f.presser,
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: f.presser },
+    });
+    expect(run?.status).toBe("cancelled");
+    await heartbeat.drainActiveRunExecutions();
+    await settle(f);
+    await f.check(f[recipient], recipient === "presser" ? "addressee" : "instigator");
+  });
+
   it("addresses only the Stop requester after recorded work, then only the reviewer", async () => {
     const f = await seed();
     await releaseStoppedRun(f);
