@@ -207,8 +207,8 @@ describe("a task on hold after a failed setup", () => {
       return failed;
     };
     /** One pass of the real sweep for this task, `minutes` from now. */
-    const sweep = async (minutes = 20, pacing = createAutomaticFollowUpPacing(), beforeWake?: () => Promise<unknown>) => {
-      const pass = assignedWorkSweep(db, { enqueueWakeup: async (...wake) => { await beforeWake?.(); return heartbeat.wakeup(...wake); }, pacing, now: () => new Date(Date.now() + minutes * 60_000) });
+    const sweep = async (minutes = 20, pacing = createAutomaticFollowUpPacing(), beforeWake?: () => Promise<unknown>, database = db) => {
+      const pass = assignedWorkSweep(database, { enqueueWakeup: async (...wake) => { await beforeWake?.(); return heartbeat.wakeup(...wake); }, pacing, now: () => new Date(Date.now() + minutes * 60_000) });
       const check = await pass.checkIssue({ companyId, issueId });
       // A continuation after a failed continuation is recorded first; the server's delivery worker then starts it.
       await deliverReconciledExecutions(db, heartbeat.wakeup);
@@ -521,6 +521,40 @@ describe("a task on hold after a failed setup", () => {
     }
     expect(await limit(), `a person was asked after ${tries} tries`).toBe(1);
     expect(tries).toBeLessThanOrEqual(10);
+  }, 180_000);
+
+  it("leaves a block that a person makes just before the task is handed over", async () => {
+    const f = await heldTask();
+    let atLimit = false, blocked = false;
+    // The sweep gives its place back when it hands a task over. The person's request arrives before its next transaction.
+    const pacing = createAutomaticFollowUpPacing();
+    const watched = { ...pacing, reserve: (at: Date) => {
+      const place = pacing.reserve(at);
+      return place.heldUntil ? place : { ...place, release: () => { atLimit = true; place.release(); } };
+    } };
+    const transaction = db.transaction.bind(db);
+    const raced = new Proxy(db, { get: (target, key, receiver) => key !== "transaction" ? Reflect.get(target, key, receiver)
+      : async (...args: Parameters<typeof transaction>) => {
+        if (atLimit && !blocked && (await f.task()).status !== "blocked") {
+          blocked = true;
+          await f.patch({ status: "blocked", unblockDescriptor: { owner: { userId }, action: "Choose the price list." } });
+        }
+        return transaction(...args);
+      } });
+    let hours = 0;
+    while (!blocked && hours < 80) {
+      hours += 4;
+      await f.sweep(hours * 60, watched, undefined, raced);
+      await f.later(4 * 60);
+    }
+    expect(blocked).toBe(true);
+    // The person's own block needs no card that asks a person to look at it.
+    expect(await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.status, "active")))).toEqual([]);
+    const count = (await f.runs()).length;
+    f.machines.available = true;
+    expect(await f.sweep((hours + 4) * 60)).toMatchObject({ outcome: "ok", verdict: { reason: "user_stop" } });
+    expect(await f.runs()).toHaveLength(count);
   }, 180_000);
 
   it("starts no second run beside a queued one", async () => {
