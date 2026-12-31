@@ -256,6 +256,8 @@ if (process.argv[2] === "--report-server") {
       await start(); await send("Prepare the garden."); await turn(0);
       return finish;
     }
+    const posted = async (live: Turn) => (await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.createdByRunId, live.run))
+      .orderBy(issueComments.createdAt)).map(reply => reply.body.replace(/ [0-9a-f-]{36}/, ""));
     async function settled() {
       await waitForCondition("all runs and deferred requests to settle", async () => {
         const busy = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, agentId),
