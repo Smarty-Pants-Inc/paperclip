@@ -545,6 +545,14 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             .where(and(eq(environmentLeases.id, lease.id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${ownership.token}`));
         }).catch(() => undefined); }, 30_000);
         let stopHandled = false;
+        const sandbox = target.runner;
+        // Fork: once the files are safe and the sandbox is still open, the conversation of the turn that broke off is recorded, too.
+        // When that fails it stays owed (broken-off-turn-work.fork.ts); it never takes the files down with it.
+        const recordConversation = () => recordBrokenOffTurn({ db, companyId: input.companyId, runId: input.runId,
+          providerLeaseId: lease.providerLeaseId!, remoteCwd, runner: sandbox, assertHeld: ownership.assertHeld }).catch(async error => {
+          logger.warn({ runId: input.runId, reason: brokenOffFailure(error) }, "the conversation of a turn that broke off could not be recorded; it is tried again");
+          await markBrokenOffOwed(db, input, brokenOffFailure(error)).catch(() => undefined);
+        });
         try {
           const opened = await input.environmentRuntime.resumeWorkspaceRecoveryLease({ source: input,
             leaseId: cleanupLease.id, environmentId: environment.id, ownership }).catch(error => {
@@ -624,6 +632,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             }
             await ownership.assertHeld();
             if (remoteCapture) {
+              // An unproven writer may still write. This sandbox is opened once more then, after its stop.
+              if (proof !== "needs_recapture") await recordConversation();
               clearInterval(keepalive); await renewal;
               const dispatch = { deadlineAt: performance.now() + 60_000 };
               const { pending, next } = await bookSavedStop(db, input, current!, source, cleanupLease, ownership.token, saved, proof);
@@ -665,13 +675,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               providerLeaseId: lease.providerLeaseId!, target, assertHeld: ownership.assertHeld });
           }
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
-          // Fork: the files are safe. The sandbox is still open, so the conversation of the turn that broke off is recorded, too.
-          // When that fails it stays owed (broken-off-turn-work.fork.ts); it never takes the files down with it.
-          await recordBrokenOffTurn({ db, companyId: input.companyId, runId: input.runId, providerLeaseId: lease.providerLeaseId!, remoteCwd,
-            runner: target.runner, assertHeld: ownership.assertHeld }).catch(async error => {
-            logger.warn({ runId: input.runId, reason: brokenOffFailure(error) }, "the conversation of a turn that broke off could not be recorded; it is tried again");
-            await markBrokenOffOwed(db, input, brokenOffFailure(error)).catch(() => undefined);
-          });
+          await recordConversation();
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
           const receipt = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
