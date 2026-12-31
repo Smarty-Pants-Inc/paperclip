@@ -401,6 +401,19 @@ async function hasPiMember(root: string, session: string) {
   return true;
 }
 
+/** Fork: compare only the measured prefix. Pi can append while the copy is in flight. */
+export async function holdsPiHistory(root: string, session: string, prefix: NonNullable<PiHistoryInput["prefix"]>) {
+  if (!await hasPiMember(root, session)) return false;
+  const file = await open(join(root, ...piMember(session)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size < prefix.bytes) return false;
+    const hash = createHash("sha256");
+    for await (const chunk of file.createReadStream({ autoClose: false, end: prefix.bytes - 1 })) hash.update(chunk as Buffer);
+    return hash.digest("hex") === prefix.sha256;
+  } finally { await file.close(); }
+}
+
 // Only a stable, readable copy with the correct thread can report this.
 // A foreign or unidentifiable header never authorizes a second transfer.
 export class IdlePiPrefixMismatch extends NativeHarnessSessionExportError {
