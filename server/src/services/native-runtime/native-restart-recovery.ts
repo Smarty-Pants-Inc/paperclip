@@ -255,12 +255,16 @@ export async function liveWarmSessionOwnerRetryAt(input: {
 export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
   finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
+  /** The named run's own saved suspension. Like a close record, it cannot release a later owner. */
+  hasSavedSuspension?: () => Promise<boolean>;
 }): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
   const { owner, now } = input;
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
-  if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
-  if (!warmSessionOwnerClosed(owner)) return null;
-  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  if (retryAt) {
+    if (!await input.hasSavedSuspension?.()) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  } else if (!warmSessionOwnerClosed(owner)) return null;
+  const { heldByRunId, heldByGeneration } = retryAt ? {} :
+    (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
   // No session outlives its run by more than its idle time and the margin for its close.
   const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
