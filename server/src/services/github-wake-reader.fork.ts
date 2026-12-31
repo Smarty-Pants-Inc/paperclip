@@ -77,20 +77,29 @@ const suitesPerCommit = 100;
 const runsPerSuite = 10;
 const maxNodes = 500_000;
 const maxAliases = 100;
+// Far below that limit GitHub stops working on a question by itself: every run
+// of every commit then comes back as RESOURCE_LIMITS_EXCEEDED. Asked on
+// December 31, 2026, it answered 5 commits with 100 suites each and 30 with
+// about 16, and refused 8 and 40. So 500 suites a question, however full.
+const maxSuites = 500;
 
 function* batches(questions: Iterable<Question>) {
   let batch: Question[] = [];
   let nodes = 0;
+  let suites = 0;
   for (const question of questions) {
     // Repository and pull/commit, then suites and the runs below each suite.
-    const cost = 2 + (question.watch.number ? 0 : suitesPerCommit * (1 + runsPerSuite));
-    if (batch.length >= maxAliases || nodes + cost > maxNodes) {
+    const own = question.watch.number ? 0 : suitesPerCommit;
+    const cost = 2 + own * (1 + runsPerSuite);
+    if (batch.length >= maxAliases || nodes + cost > maxNodes || suites + own > maxSuites) {
       yield batch;
       batch = [];
       nodes = 0;
+      suites = 0;
     }
     batch.push(question);
     nodes += cost;
+    suites += own;
   }
   if (batch.length) yield batch;
 }
