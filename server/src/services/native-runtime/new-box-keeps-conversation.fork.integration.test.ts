@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -65,18 +65,19 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
   /** The server's own periodic work, with every wait it recorded already over, until the message has its answer. */
   async function untilAnswered(ms = 150_000) {
     const answered = async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0;
-    for (const end = Date.now() + ms; Date.now() < end && !await answered();) {
-      const last = (await t.runs()).at(-1)!, later = new Date(Date.now() + 60 * 60_000);
-      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
-        .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
-      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-      await t.heartbeat.drainActiveRunExecutions();
-      await settleUnrecoverableExecutions(t.db, later);
-      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
-      await t.heartbeat.promoteDueScheduledRetries(later);
-      await t.drain();
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
+    for (const end = Date.now() + ms; Date.now() < end && !await answered();) await serverWorks();
+  }
+  async function serverWorks() {
+    const last = (await t.runs()).at(-1)!, later = new Date(Date.now() + 60 * 60_000);
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.drainActiveRunExecutions();
+    await settleUnrecoverableExecutions(t.db, later);
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.heartbeat.promoteDueScheduledRetries(later);
+    await t.drain();
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
 
   /** The person's message is answered in the same conversation: every turn known, every byte of its history there. */
@@ -218,7 +219,7 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
       manifest: { sourceProviderLeaseId: sourceProviderLeaseId!, runnerInstanceId: runnerInstanceId!, normalizedSessionId: normalizedSessionId! } });
     const row = (values: Record<string, unknown>) => t.db.update(environmentLeases).set(values).where(eq(environmentLeases.id, lease!.id));
     expect.soft(await allowed(), "the box as it was given up").toBe(true);
-    for (const failureReason of ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled"]) {
+    for (const failureReason of ["lease_fingerprint_mismatch", "lease_expired", "issue_terminal_done", "issue_terminal_cancelled", "pending_cleanup_retry"]) {
       await row({ failureReason });
       expect.soft(await allowed(), failureReason).toBe(true);
     }
@@ -240,6 +241,29 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
       eventType: "turn.started", createdAt: new Date(Date.parse(completedAt!) + 1) }).returning();
     expect.soft(await allowed(), "provider work after the save").toBe(false);
     await t.db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.id, work!.id));
+    // The cleanup's own try hides why the box was given up. What keeps a save back before that try is confirmed keeps it back after it.
+    const { nativeSessionId: _session, ...trying } = ended;
+    const [tries] = await t.db.insert(heartbeatRuns).values({ ...trying, status: "running", finishedAt: null }).returning();
+    const kept = (extra: Record<string, unknown>) => ({ metadata: { ...lease!.metadata, ...extra } });
+    for (const [what, values] of [
+      ["a run that tries the box once more", kept({ reusableSandboxKeptAfterReplacement: { disposition: "retire", triedBy: tries!.id } })],
+      ["a restore hold", kept({ workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", runId: run.id } })],
+      ["an open shutdown settlement", kept({ legacyShutdownWorkspaceSettlement: { state: "pending" } })],
+      ["a box that was never one to use again", { leasePolicy: "ephemeral" }],
+    ] as const) {
+      await row({ ...values, failureReason: "pending_cleanup_retry" });
+      expect.soft(await allowed(), what).toBe(false);
+      await row({ failureReason: lease!.failureReason, metadata: lease!.metadata, leasePolicy: lease!.leasePolicy });
+    }
+    await t.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, tries!.id));
+    await row({ failureReason: "pending_cleanup_retry" });
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: { ...run.runnerProfileJson, nativeWorkspaceSync: {
+      schema: "paperclip.native-workspace-sync/v3", state: "prepared", leaseId: lease!.id, providerLeaseId: lease!.providerLeaseId, descriptorSha256: "a".repeat(64),
+      baselineSha256: "b".repeat(64), workspaceId: randomUUID(), remoteCwd: "/workspace", resourceDisposition: "keep_running" } } }).where(eq(heartbeatRuns.id, run.id));
+    expect.soft(await allowed(), "files that were not fetched yet").toBe(false);
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: run.runnerProfileJson }).where(eq(heartbeatRuns.id, run.id));
+    expect.soft(await allowed(), "a stop by the cleanup, with nothing left to fetch").toBe(true);
+    await row({ failureReason: lease!.failureReason });
     expect.soft(await allowed(), "the box as it was given up, again").toBe(true);
   }
 
@@ -303,6 +327,95 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
     expect(leases.filter(lease => lease.providerLeaseId === box).map(lease => lease.heartbeatRunId), "no later run gets the first box").toEqual([first.id]);
     expect(leases.find(lease => lease.providerLeaseId === box)!.metadata).toHaveProperty(SUPERSEDED_REUSABLE_SANDBOX_KEY);
     expect(new Set(leases.map(lease => lease.providerLeaseId)).size, "one other box").toBe(2);
+  }, 280_000);
+
+  /** The provider refuses the first order to put a box away, for each box. The server's own next pass is its second try. */
+  function firstOrderRefused() {
+    const asked = new Map<string, number>();
+    t.provider.destroyOnlyStops = true;
+    t.provider.before = async (method, box) => {
+      if (method !== "environmentDestroyLease") return;
+      asked.set(box!, (asked.get(box!) ?? 0) + 1);
+      if (asked.get(box!) === 1) throw new Error("destroy refused");
+    };
+    return asked;
+  }
+  const leaseOf = async (box: string) => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, box))
+    .orderBy(desc(environmentLeases.createdAt)).limit(1))[0]!;
+  /** The wait before the second try is over, and the server's own pass makes it. */
+  async function secondTry(...boxes: string[]) {
+    for (const box of boxes) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` })
+      .where(eq(environmentLeases.providerLeaseId, box));
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    for (const box of boxes) expect(await leaseOf(box), "the second try is confirmed").toMatchObject({ status: "expired", cleanupStatus: "success",
+      failureReason: "pending_cleanup_retry", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+  }
+
+  boxIt("keeps the conversation when the provider refused to put its box away and the server's second try stopped it", async () => {
+    const asked = firstOrderRefused(), first = await cutTurnGivenUp(), [box] = t.boxes.keys();
+    expect(await leaseOf(box!), "the first order was refused").toMatchObject({ status: "pending_cleanup", failureReason: "paperclip_runner_destroy_after_turn" });
+    await secondTry(box!);
+    expect(asked.get(box!)).toBe(2);
+    await onlyAFinalStopLetsTheSaveGo(first);
+    await expectSameConversation(first);
+  }, 280_000);
+
+  // A change of the settings ends no box by itself: a task's old box is put away when a start in its folder finds that it no longer fits.
+  boxIt.each([["each in its own folder", false, false], ["each in its own folder, and no start gets a new box before the second try", false, true],
+    ["both in one folder", true, false]])(
+    "keeps the conversations of two tasks after the settings changed and the first order for every box was refused: %s", async (_how, oneFolder, noNewBox) => {
+    const answered = async (task: string, words: string) => {
+      t.workOn(task);
+      await t.say(words);
+      const last = (await t.drain()).at(-1)!;
+      expect(last.status, `${words}: ${last.error}`).toBe("succeeded");
+      await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, last.id)))
+        .map(row => row.status), { timeout: 60_000 }).toEqual(["current"]);
+      return last;
+    };
+    const first = await answered(t.issueId, "Check March."), other = randomUUID();
+    const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    await t.db.insert(issues).values({ id: other, companyId: t.companyId, title: "Another matter", status: "in_progress", priority: "medium",
+      assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner, ...(oneFolder ? { projectId: task!.projectId,
+        executionWorkspaceId: task!.executionWorkspaceId, executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: task!.executionWorkspaceSettings } : {}) });
+    const idle = () => closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    await idle();
+    const second = await answered(other, "Another matter.");
+    await idle();
+    const old = [...t.boxes.keys()];
+    expect(old).toHaveLength(oneFolder ? 1 : 2);
+
+    const asked = firstOrderRefused();
+    await changeEnvironment();
+    const WORDS_OF_OTHER = "And the other matter too.";
+    if (noNewBox) {
+      t.provider.create = () => true;
+      for (const [id, words] of [[t.issueId, WORDS], [other, WORDS_OF_OTHER]] as const) { t.workOn(id); await t.say(words); await t.drain(); }
+      expect(await t.heard(WORDS) + await t.heard(WORDS_OF_OTHER), "no start got a box").toBe(0);
+      await secondTry(...old);
+      t.provider.create = undefined;
+      // One more message to each task.
+      for (const id of [t.issueId, other]) { t.workOn(id); await t.say("Are you there?"); await t.drain(); await idle(); }
+    } else {
+      await answered(t.issueId, WORDS);
+      process.stdout.write(`ORDERS ${JSON.stringify([...asked.values()])} of ${old.length} old boxes\n`);
+      await secondTry(...asked.keys());
+      // One of the two at a time: the server has let the first task's session go.
+      await idle();
+      t.workOn(other);
+      await t.say(WORDS_OF_OTHER);
+    }
+    for (const end = Date.now() + 120_000; Date.now() < end && !(await t.heard(WORDS) && await t.heard(WORDS_OF_OTHER));) await serverWorks();
+    await t.drain();
+    const turns = await t.turns(), runs = await t.runs();
+    const seen = runs.map(run => `${run.issueId === other ? "other" : "first"} ${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${run.error ?? ""}`).join("\n");
+    process.stdout.write(`SETTINGS ${_how}: ${JSON.stringify(turns.map(({ thread, before }) => ({ thread, before })))}\n${seen}\n`);
+    for (const [run, words, title] of [[first, WORDS, "the first task"], [second, WORDS_OF_OTHER, "the other task"]] as const) {
+      expect.soft(await t.heard(words), `${title} is heard once\n${seen}`).toBe(1);
+      expect.soft(runs.filter(row => row.issueId === run.issueId).at(-1)!.nativeSessionId, `${title}\n${seen}`).toBe(run.nativeSessionId);
+      expect.soft(turns.find(turn => turn.text!.includes(words))?.before, `${title} knows the turn before`).toBe(1);
+    }
   }, 280_000);
 
   boxIt("keeps the box of a turn that the provider ended when only that box holds the turn", async () => {
