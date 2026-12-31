@@ -330,16 +330,17 @@ Returns recent run history for the routine. Defaults to 50 most recent runs.
 
 ## Agent Access Rules
 
-Agents can read all routines in their company. They can create routines assigned to themselves, and manage those and the routines that the person who directed their run is responsible for ("the person's" below):
+Agents can read all routines in their company. They can create routines assigned to themselves, and manage those and the routines that the person who directed their run is responsible for ("the person's" below). When that person is a viewer, the agent can only read.
 
 | Operation | Agent | User |
 |-----------|-------|-------|
 | List / Get | ✅ any routine | ✅ |
-| Create | ✅ own only | ✅ |
-| Update / activate | ✅ own, or the person's | ✅ |
-| Add / update / delete triggers | ✅ own, or the person's | ✅ |
+| Create | ✅ own only; hand it to another agent afterwards | ✅ |
+| Update | ✅ own, or the person's | ✅ |
+| Activate, or change the schedule | ✅ own, or the person's if they may assign work | ✅ |
+| Add / update / delete triggers | ✅ own, or the person's if they may assign work | ✅ |
 | Rotate trigger secret | ✅ own, or the person's | ✅ |
-| Manual run | ✅ own, or the person's | ✅ |
+| Manual run | ✅ own, or the person's if they may assign work | ✅ |
 | Reassign to another agent | ✅ only the person's, if they may assign work | ✅ |
 
 ## Routine Lifecycle

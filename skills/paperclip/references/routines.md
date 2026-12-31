@@ -50,7 +50,7 @@ POST /api/companies/{companyId}/routines
 |-------|----------|-------|
 | `title` | yes | Max 200 chars |
 | `description` | no | Human-readable description of the routine |
-| `assigneeAgentId` | yes | Agents: must be themselves |
+| `assigneeAgentId` | yes | Agents: must be themselves. For another agent, create it with yourself, then hand it over; see [Updating a Routine](#updating-a-routine) |
 | `projectId` | yes | |
 | `goalId` | no | Inherited by run issues |
 | `parentIssueId` | no | Run issues become children of this issue |
@@ -156,11 +156,12 @@ When a person asks you to start a routine from an event in another app, add the 
 ```json
 {
   "kind": "webhook",
-  "signingMode": "hmac_sha256",
-  "replayWindowSec": 300
+  "signingMode": "app_webhook",
+  "enabled": false
 }
 ```
 
+- `enabled`: `false` keeps the webhook off until a person presses Resume. Leave it out only when your own script or build sends the event and no person asked you for it; the webhook then accepts events at once.
 - `signingMode`: use `app_webhook`, also for GitHub. It writes the event's contents into the task that the routine's agent gets; `bearer` (the default), `hmac_sha256` and `github_hmac` do not. The app sends `Authorization: Bearer <secret>` or signs the body with the secret in `X-Hub-Signature-256`. Only an app that can do neither and signs with `X-Paperclip-Timestamp` and `X-Paperclip-Signature` needs `hmac_sha256`. Agents can only create authenticated webhook triggers.
 - `replayWindowSec`: 30-86400 (default 300)
 - Response includes the webhook URL (`publicId`-based) and the signing secret
