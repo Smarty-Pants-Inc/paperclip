@@ -1249,6 +1249,78 @@ const wait = setInterval(() => {
       digest: `sha256:${createHash("sha256").update("").digest("hex")}`, byteCount: 0 });
   }, 200_000);
 
+  boxIt.each(["while its log closes", "between two refused writes"])("lets a person's Stop end a run whose wait for the owner is over, though the Stop broke off after its request (%s)", async when => {
+    await setup(false);
+    const { db } = t, peer = await t.otherServer();
+    await t.say("Check March.", {}, peer.wakeup);
+    const [first] = await t.drain();
+    expect(first!.status, first!.error ?? "").toBe("succeeded");
+    expect(peer.child.kill("SIGSTOP")).toBe(true); // It keeps the conversation past the bound.
+    let second!: Awaited<ReturnType<typeof row>>;
+    try {
+      await t.say(WORDS, { debug: { providerTrace: "raw" } });
+      second = (await t.drain())[1]!;
+      const { failureDetail } = await finalization(second.id);
+      expect(failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
+      const { since } = failureDetail!.waitingForOwner as { since: string }, past = new Date(Date.now() - 601_000).toISOString();
+      await db.update(nativeRunFinalizations).set({ failureDetail: sql`replace(${nativeRunFinalizations.failureDetail}::text, ${since}, ${past})::jsonb`,
+        recoveryHistory: sql`replace(${nativeRunFinalizations.recoveryHistory}::text, ${since}, ${past})::jsonb` }).where(eq(nativeRunFinalizations.runId, second.id));
+      // The database refuses the Stop's second write, once. Until then it also refuses the run's failure.
+      const id = sql.raw(second.id);
+      await db.execute(sql`drop function if exists break_stop() cascade`);
+      await db.execute(sql`drop function if exists refuse_failure() cascade`);
+      await db.execute(sql`drop sequence if exists stop_broken`);
+      await db.execute(sql`drop sequence if exists failure_refused`);
+      await db.execute(sql`create sequence stop_broken`);
+      await db.execute(sql`create sequence failure_refused`);
+      await db.execute(sql`create function break_stop() returns trigger language plpgsql as $$
+        begin if nextval('stop_broken') = 1 then raise exception 'stop broke off'; end if; return new; end $$`);
+      await db.execute(sql`create trigger break_stop before update on heartbeat_runs for each row when (new.id = '${id}' and new.status = 'running'
+        and old.result_json->'executionCancellation'->>'state' = 'requested' and not old.result_json ? 'cancellation' and new.result_json ? 'cancellation')
+        execute function break_stop()`);
+      await db.execute(sql`create function refuse_failure() returns trigger language plpgsql as $$
+        begin if not (select is_called from stop_broken) then perform nextval('failure_refused'); raise exception 'status commit refused'; end if; return new; end $$`);
+      await db.execute(sql`create constraint trigger refuse_failure after update on heartbeat_runs deferrable initially deferred
+        for each row when (new.id = '${id}' and old.status = 'running' and new.status = 'failed') execute function refuse_failure()`);
+      const called = async (name: string) => (await db.execute<{ is_called: boolean }>(sql`select is_called from ${sql.raw(name)}`))[0]!.is_called;
+      const stops = () => t.heartbeat.cancelRun(second.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } })
+        .then(run => `answered ${run?.status}`, () => "broke off");
+      let stop: string | undefined;
+      if (when === "while its log closes") beforePut = async (path, bytes) => {
+        if (stop || !path.endsWith(`/${second.id}/head.json`) || path.includes("trace") || !JSON.parse(bytes.toString()).closed) return;
+        stop = "sent";
+        stop = await stops();
+      };
+      await startsAgain(second.id);
+      if (when === "between two refused writes") {
+        await expect.poll(() => called("failure_refused"), { timeout: 60_000, interval: 20 }).toBe(true);
+        stop = await stops();
+      }
+      await t.heartbeat.drainActiveRunExecutions();
+      expect(stop).toBe("broke off");
+      expect(await called("stop_broken")).toBe(true);
+    } finally { peer.child.kill("SIGCONT"); }
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, second.id));
+    expect(events.some(event => event.payload?.code === "native_warm_owner_handover_timeout"), "the executor gave the wait up").toBe(true);
+    expect.soft(await row(second.id)).toMatchObject({ status: "cancelled", errorCode: "cancelled" });
+    expect.soft((await db.select().from(issues).where(eq(issues.id, t.issueId)))[0]).toMatchObject({ executionRunId: null, checkoutRunId: null });
+    expect.soft((await db.select().from(providerTraceRecords).where(eq(providerTraceRecords.runId, second.id)))[0]).toMatchObject({ status: "incomplete", reason: "cancelled" });
+    expect.soft(await db.$count(agentWakeupRequests, eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${second.id}`)), "nothing goes back in line").toBe(0);
+    expect(await t.heard(WORDS)).toBe(0);
+    // The task is free: once the owner is back and has closed the conversation, her next message is answered.
+    await expect.poll(async () => (await finalization(first!.id)).failureDetail, { timeout: 45_000 }).toMatchObject({ warmSessionClosed: {} });
+    await startWorkers();
+    await expect.poll(async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, second.id)))[0]?.status,
+      { timeout: 90_000, interval: 250 }).toBe("released");
+    expect(await t.runs(), "nothing starts by itself").toHaveLength(2);
+    const next = `Use invoice ${randomUUID()}.`;
+    await t.say(next);
+    await t.drain();
+    await turnEnds((await t.runs())[2]!.id);
+    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "cancelled", "succeeded"]);
+    expect(await t.heard(next)).toBe(1);
+  }, 260_000);
+
   boxIt("looks ever more rarely for the end of a trace whose server died with it open, and says why it is open", async () => {
     await setup(false);
     const { db } = t, peer = await t.otherServer();
