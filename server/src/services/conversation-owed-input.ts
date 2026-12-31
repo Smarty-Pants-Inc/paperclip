@@ -1,8 +1,10 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { textAsUuid } from "../database-id-filter.js";
+import { nativeTurnWorkSql } from "./pre-dispatch-execution-evidence.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
-import { authoredReportReplySql, reportRunNamesSql } from "./queued-comment-delivery.js";
+import { authoredReportReplySql, firstTurnJoinAnsweredSql, reportRunNamesSql } from "./queued-comment-delivery.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
@@ -85,8 +87,10 @@ function personRequestedAfter() {
  * Ordinary person comments have a null generation; generated session context
  * has a generation and must not be mistaken for new input. Select the newest
  * eligible person comment and only its explicitly linked opening before checking
- * receipts: settling the steer must not revive unrelated older comments. With `answeredBy`, only that run's replies count. */
-export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string, answeredBy?: string) {
+ * receipts: settling the steer must not revive unrelated older comments. With `answeredBy`, only that run's replies count.
+ * `joinedAtDailyCap`: only a reply of this agent's own run that received the message answers it. */
+export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[],
+  through?: Date, only?: string, answeredBy?: string, joinedAtDailyCap = false) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
   const openedRun = sql`(answer_run.context_snapshot->>'wakeCommentId' = person.id::text
     or coalesce(jsonb_typeof(answer_run.context_snapshot->'carriedQuestionCommentIds') = 'array'
@@ -121,6 +125,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
           where reply.company_id = person.company_id and reply.issue_id = person.issue_id
             and reply.author_type = 'agent' and reply.deleted_at is null and btrim(reply.body) <> ''
             ${answeredBy ? sql`and answer_run.id = ${answeredBy}::uuid` : sql``}
+            ${joinedAtDailyCap ? sql`and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id` : sql``}
             and reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
             and reply.created_at > person.created_at
             and coalesce(reply.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
@@ -188,7 +193,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                   where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
                     or (${openedRun} and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))), true)
                 and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
-                  or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
+                  ${joinedAtDailyCap ? sql`` : sql`or (not ${runReceived(null)} and ${personRequestedAfter()})`})) end)
             ${only ? sql`and not coalesce(answer_run.status = 'failed'
               and answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary'
               and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
@@ -214,29 +219,116 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
 export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [row] = await db.select({ issueId: issues.id, userId: issues.conversationUserId,
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
+    broke: sql<boolean>`${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')`,
+    opened: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentIds'`,
+    inbound: sql<boolean>`exists (select 1 from agent_wakeup_requests w where w.id = ${heartbeatRuns.wakeupRequestId}
+      and w.company_id = ${heartbeatRuns.companyId} and w.idempotency_key like 'chat-inbound:%')`,
     carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'` })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-      sql`(${heartbeatRuns.contextSnapshot}->>'wakeCommentId' is not null
-        or (jsonb_typeof(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') = 'array'
-          and jsonb_array_length(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') > 0))`,
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
-      sql`exists (select 1 from heartbeat_run_events en
+      // A turn that failed reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
+      // But the planned retry of such a turn, as after a full provider, begins with that opening again.
+      sql`(((${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted')
+          or ${heartbeatRuns.contextSnapshot}->'wakeCommentIds'->1 is not null) and jsonb_path_exists(${heartbeatRuns.resultJson},
+          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")') and not exists (select 1 from heartbeat_runs planned
+            where planned.company_id = ${heartbeatRuns.companyId} and planned.retry_of_run_id = ${heartbeatRuns.id}
+              and planned.scheduled_retry_at is not null and planned.status in ('scheduled_retry', 'queued', 'running')))
+        or exists (select 1 from heartbeat_run_events en
         where en.company_id = ${heartbeatRuns.companyId} and en.run_id = ${heartbeatRuns.id} and en.event_type = 'item.started'
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
-          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged')`));
+          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged'))`));
   if (!row?.userId) return null;
-  const carried = Array.isArray(row.carried) ? row.carried.filter((id): id is string => typeof id === "string") : [];
-  const candidates = [row.commentId, ...carried].filter((id): id is string => typeof id === "string" && isUuidLike(id));
-  for (const commentId of [...new Set(candidates)]) {
-    const owed = await conversationOwedInputs(db, companyId, [row.issueId], undefined, commentId);
-    if (owed.has(row.issueId)) return { issueId: row.issueId, userId: row.userId, commentId };
-  }
-  return null;
+  // A second turn may itself have opened with several messages. Keep them together for
+  // the debt check even when that turn ended silently or the person interrupted it.
+  const all = row.broke || (Array.isArray(row.opened) && row.opened.length > 1);
+  const candidates = [row.commentId, all ? row.opened : null, row.carried].flat()
+    .filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  const commentIds = await unansweredHandedInputs(db, companyId, row.issueId, candidates);
+  const commentId = candidates.find(id => commentIds.includes(id));
+  return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId,
+    commentIds: all ? commentIds : [commentId] } : null;
 }
+
+/** A continuation can lose its input IDs during setup. Inherit only from
+ * the nearest named input on its own retry path, never from a sibling run
+ * in the chat. UNION on IDs also stops a malformed cycle. */
+function dailyCapInput(id: ReturnType<typeof sql>) {
+  const parent = sql`coalesce(answer_run.retry_of_run_id,
+    ${textAsUuid(sql`answer_run.context_snapshot#>>'{nativeStatusRetry,sourceRunId}'`)})`;
+  const continues = sql`(${parent} is not null and not ${runReceived(null)}
+    and answer_run.context_snapshot->>'interactionId' is null
+    and answer_run.context_snapshot->>'wakeReason' is distinct from 'chat_task_completed')`;
+  const sameChat = sql`answer_run.company_id = turn.company_id and answer_run.agent_id = turn.agent_id
+    and coalesce(answer_run.context_snapshot->>'issueId', answer_run.context_snapshot->>'taskId') = turn.context_snapshot->>'issueId'`;
+  // Taking a queued message into a task report does not deliver it if
+  // the report failed or posted no answer. The drain gives it another run.
+  const received = sql`(${runReceived(id)} and ${firstTurnJoinAnsweredSql({
+    id: sql`answer_run.id`, companyId: sql`answer_run.company_id`, agentId: sql`answer_run.agent_id`,
+    contextSnapshot: sql`answer_run.context_snapshot`, finishedAt: sql`answer_run.finished_at`,
+    resultJson: sql`answer_run.result_json`, status: sql`answer_run.status`, nativeIssueId: sql`answer_run.native_issue_id`,
+  }, textAsUuid(id))})`;
+  return sql`(${received} or (${continues} and exists (
+    with recursive previous(id) as (
+      select ${parent}
+      union
+      select ${parent} from previous join heartbeat_runs answer_run on answer_run.id = previous.id
+        where ${sameChat} and ${continues}
+    )
+    select 1 from previous join heartbeat_runs answer_run on answer_run.id = previous.id
+      where ${sameChat} and ${received})))`;
+}
+
+/** What the daily limit gives back when it cancels this run: the messages it carried that had joined an earlier turn,
+ * which ended without answering them, and that no later turn worked on. A message that opened that turn stays with it: no
+ * record says whether a later turn did its work, and doing it twice is worse. `held` is on another live run, whatever its
+ * part in that turn. */
+export async function handedInputsAtDailyCap(db: Pick<Db, "select" | "execute">, companyId: string, agentId: string,
+  issueId: string, runId: string) {
+  const received = dailyCapInput(sql`given.key`);
+  const handedBack = await db.execute<{ id: string; joined: boolean; held: boolean; sent: boolean }>(sql`
+    select distinct given.key as id,
+      coalesce(turn.result_json->'queuedSteeringAcknowledgements'->given.key->>'status' = 'acknowledged', false) as joined,
+      exists (select 1 from heartbeat_runs answer_run
+        where answer_run.company_id = turn.company_id and answer_run.agent_id = turn.agent_id
+          and coalesce(answer_run.context_snapshot->>'issueId', answer_run.context_snapshot->>'taskId') = ${issueId}
+          and answer_run.status in ('queued', 'running', 'scheduled_retry') and ${received}) as held,
+      exists (select 1 from heartbeat_runs answer_run
+        where answer_run.company_id = turn.company_id and answer_run.agent_id = turn.agent_id
+          and coalesce(answer_run.context_snapshot->>'issueId', answer_run.context_snapshot->>'taskId') = ${issueId}
+          and answer_run.id <> turn.id and answer_run.created_at >= turn.created_at
+          and ${received}
+          and (answer_run.status = 'succeeded' or ${nativeTurnWorkSql("answer_run")}
+            -- A legacy adapter (notably HTTP) need not emit an invocation event.
+            -- Once started, require positive evidence it failed before doing work.
+            or (answer_run.runtime_mode = 'legacy' and answer_run.started_at is not null
+              and answer_run.result_json->>'timeoutSource' is distinct from 'heartbeat_daily_cap_gate'
+              and answer_run.result_json#>'{executionRecovery,providerWorkStarted}' is distinct from 'false'::jsonb))) as sent
+    from heartbeat_runs turn
+    cross join lateral jsonb_each(case when jsonb_typeof(turn.result_json->'steeredWakeReleases') = 'object'
+      then turn.result_json->'steeredWakeReleases' else '{}'::jsonb end) given
+    where turn.company_id = ${companyId} and turn.agent_id = ${agentId} and turn.context_snapshot->>'issueId' = ${issueId}
+      and turn.result_json ? 'steeredWakeReleases'
+      and given.value->'personStop' is null and given.value->'card' is null
+      and exists (select 1 from agent_wakeup_requests receipt where receipt.company_id = turn.company_id
+        and receipt.agent_id = turn.agent_id and receipt.idempotency_key = 'conversation-comment:' || given.key)
+      and exists (select 1 from heartbeat_runs answer_run where answer_run.id = ${runId}
+        and answer_run.company_id = turn.company_id and answer_run.agent_id = turn.agent_id and ${received})`);
+  const valid = handedBack.filter(row => isUuidLike(row.id));
+  const owed: string[] = [];
+  for (const row of valid) {
+    if (!row.joined || row.held || row.sent) continue;
+    if ((await conversationOwedInputs(db, companyId, [issueId], undefined, row.id, undefined, true)).has(issueId)) owed.push(row.id);
+  }
+  return { held: valid.filter(row => row.held).map(row => row.id), owed: await inSavedOrder(db, companyId, issueId, owed) };
+}
+
+/** A chat message's own request that the drain can start. Parked input is not one: only a later run's opening takes it. */
+export const runnableChatWake = sql`${agentWakeupRequests.idempotencyKey} like 'conversation-comment:%'
+  and ${agentWakeupRequests.payload}->>'preDispatchInputOnly' is distinct from 'true'`;
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[], answeredBy?: string) {
   const owed: string[] = [];

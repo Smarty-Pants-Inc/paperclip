@@ -55,7 +55,7 @@ async function undeliveredCommentIds(
   const valid = new Set(comments.map(comment => comment.id));
   if (valid.size === 0) return [];
   const validIdsCsv = [...valid].join(",");
-  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown }>(sql`
+  const previous = await db.execute<{ wakeCommentId: string | null; wakeCommentIds: unknown; givenBack: Record<string, unknown> | null }>(sql`
     with candidate_runs as materialized (
       select
         id, company_id, agent_id, runtime_mode, status, started_at, error_code, result_json, context_snapshot
@@ -72,7 +72,8 @@ async function undeliveredCommentIds(
     )
     select
       ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' as "wakeCommentId",
-      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds"
+      ${heartbeatRuns.contextSnapshot}->'wakeCommentIds' as "wakeCommentIds",
+      ${heartbeatRuns.resultJson}->'steeredWakeReleases' as "givenBack"
     from candidate_runs as heartbeat_runs
     where ${heartbeatRuns.companyId} = ${companyId}::uuid
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
@@ -92,11 +93,9 @@ async function undeliveredCommentIds(
           and pause_handback.status = 'deferred_issue_execution'
           and coalesce(pause_handback.payload->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb)
   `);
-  for (const row of previous) {
-    if (typeof row.wakeCommentId === "string") valid.delete(row.wakeCommentId);
-    if (Array.isArray(row.wakeCommentIds)) {
-      for (const id of row.wakeCommentIds) if (typeof id === "string") valid.delete(id);
-    }
+  for (const row of previous) for (const id of [row.wakeCommentId, ...(Array.isArray(row.wakeCommentIds) ? row.wakeCommentIds : [])]) {
+    // A message the run's end gave back to its wake was not delivered by this run.
+    if (typeof id === "string" && !row.givenBack?.[id]) valid.delete(id);
   }
   if (valid.size === 0) return [];
   const firstTurn = await firstTurnDeliveredCommentIds(db, { companyId, issueId, agentId, commentIds: [...valid] });

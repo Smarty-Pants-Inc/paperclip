@@ -1320,6 +1320,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        * (`lockNativeExecutionLeaseForReacquire`), so exactly one side wins.
        */
       onlyWhileNativeLeaseLapsed?: true;
+      /** Settle the wake only if this queued cancellation wins, before releasing the transaction. */
+      onQueuedCancellation?: (tx: Db, cancelled: HeartbeatRun) => Promise<void>;
       rowFenceAttempts?: number;
     },
   ) {
@@ -1426,8 +1428,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
           .for("update");
       }
-      return previousStatus && legacyTerminalization
-        ? terminalizeLegacyExecution({
+      const changed = previousStatus && legacyTerminalization
+        ? await terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
             status,
@@ -1442,7 +1444,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
             ],
           })
-        : writer
+        : await writer
             .update(heartbeatRuns)
             .set({
               status,
@@ -1493,6 +1495,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
             });
+      if (changed && status === "cancelled" && previousStatus?.status === "queued") {
+        await options?.onQueuedCancellation?.(writer, changed);
+      }
+      return changed;
     });
     // Legacy terminalization takes the task row under a short lock_timeout so
     // it never queues behind a slow task writer. Losing that race rolls back

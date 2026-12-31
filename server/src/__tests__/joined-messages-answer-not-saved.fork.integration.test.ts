@@ -125,11 +125,12 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
         for (;;) {
           const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"))).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
           if (!run) return order;
-          const name = names.get(String(run.contextSnapshot?.wakeCommentId))!;
-          order.push(name);
+          // One turn can begin with several messages.
+          const begun = (run.contextSnapshot?.wakeCommentIds as string[]).map(id => names.get(id)!);
+          order.push(...begun);
           await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date(), nativeIssueId: issueId, runtimeMode: "native", contextSnapshot: {
             ...run.contextSnapshot, conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, run.id));
-          await saves(run.id, [name]);
+          await saves(run.id, begun);
           await release(db, run.id);
         }
       } };

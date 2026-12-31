@@ -314,7 +314,8 @@ if (process.argv[2] === "--report-server") {
         expect((await queue()).entries[0].comment.id).toBe(sent[0]);
         const waiting = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")));
-        expect(new Set(waiting.map(wake => wake.payload?.commentId))).toEqual(new Set(sent));
+        // All on one request, so that one next turn answers them.
+        expect(waiting.map(wake => (wake.payload?._paperclipWakeContext as { wakeCommentIds: string[] }).wakeCommentIds)).toEqual([sent]);
         expect(turns).toHaveLength(1);
         // Nothing may stay waiting for a later case's dispatcher to start.
         await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(eq(agentWakeupRequests.agentId, agentId));
