@@ -166,6 +166,8 @@ function endsHerStart(task: Task, { status, assigneeAgentId, blockedByIssueIds, 
   if (next === "cancelled") return true;
   if (waits === "answer" && next === "todo" && !handedOn) return true;
   if (ownRun) return waits === "answer" && ["backlog", "blocked"].includes(String(next));
+  // Handed on by another run, the task leaves the start behind.
+  if (handedOn) return true;
   return ["done", "backlog", "blocked"].includes(String(next)) || Boolean(blockedByIssueIds?.length) || givenBack === true;
 }
 

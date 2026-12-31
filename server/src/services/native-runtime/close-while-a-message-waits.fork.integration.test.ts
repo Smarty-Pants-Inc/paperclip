@@ -110,7 +110,8 @@ describeEmbeddedPostgres("a run that closes another task on which a person's mes
   }, 240_000);
 
   // A request that hands the task over stops the task's own run before the change is saved. When the change is refused, that run must go on.
-  boxIt.each([["another agent", "hands the task over and cancels it", "a message waits", 409, { status: "cancelled" }],
+  boxIt.each([["another agent", "hands the task over", "a message waits", 409, {}],
+    ["another agent", "hands the task over and cancels it", "a message waits", 409, { status: "cancelled" }],
     ["another agent", "hands the task over and cancels it", "nobody waits", 200, { status: "cancelled" }],
     ["the person herself", "hands the task over and cancels it", "a message waits", 200, { status: "cancelled" }]] as const)(
     "%s %s in one request while its own run is at work and %s: %i", async (who, _what, waits, answer, body) => {
