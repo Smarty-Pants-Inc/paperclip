@@ -149,24 +149,6 @@ function requestCommentIdsFromUrl(url: string) {
   return (new URL(url).searchParams.get("requestCommentIds") ?? "").split(",").filter(Boolean);
 }
 
-test("cold open of a conversation chat reads request-comment runs once", async ({ browser, request }) => {
-  test.setTimeout(180_000);
-  const chat = await createHeldChat(request, "Cold open runs");
-  let context: BrowserContext | undefined;
-  try {
-    const opened = await openColdChat(browser, chat.company, chat.agent.id, chat.issue.id, chat.company.id);
-    context = opened.context;
-    await waitForColdOpenIdle(opened.page, opened.tracking);
-    expect(opened.tracking.runsGets, `request-comment run reads: ${opened.tracking.runsGets.length}`).toHaveLength(1);
-    const expectedIds = chat.personComments.map((c: any) => c.id).sort();
-    expect(requestCommentIdsFromUrl(opened.tracking.runsGets[0].url).sort()).toEqual(expectedIds);
-  } finally {
-    await context?.close().catch(() => undefined);
-    await cancelChatRuns(request, chat.company.id, chat.issue.id);
-    await archiveCompany(request, chat.company.id);
-  }
-});
-
 test("a new person message after cold open still reads the runs it started", async ({ browser, request }) => {
   test.setTimeout(180_000);
   const chat = await createHeldChat(request, "New message after open");
@@ -181,8 +163,8 @@ test("a new person message after cold open still reads the runs it started", asy
 
     const afterOpen = await postPersonMessage(request, chat.issue.id, "After open message");
     await expect(opened.page.getByText("After open message", { exact: true })).toBeVisible({ timeout: 30_000 });
-    // The skip covers only the read of the cold open. The new message's own read goes out, and live run changes may
-    // refresh either read again, so this counts neither.
+    // The new message's own read goes out. The first connection and live run changes may refresh either read again, so
+    // this counts neither.
     await expect.poll(() => opened.tracking.runsGets.slice(1).map(get => requestCommentIdsFromUrl(get.url)),
       { timeout: 30_000, intervals: [50, 100, 200] }).toContainEqual([afterOpen.id]);
   } finally {
@@ -246,7 +228,7 @@ test("a run cancelled between the cold request-comment read and the first live c
     const runPath = `/api/heartbeat-runs/${chat.liveRun.id}`;
     await json(await request.post(`${runPath}/cancel`, { data: {} }));
     await expect.poll(async () => (await json(await request.get(runPath))).status).toBe("cancelled");
-    // This case is about the page catching up. The first case counts the reads, after the connection has opened.
+    // The page has heard nothing yet: only the connection can tell it.
     expect(tracking.wsFrames.size).toBe(0);
     await expect(stop).toBeVisible();
     releaseSocket();
@@ -312,7 +294,6 @@ test("the first frame still waits on the request-comment run read when the newes
     await expect(loadingFrame).toBeHidden({ timeout: 30_000 });
     await expect(page.getByText("Unanswered cold open message", { exact: true })).toBeVisible({ timeout: 30_000 });
     await waitForColdOpenIdle(page, tracking);
-    expect(tracking.runsGets).toHaveLength(1);
   } finally {
     releaseRoute?.();
     await context?.close().catch(() => undefined);

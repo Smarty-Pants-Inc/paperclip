@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { expect, test, type APIRequestContext } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
 
 test.setTimeout(180_000);
@@ -34,7 +34,7 @@ async function seedConversation(
   request: APIRequestContext,
   f: Fixture,
   turns: number,
-  options: { openLast?: boolean; repliedWhileRunning?: boolean; pendingQuestion?: boolean; followUpBeforeReply?: string } = {},
+  options: { openLast?: boolean; repliedWhileRunning?: boolean; pendingQuestion?: boolean; followUpBeforeReply?: string; returned?: string } = {},
 ) {
   const userId = await boardUserId(request);
   const chat = await createChat(request, f);
@@ -80,12 +80,24 @@ async function seedConversation(
       const reply = comments.at(-1)!;
       comments.push({ id: randomUUID(), runId: null, body: options.followUpBeforeReply, at: new Date(+reply.at - 500) });
     }
+    let returned: { id: string; runId: string } | null = null;
+    if (options.returned) {
+      // Two answered turns follow it, so only the read by request comments still finds its stopped turn.
+      const at = new Date(+runs.at(-3)!.at + 30_000);
+      returned = { id: randomUUID(), runId: randomUUID() };
+      comments.splice(comments.length - 4, 0, { id: returned.id, runId: null, body: options.returned, at });
+      runs.splice(runs.length - 2, 0, { id: returned.runId, status: "cancelled", startedAt: at, finishedAt: new Date(+at + 2_000), userCommentId: returned.id, at });
+    }
     for (const run of runs) {
       await sql`insert into heartbeat_runs (id, company_id, agent_id, issue_id, scope_kind, invocation_source, status,
         runtime_mode, context_snapshot, created_at, started_at, finished_at, log_bytes)
         values (${run.id}, ${f.company.id}, ${f.agent.id}, ${chat.id}, 'issue', 'on_demand', ${run.status},
         'native', ${sql.json({ issueId: chat.id, wakeCommentId: run.userCommentId })},
         ${run.at}, ${run.startedAt}, ${run.finishedAt}, 0)`;
+    }
+    if (returned) {
+      const personStop = { actorType: "user", userId, requestedAt: new Date().toISOString(), returned: [returned.id] };
+      await sql`update heartbeat_runs set result_json = ${sql.json({ personStop })} where id = ${returned.runId}`;
     }
     if (options.openLast) {
       const running = runs.at(-1)!;
@@ -138,16 +150,16 @@ async function seedConversation(
 
 // What native recovery does to a turn that fell: it fails, then goes on under the same run id. Written straight to
 // the tables, so the page hears no event, as when it has read its runs but isn't subscribed yet.
-async function setSeededRun(f: Fixture, chatId: string, runId: string, status: "failed" | "running") {
+async function setSeededRun(f: Fixture, chatId: string, runId: string, status: "failed" | "succeeded" | "running") {
   const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
   const sql = postgres(config.database.connectionString, { max: 1 });
-  const failed = status === "failed";
+  const failed = status === "failed", ended = status !== "running";
   try {
-    await sql`update heartbeat_runs set status = ${status}, finished_at = ${failed ? new Date() : null},
+    await sql`update heartbeat_runs set status = ${status}, finished_at = ${ended ? new Date() : null},
       error = ${failed ? "The connection to the provider was lost." : null}, updated_at = now() where id = ${runId}`;
-    await sql`update issues set conversation_state = ${failed ? "waiting" : "active"},
-      execution_run_id = ${failed ? null : runId}, updated_at = now() where id = ${chatId}`;
+    await sql`update issues set conversation_state = ${ended ? "waiting" : "active"},
+      execution_run_id = ${ended ? null : runId}, updated_at = now() where id = ${chatId}`;
   } finally {
     await sql.end();
   }
@@ -201,7 +213,7 @@ test("a chat whose newest person message has a visible reply reveals it before t
   }
 });
 
-test("the first reply frame has a usable composer and a stable position with a pending question", async ({ page, request }) => {
+test("the first reply frame has a usable message box and a stable position with a pending question", async ({ page, request }) => {
   const f = await setup(request);
   let releasePlugins = () => {};
   let releaseRuns = () => {};
@@ -459,14 +471,15 @@ test("an unanswered newest person message with a running run still holds the fir
   }
 });
 
-test("a failed turn that goes on under the same run before the live line opens shows its status row and Stop", async ({ page, request }) => {
+// A turn that failed can go on, and so can one that had already succeeded when its files could not be saved.
+for (const ended of ["failed", "succeeded"] as const) test(`a ${ended} turn that goes on under the same run before the live line opens shows its status row and Stop`, async ({ page, request }) => {
   const f = await setup(request);
   let release = () => {};
   let runId: string | null = null;
   try {
     const { chat, runs } = await seedConversation(request, f, 12, { openLast: true });
     runId = runs.at(-1)!.id;
-    await setSeededRun(f, chat.id, runId, "failed");
+    await setSeededRun(f, chat.id, runId, ended);
     const connected = new Promise<void>((resolve) => { release = resolve; });
     let socketHeld = false;
     await page.routeWebSocket(`**/api/companies/${f.company.id}/events/ws`, async (socket) => {
@@ -477,7 +490,7 @@ test("a failed turn that goes on under the same run before the live line opens s
     const coldRead = page.waitForResponse(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/);
     await page.goto(f.route);
     const cold: { runId: string; status: string }[] = await json(await coldRead);
-    expect(cold.find((run) => run.runId === runId)?.status).toBe("failed");
+    expect(cold.find((run) => run.runId === runId)?.status).toBe(ended);
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => socketHeld).toBe(true);
     const stop = page.getByRole("button", { name: "Stop", exact: true });
@@ -490,6 +503,94 @@ test("a failed turn that goes on under the same run before the live line opens s
   } finally {
     release();
     if (runId) await settleSeededRun(f, runId).catch(() => {});
+    await f.restore();
+  }
+});
+
+const SCREENS = [["computer", { width: 1440, height: 900 }], ["phone", { width: 390, height: 844 }]] as const;
+
+/** An answered chat with an older message that the person had stopped. Only the held read can say that it comes back. */
+async function openWithStoppedMessage(page: Page, request: APIRequestContext, f: Fixture, stopped: string) {
+  const { chat, comments } = await seedConversation(request, f, 12, { returned: stopped });
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let heldCount = 0;
+  await page.route(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/, async (route) => {
+    heldCount += 1;
+    await held;
+    await route.continue();
+  });
+  await page.goto(f.route);
+  await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
+  await expect(page.getByText(comments.at(-1)!.body, { exact: true })).toBeVisible({ timeout: 14_000 });
+  const personMessages = async () => (await json(await request.get(`/api/issues/${chat.id}/comments?order=asc`)))
+    .filter((comment: any) => comment.authorType === "user" && !comment.deletedAt).map((comment: any) => comment.body as string);
+  return {
+    release, personMessages,
+    box: page.locator('[data-testid="task-chat-composer-input"] [contenteditable="true"]'),
+    send: page.getByTestId("task-chat-composer-send"),
+  };
+}
+
+for (const [screen, viewport] of SCREENS) test(`words typed before the runs are read stay alone in the message box, and a stopped message stays in the thread, on a ${screen}`, async ({ page, request }) => {
+  await page.setViewportSize(viewport);
+  const f = await setup(request);
+  let release = () => {};
+  try {
+    const stopped = "Words the person stopped", typed = "New words";
+    const chat = await openWithStoppedMessage(page, request, f, stopped);
+    release = chat.release;
+    await chat.box.click();
+    await page.keyboard.type(typed);
+    await expect(chat.box).toHaveText(typed);
+
+    release();
+    await expect(page.getByTestId("task-chat-not-read")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("task-chat-thread").getByText(stopped, { exact: true })).toBeVisible();
+    await expect(chat.box).toHaveText(typed);
+    await page.keyboard.type(" and more");
+    await chat.send.click();
+    await expect.poll(async () => (await chat.personMessages()).filter((body) => body.includes(typed)), { timeout: 30_000 })
+      .toEqual([`${typed} and more`]);
+  } finally {
+    release();
+    await f.restore();
+  }
+});
+
+test("words sent before the runs are read go out alone, and a stopped message then comes back to the empty box", async ({ page, request }) => {
+  const f = await setup(request);
+  let release = () => {};
+  try {
+    const stopped = "Words the person stopped", typed = "New words";
+    const chat = await openWithStoppedMessage(page, request, f, stopped);
+    release = chat.release;
+    await chat.box.click();
+    await page.keyboard.type(typed);
+    await chat.send.click();
+    await expect.poll(async () => (await chat.personMessages()).filter((body) => body.includes(typed)), { timeout: 30_000 }).toEqual([typed]);
+    release();
+    await expect(chat.box).toHaveText(stopped, { timeout: 30_000 });
+    expect((await chat.personMessages()).filter((body) => body.includes(typed))).toEqual([typed]);
+  } finally {
+    release();
+    await f.restore();
+  }
+});
+
+test("a stopped message comes back to a message box that nobody has typed in", async ({ page, request }) => {
+  const f = await setup(request);
+  let release = () => {};
+  try {
+    const stopped = "Words the person stopped";
+    const chat = await openWithStoppedMessage(page, request, f, stopped);
+    release = chat.release;
+    await expect(chat.box).toHaveText("");
+    release();
+    await expect(chat.box).toHaveText(stopped, { timeout: 30_000 });
+    await expect(chat.send).toBeEnabled();
+  } finally {
+    release();
     await f.restore();
   }
 });
