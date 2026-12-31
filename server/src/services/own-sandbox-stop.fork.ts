@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, getTableName, inArray, or, sql, Subquery, type SQL, type SQLWrapper } from "drizzle-orm";
+import type { PgTable } from "drizzle-orm/pg-core";
 import { companies, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
@@ -162,11 +163,19 @@ export async function stopWaitsOnEmergencyStop(db: Db, runId: string): Promise<b
  * server's claim on the turn has run out: a server that was only slow does it itself. Whichever server closed the run wrote its
  * own reason on it, so this asks when: a run that somebody had stopped before the STOP is not of it. */
 function turnsLeftByTheirServer(db: Db) {
+  // Every run has a company, even after Resume. OFFSET 0 keeps the company/status lookup
+  // and each run-key lookup separate so a sweep needn't scan all finalizations or leases.
+  const lookup = <T extends PgTable>(table: T, condition: SQL) => new Subquery<T["_"]["name"], T["_"]["columns"]>(
+    sql`select * from ${table} where ${condition} offset 0`, getTableColumns(table), getTableName(table),
+  );
   return db.select({ runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, ownedUntil: nativeRunFinalizations.leaseExpiresAt, down: sql<boolean>`${environmentLeases.status} = 'released'` })
-    .from(nativeRunFinalizations).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
-    .innerJoin(environmentLeases, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
-    .where(and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId), eq(heartbeatRuns.status, "cancelled"),
-      sql`${heartbeatRuns.finishedAt} > now() - interval '1 day'`,
+    .from(companies)
+    .crossJoinLateral(lookup(heartbeatRuns, sql`${heartbeatRuns.companyId} = ${companies.id} and ${heartbeatRuns.status} = 'cancelled'
+      and ${heartbeatRuns.finishedAt} > now() - interval '1 day'`))
+    .crossJoinLateral(lookup(nativeRunFinalizations, sql`${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+      and ${nativeRunFinalizations.phase} = 'observed' and ${nativeRunFinalizations.resultId} is null`))
+    .crossJoinLateral(lookup(environmentLeases, eq(environmentLeases.heartbeatRunId, nativeRunFinalizations.runId)))
+    .where(and(
       sql`${heartbeatRuns.finishedAt} >= (${environmentLeases.metadata}#>>'{stoppedForHolder,stoppedAt}')::timestamptz - interval '1 second'`,
       inArray(environmentLeases.status, ["pending_cleanup", "released"]), sql`${environmentLeases.metadata}->${STOPPED_FOR_HOLDER_KEY}->>'leaseId' = ${environmentLeases.id}::text`));
 }
