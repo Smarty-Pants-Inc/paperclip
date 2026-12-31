@@ -563,6 +563,7 @@ export async function validatePluginSandboxProviderConfig(input: {
   workerManager: PluginWorkerManager;
   provider: string;
   config: Record<string, unknown>;
+  applyReuseLeaseDefault?: boolean;
 }): Promise<{
   normalizedConfig: Record<string, unknown>;
   pluginId: string;
@@ -579,15 +580,21 @@ export async function validatePluginSandboxProviderConfig(input: {
     throw unprocessable(`Sandbox provider "${input.provider}" is not installed or its plugin worker is not running.`);
   }
 
-  // Secret pickers submit `{ type: "secret_ref", secretId, version }` binding
-  // objects for `format: "secret-ref"` fields. Plugins only understand string
-  // config values, so canonicalize bindings to the bare secret id (the
-  // persisted shape) before the plugin validates.
   const configSchema =
     resolved.driver.configSchema && typeof resolved.driver.configSchema === "object" && !Array.isArray(resolved.driver.configSchema)
       ? resolved.driver.configSchema as Record<string, unknown>
       : null;
   let config = input.config;
+  // Multiple plugins can declare this key. Use the schema of the one that will validate the config.
+  if (input.applyReuseLeaseDefault && configSchema) {
+    const reuseLease = readConfigValueAtPath(configSchema, "properties.reuseLease.default");
+    if (typeof reuseLease === "boolean") config = { ...config, reuseLease };
+  }
+
+  // Secret pickers submit `{ type: "secret_ref", secretId, version }` binding
+  // objects for `format: "secret-ref"` fields. Plugins only understand string
+  // config values, so canonicalize bindings to the bare secret id (the
+  // persisted shape) before the plugin validates.
   for (const path of collectSecretRefPaths(configSchema)) {
     const binding = parseSecretRefBindingObject(readConfigValueAtPath(config, path));
     if (!binding) continue;
