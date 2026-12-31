@@ -30,6 +30,8 @@ export interface RemoteTextFileBatchInput {
   ensureDirectories?: string[];
   /** Fork: only the latest start of the session writes. */
   latestStart?: LauncherStartFence;
+  /** Fork: see CommandManagedRuntimeRunner. */
+  repeatAfterMs?: number;
   action: string;
   timeoutMs?: number | null;
   shellCommand?: "bash" | "sh" | null;
@@ -37,7 +39,7 @@ export interface RemoteTextFileBatchInput {
 
 interface RemoteTextSyncExecution {
   runShell(runner: CommandManagedRuntimeRunner, cwd: string, script: string, timeoutMs: number,
-    shellCommand: "bash" | "sh", stdin?: string): Promise<RunProcessResult>;
+    shellCommand: "bash" | "sh", stdin?: string, repeatAfterMs?: number): Promise<RunProcessResult>;
   check(action: string, result: RunProcessResult): RunProcessResult;
 }
 
@@ -130,7 +132,7 @@ export async function syncRemoteTextFiles(input: RemoteTextFileBatchInput, execu
   const script = input.latestStart ? onlyLatestStart(input.latestStart, lines, ["echo 'A later start has its GitHub launchers here.' >&2", "exit 1"])
     : ["set -eu", ...lines].join("\n") + "\n";
   if (Buffer.byteLength(script, "utf8") > 1024 * 1024) throw new Error("Remote text sync batch exceeds 1 MiB");
-  const result = await execution.runShell(input.runner, input.remoteCwd, `exec ${shell} -s`, timeout(input.timeoutMs), shell, script);
+  const result = await execution.runShell(input.runner, input.remoteCwd, `exec ${shell} -s`, timeout(input.timeoutMs), shell, script, input.repeatAfterMs);
   execution.check(input.action, result);
   try {
     const results: unknown[] = result.stdout.trim().split("\n").map(line => JSON.parse(line));

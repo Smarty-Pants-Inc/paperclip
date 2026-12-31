@@ -305,7 +305,10 @@ describe("a fresh conversation after retained workspace recovery", () => {
       resolveCapabilities: async () => classifyEnvironmentCapabilities({ verifiedMethods: [], declared: null, narrowing: null }),
       execute: ({ command, args, cwd, timeoutMs }) => first.target.runner!.execute({ command, args, cwd, timeoutMs }),
       realizeWorkspace: async () => {
-        atPreparation = await readdir(dirname(dir));
+        const found = await readdir(dirname(dir)), mark = /^cleared-[0-9a-f-]{36}$/;
+        // The clearing's own mark is an empty file. Nothing else may be new there.
+        for (const name of found.filter(name => mark.test(name))) expect(await readFile(join(dirname(dir), name), "utf8")).toBe("");
+        atPreparation = found.filter(name => !mark.test(name));
         return { cwd: first.remoteCwd };
       },
     }] });
