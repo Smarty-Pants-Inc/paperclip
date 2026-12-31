@@ -26,6 +26,8 @@ import { headlessQueuesEventsRoutes } from "../../routes/headless-queues-events.
 import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
 import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../../lib/agent-permissions.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { crashedTurn } from "./last-saved-turn.fork.js";
 import { heartbeatService } from "../heartbeat.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { withPluginInteractionOrigin } from "../plugin-interaction-context.js";
@@ -422,12 +424,17 @@ child.on('exit', code => process.exit(code ?? 0));
     const working: Promise<unknown>[] = [];
     /** The next provider process holds its turn open. `options` are the fake's own. */
     const hold = async (options: string[] = []) => { await rm(held, { force: true }); await writeFile(hold_, JSON.stringify(options)); };
-    /** The newest run, once its held turn is open. */
+    /** The newest run, once its held turn is open. A server looks at its queue again and again, and so does this: a run that
+     * was refused because the one before it still cleans up starts at a later look. */
     async function opened(description: string) {
-      let runId = "";
+      let runId = "", lookedAt = Date.now();
       await waitForCondition(description, async () => {
         const run = (await runs()).filter(candidate => !known.has(candidate.id)).at(-1);
         runId = run?.id ?? "";
+        if (run?.status === "queued" && Date.now() - lookedAt > 3_000) {
+          lookedAt = Date.now();
+          working.push(heartbeat.resumeQueuedRuns().then(drain));
+        }
         return Boolean(run) && existsSync(held) && (await providerWork(run!.id)).includes("turn.accepted");
       }, 30_000);
       known.add(runId);
@@ -1381,6 +1388,24 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(await t.runs()).toHaveLength(before + 1);
     });
 
+  // In a sandbox the recovery of the stalled run's files leaves a hold of its own. Setting the task going ends the stall's hold and not
+  // that one, so nothing starts, as after every cancelled run there. The next message still finds the conversation that was promised.
+  for (const road of ["the page", "the reopen route"] as const) for (const writer of ["Avery", "Blake"] as const)
+    scenario(`Avery's held task is set going by ${road} while the recovery of its files holds it too: ${writer}'s message ${writer === "Avery" ? "goes on in the same conversation" : "starts a new one"}`, async () => {
+      const t = await task(), { run } = await heldTask(t), url = `/api/issues/${t.issueId}`;
+      await filesSaved(t, run);
+      await t.onPage(async () => {
+        const response = await (road === "the page" ? request(t.app).patch(url).send({ status: "todo" }) : request(t.app).post(`${url}/reopen`).send({})).set("x-person", t.avery);
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+      });
+      for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+      expect(await t.runs()).toHaveLength(2);
+      const next = await t.openTurn(writer === "Avery" ? t.avery : t.blake, "Please go on.");
+      if (writer === "Avery") await expectSameConversation(t, next);
+      else expect((await t.read(next)).nativeSessionId).not.toBe((await t.read(run)).nativeSessionId);
+      expect(await activeHolds(t)).toEqual([]);
+    });
+
   scenario("a held task that a person reopens into the backlog stays held, and starts nothing", async () => {
     const t = await task();
     await heldTask(t);
@@ -1488,6 +1513,29 @@ child.on('exit', code => process.exit(code ?? 0));
     // The other hold kept no point of this conversation, so nothing is taken for one.
     expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
     expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
+  });
+
+  scenario("the start after a stalled run goes on in its box, whichever server had settled that run, also when the provider says nothing of the files", async () => {
+    const t = await task();
+    const { run } = await heldTask(t);
+    const [environment] = await t.db.insert(environments).values({ name: `Box ${run}`, driver: "sandbox" }).returning();
+    const values = { companyId: t.companyId, environmentId: environment!.id, issueId: t.issueId, provider: "box", providerLeaseId: "kept-box" };
+    // Written, not lived: the run's own lease becomes the box's, as the rescue of its files leaves it once the box has stopped.
+    const ofStopped = and(eq(environmentLeases.companyId, t.companyId), eq(environmentLeases.heartbeatRunId, run));
+    const [stopped] = await t.db.update(environmentLeases).set({ ...values, status: "expired", releasedAt: new Date(), cleanupStatus: "success" }).where(ofStopped).returning();
+    await t.db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: remoteTerminationReceipt(stopped!, { providerLeaseId: "kept-box", state: "stopped" }) } }).where(ofStopped);
+    const [next] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, status: "queued", responsibleUserId: t.avery,
+      contextSnapshot: { issueId: t.issueId } }).returning();
+    const [lease] = await t.db.insert(environmentLeases).values({ ...values, heartbeatRunId: next!.id, status: "active" }).returning();
+    const { driverKind, nativeSessionId } = await t.read(run);
+    expect(driverKind).toBe("pi_rpc");
+    // Its own server writes the first code. One that began after the stop takes the files over, and that writes the second.
+    for (const failureCode of ["run_stalled", "native_continuation_requires_reconciliation"]) {
+      await t.db.update(nativeRunFinalizations).set({ failureCode, recoveryState: "blocked" }).where(t.ofCoordinator(run));
+      expect.soft(await crashedTurn(t.db, { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, sessionId: nativeSessionId!, runId: next!.id, context: { issueId: t.issueId },
+        lease: lease as never, environment: environment as never, target: null, inspect: async () => ({ providerLeaseId: "kept-box", state: "active" }) as never }), failureCode).toBeNull();
+    }
+    await t.db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, next!.id)));
   });
 
   scenario("the box of a stalled run is opened again for the run that goes on, on the proof of its stop and on nothing less", async () => {
@@ -2451,6 +2499,28 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.runs()).toHaveLength(2);
     await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
     // The Runner waits 30 seconds for a frozen provider's answer, once for each of the two interrupts.
+  }, 240_000);
+
+  scenario("a provider that is frozen, and a server that goes after its interrupt: the next server ends the run, and one message goes on in the same conversation", async () => {
+    const t = await task();
+    const run = await t.openTurn();
+    const frozen = processesBelow(Number(execFileSync("pgrep", ["-f", `connect/${run}`], { encoding: "utf8" }).trim().split("\n")[0]));
+    expect(frozen.length).toBeGreaterThan(1);
+    for (const pid of frozen) process.kill(pid, "SIGSTOP");
+    try {
+      await t.quiet(run, 31);
+      await t.workers();
+      expect(await t.read(run)).toMatchObject({ status: "running", resultJson: { stallTurnStop: { interrupt: { state: "unconfirmed" } } } });
+      await t.serverGoes(run);
+      await t.serverComes(run);
+      await t.quiet(run, 2);
+      await t.workers();
+      await Promise.all(t.working);
+      for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+      expect(await t.read(run)).toMatchObject({ status: "cancelled", errorCode: "run_stalled", resultJson: { stallTurnStop: { settlement: { settled: true } } } });
+      expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_conversation_kept", nextAction: expect.stringContaining("A message from Avery continues it.") }]);
+      await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
+    } finally { for (const pid of frozen) if (processAlive(pid)) process.kill(pid, "SIGKILL"); }
   }, 240_000);
 
   scenario("a server that went between the cancellation and its proof: the task's next message is still answered", async () => {

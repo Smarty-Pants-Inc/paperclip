@@ -25,6 +25,9 @@ type Scope = { companyId: string; issueId: string; runId: string };
  * Fork: somebody ended this run in the middle of its turn, for example by closing the task: the server gave the turn up, it has no
  * result, and nobody works on the run any more. This server then stopped its sandbox itself, and has the provider's receipt for that
  * very sandbox. Whether the turn is in a save is asked elsewhere (last-saved-turn.fork.ts, stopped-turn-end.fork.ts).
+ *
+ * A turn that the watchdog stopped is none of these. Its hold says what becomes of the conversation, and that must not hang on which
+ * server came first: one that began after the stop writes the second code below for that run, too.
  */
 export async function turnWasEndedAndItsSandboxStopped(db: Pick<Db, "select">, { companyId, issueId, runId, providerLeaseId }: Scope & { providerLeaseId: string | null }): Promise<boolean> {
   if (!providerLeaseId) return false;
@@ -34,7 +37,8 @@ export async function turnWasEndedAndItsSandboxStopped(db: Pick<Db, "select">, {
       sql`${nativeRunFinalizations.resultId} is null and ${nativeRunFinalizations.leaseOwner} is null`,
       // The second way is a server's that began after the one that ended the turn had stopped: it takes the files over and settles the run.
       sql`(${nativeRunFinalizations.failureCode}, coalesce(${nativeRunFinalizations.recoveryState}, '')) in (('native_retry_cancelled', ''), ('native_continuation_requires_reconciliation', 'blocked'))`))
-    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.status, "cancelled"))).limit(1);
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.status, "cancelled"),
+      sql`${heartbeatRuns.errorCode} is distinct from ${RUN_STALLED_CODE}`)).limit(1);
   return ended !== undefined && await itsSandboxStopped(db, { companyId, runId, providerLeaseId });
 }
 

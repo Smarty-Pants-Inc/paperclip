@@ -13,7 +13,7 @@ import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeStop, recordedStopRequest } from "./acknowledged-native-stop.js";
-import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay, stoppedAsStalled } from "./native-runtime/kept-restart-source.fork.js";
+import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay, stallHoldEndedBefore, stoppedAsStalled } from "./native-runtime/kept-restart-source.fork.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
 import { endedAsInterrupted, readStallTurnStop, settleStalledHold, stalledRunStillOwned } from "./stalled-turn.fork.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
@@ -1025,7 +1025,11 @@ export async function admitExplicitNativeContinuation(input: {
     ? unrecoverableSavedFilesFailure(readSystemRecovery(unrecoverableSource.evidence)) : null;
   if (actions.length) await db.transaction(async tx => {
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
-  for (const action of actions) {
+  // Fork: the stall's own hold can have ended before this message, when a person set the task going. What it promised still holds.
+  const stalledSource = nativeSources.find(run => run.id === previous.id && stoppedAsStalled(run));
+  const endedHold = stalledSource && !actions.some(action => action.cause.startsWith("stalled_"))
+    ? await stallHoldEndedBefore(tx as unknown as Db, { companyId, issueId, agentId, runId: stalledSource.id }) : undefined;
+  for (const action of endedHold ? [...actions, endedHold] : actions) {
     // Fork: the message goes on in a stalled run's own conversation, from the point that its hold pinned.
     const stalled = comment?.authorUserId === actorId && action.cause.startsWith("stalled_") && typeof action.evidence.runId === "string"
       ? await keepStalledConversation(tx as unknown as Db, { companyId, issueId, agentId, runId: action.evidence.runId, hold: action.evidence,
@@ -1038,6 +1042,7 @@ export async function admitExplicitNativeContinuation(input: {
         .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, action.id)));
       continue;
     }
+    if (action === endedHold) continue;
     await tx.update(issueRecoveryActions).set({
       status: "resolved", outcome: "cancelled", resolvedAt: new Date(), updatedAt: new Date(),
       nextAction: unrecoverable ? unrecoverableSavedFilesNotice(unrecoverable)

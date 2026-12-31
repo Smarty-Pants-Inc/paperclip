@@ -211,6 +211,19 @@ export async function keepStalledConversation(tx: Db, input: { companyId: string
 }
 const STALL_HOLD_DELIVERY = "stall_hold_message";
 
+/**
+ * The hold of this stalled run that ended when a person set the task going, with the point it had pinned. In a sandbox the recovery of
+ * the run's files still holds the task then, so no run started, and the next message is the first that can go on from that point.
+ */
+export async function stallHoldEndedBefore(tx: Db, input: { companyId: string; issueId: string; agentId: string; runId: string }) {
+  const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), eq(issueRecoveryActions.status, "cancelled"),
+    eq(issueRecoveryActions.cause, "stalled_conversation_kept"), sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`,
+    sql`${issueRecoveryActions.evidence}#>'{stalledConversation,keptCheckpoint}' is not null`))
+    .orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1).for("update");
+  return hold;
+}
+
 type StoppedRun = { status: string; errorCode: string | null; finishedAt: Date | null; resultJson: Record<string, unknown> | null };
 /** When a stalled run's stop is over in any case: above every wait of that stop, for a server that went in between. Null
  * for any other run, and once the run says how its stop ended. */
