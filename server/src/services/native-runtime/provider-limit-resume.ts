@@ -337,6 +337,7 @@ export function registerProviderLimitResumeWork(
   const cursors = new Map<string, string>();
   return registerScopedDeadlineWork<Entry, Scope>(coordinator, {
     queue: DELIVERY_QUEUES.providerLimitResume,
+    resetScan: () => cursors.clear(),
     decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as Scope,
     matches: (entry, scope) => !scope || entry.companyId === scope.companyId,
     load: async scope => {

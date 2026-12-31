@@ -1,3 +1,4 @@
+import { watchSharedWork } from "./shared-work.fork.js";
 import { randomUUID } from "node:crypto";
 import type { DeadlineReconciliationSnapshot } from "./deadline-reconciliation.js";
 import { takeCompanyWorkBatch } from "./company-work-batch.js";
@@ -254,6 +255,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     reconstructionIntervalMs?: number | ((scope: Scope | undefined) => number);
     /** What the first pass after registration reconstructs; an unscoped reload by default. */
     initialHint?: string;
+    resetScan?(): void;
     backstop?(scope: Scope | undefined): number | null;
     beforePass?(): Promise<void>;
     beforeChecks?(entries: readonly Entry[]): void;
@@ -356,7 +358,25 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     }
     return nextAt;
   }
+  // Fork: retire between checks, never abort a check in flight. Start again at page one.
+  let carrying = true, reset = false;
+  function resetPass() {
+    reset = false;
+    dirty.clear(); versions.clear(); scans.clear(); entries.clear(); decodedScopes.clear();
+    failures.clear(); scopeFailures.clear(); reconstructAfter.clear();
+    earliest = 0;
+    lastRunFailed = false;
+    options.resetScan?.();
+    if (carrying) dirty.add("*");
+  }
   const worker = coordinator.register(options.queue, {
+    watchCarrier: change => watchSharedWork(options.queue, active => {
+      if (carrying === active) return;
+      carrying = active;
+      revision++;
+      if (running) reset = true; else resetPass();
+      change(active);
+    }),
     retryMs: 30_000,
     pausePassiveMaintenance: true,
     onStop: () => { stopped = true; revision++; options.onStop?.(); },
@@ -404,7 +424,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           return [...(byKey.get(key) ?? [])].flatMap(id => entries.get(id) ?? []);
         };
         for (let index = 0; index < requested.length; index++) {
-          if (signal.aborted || !canRun()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
+          if (!carrying || reset || signal.aborted || !canRun()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }
           const hint = requested[index];
           let scope: Scope | undefined;
           let decoded = false;
@@ -565,14 +585,14 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           });
         };
         const checkGroups = async () => {
-          while (!signal.aborted && canRun()) {
+          while (carrying && !reset && !signal.aborted && canRun()) {
             const index = nextGroup++;
             const group = pending[index];
             if (group) {
               activeChecks += 1;
               try {
                 for (const entry of group) {
-                  if (signal.aborted || !canRun()) return;
+                  if (!carrying || reset || signal.aborted || !canRun()) return;
                   try { await checkEntry(entry); } finally { owned.delete(entry.id); admission.enqueue(entry.id); }
                 }
               } finally { activeChecks -= 1; admission.release(groupKeys[index]!); notify(); }
@@ -615,7 +635,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         if (errors.length) throw new AggregateError(errors, `${options.queue} could not settle`);
         lastRunFailed = false;
       } catch (error) { lastRunFailed = true; throw error; }
-      finally { running = false; revision++; }
+      finally { running = false; revision++; if (reset) resetPass(); }
     },
     // Retain scopes/deadlines for resume without retaining a settled write's
     // idle hold during drain. The coordinator still fences unresolved XIDs.
@@ -624,6 +644,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     nextRunAtOnError: next,
   });
   function invalidate(hint = "*") {
+    if (!carrying) return;
     revision++;
     dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);
     worker.wake();
@@ -634,7 +655,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
       reconciled: !stopped && !running && !lastRunFailed && ![...dirty].some(holdsIdle) && scans.size === 0
         && failures.size === 0 && scopeFailures.size === 0,
     }),
-    wake() { revision++; worker.wake(); },
+    wake() { if (carrying) { revision++; worker.wake(); } },
     invalidate,
     refresh(hint = "*") {
       reconstructAfter.delete(hint);
