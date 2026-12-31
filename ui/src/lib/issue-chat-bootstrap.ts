@@ -696,6 +696,8 @@ type InFlightFallback<T = unknown> = {
   controller: AbortController;
   subscribers: number;
   keys: string[];
+  /** Runs that ended while this read was open. Its answer can still name them as running. */
+  ended: Set<string>;
 };
 
 let inFlightFallbacks = new WeakMap<QueryClient, Map<string, InFlightFallback>>();
@@ -708,6 +710,17 @@ function createAbortError(reason?: unknown): Error {
   const error = new Error("The operation was aborted.");
   error.name = "AbortError";
   return error;
+}
+
+/** The live line says that a run is over: an answer still on its way must not bring it back. */
+export function dropEndedRunFromOpenReads(queryClient: QueryClient, runId: string) {
+  for (const read of inFlightFallbacks.get(queryClient)?.values() ?? []) read.ended.add(runId);
+}
+
+function withoutEndedRuns<T>(answer: T, ended: ReadonlySet<string>): T {
+  const hasEnded = (run: unknown) => ended.has((run as { id?: string } | null)?.id ?? "");
+  if (Array.isArray(answer)) return answer.some(hasEnded) ? answer.filter((run) => !hasEnded(run)) as T : answer;
+  return hasEnded(answer) ? null as T : answer;
 }
 
 function isAbortError(error: unknown): boolean {
@@ -789,6 +802,7 @@ function coalesceFallbackRead<T>(
       controller,
       subscribers: 0,
       keys: [...lookupKeys],
+      ended: new Set(),
     };
     let rawPromise: Promise<T>;
     try {
@@ -796,7 +810,7 @@ function coalesceFallbackRead<T>(
     } catch (error) {
       rawPromise = Promise.reject(error);
     }
-    const promise = rawPromise.finally(() => cleanupEntry(created));
+    const promise = rawPromise.then((answer) => withoutEndedRuns(answer, created.ended)).finally(() => cleanupEntry(created));
     // Prevent unhandled rejection when all subscribers abort before the underlying promise settles.
     void promise.catch(() => undefined);
     created.promise = promise;
