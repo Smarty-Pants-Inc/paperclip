@@ -1,6 +1,7 @@
+import { rename } from "node:fs/promises";
 import { expect } from "vitest";
 import { processAlive, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { BAKED_PACK, DRIVER, olderRunnerd, suite, usePiBox } from "../../__tests__/helpers/pi-remote-box.js";
+import { BAKED_PACK, DRIVER, suite, usePiBox } from "../../__tests__/helpers/pi-remote-box.js";
 
 suite("the driver a kept Pi conversation runs after its pack moved to a declared successor", () => {
   const conversation = usePiBox();
@@ -101,12 +102,12 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
     } finally { await chat.close(); }
   }, 180_000);
 
-  (olderRunnerd ? realProcessIt : realProcessIt.skip)("an older runnerd keeps the conversation's first driver and the run's record says so, until a runnerd that can move it", async () => {
+  realProcessIt("an older runnerd keeps the conversation's first driver and the run's record says so, until a runnerd that can move it", async () => {
     const chat = await conversation({ born: "baked" });
     try {
-      await chat.send({ reply: "First answer.", pack: chat.packA, runnerd: olderRunnerd });
+      await chat.send({ reply: "First answer.", pack: chat.packA, olderRunnerd: true });
       await chat.park();
-      const moved = await chat.send({ reply: "Second answer.", pack: chat.packB, runnerd: olderRunnerd });
+      const moved = await chat.send({ reply: "Second answer.", pack: chat.packB, olderRunnerd: true });
       expect(moved.profile.nativeProviderPackAdmission).toMatchObject({ providerPackDigest: chat.packB.digest });
       expect(await chat.starts()).toEqual([{ label: "A", command: `${BAKED_PACK}/${DRIVER}` }, { label: "A", command: `${BAKED_PACK}/${DRIVER}` }]);
       expect((await chat.driverLog()).filter(entry => entry.event === "reply").map(entry => entry.text)).toEqual(["First answer.", "Second answer."]);
@@ -119,6 +120,67 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       expect((await chat.driverLog()).findLast(entry => entry.event === "thread/resume")).toMatchObject({ label: "B", replies: ["First answer.", "Second answer."] });
       expect(upgraded.profile.nativeProviderPackDriver).toEqual({ command: `${chat.uploadedPack}/${DRIVER}`,
         packRoot: chat.uploadedPack, insideAdmittedPack: true });
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  // Whether a launch lowers the scores of the service manager and the Runner. That is only for a pack whose tools raise their
+  // own score. Pack B's do, pack A's don't, where a row doesn't say otherwise.
+  realProcessIt("an older runnerd, the turn when the pack moves: the first pack's driver still runs, so nothing is lowered", async () => {
+    const chat = await conversation({ born: "baked", raises: "B" });
+    try {
+      await chat.send({ reply: "First answer.", pack: chat.packA, olderRunnerd: true });
+      await chat.park();
+      await chat.send({ reply: "Second answer.", pack: chat.packB, olderRunnerd: true });
+      expect((await chat.starts()).map(start => start.label)).toEqual(["A", "A"]);
+      expect(await chat.launches()).toEqual([false, false]);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  realProcessIt("an older runnerd, the turn after the move: still nothing is lowered, until a runnerd that starts the new pack's driver", async () => {
+    const chat = await conversation({ born: "baked", raises: "B" });
+    try {
+      await chat.send({ reply: "First answer.", pack: chat.packA, olderRunnerd: true });
+      await chat.park();
+      await chat.send({ reply: "Second answer.", pack: chat.packB, olderRunnerd: true });
+      await chat.park();
+      await chat.send({ reply: "Third answer.", pack: chat.packB, olderRunnerd: true });
+      await chat.park();
+      await chat.send({ reply: "Fourth answer.", pack: chat.packB });
+      expect((await chat.starts()).map(start => start.label)).toEqual(["A", "A", "A", "B"]);
+      expect((await chat.launches()).slice(2)).toEqual([false, true]);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  realProcessIt("the default path, and the box's image has a pack of its own: only a pack that the server has itself is read", async () => {
+    const chat = await conversation({ born: "baked", ownPack: true, raises: "AC", separateController: true, privatePids: true });
+    try {
+      await chat.send({ reply: "First answer.", pack: chat.packA, unmapped: true });
+      expect(await chat.starts()).toEqual([{ label: "C", command: `${BAKED_PACK}/${DRIVER}` }]);
+      expect(await chat.launches()).toEqual([false]);
+      expect(await chat.driverReads()).toBe(0);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  realProcessIt("a follow-up on the server's own pack, without a map of packs: both launches lower the scores", async () => {
+    const chat = await conversation({ born: "baked", raises: "A" });
+    try {
+      await chat.send({ reply: "First answer.", pack: chat.packA, unmapped: true });
+      await chat.park();
+      await chat.send({ reply: "Second answer.", pack: chat.packA, unmapped: true });
+      expect(await chat.launches()).toEqual([true, true]);
+      expect(await chat.driverReads()).toBe(1);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  realProcessIt("a follow-up after the server's pack is gone from its disk: the turn runs, with nothing lowered", async () => {
+    const chat = await conversation({ born: "baked", raises: "A" });
+    try {
+      await chat.send({ reply: "First answer.", pack: chat.packA, unmapped: true });
+      await chat.park();
+      await rename(chat.packA.root, `${chat.packA.root}-gone`);
+      await chat.send({ reply: "Second answer.", pack: chat.packA, unmapped: true });
+      expect(await chat.transcript()).toEqual(["First answer.", "Second answer."]);
+      expect(await chat.launches()).toEqual([true, false]);
     } finally { await chat.close(); }
   }, 180_000);
 });
