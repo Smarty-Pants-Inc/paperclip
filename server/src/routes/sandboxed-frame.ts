@@ -27,8 +27,8 @@ import { SANDBOXED_FRAME_GUARD } from "./sandboxed-frame-guard.js";
  * accepts exactly one document.
  */
 export function sandboxedFrameBootstrap(policy: string): string {
-  const guard = runsInlineScripts(policy) ? `${SANDBOXED_FRAME_GUARD}(${outsideOrigins(policy).length === 0})` : "String";
-  return `(function(){var written=false,clean=${guard};addEventListener("message",function(event){if(written||event.source!==parent||event.origin!==location.origin)return;var data=event.data;if(!data||data.type!==${JSON.stringify(SANDBOXED_FRAME_DOCUMENT)}||typeof data.html!=="string")return;written=true;document.open();document.write(clean(data.html));document.close();setTimeout(function(){parent.postMessage({type:${JSON.stringify(SANDBOXED_FRAME_WRITTEN)}},"*");},0);});function ready(){parent.postMessage({type:${JSON.stringify(SANDBOXED_FRAME_READY)}},"*");}if(document.readyState==="complete")ready();else addEventListener("load",ready);})();`;
+  const guard = runsInlineScripts(policy) ? `${SANDBOXED_FRAME_GUARD}(${outsideOrigins(policy).length === 0})` : "function(html){document.write(html);}";
+  return `(function(){var written=false,show=${guard};addEventListener("message",function(event){if(written||event.source!==parent||event.origin!==location.origin)return;var data=event.data;if(!data||data.type!==${JSON.stringify(SANDBOXED_FRAME_DOCUMENT)}||typeof data.html!=="string")return;written=true;document.open();show(data.html);document.close();setTimeout(function(){parent.postMessage({type:${JSON.stringify(SANDBOXED_FRAME_WRITTEN)}},"*");},0);});function ready(){parent.postMessage({type:${JSON.stringify(SANDBOXED_FRAME_READY)}},"*");}if(document.readyState==="complete")ready();else addEventListener("load",ready);})();`;
 }
 
 function hashSource(code: string): string {
