@@ -8,7 +8,7 @@ import config from "./playwright-short-menus.config";
 // The ordinary Playwright server owns the throwaway database. Restart a second
 // real app against that database so the browser can keep its origin, signed-in
 // session and open pages. No proxy, route replacement or change to the server.
-export async function restartableApp() {
+export async function restartableApp(extraEnv: NodeJS.ProcessEnv = {}) {
   const server = Array.isArray(config.webServer) ? config.webServer[0]! : config.webServer!;
   const file = process.env.PAPERCLIP_E2E_SERVER_CONFIG!;
   const reservation = createServer().listen(0, "127.0.0.1");
@@ -25,7 +25,7 @@ export async function restartableApp() {
       cwd: server.cwd,
       stdio: "ignore",
       env: {
-        ...server.env, PORT: String(port), PAPERCLIP_API_URL: origin,
+        ...server.env, ...extraEnv, PORT: String(port), PAPERCLIP_API_URL: origin,
         PAPERCLIP_HOME: path.resolve(file, "../../.."), PAPERCLIP_CONFIG: file,
         PAPERCLIP_HIDDEN_SETTINGS: settings,
       },

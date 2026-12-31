@@ -307,6 +307,49 @@ async function checkReplaceKey(page: Page, data: Data) {
   console.log("Add hidden; saved webhook has a new key, shown once");
 }
 
+test("the chat brief follows short menus without overwriting Classic workspace", async ({ request }) => {
+  // Redirect only the external Codex package. The server, command resolver and runnerd are real.
+  const app = await restartableApp({
+    NODE_OPTIONS: `--import=${path.resolve("tests/restart-chaos/provider-shim/codex-resolve-hook.mjs")}`,
+    RESTART_CHAOS_CODEX_PACKAGE_JSON: path.resolve("tests/e2e/fixtures/workspace-brief/package.json"),
+    CODEX_HOME: path.join(process.env.PAPERCLIP_HOME!, "workspace-brief-codex"),
+    OPENAI_API_KEY: "workspace-brief-fixture",
+  });
+  const call = api(request, app.origin);
+  try {
+    await app.start(false);
+    await call("auth/sign-in/email", "POST", person);
+    await call("instance/settings/experimental", "PATCH", { enableNativeRunner: true });
+    const company = await call("companies", "POST", { name: "Workspace studio" });
+    const scope = `companies/${company.id}`;
+    await call(`${scope}/workspace-preferences/me`, "PUT", { coordinatorWorkspaceEnabled: false });
+    const briefs: string[] = [];
+    // Each turn starts a new chat: no resumed session or earlier reply can supply its instructions.
+    for (const hidden of [false, "navigation.advanced", false] as const) {
+      if (briefs.length) await app.start(hidden);
+      expect((await call("workspace-preferences/me")).coordinatorWorkspaceEnabled).toBe(false);
+      const agent = await call(`${scope}/agents`, "POST", {
+        name: `Alex ${briefs.length + 1}`, role: "engineer", adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+      });
+      const chat = await call(`${scope}/chats/${agent.id}`, "POST", {});
+      const comments = `issues/${chat.id}/comments`;
+      await call(comments, "POST", { body: "Check the brief.", clientRequestId: randomUUID() });
+      const runs = async () => (await call(`issues/${chat.id}/runs`)).map((run: { status: string }) => run.status);
+      await expect.poll(runs, { timeout: 60_000 }).toEqual(["succeeded"]);
+      const reply = (await call(comments)).find((c: { authorAgentId: string }) => c.authorAgentId === agent.id);
+      briefs.push(reply.body);
+      console.log("Hidden:", hidden || "none", "Saved: Classic. Model received:", reply.body);
+    }
+    expect(briefs).toEqual([
+      "chat=true review=false proposals=false",
+      "chat=true review=true proposals=true",
+      "chat=true review=false proposals=false",
+    ]);
+  } finally { await app.close(); }
+});
+
 for (const phone of [false, true]) test.describe(phone ? "phone" : "computer", () => {
   test.use({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 960 }, isMobile: phone, hasTouch: phone });
   for (const late of [false, true]) {
