@@ -1527,22 +1527,22 @@ test.describe("plain HTTP", () => {
   }
 });
 
-async function sendFiles(page: Page, way: "paste" | "drop" | "beside", count = 1) {
+async function sendFiles(page: Page, way: "paste" | "drop" | "beside", count = 1, extraBytes = 0) {
   const target = way === "beside" ? titleBox(page).locator("..") : editor(page);
-  return target.evaluate((node, { way, count }) => {
+  return target.evaluate((node, { way, count, extraBytes }) => {
     const transfer = new DataTransfer();
     for (let index = 0; index < count; index++) {
       const data = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="),
         character => character.charCodeAt(0));
       transfer.items.add(way === "beside" ? new File(["Notes"], "notes.txt", { type: "text/plain" })
-        : new File([data], `pic-${index}.png`, { type: "image/png" }));
+        : new File([data, new Uint8Array(extraBytes)], `pic-${index}.png`, { type: "image/png" }));
     }
     const options = { bubbles: true, cancelable: true };
     if (way === "paste") return !node.dispatchEvent(new ClipboardEvent("paste", { ...options, clipboardData: transfer }));
     const results = ["dragenter", "dragover", "drop"].map(type =>
       !node.dispatchEvent(new DragEvent(type, { ...options, dataTransfer: transfer })));
     return results[1] && results[2];
-  }, { way, count });
+  }, { way, count, extraBytes });
 }
 
 test.describe("finishing the task text", () => {
@@ -1768,6 +1768,46 @@ test.describe("finishing the task text", () => {
     expect(await sendFiles(page, "beside")).toBe(true);
     await expect.poll(async () => json(await request.get(`${data.path}/attachments`))).toHaveLength(1);
   });
+
+  for (const open of [true, false]) {
+    test(`a picture the server refuses says why, and the words are saved (page ${open ? "open" : "closed"})`, async ({ page, request }) => {
+      const data = await notesTask(request);
+      await page.goto(data.url);
+      await beginNotes(page);
+      const release = gate();
+      await page.route("**/attachments", async route => {
+        if (route.request().method() === "POST") await release.wait;
+        await route.continue();
+      });
+      const refused = page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/attachments"));
+      await sendFiles(page, "paste", 1, 11 * 1024 * 1024);
+      await page.keyboard.type(" and more");
+      const why = "Attachment is larger than the 10 MB limit";
+      if (!open) await backToTask(page);
+      release.release();
+      expect((await refused).status()).toBe(422);
+      if (open) {
+        await expect(textPage(page).getByRole("alert")).toHaveText(why);
+        await expect(textPage(page).getByTestId("task-text-status")).toHaveText("Saved in this browser");
+        await expect(titleBox(page)).not.toHaveAttribute("aria-invalid", "true");
+        await backToTask(page);
+      } else {
+        // Nobody has read it yet, so it waits on the card and is gone after the next look.
+        await expect(card(page).getByRole("button", { name: why })).toBeVisible();
+        await expect(card(page)).not.toContainText("Not saved");
+        await openNotes(page);
+        await expect(textPage(page).getByRole("alert")).toHaveText(why);
+        await expect(textPage(page).getByTestId("task-text-status")).not.toHaveText("Not saved");
+        await backToTask(page);
+      }
+      await expect.poll(async () => (await data.read()).description).toBe("Initial notes and more");
+      await expect(card(page)).not.toContainText(/limit|Draft|Not saved/);
+      await openNotes(page);
+      await expect(editor(page)).toHaveText("Initial notes and more");
+      await expect(textPage(page).getByRole("alert")).toHaveCount(0);
+      await expect(textPage(page).getByTestId("task-text-status")).not.toHaveText("Not saved");
+    });
+  }
 
   test("an overlong draft stays local, explains why and waits for a correction", async ({ page, request }) => {
     const data = await notesTask(request);

@@ -149,7 +149,7 @@ export default function TaskTextPage({
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-(--sz-safe-bottom)">
           <div className={cn("mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 pt-2 pb-24", ANALYTICS_MASK_CLASS)}>
-            {text.reason ? <p role="alert" className="text-sm text-destructive">{text.reason}</p> : null}
+            {[text.reason, text.uploadError].map((why, index) => why ? <p key={index} role="alert" className="text-sm text-destructive">{why}</p> : null)}
             {text.conflicts.length ? (
               <div data-testid="task-text-conflict" className={`rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-3`}>
                 <div className="space-y-1">
