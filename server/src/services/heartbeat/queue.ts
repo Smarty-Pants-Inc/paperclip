@@ -3623,7 +3623,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               noActiveRunOnDeferredTask(scope.companyId),
               cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
-            .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
+            .orderBy(asc(agentWakeupRequests.updatedAt), asc(agentWakeupRequests.id)).limit(50);
     const releasedNativeSources = new Set<string>();
     for (const { wake } of strandedQueues) {
       if (!wake.idempotencyKey?.startsWith("chat-inbound:") &&
