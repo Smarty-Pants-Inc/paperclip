@@ -50,6 +50,7 @@ import { prepareStoppedSandboxForRecovery, prepareSandboxStopAndRetain, settleSt
 import { recoverRetainedWorkspace, requestWorkspaceRecovery, scheduleRecoveredWorkspaceCleanup, reconcileRetainedWorkspaces, retainedWorkspaceCandidates } from "./workspace-recovery.js";
 import * as activity from "./activity-log.js";
 import { hasVerifiedWorkspaceRepair, readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
+import { lastTurnWasNotSaved } from "./native-runtime/unsaved-last-turn.fork.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "./execution-blocker.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -235,7 +236,12 @@ describe("automatic retained workspace recovery", () => {
 
   it.each(["native", "legacy"])("recovers real files without an accepted result or another turn: %s", async mode => {
     const f = await seed(mode);
+    await db.update(heartbeatRuns).set({ errorCode: "native_workspace_sync_out_retry_exhausted" }).where(eq(heartbeatRuns.id, f.runId));
+    const { agentId } = await run(f.runId);
+    const lost = () => lastTurnWasNotSaved(db, { companyId: f.companyId, issueId: f.issueId, agentId, before: new Date(Date.now() + 60_000) });
+    expect(await lost(), "before the repair").toBe("files");
     await recoverRetainedWorkspace(f.input);
+    expect(await lost(), "the files came along after all").toBeNull();
     expect(await readFile(path.join(f.host, "saved.txt"), "utf8")).toBe("finished work\n");
     expect(await readFile(path.join(f.host, "newer.txt"), "utf8")).toBe("newer local work\n");
     expect(readWorkspaceRecovery((await action(f.actionId)).evidence)).toMatchObject({ status: "recovered", attempt: 1 });
