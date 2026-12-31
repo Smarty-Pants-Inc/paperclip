@@ -381,6 +381,19 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
         expect(await t.hearers(hers)).toEqual([t.worker]);
       } finally { await own.close(); }
     }, 60_000);
+    // A new blocker lets the start for an answer fail, for good. A message's start goes on.
+    it.each(["an answer", "a message"] as const)("adds a blocker while %s waits: an answer refuses it, and she is heard next", async what => {
+      const own = await t.realRunOn(t.x, 3_000);
+      try {
+        const hers = await (what === "a message" ? t.personWrites() : sheAnswers());
+        const [blocker] = await t.db.insert(issues).values({ companyId: t.companyId, title: "Task Z", status: "todo", assigneeAgentId: t.colleague, responsibleUserId: t.person }).returning();
+        const adds = () => request(t.as(own.id)).patch(`/api/issues/${t.x}`).send({ blockedByIssueIds: [blocker!.id] });
+        if (what === "an answer") await isRefused(adds); else expect((await adds()).status).toBe(200);
+        await own.over();
+        expect(await t.listens(hers, 30_000)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      } finally { await own.close(); }
+    }, 60_000);
     it("hands the task on as something to do while an answer waits: that goes through", async () => {
       const own = await t.run(t.x);
       await t.enter(t.x, { checkoutRunId: own, executionRunId: own });
@@ -721,6 +734,29 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       await isRefused(() => short(server, way, { ...(way === "assign" ? { assigneeAgentId: t.colleague } : { assignee: "Colleague" }), ...more }));
       expect(await t.heard(hers)).toBe(true);
       expect(await t.hearers(hers)).toEqual([t.worker]);
+    }, 60_000);
+    // This way sets the status too, also when the task keeps its agent.
+    it.each([[{}, "backlog"], [{ force: true }, "in_progress"]] as const)(
+      "an answer waits: the short way /assign %j is refused although the task keeps its agent (it is %s), and she is heard afterwards", async (more, status) => {
+        await workedOn();
+        await lead();
+        const holder = "force" in more ? await t.run(null) : null;
+        if (holder) await t.enter(t.x, { checkoutRunId: holder, executionRunId: holder });
+        const hers = await sheAnswers();
+        await set({ status });
+        await isRefused(() => short(theRun(t.yRun), "assign", { assigneeAgentId: t.worker, ...more }));
+        await set({ status: "in_progress" });
+        if (holder) await t.end(holder);
+        expect(await t.heard(hers)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      }, 60_000);
+    it.each([["handoff", "nobody"], ["assign", "nobody"], ["handoff", "a message"], ["assign", "a message"]] as const)("the short way /%s goes through to do for the agent it has when %s waits", async (way, waits) => {
+      await workedOn();
+      await lead();
+      const hers = waits === "a message" ? await t.personWrites() : null;
+      if (way === "assign") await set({ status: "backlog" });
+      await goesThrough(await short(theRun(t.yRun), way, way === "assign" ? { assigneeAgentId: t.worker } : {}), "todo");
+      if (hers) expect(await t.heard(hers)).toBe(true);
     }, 60_000);
     it("goes through when nobody waits, for a person, and for the task's own run", async () => {
       expect((await request(t.as(t.yRun)).patch(`/api/issues/${t.x}`).send({ assigneeAgentId: t.colleague })).status).toBe(200);
