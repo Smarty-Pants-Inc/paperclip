@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -18,7 +19,7 @@ type Snapshot = Piece & {
   companyId: string; agentId: string; issueId: string; successorRunId: string; sessionId: string; normalizedSessionId: string;
   chapter: boolean; pieces: (Piece & { start: number; sha256: string; prefixSha256: string; dataBase64: string })[];
 };
-const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_BYTES = 8 * 1024 * 1024, BUSY_WRITER_WAIT_MS = 1_500;
 const sum = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 
 // One writer snapshot, not a moving /next followed by an unpinned list. The origin and read credential
@@ -29,7 +30,14 @@ async function snapshot(input: StoreClaim, signal: AbortSignal): Promise<Snapsho
   const origin = new URL(writer);
   if (origin.protocol !== "https:" || origin.username || origin.password) return null;
   const url = new URL(`/v1/continuation/${input.runId}/${encodeURIComponent(input.providerSessionId)}`, origin);
-  const response = await fetch(url, { signal, cache: "no-store", redirect: "error", headers: { Authorization: `Bearer ${token}` } });
+  const ask = () => fetch(url, { signal, cache: "no-store", redirect: "error", headers: { Authorization: `Bearer ${token}` } });
+  let response = await ask();
+  // When a whole host falls over, many ask at once and the writer answers a few at a time. Once more, inside the same seconds.
+  if (response.status === 429 || response.status === 503) {
+    await response.body?.cancel();
+    await delay(BUSY_WRITER_WAIT_MS, undefined, { signal });
+    response = await ask();
+  }
   if (response.status !== 200) { await response.body?.cancel(); return null; }
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBoundedResponse(response, MAX_BYTES * 2)));
 }
@@ -47,9 +55,9 @@ async function verifiedTail(input: StoreClaim, backupRoot: string, directory: st
     || tip.runId !== pin.lostRunId || !Number.isSafeInteger(tip.end) || tip.end <= saved.bytes || tip.end > MAX_BYTES
     || !Array.isArray(tip.pieces) || tip.pieces.length > 16_384) return null;
   const bytes = Buffer.alloc(tip.end), hash = createHash("sha256");
-  let end = 0, through = hash.copy().digest("hex"), part = 0;
+  let end = 0, through = hash.copy().digest("hex"), part = 0, reachedSave = false;
   for (const piece of tip.pieces) {
-    if (piece.start !== end || !Number.isSafeInteger(piece.end) || piece.end <= end || piece.end > tip.end
+    if (piece.start !== end || !Number.isSafeInteger(piece.end) || piece.end < end || piece.end > tip.end
       || piece.prefixSha256 !== through || typeof piece.dataBase64 !== "string" || !Number.isSafeInteger(piece.part) || piece.part < 1
       || typeof piece.runId !== "string" || !piece.runId || piece.runId === input.runId || pin.openingRunIds?.includes(piece.runId)
       || typeof piece.receiptVersionId !== "string" || !piece.receiptVersionId.trim() || piece.receiptVersionId.length > 1024) return null;
@@ -57,18 +65,20 @@ async function verifiedTail(input: StoreClaim, backupRoot: string, directory: st
     if (chunk.toString("base64") !== piece.dataBase64 || chunk.length !== piece.end - end || sum(chunk) !== piece.sha256) return null;
     through = hash.update(chunk).copy().digest("hex");
     if (through !== piece.throughSha256) return null;
-    // Require the save's own receipt on this chain, then only pieces of the cut run.
-    if (end < saved.bytes) {
-      if (piece.end > saved.bytes || piece.runId === pin.lostRunId || piece.end === saved.bytes &&
-        (piece.runId !== save.runId || piece.part !== (save.part ?? 1) || piece.receiptVersionId !== save.receiptVersionId || through !== saved.sha256)) return null;
+    // Require the save's own receipt on this chain, then only pieces of the cut run. The save can be settled by a piece without bytes of its own,
+    // and a number missing between two pieces belongs to a helper of that turn: the sums say that no byte is missing.
+    if (!reachedSave) {
+      if (piece.end > saved.bytes || piece.runId === pin.lostRunId) return null;
+      reachedSave = piece.end === saved.bytes && piece.runId === save.runId && piece.part === (save.part ?? 1)
+        && piece.receiptVersionId === save.receiptVersionId && through === saved.sha256;
     } else {
-      part++;
-      if (piece.runId !== pin.lostRunId || piece.part !== part) return null;
+      if (piece.runId !== pin.lostRunId || piece.part <= part) return null;
+      part = piece.part;
     }
     chunk.copy(bytes, end);
     end = piece.end;
   }
-  if (end !== tip.end || through !== tip.throughSha256 || part !== tip.part || tip.pieces.at(-1)?.receiptVersionId !== tip.receiptVersionId
+  if (!reachedSave || end !== tip.end || through !== tip.throughSha256 || part !== tip.part || tip.pieces.at(-1)?.receiptVersionId !== tip.receiptVersionId
     || !bytes.subarray(0, saved.bytes).equals(prefix)) return null;
   const tail = bytes.subarray(saved.bytes);
   if (tail.at(-1) !== 10) return null;

@@ -168,6 +168,34 @@ describe("a verified save after a cut", () => {
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, s.identity.issueId))).toHaveLength(0);
   });
 
+  it.each(["a settlement without bytes", "a helper's piece between two", "a writer that is busy once"])("continues the cut turn with %s", async reason => {
+    const s = await scene(), [first, , work, cut] = s.snapshot.pieces;
+    if (reason === "a settlement without bytes") {
+      // The parent sent everything in one piece; the settlement the save names came after it and is empty.
+      s.snapshot.pieces.splice(0, 2,
+        { ...first!, end: s.saved.length, throughSha256: sum(s.saved), sha256: sum(s.saved), dataBase64: s.saved.toString("base64") },
+        { ...first!, start: s.saved.length, end: s.saved.length, prefixSha256: sum(s.saved), throughSha256: sum(s.saved), sha256: sum(""), dataBase64: "",
+          part: 2, receiptVersionId: "save" });
+    } else if (reason === "a helper's piece between two") {
+      cut!.part = s.snapshot.part = 3;
+    } else s.writer.mockImplementationOnce(async () => new Response("busy", { status: 429 }));
+    expect(work!.part).toBe(1);
+    await s.restore();
+    expect(s.writer).toHaveBeenCalledTimes(reason === "a writer that is busy once" ? 2 : 1);
+    expect(await readFile(join(s.live, "session.jsonl"))).toEqual(s.whole);
+    expect(await s.profile()).toMatchObject({ historyRecovery: "store", historyContinueAfter: { ...s.tip, part: s.snapshot.part } });
+  });
+
+  it.each(["always busy", "a piece that comes twice", "no settlement"])("keeps the plain save on %s", async reason => {
+    const s = await scene(), pieces = s.snapshot.pieces;
+    if (reason === "always busy") s.writer.mockImplementation(async () => new Response("busy", { status: 429 }));
+    if (reason === "a piece that comes twice") pieces[3]!.part = s.snapshot.part = 1;
+    if (reason === "no settlement") pieces[1]!.part = 9;
+    await s.restore();
+    expect(s.writer).toHaveBeenCalledTimes(reason === "always busy" ? 2 : 1);
+    await s.checkSave();
+  });
+
   it.each([1, 2])("continues the cut turn (failed openings: %i)", async count => {
     const s = await scene(count);
     expect(await readLastSavedTurnPin(db, s.identity)).toEqual({ ...s.pin, openingRunIds: [...s.openingIds].reverse() });
