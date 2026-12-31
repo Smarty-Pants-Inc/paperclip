@@ -12,7 +12,7 @@ writeFileSync(command, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(
 const server = base.webServer as Exclude<typeof base.webServer, unknown[] | undefined>;
 export default defineConfig({
   ...base,
-  testMatch: "note-before-card.fork.journey.ts",
+  testMatch: "note-before-card.journey.ts",
   workers: 1, fullyParallel: false, timeout: 120_000,
   outputDir: "../../test-results/note-before-card",
   reporter: "list",
