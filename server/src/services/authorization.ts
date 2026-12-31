@@ -1334,7 +1334,7 @@ export async function agentPeerAccess(db: Db | DbTransaction, actor: Authorizati
 export async function isMainAgentHandover(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string, agentId: string) {
   if (actor.type !== "agent" || actor.agentId === agentId) return false;
   const owners = await db.select({ userId: userCompanyPreferences.userId }).from(userCompanyPreferences)
-    .innerJoin(companyMemberships, activePreferenceHolder)
+    .innerJoin(companyMemberships, preferenceHolder(PROTECTING_OWNER_STATUSES))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
   return owners.length > 0 && !owners.some((owner) => owner.userId === actor.onBehalfOfUserId?.trim());
 }
@@ -1543,6 +1543,12 @@ export function boardIssueReadConditionForShape(
   return sql<boolean>`(${personal} and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userIdPlaceholder })})`;
 }
 
+const PROTECTING_OWNER_STATUSES = ["active", "suspended", "pending"];
+
+const preferenceHolder = (statuses: string[]) => and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+  eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+  inArray(companyMemberships.status, statuses));
+
 async function primaryAgentOwnersWithStatuses(db: Db | DbTransaction, companyId: string, agentId: string, statuses: string[]) {
   const rows = await db.select({
     userId: userCompanyPreferences.userId,
@@ -1550,9 +1556,7 @@ async function primaryAgentOwnersWithStatuses(db: Db | DbTransaction, companyId:
     status: companyMemberships.status,
   })
     .from(userCompanyPreferences)
-    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
-      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
-      inArray(companyMemberships.status, statuses)))
+    .innerJoin(companyMemberships, preferenceHolder(statuses))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
   // Only an active member's name may appear in a refusal; inactive owners keep their id for protection.
@@ -1566,7 +1570,7 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
 
 /** The members whose membership is active, suspended or pending and whose primary agent this is. A suspended or pending owner still owns their main agent for protection; an archived owner does not. */
 export async function primaryAgentProtectionOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
-  return primaryAgentOwnersWithStatuses(db, companyId, agentId, ["active", "suspended", "pending"]);
+  return primaryAgentOwnersWithStatuses(db, companyId, agentId, PROTECTING_OWNER_STATUSES);
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
@@ -2233,7 +2237,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         task.companyId === input.companyId && task.responsibleUserId === person
         && !task.conversationAgentId && task.originKind !== "routine_execution"
       );
-      if (eligible && await getActiveMembership(input.companyId, "user", person)) return null;
+      // The protection also covers an owner who is suspended or pending. Work is handed over only to an active one.
+      if (eligible && (await primaryAgentOwners(db, input.companyId, input.agentId)).length > 0
+        && await getActiveMembership(input.companyId, "user", person)) return null;
     }
     return deny({
       action: input.action,
