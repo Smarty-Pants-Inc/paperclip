@@ -752,6 +752,9 @@ too, and where this server's own cleanup is on: more is kept than before, never 
 **After a lost base** a start is refused by name and the loss goes on record. A sandbox that
 still has the task's folder is then the only place with all its files, so the server
 stops it and doesn't remove it. No start uses it by itself.
+The task says that a part of its saved files is missing, and that no try helps before that
+part is back. It doesn't ask for a Retry. Once the base is back, a message or a Retry goes on
+in the same folder.
 
 **`beside` is for a trial.** Every save is whole, written as without the setting, and
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the

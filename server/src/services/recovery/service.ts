@@ -29,7 +29,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
-import { savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
+import { savedFilesMissing, savedFilesNotWhole } from "../remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE, sandboxResumeAccessDenied } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
@@ -3426,7 +3426,7 @@ export function recoveryService(
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? input.notice?.nextAction ?? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+                      : savedFilesNotWhole(input.latestRun?.error)?.nextAction ?? RETRY_FROM_SAVED_WORK_NEXT_ACTION,
       wakePolicy: refusal
         ? { type: refusal.maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
         : isProviderQuotaWait
@@ -5175,6 +5175,7 @@ export function recoveryService(
             error: input.latestRun.error,
             errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
             savedFilesMissing: savedFilesMissing(input.latestRun.error),
+            savedFilesNotWhole: savedFilesNotWhole(input.latestRun.error),
           }
         : null,
     });

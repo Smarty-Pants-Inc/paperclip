@@ -7,7 +7,7 @@ import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
-import { savedFilesMissingText, WITHOUT_SAVED_FILES, type savedFilesMissing } from "../remote-workspace-missing-save-reason.fork.js";
+import { savedFilesMissingText, WITHOUT_SAVED_FILES, type savedFilesMissing, type savedFilesNotWhole } from "../remote-workspace-missing-save-reason.fork.js";
 import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
 import {
   workspaceProviderFailureMessage,
@@ -619,11 +619,12 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     previousSessionUnconfirmed?: boolean;
     /** Fork: the store didn't have the run's saved folder, and a person decides. */
     savedFilesMissing?: ReturnType<typeof savedFilesMissing>;
+    savedFilesNotWhole?: ReturnType<typeof savedFilesNotWhole>;
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
   const scanNotice = input.sourceRun?.savedFilesMissing
-    ? { title: input.sourceRun.savedFilesMissing.title, nextAction: savedFilesMissingText(input.sourceRun.savedFilesMissing) } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+    ? { title: input.sourceRun.savedFilesMissing.title, nextAction: savedFilesMissingText(input.sourceRun.savedFilesMissing) } : input.sourceRun?.savedFilesNotWhole ?? WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
