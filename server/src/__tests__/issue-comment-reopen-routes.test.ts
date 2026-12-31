@@ -562,15 +562,14 @@ describe("issue comment reopen routes", () => {
     mockIssueThreadInteractionService.listForIssue.mockResolvedValue([]);
     mockIssueRecoveryActionService.getActiveForIssue.mockResolvedValue(null);
     mockIssueTreeControlService.getActivePauseHoldGate.mockResolvedValue(null);
-    mockIssueService.addComment.mockResolvedValue({
-      id: "comment-1",
-      issueId: "11111111-1111-4111-8111-111111111111",
-      companyId: "company-1",
-      body: "hello",
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      authorAgentId: null,
-      authorUserId: "local-board",
+    mockIssueService.addComment.mockImplementation(async (id, _body, actor, options) => {
+      // The service, not the route, now runs the authorized reopen under the comment lock.
+      if (actor.agentId && options?.message?.reopen) {
+        const issue = await mockIssueService.getById(id);
+        if (issue.status === "done" || issue.status === "blocked") await options.message.reopen(mockTx, issue.status);
+      }
+      return { id: "comment-1", issueId: id, companyId: "company-1", body: "hello",
+        createdAt: new Date(), updatedAt: new Date(), authorAgentId: null, authorUserId: "local-board" };
     });
     mockIssueService.findMentionedAgents.mockResolvedValue([]);
     mockIssueService.getDependencyReadiness.mockResolvedValue({
@@ -1189,8 +1188,7 @@ describe("issue comment reopen routes", () => {
     );
   });
 
-  // Same guard on cancelled status — explicit resume must use `resume: true`,
-  // a log-class self-comment with `reopen: true` is not a reopen signal.
+  // A bare reopen still needs the dedicated restore flow.
   it("rejects bare agent reopen requests on cancelled issues before writing a comment", async () => {
     const assigneeAgentId = "22222222-2222-4222-8222-222222222222";
     mockIssueService.getById.mockResolvedValue(makeIssue("cancelled"));
@@ -2683,7 +2681,7 @@ describe("issue comment reopen routes", () => {
     expect(res.status).toBe(201);
     expect(mockIssueService.update).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
+      expect.objectContaining({ status: "todo", beforeLockedUpdate: expect.any(Function) }), mockTx,
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -2747,7 +2745,7 @@ describe("issue comment reopen routes", () => {
     expect(res.status).toBe(201);
     expect(mockIssueService.update).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
+      expect.objectContaining({ status: "todo", beforeLockedUpdate: expect.any(Function) }), mockTx,
     );
     expect(mockIssueService.addComment).toHaveBeenCalled();
     expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
@@ -3066,7 +3064,7 @@ describe("issue comment reopen routes", () => {
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
-  it("honors explicit resume intent on cancelled issues", async () => {
+  it("keeps an agent's explicit resume on cancelled work as a comment without a start", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("cancelled"));
     mockIssueService.update.mockImplementation(
       async (_id: string, patch: Record<string, unknown>) => ({
@@ -3080,22 +3078,9 @@ describe("issue comment reopen routes", () => {
       .send({ body: "please resume", resume: true });
 
     expect(res.status).toBe(201);
-    expect(mockIssueService.update).toHaveBeenCalledWith(
-      "11111111-1111-4111-8111-111111111111",
-      { status: "todo" },
-    );
-    expect(mockIssueService.addComment).toHaveBeenCalled();
-    expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
-      "22222222-2222-4222-8222-222222222222",
-      expect.objectContaining({
-        requestedByActorType: "agent",
-        reason: "issue_reopened_via_comment",
-        payload: expect.objectContaining({
-          reopenedFrom: "cancelled",
-          resumeIntent: true,
-        }),
-      }),
-    );
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment).toHaveBeenCalledOnce();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
   it("interrupts an active run before a combined comment update", async () => {

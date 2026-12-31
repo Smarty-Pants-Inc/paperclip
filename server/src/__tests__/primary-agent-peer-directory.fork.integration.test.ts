@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues,
@@ -106,7 +106,12 @@ if (!support.supported) console.warn(`Primary agent directory tests unavailable:
     expect(await chatOf(f, f.bea.id, "user-b")).toBeUndefined();
     const sent = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b");
     expect(sent.status, JSON.stringify(sent.body)).toBe(201);
-    expect(sent.body).toEqual({ userId: "user-b", commentId: expect.any(String), replayed: false });
+    expect(sent.body).toEqual({ userId: "user-b", commentId: expect.any(String), replayed: false,
+      delivery: { woken: false, reason: "heartbeat.wakeOnDemand.disabled", message: expect.stringMatching(/not delivered/i) } });
+    expect(await db.execute(sql`select sender_agent_id, receiver_agent_id, state from agent_messages
+      where comment_id = ${sent.body.commentId}`)).toMatchObject([
+      { sender_agent_id: f.ann.id, receiver_agent_id: f.bea.id, state: "returned" },
+    ]);
     const chat = await chatOf(f, f.bea.id, "user-b");
     expect(chat).toMatchObject({ assigneeAgentId: f.bea.id, createdByAgentId: f.ann.id });
     expect(JSON.stringify(sent.body)).not.toContain(chat!.id);
@@ -121,7 +126,8 @@ if (!support.supported) console.warn(`Primary agent directory tests unavailable:
     // A retry with the same key and text is the same message: no second comment and no second wake.
     const again = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b");
     expect(again.status, JSON.stringify(again.body)).toBe(200);
-    expect(again.body).toEqual({ userId: "user-b", commentId: sent.body.commentId, replayed: true });
+    expect(again.body).toEqual({ userId: "user-b", commentId: sent.body.commentId, replayed: true,
+      delivery: expect.objectContaining({ woken: false }) });
     const other = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b", "Something else.");
     expect(other.status).toBe(409);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, chat!.id))).toHaveLength(1);
@@ -150,7 +156,7 @@ if (!support.supported) console.warn(`Primary agent directory tests unavailable:
     await primaryAgentService(db).setForPerson(f.companyId, "user-b", replacement.id, "admin-user");
     const retry = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b");
     expect(retry.status, JSON.stringify(retry.body)).toBe(200);
-    expect(retry.body).toEqual({ userId: "user-b", commentId: first.body.commentId, replayed: true });
+    expect(retry.body).toEqual({ userId: "user-b", commentId: first.body.commentId, replayed: true, delivery: expect.any(Object) });
     expect(await messagesFrom(f, f.ann.id)).toHaveLength(1);
     expect(await chatOf(f, replacement.id, "user-b")).toBeUndefined();
     expect(await wakesOf(f, replacement.id)).toEqual([]);
@@ -170,7 +176,7 @@ if (!support.supported) console.warn(`Primary agent directory tests unavailable:
     for (const [key, receipt] of [["key-two", two], ["key-one", one]] as const) {
       const again = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b", message, key);
       expect(again.status, JSON.stringify(again.body)).toBe(200);
-      expect(again.body).toEqual({ userId: "user-b", commentId: receipt.body.commentId, replayed: true });
+      expect(again.body).toEqual({ userId: "user-b", commentId: receipt.body.commentId, replayed: true, delivery: expect.any(Object) });
     }
     expect(await messagesFrom(f, f.ann.id)).toHaveLength(2);
     expect((await wakesOf(f, f.bea.id)).map((row) => (row.payload as { commentId?: string }).commentId).sort())

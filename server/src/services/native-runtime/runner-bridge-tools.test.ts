@@ -87,15 +87,17 @@ describe("Runner workspace bridge", () => {
     expect(await readFile(join(directory, "result.txt"), "utf8")).toBe("hello");
   });
 
-  it("tells agents that a comment on a running task waits for the assignee's next turn", () => {
+  it("explains how requests join or queue, how notes differ, and where the receipt is", () => {
     // A chat lead routing a requirement change to busy work otherwise reads "without interrupting"
     // as "never delivered" and reaches for the assignee's workspace or a duplicate task instead.
     const comment = runnerBridgeDefinitions({ workspace: false, skills: false, api: true, mode: "standard" }).find(tool => tool.name === "comment_on_task");
     expect(comment?.description).toContain("existing task's assignee a new or changed requirement");
     expect(comment?.description).toContain("rather than creating a duplicate task or editing that task's workspace files");
-    expect(comment?.description).toContain("delivers it at the start of the assignee's next turn on that task");
+    expect(comment?.description).toContain("can join a running turn or wait in line");
     expect(comment?.description).toContain("set resume: true for such a requirement");
-    expect(comment?.description).toContain("delivery still happens if the assignee completes the task first");
+    expect(comment?.description).toContain("a cancelled task keeps only a note");
+    expect(comment?.description).toContain("data.delivery");
+    expect(comment?.inputSchema).toMatchObject({ properties: { note: { type: "boolean" }, request: { type: "boolean" } } });
     expect(comment?.description).toContain("not as already applied");
     expect((comment?.inputSchema as { properties?: Record<string, unknown> }).properties?.resume).toEqual({ type: "boolean" });
   });
@@ -103,6 +105,8 @@ describe("Runner workspace bridge", () => {
     const taskId = "8ba8b5a2-066a-4bb2-b591-e396942ecdf5";
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "Set the headline to Launch sooner.", resume: true }).body)
       .toEqual({ body: "Set the headline to Launch sooner.", resume: true });
+    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only.", note: true }).body).toEqual({ body: "FYI only.", note: true });
+    expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "Please check.", request: true }).body).toEqual({ body: "Please check.", request: true });
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only." }).body).toEqual({ body: "FYI only." });
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only.", resume: false }).body).toEqual({ body: "FYI only." });
   });
