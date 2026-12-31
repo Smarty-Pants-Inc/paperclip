@@ -67,6 +67,8 @@ describe.skipIf(!support.supported)("questions about a task's runs under the tas
     ["a person's Retry since, which failed", 1, () => started(-35, retry)],
     ["a person's Retry since, whose run the request names", 1, () => started(-35, retry, {}, { wakeupRequestId: null })],
     ["a restart's own Retry since", 1, () => started(-35, retry, { requestedByActorType: "system" })],
+    ["a Retry since, in saved history without any request", 1, () => run(-35, -34, { contextSnapshot: { issueId, ...retry } })],
+    ["a run that a person's message continued since, in saved history without any request", 1, () => run(-35, -34, { contextSnapshot: { issueId, ...message } })],
     ["a run that a person's message continued since", 1, () => started(-35, message, { reason: "issue_commented" })],
     ["the automatic repeat of such a run since", 1, async () => {
       const runId = await started(-35, message, { reason: "transient_failure", requestedByActorType: null, requestedByActorId: null });
@@ -107,17 +109,47 @@ describe.skipIf(!support.supported)("questions about a task's runs under the tas
         now() - interval '90 days' + g * interval '1 minute', now() - interval '90 days' + g * interval '1 minute', now() - interval '90 days' + (g + 1) * interval '1 minute' from generate_series(1, 100) g`);
     await db.execute(sql`vacuum analyze heartbeat_runs`);
   }
+  /** What the question takes: its time, how many rows of runs it has read, and how much of the contexts that are stored beside them. */
+  async function cost<T>(question: () => Promise<T>) {
+    const read = async () => { await db.execute(sql`select pg_stat_force_next_flush()`); await db.execute(sql`select pg_stat_clear_snapshot()`);
+      return (await db.execute<{ rows: number; opened: number }>(sql`select (coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0))::float8 as rows,
+        (coalesce(toast_blks_read, 0) + coalesce(toast_blks_hit, 0))::float8 as opened from pg_stat_user_tables join pg_statio_user_tables using (relid) where pg_stat_user_tables.relname = 'heartbeat_runs'`))[0]!; };
+    const before = await read(), from = performance.now(), answer = await question(), ms = performance.now() - from, after = await read();
+    const rows = after.rows - before.rows, opened = after.opened - before.opened;
+    process.stdout.write(`COST ${JSON.stringify({ ms: Math.round(ms), rows, opened })}\n`);
+    return { answer, ms, rows, opened };
+  }
 
-  /** The task has had 500 runs since, each with a saved context that is stored beside its row. */
+  it.each([["never continued", 0], ["continued once, before them all", 1]] as const)("reads only the task's own runs among 30,000 younger ones of the company: %s", async (_what, expected) => {
+    await among30000();
+    if (expected) await continued(-100 * 24 * 60);
+    const { answer, ms, rows } = await cost(() => count());
+    expect(answer).toBe(expected);
+    expect(rows).toBeLessThan(1_000);
+    expect(ms).toBeLessThan(1_000);
+  }, 180_000);
+
+  /** The task has had 500 runs since, each with the request that started it and a saved context that is stored beside its row. */
   async function largeContexts() {
-    await db.execute(sql`with pad as materialized (select string_agg(md5(x::text), '') as text from generate_series(1, 1250) x)
-      insert into heartbeat_runs (company_id, agent_id, status, runtime_mode, issue_id, context_snapshot, created_at, started_at, finished_at)
-      select ${companyId}, ${agentId}, 'failed', 'legacy', ${issueId}, jsonb_build_object('issueId', ${issueId}::text, 'wakeReason', 'issue_assigned', 'pad', g::text || pad.text),
-        now() - interval '20 days' + g * interval '1 minute', now() - interval '20 days' + g * interval '1 minute', now() - interval '20 days' + (g + 1) * interval '1 minute' from pad, generate_series(1, 500) g`);
+    await db.execute(sql`with pad as materialized (select string_agg(md5(x::text), '') as text from generate_series(1, 1250) x),
+      wake as (insert into agent_wakeup_requests (company_id, agent_id, source, status, reason, requested_by_actor_type, payload, requested_at)
+        select ${companyId}, ${agentId}, 'assignment', 'completed', 'issue_assigned', 'system', jsonb_build_object('issueId', ${issueId}::text), now() - interval '20 days' + g * interval '1 minute'
+        from generate_series(1, 500) g returning id, requested_at as at)
+      insert into heartbeat_runs (company_id, agent_id, status, runtime_mode, issue_id, wakeup_request_id, context_snapshot, created_at, started_at, finished_at)
+      select ${companyId}, ${agentId}, 'failed', 'legacy', ${issueId}, id, jsonb_build_object('issueId', ${issueId}::text, 'wakeReason', 'issue_assigned', 'pad', id::text || pad.text), at, at, at + interval '1 minute' from pad, wake`);
     await db.execute(sql`vacuum analyze heartbeat_runs`);
   }
 
-  it.each(["30,000 younger runs of the company", "500 runs of its own with large saved contexts"] as const)("a start that fell is let go, with %s", async among => {
+  it("doesn't open the saved contexts of a task's 500 runs to count", async () => {
+    await largeContexts();
+    await continued(...Array.from({ length: LIMIT }, (_, index) => -30 * 24 * 60 - index));
+    const { answer, ms, opened } = await cost(() => count());
+    expect(answer).toBe(LIMIT);
+    expect(opened).toBeLessThan(100);
+    expect(ms).toBeLessThan(1_000);
+  }, 180_000);
+
+  it.each(["30,000 younger runs of the company", "500 runs of its own with large saved contexts"] as const)("a start that fell is let go within one look, with %s, and the task isn't held for a second", async among => {
     if (among.startsWith("30,000")) await among30000(); else await largeContexts();
     const runId = randomUUID(), ended = new Date(Date.now() - (among.startsWith("30,000") ? 60 * 24 * 60 : 1) * MINUTE);
     await run(0, 0, { id: runId, invocationSource: "assignment", issueId, runtimeMode: "legacy", errorCode: "process_lost", error: "process_lost", createdAt: new Date(ended.getTime() - 61_000),
@@ -126,6 +158,10 @@ describe.skipIf(!support.supported)("questions about a task's runs under the tas
       cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${runId}`, nextAction: "Waiting for execution recovery.", maxAttempts: 3, createdAt: ended,
       evidence: { runId, originalFailureCode: "process_lost" } });
     await db.update(issues).set({ blockedTransitionAt: ended }).where(eq(issues.id, issueId));
-    expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" })).toMatchObject({ kind: "continued" });
+    const { answer, ms, rows, opened } = await cost(() => ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" }));
+    expect(answer).toMatchObject({ kind: "continued" });
+    expect(rows).toBeLessThan(2_000);
+    expect(opened).toBeLessThan(1_000);
+    expect(ms).toBeLessThan(1_000);
   }, 180_000);
 });
