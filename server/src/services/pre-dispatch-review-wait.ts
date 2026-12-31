@@ -3,7 +3,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinaliza
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate, isUnclaimedControlPlaneCancellationCandidate, noRetainedExecutionPredicate,
-  unclaimedControlPlaneCancellationPredicate } from "./pre-dispatch-execution-evidence.js";
+  settledRetryPredecessorPredicate, unclaimedControlPlaneCancellationPredicate } from "./pre-dispatch-execution-evidence.js";
 import type { QueuedRunStalenessErrorCode, ScheduledRetryGateErrorCode } from "../modules/run-dispatch/index.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -28,17 +28,19 @@ const staleDispatchReconciliationExemptions = {
   // This code requires its own executionWait receipt in pre-dispatch-execution-wait.ts.
   execution_reconciliation_required: false,
 } satisfies Record<QueuedRunStalenessErrorCode, boolean>;
-// Fork: the scheduled-retry gate refuses a planned disposition repair whose task has moved on. That run never started either.
-const refusedPlannedRunErrorCodes: ScheduledRetryGateErrorCode[] = ["issue_disposition_repair_superseded"];
-const staleDispatchErrorCodes: string[] = [...Object.entries(staleDispatchReconciliationExemptions)
-  .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode), ...refusedPlannedRunErrorCodes];
+const staleDispatchErrorCodes = Object.entries(staleDispatchReconciliationExemptions)
+  .filter(([, exempt]) => exempt).map(([errorCode]) => errorCode);
+// Fork: the scheduled-retry gate refuses a planned disposition repair whose task has moved on. That run never started either,
+// but it continues a chain: it counts as never started only when the run before it is there and settled.
+const refusedPlannedRepairErrorCode: ScheduledRetryGateErrorCode = "issue_disposition_repair_superseded";
 
 /** A dispatch cancellation is not an interrupted provider attempt. Historical
  * rows need no new receipt, but every retained execution reference must agree. */
 export function neverStartedDispatchCancellationPredicate() {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
-    or(inArray(heartbeatRuns.errorCode, staleDispatchErrorCodes), unclaimedControlPlaneCancellationPredicate()),
+    or(inArray(heartbeatRuns.errorCode, staleDispatchErrorCodes), unclaimedControlPlaneCancellationPredicate(),
+      and(eq(heartbeatRuns.errorCode, refusedPlannedRepairErrorCode), settledRetryPredecessorPredicate())),
     isNotNull(heartbeatRuns.finishedAt),
     noRetainedExecutionPredicate(),
   );
@@ -78,7 +80,8 @@ export function isPreDispatchReviewWait(
  * checked against the same evidence that gates explicit user admission. */
 export async function isPreDispatchReviewWaitVerified(db: Db, run: Run): Promise<boolean> {
   if (run.runtimeMode === "legacy" && run.status === "cancelled" && run.finishedAt !== null &&
-      (staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) || isUnclaimedControlPlaneCancellationCandidate(run)) &&
+      (staleDispatchErrorCodes.some(errorCode => errorCode === run.errorCode) || run.errorCode === refusedPlannedRepairErrorCode ||
+        isUnclaimedControlPlaneCancellationCandidate(run)) &&
       [run.startedAt, run.runtimeModeResolvedAt, run.processPid, run.processGroupId, run.processStartedAt,
         run.nativeIssueId, run.nativeSessionId, run.sessionIdAfter, run.controllerBootId,
         run.controllerLeaseExpiresAt, run.executionStage].every(value => value === null) &&
