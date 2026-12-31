@@ -22,8 +22,9 @@ export function answersPersonOnBlockedTask(run: Run): boolean {
 
 /** Under the claim's task, coordinator and run locks. Such a run stays let in while it waits for the session that another
  * server holds: the task was blocked when it was let in, and that is no reason to refuse it later. Only before its first
- * turn, only for the assignee, and only when the comment or the answered card that started it still stands on this task. A claim handed back
- * after a failed preparation is asked the same again; if it is refused, the bound of the wait it carries ends the run.
+ * turn, only for the assignee, and only when the comment or the answered card that started it still stands on this task.
+ * After a failed preparation a comment's run stays let in, also when the comment was taken back meanwhile: every later comment
+ * waits behind it. An answered card is asked again; if it is refused, the bound of the wait it carries ends the run.
  * A task can wait for another one without saying "blocked". There a claim may have been given because nothing was open
  * then, so the comment is read again until the run was let in once, and one that was taken back before that no longer counts. */
 export async function readBlockedTaskInput(tx: Db, task: Task, run: Run, owner: Owner): Promise<boolean> {
@@ -33,6 +34,7 @@ export async function readBlockedTaskInput(tx: Db, task: Task, run: Run, owner: 
     || owner.attempt !== 0 || owner.failureDetail?.providerEventsExist !== false
     || (owner.failureCode !== NATIVE_RETAINED_OWNER_WAIT && !carriedOwnerWait(owner))) return false;
   if (await isVerifiedDependencyInteractionResponse(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId, context: run.contextSnapshot })) return true;
+  if (carriedOwnerWait(owner) && queuedInteractionId(run.contextSnapshot) === null) return true;
   const commentIds = [...new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot), ...extractWakeCommentIds(run.contextSnapshot), deriveCommentId(run.contextSnapshot)])]
     .filter((id): id is string => typeof id === "string" && id !== "");
   if (!commentIds.length || !await commentStillStands(tx, task, run, commentIds)) return false;
