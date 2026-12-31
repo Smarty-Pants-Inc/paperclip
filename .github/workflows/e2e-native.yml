@@ -267,7 +267,7 @@ jobs:
           pnpm --filter @paperclipai/paperclip-runner run build:rust
           D=server/src/services/native-runtime; T=server/src/__tests__; end=$((SECONDS + 2400)); round=0
           while [ $SECONDS -lt $end ]; do round=$((round + 1)); echo "ROUND $round"
-          PAPERCLIP_CI_NATIVE_RUNNER_LANE=1 timeout 900 pnpm exec vitest run --retry=0 --project @paperclipai/server $D/native-ended-run-sandbox-two-servers.fork.integration.test.ts $D/pi-plan-mode.fork.integration.test.ts $D/native-blocker-stall-resume.fork.integration.test.ts $T/settings-change-keeps-conversation.fork.integration.test.ts $T/primary-agent-read-only.fork.integration.test.ts $T/moved-task-first-preparation-edges.fork.integration.test.ts -t "a newer review|answers the person's next message|another person gives the task back|who is now pending|a board Stop after claim wins before replacement|H: a start that gave its run" 2>&1 | tee /tmp/round.log | grep -E "^ *(FAIL|Test Files|Tests) |AssertionError" ; done
+          PAPERCLIP_CI_NATIVE_RUNNER_LANE=1 NO_COLOR=1 FORCE_COLOR=0 timeout 900 pnpm exec vitest run --retry=0 --project @paperclipai/server $D/message-during-rescue.fork.integration.test.ts -t "warm Runner, Stop pressed: false, written on this server" 2>&1 | sed "s/\x1b\[[0-9;]*m//g" | tee /tmp/round.log | grep -E "^ *(FAIL|Test Files|Tests) |Error:" ; done
           grep -qE "Tests .*[0-9]+ passed" /tmp/round.log || { echo NOTHING RAN; tail -60 /tmp/round.log; exit 1; }
 
       - name: Upload Playwright report
