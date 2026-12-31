@@ -212,13 +212,15 @@ type Box = Awaited<ReturnType<typeof startBox>>;
 
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
-export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
+export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>, options?: Parameters<typeof createMaintenanceS3Boundary>[0]) {
   let atNextRead: ((key: string) => Promise<unknown>) | undefined;
-  const storage = createMaintenanceS3Boundary({ beforeGet: async key => {
-    if (!key.includes("/native-harness-backups/")) return;
+  const storage = createMaintenanceS3Boundary({ ...options, beforeGet: async key => {
+    const answer = await options?.beforeGet?.(key);
+    if (!key.includes("/native-harness-backups/")) return answer;
     const during = atNextRead;
     atNextRead = undefined;
     await during?.(key);
+    return answer;
   } });
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
@@ -235,7 +237,7 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     expect(storage.snapshot().errors).toEqual([]);
   });
   /** This happens while the next download of a saved conversation waits for its first byte. It is told which object that is. */
-  return { duringNextRead: (happens: (key: string) => Promise<unknown>) => { atNextRead = happens; },
+  return { ...storage, duringNextRead: (happens: (key: string) => Promise<unknown>) => { atNextRead = happens; },
     /** The saved conversations that the store has now: the digest of each object under its name. */
     saves: () => Object.fromEntries(storage.snapshot().objects.filter(({ key }) => key.includes("/native-harness-backups/"))
       .map(({ key, sha256 }) => [key, sha256])) };
@@ -420,7 +422,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serveWithRecovery: () => ask("serveWithRecovery"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), stop: () => ask("stop"), dispatch: () => ask("dispatch"), pause: () => ask("pause"), serveWithRecovery: () => ask("serveWithRecovery"),
       serve: () => ask("serve"), standBy: on => ask("standBy", on), look: () => ask("look"), caughtUp: () => ask("caughtUp"), request: (method, path, body, key) => ask("request", method, path, body, key),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));

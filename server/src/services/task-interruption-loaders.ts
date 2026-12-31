@@ -1,3 +1,4 @@
+import { checkpointNotices, checkpointWait } from "./native-runtime/checkpoint-notices.fork.js";
 import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
@@ -259,7 +260,9 @@ export async function loadLatestInterruptionRuns(
         and ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.runtimeMode} = 'native'
         then (select jsonb_build_object('heartbeat', run_agent.runtime_config->'heartbeat') from ${agents} run_agent
           where run_agent.company_id = ${heartbeatRuns.companyId} and run_agent.id = ${heartbeatRuns.agentId}) end`,
-      error: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'setup_failed'
+      error: sql<string | null>`case when ${heartbeatRuns.errorCode} = ${checkpointWait}
+          and ${heartbeatRuns.error} in ${checkpointNotices} then ${heartbeatRuns.error}
+        when ${heartbeatRuns.errorCode} = 'setup_failed'
         and ${heartbeatRuns.error} = 'Project is outside this low-trust boundary.'
         or ${heartbeatRuns.errorCode} = 'workspace_validation_failed'
         -- A setup command failure recorded before setupCommandFailure existed: only its fixed message shape.

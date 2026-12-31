@@ -16,6 +16,7 @@ export type Controller = {
   retry(): Promise<Run>;
   /** The person's Stop of the run at work. */
   stop(): Promise<Run>;
+  dispatch(): Promise<Run>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
   /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
@@ -156,6 +157,12 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
         contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      return settled();
+    },
+    async dispatch() {
+      const [next] = await db.select({ due: heartbeatRuns.scheduledRetryAt }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "scheduled_retry")));
+      await heartbeat.promoteDueScheduledRetries(next?.due ?? new Date());
       return settled();
     },
     async retry() {
