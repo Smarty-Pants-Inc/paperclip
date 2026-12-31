@@ -8,7 +8,8 @@ import { captureLegacyDurablePrpCheckpoint, inspectDurablePrpCheckpointHeader, p
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { findNativeSessionResumeRun, isNativeSessionId } from "./native-session-resume.js";
 import { nativeControllerMigrationDescriptor } from "./native-session-executor.js";
-import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { MovedCheckpoint } from "./checkpoint-file.fork.js";
+import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { importNativeControllerRecovery, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
 import { providerPackWorkspaceId, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
@@ -202,8 +203,10 @@ async function preservedWarmMarker(db: Db, selected: Selected,
       and r.created_at<current.created_at and r.finished_at is not null and r.finished_at<=coalesce(current.started_at,current.created_at)
       and f.phase='committed' and f.lease_owner is null and f.recovery_state is null and f.failure_code is null`);
   if (!prior) return false;
-  const checkpoint = await loadNativeRunnerCheckpoint(db, { companyId: selected.companyId, issueId: selected.issueId, runId: prior.id }).catch(() => null);
-  const header = checkpoint && inspectDurablePrpCheckpointHeader(checkpoint.records.get("header") ?? "");
+  const binding = { companyId: selected.companyId, issueId: selected.issueId, runId: prior.id };
+  const contents = await loadNativeRunnerCheckpoint(db, binding).then(checkpoint => checkpoint?.records.get("header"),
+    error => error instanceof MovedCheckpoint ? loadNativeRunnerCheckpointHeader(db, binding).catch(() => null) : null);
+  const header = contents && inspectDurablePrpCheckpointHeader(contents);
   return Boolean(header && nativeSha256(header) === nativeSha256(markerIdentity));
 }
 
@@ -294,7 +297,7 @@ export async function findLocalNativeControllerObligation(db: Db, storage?: Stor
 
 function hasMatchingControllerRecovery(selected: Selected,
   source: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>,
-  checkpoint: Awaited<ReturnType<typeof loadNativeRunnerCheckpoint>>) {
+  checkpoint: { recoveryEvidence: { runnerInstanceId: string; normalizedSessionId: string } } | null) {
   const metadata = readNativeControllerRecovery(source.runnerProfileJson.nativeControllerRecovery, source.runnerProfileJson.sessionCheckpoint);
   const snapshot = source.runnerProfileJson.sessionCheckpoint as { identity?: Record<string, unknown> } | null;
   return Boolean(checkpoint && metadata?.checkpoint?.runId === source.id
@@ -305,6 +308,21 @@ function hasMatchingControllerRecovery(selected: Selected,
       && snapshot.identity.sessionId === selected.sessionId
       && checkpoint.recoveryEvidence.runnerInstanceId === source.runnerInstanceId
       && checkpoint.recoveryEvidence.normalizedSessionId === selected.sessionId);
+}
+
+// A moved journal alone is not evidence of recovery support. Require the
+// authenticated header and the same snapshot/metadata bindings as a hot run.
+// Never fall through to importing a stale local supervisor for an unproved one.
+async function migrationJournal(db: Db, selected: Selected,
+  source: NonNullable<Awaited<ReturnType<typeof findNativeSessionResumeRun>>>) {
+  const binding = { companyId: selected.companyId, issueId: selected.issueId, runId: source.id };
+  try { return await loadNativeRunnerCheckpoint(db, binding); }
+  catch (error) {
+    if (!(error instanceof MovedCheckpoint) || source.status !== "succeeded") throw error;
+    const header = inspectDurablePrpCheckpointHeader(await loadNativeRunnerCheckpointHeader(db, binding) ?? "");
+    if (!header || header.runId !== source.id || !hasMatchingControllerRecovery(selected, source, { recoveryEvidence: header })) throw error;
+    return "preserved" as const;
+  }
 }
 
 async function readMigrationMaterial(db: Db, selected: Selected,
@@ -347,7 +365,8 @@ export async function migrateNativeControllers(db: Db, input: { writersStopped: 
   for await (const { selected, source } of retainedSources(db, input.signal)) {
     counts.inspected++;
     const binding = { companyId: selected.companyId, issueId: selected.issueId, runId: source.id };
-    const checkpoint = await loadNativeRunnerCheckpoint(db, binding);
+    const checkpoint = await migrationJournal(db, selected, source);
+    if (checkpoint === "preserved") { counts.unchanged++; continue; }
     if (preservedFailedCheckpoint(source, selected.sessionId, checkpoint)) { counts.preservedFailed++; continue; }
     if (await preservedDatabaseOnlyFailedCheckpoint(selected, source, checkpoint)) { counts.preservedFailed++; continue; }
     if (hasMatchingControllerRecovery(selected, source, checkpoint)) { counts.unchanged++; continue; }
@@ -436,13 +455,13 @@ export async function prestageNativeControllers(db: Db, input: { signal: AbortSi
       if (active) return "source_active";
       const scoped = tx as unknown as Db;
       const binding = { companyId: selected.companyId, issueId: selected.issueId, runId: source.id };
-      const checkpoint = await loadNativeRunnerCheckpoint(scoped, binding);
       const profile = record(current.runnerProfileJson);
       const freshSource = { ...source, status: current.status, runnerInstanceId: current.runnerInstanceId,
         runnerProfileJson: { nativeToolContractFingerprint: profile.nativeToolContractFingerprint,
           nativeExecutionInput: profile.nativeExecutionInput, sessionCheckpoint: profile.sessionCheckpoint,
           nativeControllerRecovery: profile.nativeControllerRecovery } };
-      if (hasMatchingControllerRecovery(selected, freshSource, checkpoint)) return "unchanged";
+      const checkpoint = await migrationJournal(scoped, selected, freshSource);
+      if (checkpoint === "preserved" || hasMatchingControllerRecovery(selected, freshSource, checkpoint)) return "unchanged";
       const material = await readMigrationMaterial(scoped, selected, freshSource, checkpoint);
       if (!checkpoint && material.legacyControllerState === undefined) return "source_already_absent";
       input.signal.throwIfAborted();
@@ -464,6 +483,7 @@ export async function prestageNativeControllers(db: Db, input: { signal: AbortSi
       return result.kind;
     }).catch(error => {
       input.signal.throwIfAborted();
+      if (error instanceof MovedCheckpoint) return "moved_recovery_unproven";
       const reason = onlineControllerSourceDeferral(error);
       if (reason) return reason;
       if (error?.code === "55P03" || error?.cause?.code === "55P03") return "source_busy";

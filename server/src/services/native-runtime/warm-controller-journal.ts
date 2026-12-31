@@ -1,5 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { RUNNERD_CONTROL_PLANE_STATE_SCHEMAS } from "./native-bootstrap-proof.js";
+import { withRestoredCheckpoint } from "./checkpoint-restore.fork.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 
 type Binding = { companyId: string; issueId: string; runId: string };
@@ -73,7 +74,7 @@ export function controllerJournalExtends(
 }
 
 async function readCanonicalControlState(db: Db, binding: Binding, normalizedSessionId: string) {
-  const checkpoint = await loadNativeRunnerCheckpoint(db, binding);
+  const checkpoint = await withRestoredCheckpoint(db, () => loadNativeRunnerCheckpoint(db, binding));
   if (!checkpoint || checkpoint.recoveryEvidence.normalizedSessionId !== normalizedSessionId) return null;
   try {
     const header = record(JSON.parse(checkpoint.records.get("header") ?? "null"));
