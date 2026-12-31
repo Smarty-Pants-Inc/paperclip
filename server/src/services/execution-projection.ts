@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
@@ -27,7 +27,8 @@ import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-recovery-wai
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
+import { modelLimitsSql, type ModelMaker } from "./heartbeat/run-slot-settings.js";
+import { readModelWaits, readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
 import { runSlotsByPriority } from "./heartbeat/run-slot-priority.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
@@ -340,7 +341,7 @@ export async function executionProjectionsForRuns(
       : Promise.resolve([]),
     unstartedAgentIds.length
       ? read(async () => db
-        .select()
+        .select({ ...getTableColumns(agents), ...(runSlotsByPriority() === null ? {} : { modelLimits: modelLimitsSql() }) })
         .from(agents)
         .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, unstartedAgentIds))))
       : Promise.resolve([]),
@@ -510,6 +511,9 @@ export async function executionProjectionsForRuns(
   const reservedRunIds = serverAtCapacity
     ? await read(() => readReservedRunIds(db, unstartedQueuedRuns.map((run) => run.id))) : null;
 
+  const models = !serverAtCapacity && unstartedAgentRows[0]?.modelLimits
+    ? await read(() => readModelWaits(db, unstartedQueuedRuns.map(run => run.id))) : null;
+
   const settlingPredecessorKeys = new Set<string>();
   const cleanupRequiredKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
@@ -559,6 +563,7 @@ export async function executionProjectionsForRuns(
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
         serverAtCapacity && !reservedRunIds?.has(run.id),
         cleanupRequiredKeys.has(run.id),
+        models?.waiting.get(run.id),
       ),
     );
   }
@@ -591,6 +596,7 @@ export function projectExecution(
   routineHolder?: string,
   serverAtCapacity = false,
   predecessorCleanupRequired = false,
+  waitingForModel?: ModelMaker,
 ): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -895,6 +901,12 @@ export function projectExecution(
   if (serverAtCapacity && run.status === "queued" && !run.startedAt && !projection.cause && !projection.nextAction) {
     projection.cause = "server_at_capacity";
     return set("queued", "Waiting for server capacity");
+  }
+  if (waitingForModel && run.status === "queued" && !run.startedAt && !projection.cause && !projection.nextAction) {
+    const name = waitingForModel === "claude" ? "Claude" : "GPT";
+    projection.cause = "model_at_capacity";
+    projection.nextAction = `This task waits for a free place on ${name}.`;
+    return set("queued", `Waiting for ${name}`);
   }
   return projection;
 }

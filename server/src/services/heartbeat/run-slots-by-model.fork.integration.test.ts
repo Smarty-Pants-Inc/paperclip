@@ -9,6 +9,7 @@ import express from "express";
 import request from "supertest";
 import { errorHandler } from "../../middleware/index.js";
 import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
+import { executionProjectionsForRuns } from "../execution-projection.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
 import { aliasedRun, queuedRunStalledSql } from "../recovery/stalled-queued-run-sql.js";
@@ -375,5 +376,14 @@ describe("free run slots by model maker", () => {
     expect(row.is).toBe(false);
     const cancel = createStalledQueuedRunCancel(createHeartbeatQueueTestDependencies(db));
     expect(await cancel({ companyId, runId: held.id, version: row.version, attachedWakes: 0 })).toBe(false);
+  });
+
+  it("explains only the model wait on the card", async () => {
+    await turn(claude, { running: true });
+    const held = await turn(claude), mine = await turn(claude, { person: true }), free = await turn(gpt), lead = await turn(claude);
+    await db.update(agents).set({ reportsTo: lead.agentId }).where(eq(agents.id, held.agentId));
+    const cards = await executionProjectionsForRuns(db, companyId, [held.id, mine.id, free.id, lead.id]);
+    for (const { id } of [held, lead]) expect(cards.get(id)?.nextAction).toContain("waits for a free place on Claude");
+    for (const { id } of [mine, free]) expect(cards.get(id)?.cause).not.toBe("model_at_capacity");
   });
 });
