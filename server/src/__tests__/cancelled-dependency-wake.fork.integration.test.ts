@@ -25,7 +25,7 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
   const h = createAttentionServiceHarness();
   const userId = "decision-owner";
 
-  async function fixture(workingRun: { status: "succeeded" | "failed"; errorCode?: string }) {
+  async function fixture(workingRun: { status: "succeeded" | "failed"; errorCode?: string } | null, status: "in_progress" | "todo" = "in_progress") {
     const { companyId, workerId: agentId } = await h.seedCompany("DGC");
     await h.db.insert(authUsers).values({ id: userId, name: "Decision owner", email: "owner@example.invalid",
       createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
@@ -36,10 +36,10 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     await h.db.update(agents).set({ adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", "console.log('task-turn')"], cwd: process.cwd() },
       runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
-    const issueId = await h.insertIssue({ companyId, identifier: "DGC-1", title: "Waiting task", status: "in_progress", assigneeAgentId: agentId });
+    const issueId = await h.insertIssue({ companyId, identifier: "DGC-1", title: "Waiting task", status, assigneeAgentId: agentId });
     const blockerId = await h.insertIssue({ companyId, identifier: "DGC-2", title: "Prerequisite", status: "todo" });
     const startedAt = new Date(Date.now() - 600_000);
-    await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", runtimeMode: "native",
+    if (workingRun) await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", runtimeMode: "native",
       ...workingRun, createdAt: startedAt, startedAt, finishedAt: new Date(Date.now() - 1_000), contextSnapshot: { issueId, taskId: issueId } });
 
     const heartbeat = heartbeatService(h.db);
@@ -67,7 +67,7 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
       await heartbeat.drainActiveRunExecutions();
       expect((await runs()).at(-1)).toMatchObject({ id: wake!.id, status: "cancelled", errorCode: "issue_dependencies_blocked",
         startedAt: null, resultJson: { timeoutSource: "dependency_gate", cancellation: { expected: true } } });
-      expect((await issueService(h.db).getById(issueId))?.status).toBe("in_progress");
+      expect((await issueService(h.db).getById(issueId))?.status).toBe(status);
       return wake!.id;
     };
     const strandedPass = () => heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
@@ -105,8 +105,31 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
         await heartbeat.drainActiveRunExecutions();
       };
     };
+    /** The regular check, again and again. What a check plans comes due before the next one. */
+    const checks = async (count: number) => {
+      for (let pass = 0; pass < count; pass += 1) {
+        await strandedPass();
+        await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 600_000));
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+      }
+    };
+    const olderBy = async (ms: number) => {
+      const shift = (at: Date | null) => at && new Date(at.getTime() - ms);
+      for (const run of await runs()) await h.db.update(heartbeatRuns).set({ createdAt: shift(run.createdAt)!, startedAt: shift(run.startedAt),
+        finishedAt: shift(run.finishedAt) }).where(eq(heartbeatRuns.id, run.id));
+    };
+    /** The agent's turns, without the follow-ups it gets because it reports nothing. */
+    const turns = async () => (await runs()).filter(run => run.stdoutExcerpt?.includes("task-turn") &&
+      run.contextSnapshot?.wakeReason !== "issue_disposition_repair");
+    /** Finish a dependency without the route, so that no wake comes, and let the time for that wake run out. */
+    const doneWithoutWake = async () => {
+      await issueService(h.db).update(blockerId, { status: "done" });
+      await endedAgo(SETTLING_GRACE_MS);
+    };
     const endedAgo = (ms: number) => h.db.update(issues).set({ completedAt: new Date(Date.now() - ms) }).where(eq(issues.id, blockerId));
-    return { companyId, issueId, blockerId, heartbeat, patch, runs, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state };
+    return { companyId, agentId, issueId, blockerId, heartbeat, patch, runs, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state,
+      checks, olderBy, turns, doneWithoutWake };
   }
   const waiting = { status: "in_progress", cards: [], holds: [] };
   const oneTurn = [{ status: "succeeded", stdoutExcerpt: expect.stringContaining("task-turn") }];
@@ -243,5 +266,153 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     const [failed] = await runs();
     expect(await strandedPass()).toMatchObject({ escalated: 1 });
     expect(await state()).toEqual(boardHold(failed!.id));
+  });
+
+  // The same on a task that is still to do: its cancelled start did not fail either, so no retry is spent on it.
+  const DAY_AND_HOUR_MS = 25 * 3_600_000;
+  const toDo = { status: "todo", cards: [], holds: [] };
+  const oneStart = [{ status: "succeeded" }];
+
+  it("on a task to do stays a wait, however often it is checked", async () => {
+    const { runs, cancelQueuedWake, checks, state } = await fixture(null, "todo");
+    const cancelledId = await cancelQueuedWake("issue_assigned");
+    await checks(4);
+    expect.soft((await runs()).map(run => run.id)).toEqual([cancelledId]);
+    expect(await state()).toEqual(toDo);
+  });
+
+  it("on a task to do stays a wait a day later, and the finished dependency then starts the task once", async () => {
+    const { blockerId, patch, cancelQueuedWake, checks, olderBy, turns, state } = await fixture(null, "todo");
+    await cancelQueuedWake("issue_assigned");
+    await checks(4);
+    await olderBy(DAY_AND_HOUR_MS);
+    await checks(1);
+    expect.soft(await state()).toEqual(toDo);
+
+    await patch(blockerId, { status: "done" });
+    await expect.poll(async () => (await turns()).length, { timeout: 20_000 }).toBe(1);
+    await checks(2);
+    expect(await turns()).toMatchObject(oneStart);
+  });
+
+  it("on a task to do is caught by the check when the finished dependency's wake was lost", async () => {
+    const { cancelQueuedWake, checks, turns, doneWithoutWake } = await fixture(null, "todo");
+    await cancelQueuedWake("issue_assigned");
+    await checks(4);
+    await doneWithoutWake();
+    await checks(2);
+    expect(await turns()).toMatchObject(oneStart);
+  });
+
+  it("on a task to do starts the task once after a late save, with two servers at the same time", async () => {
+    const { blockerId, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, checks, turns } = await fixture(null, "todo");
+    const endSave = await openWorkspace();
+    await cancelQueuedWake("issue_assigned");
+    await checks(4);
+    // The route sends no wake while the workspace is saved. The service call alone leaves out its late look.
+    await issueService(h.db).update(blockerId, { status: "done" });
+    await checks(1);
+    await endSave("succeeded", 2);
+    expect.soft(await turns()).toEqual([]);
+    await endedAgo(SETTLING_GRACE_MS);
+    await Promise.all([strandedPass(), strandedPass()]);
+    await checks(2);
+    expect(await turns()).toMatchObject(oneStart);
+  });
+
+  it.each(["was cancelled", "is done but its workspace save failed"])(
+    "on a task to do still reaches the board when the dependency %s", async end => {
+      const { blockerId, patch, runs, cancelQueuedWake, openWorkspace, endedAgo, checks, olderBy, turns, state } = await fixture(null, "todo");
+      const endSave = await openWorkspace();
+      await cancelQueuedWake("issue_assigned");
+      if (end === "was cancelled") await patch(blockerId, { status: "cancelled" });
+      else {
+        await patch(blockerId, { status: "done" });
+        await endSave("failed");
+        await endedAgo(SYSTEM_RECOVERY_WORKING_BOUND_MS);
+      }
+      await checks(4);
+      await olderBy(DAY_AND_HOUR_MS);
+      await checks(1);
+      expect(await state()).toEqual(boardHold((await runs()).at(-1)!.id));
+      expect(await turns()).toEqual([]);
+    });
+
+  it("on a task to do is a wait after both retries were spent on it, and the finished dependency starts the task once", async () => {
+    const { blockerId, heartbeat, patch, runs, cancelQueuedWake, checks, olderBy, turns, state } = await fixture(null, "todo");
+    await cancelQueuedWake("issue_assigned");
+    for (let retry = 0; retry < 2; retry += 1) {
+      await heartbeat.scheduleBoundedRetry((await runs()).at(-1)!.id);
+      await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 600_000));
+    }
+    expect(await runs()).toMatchObject([0, 1, 2].map(scheduledRetryAttempt => ({ scheduledRetryAttempt, status: "cancelled",
+      errorCode: "issue_dependencies_blocked" })));
+    await checks(2);
+    await olderBy(DAY_AND_HOUR_MS);
+    await checks(2);
+    expect.soft(await runs()).toHaveLength(3);
+    expect.soft(await state()).toEqual(toDo);
+
+    await patch(blockerId, { status: "done" });
+    await expect.poll(async () => (await turns()).length, { timeout: 20_000 }).toBe(1);
+    await checks(2);
+    expect(await turns()).toMatchObject(oneStart);
+  });
+
+  it("on a task to do waits for the last of two dependencies and then starts the task once", async () => {
+    const { companyId, blockerId, patch, runs, cancelQueuedWake, checks, turns, state } = await fixture(null, "todo");
+    const otherId = await h.insertIssue({ companyId, identifier: "DGC-3", title: "Other prerequisite", status: "todo" });
+    const cancelledId = await cancelQueuedWake("issue_assigned", [otherId]);
+    await patch(blockerId, { status: "done" });
+    await checks(4);
+    expect.soft((await runs()).map(run => run.id)).toEqual([cancelledId]);
+    expect.soft(await state()).toEqual(toDo);
+
+    await patch(otherId, { status: "done" });
+    await expect.poll(async () => (await turns()).length, { timeout: 20_000 }).toBe(1);
+    await checks(2);
+    expect(await turns()).toMatchObject(oneStart);
+  });
+
+  it.each(["a person stopped its working run", "a person holds it", "the board holds it"])(
+    "on a task to do does not start the task after a lost wake when %s", async why => {
+      const { companyId, issueId, heartbeat, runs, cancelQueuedWake, checks, olderBy, turns, doneWithoutWake, state } = await fixture({ status: "succeeded" }, "todo");
+      const [working] = await runs();
+      await cancelQueuedWake("issue_status_changed");
+      const hold = { kind: "active_run_watchdog", status: "active" };
+      if (why === "a person stopped its working run") {
+        // As the Stop route records it, on a run that still worked when the wake was cancelled.
+        await h.db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", finishedAt: new Date(),
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } }).where(eq(heartbeatRuns.id, working!.id));
+      } else {
+        await h.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, ...hold, cause: "provider_crash",
+          ...(why === "a person holds it" ? { ownerType: "user", ownerUserId: userId } : { ownerType: "board" }),
+          fingerprint: "crash", nextAction: "Check the stopped run." });
+      }
+      await checks(4);
+      await olderBy(600_000);
+      await doneWithoutWake();
+      // The assigned-work check comes due at the same moment and can be first. It has its own rule for a hold of the board.
+      if (why !== "the board holds it") await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+      await checks(2);
+      expect.soft(await turns()).toEqual([]);
+      await olderBy(DAY_AND_HOUR_MS);
+      await checks(1);
+      expect(await turns()).toEqual([]);
+      // A person has it: the stopped task by a new card, the held one by its hold.
+      expect(await state()).toMatchObject(why === "a person stopped its working run" ? boardHold((await runs()).at(-1)!.id)
+        : { cards: [{ kind: "recovery_action" }], holds: [hold] });
+    });
+
+  it.each(["setup_failed", "adapter_failed"])("does not excuse a start of a task to do that failed with %s while the dependency is open", async errorCode => {
+    const { companyId, agentId, issueId, blockerId, patch, runs, checks, turns, state } = await fixture(null, "todo");
+    const startedAt = new Date(Date.now() - 600_000);
+    await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", status: "failed", errorCode, createdAt: startedAt,
+      startedAt, finishedAt: new Date(Date.now() - 300_000), contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" } });
+    await patch(issueId, { blockedByIssueIds: [blockerId] });
+    await checks(1);
+    expect(await state()).toMatchObject({ cards: [{ kind: "recovery_action" }], holds: [{ owner: "board", status: "active" }] });
+    expect(await runs()).toHaveLength(1);
+    expect(await turns()).toEqual([]);
   });
 });
