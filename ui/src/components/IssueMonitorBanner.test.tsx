@@ -333,10 +333,8 @@ it("hides IssueScheduledRetryCard for quiet infrastructure waits and tucks raw e
     expect(overdueCard.textContent).toContain("Retry now");
   }
 
-  const toolLimit = renderCard("pi_tool_call_limit_reached", "internal limit notice");
-  expect(toolLimit.textContent).toContain("The agent will continue.");
-  expect(toolLimit.textContent).not.toMatch(/retry|internal limit notice/i);
-  expect(findButton(toolLimit, "Continue now")).toBeDefined();
+  // The chat's own line says that the agent will continue.
+  expect(renderCard("pi_tool_call_limit_reached", "internal limit notice").innerHTML).toBe("");
 
   const transientCard = renderCard("transient_failure", "ECONNRESET 10.0.0.12:5432 socket hang up");
   expect(transientCard.textContent).toContain("Retry scheduled");
