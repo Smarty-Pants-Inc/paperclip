@@ -6131,7 +6131,13 @@ export function heartbeatService(
           "Could not record the stop proof of a cancelled run whose executor never unwound it"));
       }
     }
-    return blocker ?? agentExecutionStopBlocker(db, agentIds, options);
+    blocker ??= await agentExecutionStopBlocker(db, agentIds, options);
+    if (blocker !== "run_process_alive") return blocker;
+    // Fork: every run has ended, so the live process can be a Runner that waits for a next turn. A stopped agent gets none:
+    // save and close it now, not when its idle time is over. One that can't close yet holds the stop until a later pass.
+    const { closeLocalWarmNativeSessionsOfAgents } = await import("./native-runtime/native-session-executor.js");
+    const { closed } = await closeLocalWarmNativeSessionsOfAgents({ agentIds, reason: "agent stopped", db });
+    return closed > 0 ? agentExecutionStopBlocker(db, agentIds, options) : blocker;
   }
 
   async function stopInvocationsForAgents(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {

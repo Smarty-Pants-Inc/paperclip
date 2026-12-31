@@ -2936,6 +2936,16 @@ export async function closeWarmNativeSessionsForEnvironment(input: {
   return closeIdleWarmNativeSessions(input);
 }
 
+/**
+ * Fork: save and close the idle sessions that these agents keep warm on this server's own machine. A Stop waits until the
+ * agent's local processes have ended, and an idle Runner ends only when its session closes. A sandbox's session does not
+ * hold a Stop; its lease looks after it.
+ */
+export async function closeLocalWarmNativeSessionsOfAgents(input: { agentIds: readonly string[]; reason: string; db: Db }): Promise<WarmNativeSessionCloseResult> {
+  return closeIdleWarmNativeSessions({ localToAgentIds: input.agentIds, reason: input.reason, db: input.db,
+    forceStopUnsettled: false, retryIdleCloseOnFailure: true });
+}
+
 async function warmSandboxTerminated(db: Db, entry: GivenUpWarmOwner): Promise<boolean> {
   if (!entry.providerLeaseId || !entry.environmentId) return false;
   const leases = await db.select().from(environmentLeases).where(and(
@@ -3247,6 +3257,8 @@ async function closeIdleWarmNativeSessions(input: {
   providerLeaseId?: string;
   runId?: string;
   ownerRunId?: string;
+  /** Only sessions of these agents whose Runner is not in a sandbox. */
+  localToAgentIds?: readonly string[];
   reason: string;
   closeBusyOnRelease?: boolean;
   detachReleased?: boolean;
@@ -3334,7 +3346,9 @@ async function closeIdleWarmNativeSessions(input: {
     await closing;
   };
   const owners = [...warmNativeSessions].filter(([, entry]) => warmSessionMatchesCloseScope(entry, input)
-    && (input.ownerRunId === undefined || entry.runId === input.ownerRunId));
+    && (input.ownerRunId === undefined || entry.runId === input.ownerRunId)
+    && (input.localToAgentIds === undefined
+      || !entry.providerLeaseId && !entry.pluginTaskId && input.localToAgentIds.includes(entry.agentId)));
   if (input.parallelSandboxes || input.abort) {
     // Restart admission is fair: each agent's newest owner first, round-robin
     // across company+agent groups ordered by their newest activity; then each
