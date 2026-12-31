@@ -160,8 +160,8 @@ function PrimaryAgentLinksSetting({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: instanceSettingsApi.getGeneral,
     enabled: isAdmin,
-    refetchOnMount: "always",
   });
+  const generalView = useQueryView(general);
   const stop = useMutation({
     mutationFn: (stopped: boolean) => instanceSettingsApi.updateGeneral({ primaryAgentLinksStopped: stopped }),
     onSuccess: (updated) => {
@@ -181,18 +181,18 @@ function PrimaryAgentLinksSetting({
       description={description}
       ariaLabel={title}
       checked={enabled}
-      disabled={busy || (!enabled && !general.isSuccess)}
+      disabled={busy || (!enabled && generalView.kind !== "ready")}
       onCheckedChange={(next) => next ? onChange(true) : setConfirming(true)}
       action={
         <div className="space-y-2">
-          {general.isError ? (
+          {generalView.kind === "error" ? (
             <QueryErrorState
-              error={general.error}
+              error={generalView.error}
               action="check the emergency stop"
-              onRetry={() => void general.refetch()}
-              retrying={general.isFetching}
+              onRetry={generalView.retry}
+              retrying={generalView.isFetching}
             />
-          ) : !general.isSuccess ? (
+          ) : !isQueryViewSettled(generalView.kind) ? (
             <p>Checking the emergency stop…</p>
           ) : (
             <>
@@ -205,7 +205,7 @@ function PrimaryAgentLinksSetting({
               <Button variant="outline" disabled={busy} onClick={() => stop.mutate(!stopped)}>
                 {stopped ? "Lift emergency stop" : "Pause all links"}
               </Button>
-              {stop.isError && <p role="alert" className="text-destructive">{describeError(stop.error).body}</p>}
+              {stop.error && <p role="alert" className="text-destructive">{describeError(stop.error).body}</p>}
             </>
           )}
           <AlertDialog open={confirming} onOpenChange={setConfirming}>
@@ -244,7 +244,6 @@ export function InstanceExperimentalSettings() {
   const experimentalQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    refetchOnMount: "always",
   });
   const experimentalView = useQueryView(experimentalQuery);
   const isWaitingForExperimental =

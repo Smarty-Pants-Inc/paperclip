@@ -65,6 +65,22 @@ test("only the instance admin can allow, pause and turn off links for this serve
           await expect(toggle).not.toBeChecked();
           await expect(pause).toBeEnabled();
           await expect(page.getByText(/on the same server or on different servers/)).toBeVisible();
+
+          if (name === "desktop") {
+            // Returning immediately should reuse the settings we just read.
+            const nav = page.getByRole("navigation", { name: "Settings" });
+            await nav.getByRole("link", { name: "Profile" }).click();
+            await expect(page.getByRole("heading", { name: "Profile", exact: true })).toBeVisible();
+            const reads: string[] = [];
+            page.on("request", request => {
+              const url = new URL(request.url());
+              if (request.method() === "GET" && url.pathname === `${settings}/experimental`) reads.push(url.pathname);
+            });
+            await nav.getByRole("link", { name: "Experimental" }).click();
+            await expect(toggle).toBeEnabled();
+            await expect(pause).toBeEnabled();
+            expect(reads).toHaveLength(0);
+          }
           await save(page, "experimental", () => toggle.click());
           await page.reload();
           await expect(toggle).toBeChecked();
