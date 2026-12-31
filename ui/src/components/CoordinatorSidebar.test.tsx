@@ -440,6 +440,9 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     localStorage.setItem(
       PIN_STORAGE_KEY,
       JSON.stringify([
+        "new-task",
+        "/issues",
+        "/decisions",
         "/search",
         "/dashboard",
         "/projects",
