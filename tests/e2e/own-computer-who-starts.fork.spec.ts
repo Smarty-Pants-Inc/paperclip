@@ -119,9 +119,10 @@ test("only she answers a question that her agent asks in the middle of its work"
     await done(first.id);
 
     const second = await ask();
-    await second.says(bob, "Bob says rye");
+    const refused = await second.says(bob, "Bob says rye");
     await new Promise(resolve => setTimeout(resolve, 10_000));
     expect(got.join(), "his answer reaches her computer").not.toContain("Bob says rye");
+    expect(refused.status).toBe(403);
     expect((await second.open())?.id, "the question is still open for her").toBe(second.question.id);
     expect((await second.says(anna, "Anna says spelt")).status).toBeLessThan(300);
     await expect.poll(() => got.join(), { timeout: 30_000 }).toContain("Anna says spelt");

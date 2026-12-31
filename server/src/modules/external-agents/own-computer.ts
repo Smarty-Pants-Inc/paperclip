@@ -2,8 +2,10 @@ import { isMuseWireProvider, isUuidLike, OWN_COMPUTER_PROVIDER, type InstanceSet
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import {
   activityLog, agentApiKeys, agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns,
-  museAgentBindings, runIdentityContexts, userCompanyPreferences, type Db,
+  issueThreadInteractions, museAgentBindings, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
+import { forbidden } from "../../errors.js";
+import { nativeQuestionInteractionKey } from "../../services/native-runtime/native-question-key.js";
 import { isExecutionForcedToKubernetes } from "../../services/execution-allowlist.js";
 
 /**
@@ -69,6 +71,55 @@ export async function isOwnComputerBinding(db: Reader, scope: { companyId: strin
 export function paidUsageAllowed(connection: Pick<typeof museAgentBindings.$inferSelect,
   "operatorId" | "paidUsageAllowedByUserId" | "paidUsageAllowedAt">): boolean {
   return connection.paidUsageAllowedAt !== null && connection.paidUsageAllowedByUserId === connection.operatorId;
+}
+
+/**
+ * The person an agent's questions belong to, because its work is done on that
+ * person's own computer. Null for every other agent. It still answers while the
+ * computer is disconnected: an open question stays that person's. A column, so
+ * that a query which reads the company anyway can answer it too. Written with
+ * aliases: a select from one table drops the table names of embedded columns.
+ */
+export const ownComputerPersonColumn = (companyId: string, agentId: string) => sql<string | null>`(
+  select b.operator_id from muse_agent_bindings b
+  join agents a on a.id = b.agent_id and a.company_id = b.company_id
+  where b.company_id = ${companyId}::uuid and b.agent_id = ${agentId}::uuid and b.kind = ${OWN_COMPUTER_PROVIDER}
+    and a.adapter_type = 'paperclip_runner' and a.adapter_config->>'provider' = ${OWN_COMPUTER_PROVIDER}
+  order by b.generation desc limit 1)`;
+
+export async function ownComputerPerson(db: Reader, companyId: string, agentId: string | null | undefined): Promise<string | null> {
+  if (!agentId) return null;
+  const [row] = await db.select({ ownerId: ownComputerPersonColumn(companyId, agentId) }).from(companies).where(eq(companies.id, companyId));
+  return row?.ownerId ?? null;
+}
+
+/**
+ * Answering such a question is limited to its addressee already. This covers
+ * the ways to close one without an answer: the owner would lose the question.
+ * The asking agent and the server's own upkeep may still close it.
+ */
+export async function assertMayCloseOwnComputerQuestion(db: Reader, question: { companyId: string; createdByAgentId: string | null },
+  actor: { userId?: string | null; agentId?: string | null }): Promise<void> {
+  if (!actor.userId && !actor.agentId || actor.agentId && actor.agentId === question.createdByAgentId) return;
+  const ownerId = await ownComputerPerson(db, question.companyId, question.createdByAgentId);
+  if (ownerId && (actor.agentId || actor.userId !== ownerId)) {
+    throw forbidden("This comes from a person's own computer. Only that person can answer or close it.", { code: "own_computer_owner_only" });
+  }
+}
+
+/** A protocol event identifies the request, not the person. Verify the durable
+ * answer both when it is queued and when the computer asks for it. */
+export async function assertOwnComputerAnswer(db: Reader, assignment: {
+  companyId: string; agentId: string; runId: string;
+}, ownerId: string, requestId: string) {
+  const q = issueThreadInteractions;
+  const [answer] = await db.select({ id: q.id }).from(q).where(and(
+    eq(q.companyId, assignment.companyId), eq(q.createdByAgentId, assignment.agentId),
+    eq(q.sourceRunId, assignment.runId), eq(q.kind, "ask_user_questions"),
+    eq(q.idempotencyKey, nativeQuestionInteractionKey(assignment.runId, requestId)),
+    eq(q.status, "answered"), eq(q.resolvedByUserId, ownerId), isNull(q.resolvedByAgentId), isNull(q.resolvedByRunId),
+  ));
+  if (!answer) throw forbidden("Only this computer's owner can answer its questions.", { code: "own_computer_owner_only" });
 }
 
 /** The person whose computer does this agent's work, or null while none is connected. */

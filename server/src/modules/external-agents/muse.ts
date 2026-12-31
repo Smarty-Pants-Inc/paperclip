@@ -1,4 +1,4 @@
-import { messagesLeftOut, paidUsageAllowed, refuseOwnComputerRun } from "./own-computer.js";
+import { assertOwnComputerAnswer, messagesLeftOut, paidUsageAllowed, refuseOwnComputerRun } from "./own-computer.js";
 import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { pendingMuseTerminalAssignmentCondition } from "./muse-terminal-settlement.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
@@ -171,6 +171,10 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||!owner||owner.controllerGeneration!==a.controllerGeneration||!owner.leaseExpiresAt||owner.leaseExpiresAt<=new Date()
       ||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??"")||company?.status!=="active"||!agent||["paused","terminated","pending_approval"].includes(agent.status)
       ||await budgetServiceInTransaction(db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
+    if(b.kind==="own_computer") {
+      const refusal=await refuseOwnComputerRun(db,{run,ownerId:b.operatorId});
+      if(refusal)throw forbidden("Only work that the owner of this computer started can reach it.",{code:"own_computer_"+refusal});
+    }
     return {b,a,run};
   }
   async function fence(tx:ExternalAdmissionTransaction,b:typeof bindings.$inferSelect,reason:string,assignmentId?:string) {
@@ -536,14 +540,16 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         return {bindingId:b.id,generation:b.generation,items:rows,nextCursor:cursor};
       });
       if(q.query==="assignment.read") {const {a,run}=await authorizeAssignment(s,q.assignmentId);
-        // The computer checks the owner rule too, so it is told who started this turn. Asked again here: the answer is as fresh as the read.
-        if(b.kind==="own_computer") {
-          const refusal=await refuseOwnComputerRun(db,{run:run!,ownerId:b.operatorId});
-          if(refusal)throw forbidden("Only work that the owner of this computer started can reach it.",{code:"own_computer_"+refusal});
-        }
         return {...(b.kind==="own_computer"?{taskId:run!.nativeIssueId??run!.issueId,startedByUserId:run!.responsibleUserId,messagesLeftOut:messagesLeftOut(run!),paidUsageAllowed:paidUsageAllowed(b)}:{}),assignmentId:a.id,revision:a.revision,status:a.status,...a.projection,accounting:{usage:null,cost:null}};}
       if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
-      if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}
+      if(q.query==="input.pending") {
+        const {a}=await authorizeAssignment(s,q.assignmentId);
+        const [delivery]=await db.select().from(inputs).where(and(eq(inputs.companyId,a.companyId),
+          eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));
+        if(delivery&&b.kind==="own_computer") await assertOwnComputerAnswer(db,a,b.operatorId,delivery.requestId);
+        return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:a.turnId,
+          inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};
+      }
       if(q.query==="task.list"||q.query==="task.search")return listReadableIssues(s,q);
       const issue=await assertIssue(s,q.issueId);
       if(q.query==="task.read")return {task:issue};
