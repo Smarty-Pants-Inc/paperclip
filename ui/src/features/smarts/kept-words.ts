@@ -36,6 +36,8 @@ export class KeptWords {
   private readonly putBack = new Set<number>();
   private readonly database = open();
   private last: Promise<unknown> = Promise.resolve();
+  /** Edits that wait for one turn. They are written together, so a slow disk is never more than two turns behind the keyboard. */
+  private batch: Row[] | null = null;
 
   constructor(person: string, smart: string) {
     this.owner = `${person}:${smart}`;
@@ -53,11 +55,16 @@ export class KeptWords {
   }
 
   keep(doc: string, data: Uint8Array) {
-    void this.inTurn(rows => done(rows.add({ owner: this.owner, tab: this.tab, doc, data, at: Date.now() } satisfies Row)), 0 as IDBValidKey);
+    const row: Row = { owner: this.owner, tab: this.tab, doc, data, at: Date.now() };
+    if (this.batch) return void this.batch.push(row);
+    const batch = this.batch = [row];
+    void this.last.then(() => { if (this.batch === batch) this.batch = null; }); // its turn has come
+    void this.inTurn(async rows => { await Promise.all(batch.map(one => done(rows.add(one)))); }, undefined);
   }
 
   /** Everything typed until now is saved. What is typed while this waits its turn comes after it, and stays. */
   saved() {
+    this.batch = null;
     void this.inTurn(async rows => {
       for (const row of (await done(rows.index("owner").getAll(this.owner))) as Row[]) if (row.tab === this.tab || this.putBack.has(row.id!)) rows.delete(row.id!);
     }, undefined);

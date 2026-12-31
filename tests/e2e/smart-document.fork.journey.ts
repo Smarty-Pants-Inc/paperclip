@@ -324,6 +324,47 @@ test("words typed without a connection come back after the tab was closed, and r
   await saved(again);
 });
 
+test("words typed without a connection are all kept when the browser's storage is slow and the tab is closed right after", async ({ world, smart, open }) => {
+  const typed = "Typed on the train, all the way from one end of the line to the other.";
+  const ben = await open(world.ben);
+  await openSmart(ben, smart);
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type("Before.");
+  await saved(ben);
+  await ben.cut(true);
+  await expect(ben.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+
+  // Another tab of the same browser: each write to the storage waits its turn behind one that takes 150 ms.
+  const other = await openTab(ben.context());
+  await other.goto(world.origin);
+  await other.evaluate(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("paperclip-smarts");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const busy = () => {
+      const turn = database.transaction("unsaved", "readwrite"), until = performance.now() + 150;
+      const again = () => { if (performance.now() < until) turn.objectStore("unsaved").count().onsuccess = again; };
+      again();
+      turn.oncomplete = busy;
+    };
+    busy();
+  });
+
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type(` ${typed}`);
+  await expect.poll(() => written(ben)).toEqual([`Before. ${typed}`]);
+  const context = ben.context();
+  await ben.waitForTimeout(600); // two such turns, and a little more
+  await ben.close();
+  await other.close();
+  const again = await openTab(context);
+  await openSmart(again, smart);
+  await expect.poll(() => written(again), { timeout: 20_000 }).toEqual([`Before. ${typed}`]);
+  await saved(again);
+});
+
 test("words the server never got wait for the person who typed them, also after a sign-out", async ({ world, smart, open }) => {
   // A browser that they share.
   const tab = await open(null), ada = await open(world.ada);
