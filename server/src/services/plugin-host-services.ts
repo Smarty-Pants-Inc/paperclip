@@ -103,7 +103,7 @@ import {
   type IssuePrivacyRow,
 } from "./authorization.js";
 import { redactEventPayload, sanitizeRecord } from "../redaction.js";
-import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
+import type { PluginEvent, WorkerHostCallContext } from "@paperclipai/plugin-sdk";
 import { WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
 import {
   normalizeProviderFamily,
@@ -745,6 +745,7 @@ export function buildHostServices(
     pluginKey,
     manifest: options.manifest,
     pluginWorkerManager: options.pluginWorkerManager,
+    readsProject: (projectId, companyId) => pluginReadsProject(projectId, companyId),
   });
   const managedSkills = pluginManagedSkillService(db, {
     pluginId,
@@ -875,6 +876,18 @@ export function buildHostServices(
       .where(and(eq(projectsTable.id, projectId), eq(projectsTable.companyId, companyId),
         await projectReadSqlCondition(db, pluginIssuePrivacyActor)))
       .limit(1).then((rows) => rows.length > 0);
+  /** The same question for an event. It is asked again until the database answers, so a failed read loses no event. */
+  const pluginReadsEventProject = async (event: PluginEvent): Promise<boolean> => {
+    for (let wait = 100; !disposed; wait = Math.min(wait * 2, 5_000)) {
+      try {
+        return await pluginReadsProject(event.entityId!, event.companyId);
+      } catch (err) {
+        logger.warn({ err, pluginId, eventType: event.eventType, eventId: event.eventId }, "plugin event waits: its project could not be read");
+        await new Promise<void>((resolve) => { setTimeout(resolve, wait).unref(); });
+      }
+    }
+    return false;
+  };
   const getPluginReadableProject = async (projectId: string, companyId: string) => {
     const project = await pluginReadsProject(projectId, companyId) ? await projects.getById(projectId) : null;
     return inCompany(project, companyId) ? project : null;
@@ -1824,12 +1837,11 @@ export function buildHostServices(
         await scopedBus.emit(params.name, params.companyId, params.payload);
       },
       async subscribe(params: { eventPattern: string; filter?: Record<string, unknown> | null }) {
-        const handler = (event: import("@paperclipai/plugin-sdk").PluginEvent) => {
+        const handler = (event: PluginEvent) => {
           // An event about a project names it, so it is sent only if the plugin may read the project. Every event
           // waits for the one before it, so that this question does not change their order.
           const turn = eventTurn.then(async () => {
-            if (event.entityType === "project" && event.entityId
-              && !(await pluginReadsProject(event.entityId, event.companyId))) return;
+            if (event.entityType === "project" && event.entityId && !(await pluginReadsEventProject(event))) return;
             notifyWorker?.("onEvent", { event });
           });
           eventTurn = turn.catch(() => {});
@@ -3640,10 +3652,11 @@ export function buildHostServices(
           : null;
         const conditions = [
           eq(activityLog.companyId, companyId),
-          // A row about a project names it, so a project the plugin may not read takes its own rows with it.
-          sql`(${activityLog.entityType} <> 'project' or not exists (select 1 from ${projectsTable}
+          // A row about a project names it, so the plugin gets it only while it may read the project. Nobody can tell
+          // any more whether a deleted project was private, so its rows stay out too.
+          issuePrivacyMode() === "enforce" ? sql`(${activityLog.entityType} <> 'project' or exists (select 1 from ${projectsTable}
             where ${projectsTable.id}::text = ${activityLog.entityId} and ${projectsTable.companyId} = ${companyId}
-              and not (${await projectReadSqlCondition(db, pluginIssuePrivacyActor)})))`,
+              and ${await projectReadSqlCondition(db, pluginIssuePrivacyActor)}))` : undefined,
           params.action ? eq(activityLog.action, params.action) : undefined,
           params.actorType ? eq(activityLog.actorType, params.actorType) : undefined,
           params.actorId ? eq(activityLog.actorId, params.actorId) : undefined,

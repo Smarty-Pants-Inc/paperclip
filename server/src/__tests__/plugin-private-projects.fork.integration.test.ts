@@ -5,7 +5,10 @@ import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb, instanceUserRoles } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import { createDb, instanceUserRoles, plugins } from "@paperclipai/db";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { freePort, signUp, startServerProcess, STARTUP_DEADLINE_MS, type ServerProcess } from "./helpers/private-work-switch.js";
 
@@ -104,7 +107,11 @@ describe("a plugin and the private projects of its company, on the running serve
       author: "Example", categories: ["automation"], entrypoints: { worker: "./worker.js" }, capabilities: CAPABILITIES,
       resourceLifecycle: ["project"],
       projects: [{ projectKey: "own", displayName: "The plugin's own project" }],
-      routines: [{ routineKey: "own", title: "The plugin's own routine", status: "paused" }],
+      routines: [
+        { routineKey: "own", title: "The plugin's own routine", status: "paused" },
+        ...["first", "second"].map((routineKey) => ({ routineKey, title: `The ${routineKey} routine in the plugin's own project`,
+          status: "paused", projectRef: { resourceKind: "project", resourceKey: "own" } })),
+      ],
     })}`);
     const sdk = new URL("../../node_modules/@paperclipai/plugin-sdk/dist/index.js", import.meta.url);
     await writeFile(join(root, "worker.js"), `
@@ -214,6 +221,11 @@ describe("a plugin and the private projects of its company, on the running serve
       expect((await plugin(call, input(id.open))).result, call).toMatchObject({ action: "tasks:assign" });
       expect((await expectAsMissing(call, (projectId) => [input(projectId)])).error, call).toContain("not found");
     }
+    // A private project that is deleted takes what its rows say about it along.
+    const deleted = await make(`/companies/${companyId}/projects`, { name: "Deleted name", description: "Deleted words", visibility: "private" });
+    expect((await api("PATCH", `/projects/${deleted.id}`, { description: "Deleted later" })).status).toBe(200);
+    expect((await api("DELETE", `/projects/${deleted.id}`)).status).toBeLessThan(300);
+    expect((await plugin("authorization.audit.search", { companyId, entityId: deleted.id })).result).toEqual([]);
     const audit = await plugin("authorization.audit.search", { companyId, entityType: "project", limit: 100 });
     expect(new Set(audit.result.map((row: { entityId: string }) => row.entityId))).toEqual(new Set([id.open]));
     expect(await expectAsMissing("authorization.audit.search", (projectId) => [{ companyId, entityId: projectId }])).toEqual({ result: [] });
@@ -223,11 +235,19 @@ describe("a plugin and the private projects of its company, on the running serve
     const own = (await plugin("projects.managed.reconcile", "own", companyId)).result;
     expect(own.project).toMatchObject({ id: own.projectId, name: "The plugin's own project" });
     expect((await plugin("projects.managed.get", "own", companyId)).result.projectId).toBe(own.projectId);
+    expect((await plugin("routines.managed.reconcile", "first", companyId)).result).toMatchObject({ status: "created", routine: { projectId: own.projectId } });
     const closed = await api("PATCH", `/projects/${own.projectId}`, { visibility: "private", name: "Renamed by its owner" });
     expect(closed.status, JSON.stringify(closed.body)).toBe(200);
     for (const call of ["get", "reconcile", "reset"]) {
       expect((await plugin(`projects.managed.${call}`, "own", companyId)).result, call).toMatchObject({ status: "missing", projectId: null, project: null });
     }
+    // A routine that belongs into that project finds it missing, too: a new one is not made, one that is there stays as it is.
+    const routines = async () => (await api("GET", `/companies/${companyId}/routines`)).body
+      .filter((routine: { projectId: string }) => routine.projectId === own.projectId).map((routine: { title: string }) => routine.title);
+    const missingRefs = [{ resourceKind: "project", resourceKey: "own" }];
+    expect((await plugin("routines.managed.reconcile", "second", companyId)).result).toMatchObject({ status: "missing_refs", routine: null, missingRefs });
+    expect((await plugin("routines.managed.reset", "first", companyId)).result).toMatchObject({ status: "missing_refs", missingRefs });
+    expect(await routines()).toEqual(["The first routine in the plugin's own project"]);
     expect((await api("GET", `/projects/${own.projectId}`)).body.name).toBe("Renamed by its owner");
     const names = (await api("GET", `/companies/${companyId}/projects?includeArchived=true`)).body.map((project: { name: string }) => project.name);
     expect(names).not.toContain("The plugin's own project");
@@ -245,6 +265,41 @@ describe("a plugin and the private projects of its company, on the running serve
     expect(events.map((event) => [event.eventType, event.entityId])).toEqual(
       [["project.created", shown.id], ["project.updated", shown.id], ["project.updated", shown.id]]);
     expect(JSON.stringify(events)).not.toMatch(/Hidden/);
+  });
+
+  it("P10 is told of an open project's change later, in its place, when the database did not answer at first", async () => {
+    // The host's own event bus and services on this database, over one connection that can be made to fail and mended again.
+    const db = createDb(database.connectionString, { maxConnections: 1 });
+    const [installed] = await db.select().from(plugins).where(eq(plugins.pluginKey, PLUGIN));
+    const bus = createPluginEventBus();
+    const told: string[] = [];
+    let onTold: () => void = () => {};
+    const host = buildHostServices(db, installed!.id, PLUGIN, bus, (_method, params) => {
+      told.push((params as { event: { eventId: string } }).event.eventId);
+      onTold();
+    });
+    const event = (eventId: string, eventType: "project.updated" | "issue.created", entityId: string) => bus.emit({
+      eventId, eventType, companyId, occurredAt: new Date().toISOString(), actorType: "system", actorId: "test",
+      entityType: eventType.split(".")[0]!, entityId, payload: {},
+    });
+    try {
+      for (const eventPattern of ["project.updated", "issue.created"]) await host.events.subscribe({ eventPattern });
+      await event("before", "project.updated", id.open);
+      await db.execute(sql`set search_path to pg_catalog`);
+      await expect(db.select().from(plugins)).rejects.toThrow();
+      const waiting = [event("hidden", "project.updated", id.private), event("update", "project.updated", id.open), event("issue", "issue.created", randomUUID())];
+      await db.execute(sql`select pg_sleep(0.3)`);
+      expect(told).toEqual(["before"]);
+      const last = new Promise<void>((resolve) => { onTold = () => { if (told.includes("after")) resolve(); }; });
+      await db.execute(sql`set search_path to public`);
+      waiting.push(event("after", "project.updated", id.open));
+      await last;
+      expect(told).toEqual(["before", "update", "issue", "after"]);
+      expect((await Promise.all(waiting)).flatMap((result) => result.errors)).toEqual([]);
+    } finally {
+      host.dispose();
+      await db.$client.end();
+    }
   });
 
   it("P9 changes nothing for the people of the project", async () => {
