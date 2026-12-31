@@ -120,6 +120,7 @@ import {
   listCompanySchemas,
   validateSchemaBlocks,
 } from "../services/headless-schemas.js";
+import { questionChoices } from "../services/written-question.fork.js";
 
 function toStringArray(val: unknown): string[] {
   if (val === undefined || val === null) return [];
@@ -160,21 +161,7 @@ function mapInteractionRowToView(
     row.summary ??
     (typeof payload.prompt === "string" ? payload.prompt : "");
 
-  let choices: string[] | undefined;
-  if (Array.isArray(payload.questions) && payload.questions.length > 0) {
-    const firstQ = payload.questions[0] as Record<string, unknown> | undefined;
-    if (firstQ && Array.isArray(firstQ.options)) {
-      choices = firstQ.options
-        .map((opt) =>
-          typeof opt === "string"
-            ? opt
-            : typeof (opt as { label?: unknown })?.label === "string"
-              ? (opt as { label: string }).label
-              : null,
-        )
-        .filter((x): x is string => Boolean(x));
-    }
-  }
+  const choices = questionChoices(payload);
 
   return {
     id: row.id,
@@ -183,7 +170,7 @@ function mapInteractionRowToView(
     kind,
     status,
     prompt,
-    ...(choices && choices.length > 0 ? { choices } : {}),
+    ...(choices ? { choices } : {}),
     resolverPolicy,
     continuationPolicy: row.continuationPolicy,
     answer:
