@@ -440,6 +440,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
+import { agentMessage, canStartMessage, type MessageTarget } from "../services/agent-messages.js";
 import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { assertNoRefusedTextForAgent } from "../services/native-runtime/refused-conversation.fork.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
@@ -17205,7 +17206,7 @@ export function issueRoutes(
         return;
       }
       const commentOnlyUpdate = Boolean(req.body.comment || req.body.summary) && Object.keys(req.body).every(key =>
-        ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
+        ["comment", "summary", "note", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
         req,
         res,
@@ -17245,8 +17246,10 @@ export function issueRoutes(
         kvLabels: rawKvLabelsPatch,
         reviewInteractionId: requestedReviewInteractionId,
         reviewRequest,
-        reopen: reopenRequested,
-        resume: resumeRequested,
+        reopen: rawReopen,
+        note: noteOnly,
+        request: markedRequest,
+        resume: legacyResume,
         interrupt: interruptRequested,
         deferWakeForGoal,
         hiddenAt: hiddenAtRaw,
@@ -17268,6 +17271,14 @@ export function issueRoutes(
         );
       }
       const commentBody = rawCommentBody ?? rawSummaryBody;
+      const rawResume = legacyResume === true || (actor.actorType === "agent" && markedRequest === true);
+      if (noteOnly && (rawResume || rawReopen)) throw unprocessable("Choose a note or a request, not both");
+      const refusedResume = rawResume && !!commentBody && actor.actorType === "agent" && existing.status === "cancelled" && !isConversation(existing);
+      const resumeRequested = !refusedResume && rawResume && !(actor.actorType === "agent" &&
+        (!existing.assigneeAgentId || existing.status === "in_review"));
+      const reopenRequested = !refusedResume && rawReopen === true;
+      // A companion status cannot turn a refused request into a restore. Keep independent edits.
+      if (refusedResume) delete updateFields.status;
       if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
         throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
       }
@@ -17598,13 +17609,13 @@ export function issueRoutes(
       }
       const shouldCancelActiveRunForCancelledStatus =
         req.actor.source !== "mcp_oauth" && existing.status !== "cancelled" && updateFields.status === "cancelled";
-      if (resumeRequested === true && !commentBody) {
+      if (rawResume && !commentBody) {
         res.status(400).json({ error: "Follow-up intent requires a comment" });
         return;
       }
       if (
         (reopenRequested === true ||
-          resumeRequested === true ||
+          rawResume ||
           Array.isArray(req.body.blockedByIssueIds)) &&
         (await assertLowTrustControlPlaneDenied(
           req,
@@ -18565,6 +18576,7 @@ export function issueRoutes(
         completesTaskOrFinalStage ||
         validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0;
+      let beforeCommentUpdate: MessageTarget | undefined;
       let resolvedLockedOutputBlock: SchemaBlock | null = null;
       // Fork: an agent does not set a task to work whose refused text still stands. Asked under the task's lock.
       const assertNoRefusedText = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress")
@@ -18574,7 +18586,7 @@ export function issueRoutes(
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
         ...(assertNoRefusedText ? { beforeLockedUpdate: assertNoRefusedText } : {}),
-        ...(needsLockedIssueHook
+        ...(needsLockedIssueHook || (commentBody && actor.actorType === "agent")
           ? {
               beforeLockedUpdate: async (
                 tx: Parameters<typeof applyStructuredIssueCompletionInTransaction>[0],
@@ -18582,6 +18594,10 @@ export function issueRoutes(
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
                 await assertNoRefusedText?.(tx, lockedIssue, lockedPatch);
+                beforeCommentUpdate = lockedIssue;
+                if (actor.actorType === "agent" && commentBody && lockedIssue.status === "cancelled" &&
+                    lockedPatch.status && lockedPatch.status !== "cancelled") throw conflict("The task was cancelled before this change");
+                if (!needsLockedIssueHook) return;
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
                   isAgent: req.actor.type === "agent",
@@ -18869,6 +18885,11 @@ export function issueRoutes(
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
+                  message: { before: beforeCommentUpdate, note: noteOnly, request: rawResume || reopenRequested,
+                    commentOnly: isDirectParentReportDecision(issueMutationAccess),
+                    closing: isClosedIssueStatus(req.body.status), held: commentWakeBlocked,
+                    handingOver: beforeCommentUpdate?.assigneeAgentId !== updated.assigneeAgentId ||
+                      beforeCommentUpdate?.assigneeUserId !== updated.assigneeUserId },
                 },
                 tx,
               );
@@ -19502,6 +19523,7 @@ export function issueRoutes(
         transactionalComment;
       let goalCommentSteered = false;
       let lostReviewPathRef: string | null = null;
+      let message: Awaited<ReturnType<typeof agentMessage>>;
       if (commentBody) {
         const hasPatchCommentReferences = extractIssueReferenceMatches(commentBody).length > 0;
         const shouldLoadPatchReferenceSummary =
@@ -19552,7 +19574,8 @@ export function issueRoutes(
         }
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
-        goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);
+        if (actor.actorType === "agent") message = await agentMessage(db, comment.id);
+        goalCommentSteered = !refusedResume && canStartMessage(message) && await steerAutomaticGoalComment(issue, actor, comment);
         const commentReferenceSummaryAfter = hasPatchCommentReferences
           ? await issueReferencesSvc.listIssueReferenceSummary(issue.id)
           : commentReferenceSummaryBefore;
@@ -19706,6 +19729,7 @@ export function issueRoutes(
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
+        if (refusedResume) return;
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -19896,7 +19920,7 @@ export function issueRoutes(
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
-            !commentWakeBlocked &&
+            !commentWakeBlocked && canStartMessage(message) &&
             shouldWakeAssigneeForComment &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
@@ -23542,8 +23566,13 @@ export function issueRoutes(
           ? issueReferencesSvc.listIssueReferenceSummary(issue.id)
           : Promise.resolve({ outbound: [], inbound: [] }),
       ]);
-      const reopenRequested = req.body.reopen === true && !isConversation(issue);
-      const resumeRequested = req.body.resume === true && !isConversation(issue);
+      const markedRequest = req.body.resume === true || (actor.actorType === "agent" && req.body.request === true);
+      if (req.body.note && (markedRequest || req.body.reopen)) throw unprocessable("Choose a note or a request, not both");
+      const refusedResume = markedRequest && actor.actorType === "agent" && issue.status === "cancelled" && !isConversation(issue);
+      if (refusedResume && await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)) return;
+      const reopenRequested = !refusedResume && req.body.reopen === true && !isConversation(issue);
+      const resumeRequested = !refusedResume && markedRequest && !isConversation(issue) &&
+        !(actor.actorType === "agent" && (!issue.assigneeAgentId || issue.status === "in_review"));
       const interruptRequested = req.body.interrupt === true;
       const isClosed = isClosedIssueStatus(issue.status);
       const isBlocked = issue.status === "blocked";
@@ -23754,7 +23783,7 @@ export function issueRoutes(
         shouldResumeInProgressScheduledRetry = cancelledScheduledRetryRunId !== null;
       }
       if (
-        effectiveMoveToTodoRequested &&
+        actor.actorType !== "agent" && effectiveMoveToTodoRequested &&
         (isClosed ||
           (isBlocked && !hasUnresolvedFirstClassBlockers) ||
           shouldResumeInProgressScheduledRetry)
@@ -23960,6 +23989,7 @@ export function issueRoutes(
               },
               {
                 ...commentOptions,
+                message: { closing: true, note: req.body.note, request: markedRequest },
                 authorizationReason: commentAuthorizationReason,
               },
               tx,
@@ -24068,6 +24098,25 @@ export function issueRoutes(
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
+          message: {
+            note: req.body.note, request: markedRequest || reopenRequested, held: commentWakeBlocked,
+            commentOnly: isDirectParentReportDecision(commentAccessDecision),
+            reopen: actor.actorType === "agent" && effectiveMoveToTodoRequested && !hasUnresolvedFirstClassBlockers
+              ? async (tx: Db, status: string) => {
+                  if (status !== issue.status) throw conflict("The task changed before the comment");
+                  const updated = await withIssueReopenResumeEvidence({ issueId: id, reopenedFrom: status,
+                    actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
+                    runId: actor.runId, agentApiKeyId: actor.agentApiKeyId }, () =>
+                    svc.update(id, { status: "todo", beforeLockedUpdate: async (conn, locked) => {
+                      if (locked.assigneeAgentId !== issue.assigneeAgentId) throw conflict("The task changed assignee before the comment");
+                      await assertNoRefusedTextForAgent(conn, locked, { ...locked, status: "todo" });
+                    } }, tx));
+                  if (!updated) throw notFound("Issue not found");
+                  currentIssue = updated;
+                  reopened = true;
+                  reopenFromStatus = status;
+                } : undefined,
+          },
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
         };
         const add = (dbOrTx: Db = db) =>
@@ -24102,6 +24151,14 @@ export function issueRoutes(
         })) : await add();
       }
 
+      const message = actor.actorType === "agent" ? await agentMessage(db, comment.id) : undefined;
+      if (actor.actorType === "agent" && reopened) await logActivity(db, {
+        companyId: currentIssue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+        agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.updated", entityType: "issue", entityId: currentIssue.id,
+        details: { status: "todo", reopened: true, reopenedFrom: reopenFromStatus, source: "comment",
+          resumeIntent: true, followUpRequested: true, identifier: currentIssue.identifier },
+      });
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
         await db.transaction(tx => enqueueFastResponse(tx as unknown as Db, { companyId: currentIssue.companyId, issueId: currentIssue.id, agentId: currentIssue.assigneeAgentId,
           responsibleUserId: actor.actorId, sourceCommentId: comment.id, sourceKey: `comment:${comment.id}`, acceptedAt: new Date(comment.createdAt) }))
@@ -24273,7 +24330,7 @@ export function issueRoutes(
           revalidateRecoveryResult,
         ] = await Promise.allSettled([
           externalConversationStatePromise.then((externalConversationState) =>
-            steerAutomaticGoalComment(
+            !refusedResume && canStartMessage(message) && steerAutomaticGoalComment(
               externalConversationState !== undefined
                 ? { ...currentIssue, externalConversationState }
                 : currentIssue,
@@ -24489,7 +24546,7 @@ export function issueRoutes(
         if (
           assigneeId &&
           !goalCommentSteered &&
-          !commentWakeBlocked &&
+          !commentWakeBlocked && canStartMessage(message) &&
           shouldWakeAssigneeForComment &&
           !wakeHeldByWorkspace
         ) {

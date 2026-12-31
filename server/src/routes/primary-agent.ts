@@ -21,6 +21,7 @@ import {
 } from "@paperclipai/shared";
 import { forbidden, notFound, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { agentMessage, canStartMessage } from "../services/agent-messages.js";
 import { PrimaryAgentLinkConflict, primaryAgentLinkService } from "../services/primary-agent-links.js";
 import { handlePrimaryAgentLinkExchangeWithOutcome } from "../services/primary-agent-link-trust.js";
 import { validate } from "../middleware/validate.js";
@@ -171,7 +172,8 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     const receipt = await sendPrimaryAgentMessage(db, req.actor, {
       companyId, userId, body: req.body.body as string, idempotencyKey: req.body.idempotencyKey as string,
     });
-    if (receipt.delivery) {
+    const message = await agentMessage(db, receipt.commentId);
+    if (receipt.delivery && canStartMessage(message)) {
       const { agentId, conversationId, projectId } = receipt.delivery;
       // A refused wake (a paused agent, say) is logged, never the sender's error: the message is saved either way.
       await heartbeat.wakeup(agentId, {

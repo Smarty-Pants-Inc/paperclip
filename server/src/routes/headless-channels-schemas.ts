@@ -50,6 +50,10 @@ import {
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { authorizationService } from "../services/authorization.js";
+import { agentMessage, canStartMessage, messageWake } from "../services/agent-messages.js";
+import { logger } from "../middleware/logger.js";
+import { assertNoRefusedTextForAgent } from "../services/native-runtime/refused-conversation.fork.js";
+import { withIssueReopenResumeEvidence } from "../services/issue-reopen-resume-evidence.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { withholdHeldAnswers } from "../services/held-answer-reads.js";
 import {
@@ -737,7 +741,13 @@ export function headlessChannelsSchemasRoutes(
         ? actor.agentId : null;
       if (peerAgentId && b.onBehalfOfUserId != null) throw forbidden("Comment attribution is server-owned");
 
-      if (!peerAgentId && !clientRequestId && afterCursor === undefined) {
+      const agentInput = peerAgentId ?? (!targetIssue.conversationAgentId ? actor.agentId : null);
+      const request = b.resume === true || b.request === true;
+      if (request && b.note === true) throw badRequest("Choose a note or a request, not both");
+      if (agentInput && request && targetIssue.status === "done") {
+        await assertCanonicalIssueAccess(db, req, targetIssue, "issue:mutate");
+      }
+      if (!agentInput && !clientRequestId && afterCursor === undefined) {
         const coalesced = await executeCoalescedHeadlessComment(
           db,
           targetIssue.companyId,
@@ -827,11 +837,24 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const now = new Date();
-        const inserted = peerAgentId ? {
+        const inserted = agentInput ? {
           ...await issueService(db).addComment(targetIssue.id, bodyText, {
-            agentId: peerAgentId, runId: req.actor.runId, onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+            agentId: agentInput, runId: req.actor.runId, onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
           }, {
-            headlessPeerComment: { id: mintTimeOrderedUuid(now.getTime()), actorProfile: actor.actorProfile, noSync: Boolean(b.internal) },
+            headlessPeerComment: { id: mintTimeOrderedUuid(now.getTime()), actorProfile: actor.actorProfile,
+              noSync: Boolean(b.internal), task: !peerAgentId },
+            message: { note: b.note === true, request,
+              reopen: request && targetIssue.status === "done" ? async (conn, status) => {
+                if (status !== "done") throw conflict("Task changed before the request");
+                const updated = await withIssueReopenResumeEvidence({ issueId: targetIssue.id, reopenedFrom: status,
+                  actorType: "agent", actorId: agentInput, agentId: agentInput, runId: req.actor.runId }, () =>
+                  issueService(db).update(targetIssue.id, { status: "todo", actorAgentId: agentInput,
+                    actorRunId: req.actor.runId, beforeLockedUpdate: async (tx, locked) => {
+                      if (locked.assigneeAgentId !== targetIssue.assigneeAgentId) throw conflict("Task changed before the request");
+                      await assertNoRefusedTextForAgent(tx, locked, { ...locked, status: "todo" });
+                    } }, conn));
+                if (!updated) throw conflict("Task changed before the request");
+              } : undefined },
             clientRequestId: clientRequestId ?? undefined, kvLabels: mergedKvLabels, schemaBlocks: validatedBlocks,
             createdAt: now,
           }, tx),
@@ -896,7 +919,7 @@ export function headlessChannelsSchemasRoutes(
                 : (actor.userId ?? "local-board"),
             agentId: actor.agentId,
             issueId: targetIssue.id,
-            runId: peerAgentId ? req.actor.runId : null,
+            runId: agentInput ? req.actor.runId : null,
             responsibleUserIdOverride: actor.responsibleUserId,
             action: "issue.comment_added",
             entityType: "issue",
@@ -949,6 +972,11 @@ export function headlessChannelsSchemasRoutes(
         }
       }
 
+      const message = agentInput ? await agentMessage(db, txResult.comment.id) : undefined;
+      if (txResult.created && message?.receiverAgentId && canStartMessage(message)) {
+        await heartbeat.wakeup(message.receiverAgentId, messageWake(message)).catch(err =>
+          logger.warn({ err, commentId: message.commentId }, "headless comment wake deferred"));
+      }
       res.status(txResult.created ? 201 : 200).json(txResult.comment);
     },
   );

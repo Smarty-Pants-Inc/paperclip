@@ -1167,6 +1167,8 @@ export const updateIssueSchema = objectWithoutDefaults(
     reviewInteractionId: z.string().guid().optional(),
     reviewRequest: issueReviewRequestSchema.optional().nullable(),
     reopen: z.boolean().optional(),
+    note: z.boolean().optional(),
+    request: z.boolean().optional(),
     resume: z.boolean().optional(),
     interrupt: z.boolean().optional(),
     /** Assignment-only handoff; the following structured goal action owns the wake. */
@@ -1412,6 +1414,8 @@ export const addIssueCommentSchema = z.object({
   metadata: issueCommentMetadataSchema.nullable().optional()
     .refine(metadata => metadata?.primaryAgentLink === undefined, { message: "Only the server marks a primary agent link message" }),
   reopen: z.boolean().optional(),
+  note: z.boolean().optional(),
+  request: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
   /**
