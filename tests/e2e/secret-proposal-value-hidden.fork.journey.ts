@@ -98,6 +98,11 @@ for (const [device, viewport] of [["a computer", COMPUTER], ["a phone", PHONE]] 
       await expect(page.getByText("Nothing to review")).toBeVisible({ timeout: 30_000 });
       await picture("1-nothing-yet");
 
+      // The page can show its first read before its live connection stands, and events aren't sent again.
+      await expect.poll(async () => {
+        await f.api("PATCH", `companies/${f.company.id}`, { description: `Heard live ${randomUUID()}` });
+        return sent.live.some((frame) => frame.includes("company.updated"));
+      }, { timeout: 60_000, intervals: [500] }).toBe(true);
       const ids = await f.propose();
       // The open page hears of the new entries in the company's history.
       await expect.poll(() => sent.live.filter((frame) => frame.includes("secret.proposal.created")).length, { timeout: 30_000 }).toBe(2);
