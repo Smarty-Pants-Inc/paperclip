@@ -1,4 +1,4 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
 import { nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
@@ -22,17 +22,19 @@ export async function attachmentNeverLeft(db: Pick<Db, "select">, { companyId, r
       { runId, normalizedSessionId: normalizedSessionId!, runnerInstanceId: runnerInstanceId! }, "attach");
 }
 
-/** Fork: a start that never had a Runner of its own can still have put the last Runner's state aside. True when that is all
- * that came after `goodRunId` in this conversation: at least one start, and none that was more than its opening order. */
-export async function onlyUndeliveredStartsSince(db: Pick<Db, "select">, input: {
+/** Fork: a start that never had a Runner of its own can still have put the last Runner's state aside. What came after
+ * `goodRunId` in this conversation, the current run left out: no start at all; only starts that were no more than their
+ * opening order; or one that can have had a Runner, and then the last Runner's state is no longer where the conversation stands. */
+export async function startsSince(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; normalizedSessionId: string; goodRunId: string; currentRunId: string;
-}): Promise<boolean> {
+}): Promise<"none" | "undelivered" | "other"> {
   const { companyId } = input;
-  const starts = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+  const later = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
     eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.agentId, input.agentId),
-    eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), ne(heartbeatRuns.id, input.goodRunId), ne(heartbeatRuns.id, input.currentRunId),
-    cameAfter(companyId, input.goodRunId))).limit(33);
-  if (!starts.length || starts.length > 32) return false;
-  for (const start of starts) if (!await attachmentNeverLeft(db, { companyId, runId: start.id })) return false;
-  return true;
+    eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId), cameAfter(companyId, input.goodRunId))).limit(35);
+  const starts = later.filter(({ id }) => id !== input.goodRunId && id !== input.currentRunId);
+  if (!starts.length) return "none";
+  if (starts.length > 32) return "other";
+  for (const start of starts) if (!await attachmentNeverLeft(db, { companyId, runId: start.id })) return "other";
+  return "undelivered";
 }

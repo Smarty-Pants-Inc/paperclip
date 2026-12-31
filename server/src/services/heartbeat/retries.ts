@@ -13,6 +13,7 @@ import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wa
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { answerCustody } from "../question-response-delivery.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
@@ -112,6 +113,11 @@ import { readPredecessorRetirementFallback } from "../native-runtime/predecessor
 import { transferRetryAt } from "../native-runtime/transfer-retry-at.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
+import {
+  nativeAttachmentStagingRefusalAction,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
@@ -630,6 +636,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }
+    if (
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED
+    ) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: nativeAttachmentStagingRefusalAction(run.errorCode),
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
     const now = opts?.now ?? new Date();
     const preparationRecovery = parseObject(run.resultJson?.executionRecovery);
     const interruptedPreparation = ["interrupted", "failed"].includes(run.status) &&
@@ -944,6 +960,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       "normal_model",
     );
     // A successor resolves current assignments; the failed run retains its snapshot.
+    delete retryContextSnapshot.stopHeldAnswerIds;
+    delete retryContextSnapshot.firstTurnQueuedInput;
     delete retryContextSnapshot.skillVersions;
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
@@ -1418,6 +1436,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
+        if (issueId) await answerCustody.inherit(tx, { companyId: run.companyId, issueId, agentId: run.agentId, runId: scheduledRun.id }, run.id);
         await tx
           .update(agentWakeupRequests)
           .set({

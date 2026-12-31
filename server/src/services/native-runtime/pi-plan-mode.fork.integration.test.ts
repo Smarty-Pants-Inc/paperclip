@@ -160,9 +160,13 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId } });
       const drain = async () => { await heartbeat.resumeQueuedRuns(); await heartbeat.drainActiveRunExecutions(); };
       await drain();
+      // The in-process fixture owns the deferred status pass normally run by the controller.
+      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+      await heartbeat.drainActiveRunExecutions();
       await input.then?.({ db, heartbeat, companyId, issueId, agentId, owner, drain,
         runs: () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt)),
-        sweeps: async times => { for (let sweep = 0; sweep < times; sweep += 1) { await heartbeat.reconcileStrandedAssignedIssues(); await drain(); } } });
+        sweeps: async times => { for (let sweep = 0; sweep < times; sweep += 1) { await heartbeat.reconcileStrandedAssignedIssues();
+          await heartbeat.dispatchPendingNativeStatusWakeups({ companyId }); await drain(); } } });
     } finally {
       for (const bundle of transports) await bundle.transport.close();
       if (input.cardRefused) await db.execute(sql`drop function refuse_review_card() cascade`);
@@ -181,7 +185,8 @@ child.on('exit', code => process.exit(code ?? 0));
     return { answers, first, status: task!.status, plans, runs, decisions,
       ends: runs.map(run => ({ status: run.status, error: run.error })),
       modes: runs.map(run => (run.runnerProfileJson as { nativeExecutionInput?: { executionMode?: string } }).nativeExecutionInput?.executionMode),
-      turns: (await readFile(turns, "utf8")).split("\n").filter(Boolean),
+      // The pass for saved wakes is the company's: it can also start what an earlier case left behind.
+      turns: (await readFile(turns, "utf8")).split("\n").filter(turn => turn.includes(issueId)),
       cards: cards.map(card => ({ kind: card.kind, status: card.status, label: (card.payload as { acceptLabel?: string }).acceptLabel })) };
   }
 

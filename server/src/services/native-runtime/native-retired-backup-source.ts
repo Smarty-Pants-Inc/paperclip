@@ -4,7 +4,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBack
 import { retiredReusableLeasePredecessors, supersedeReusableSandboxLease, SUPERSEDED_REUSABLE_SANDBOX_KEY } from "../environment-lease-handoff.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
-import { hasConfirmedSandboxStopAndRetain, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
+import { hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup, readStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
 import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
@@ -44,11 +44,13 @@ export function nativeHarnessBackupManifestSha256(manifestBytes: Buffer | string
  * An idle warm source is the third. Its own run is terminal, no run holds the
  * lease, and no workspace export is pending on the sandbox, so nothing can do
  * provider work there. Reuse skips such a lease while the previous run's
- * workspace export is still in flight, and the next run then gets a new lease.
- * With no provider work after the backup, the idle sandbox holds exactly the
- * checkpointed state, so restoring the backup continues the same session. The
- * source is claimed as superseded first, so it is never resumed with that
- * older state after the restored lease moves on.
+ * workspace export is still in flight, or when the lease moved to non-export
+ * `pending_cleanup` (stop-only, orphan recovery, or failed obsolete teardown),
+ * and the next run then gets a new lease. With no provider work after the
+ * backup, the idle sandbox holds exactly the checkpointed state, so restoring
+ * the backup continues the same session. The source is claimed as superseded
+ * first, so it is never resumed with that older state after the restored lease
+ * moves on.
  */
 export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: {
   companyId: string;
@@ -140,8 +142,8 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     if (later.length) return false;
     if (!idleSource || claimedByAnother) return true;
     if (await supersedeIdleWarmSource(db, lease, input)) return true;
-    // Retry once only if a background stop-only settlement (pending_cleanup ->
-    // released) raced the CAS on the first read.
+    // Retry once only if a background cleanup settlement (e.g. pending_cleanup ->
+    // released/expired or metadata update) raced the CAS on the first read.
     if (lease.status !== "pending_cleanup") return false;
   }
   return false;
@@ -206,9 +208,9 @@ async function priorRestoreClaimStillHolds(
 
 /**
  * A warm reusable lease whose run has ended and that no run holds. Its sandbox
- * may still be running, but only a run does provider work there, and the
- * caller's later-work check proves none did after the backup. A pending
- * workspace export or cleanup on the allocation keeps it ambiguous.
+ * may still be running or queued for stop/destroy cleanup, but only a run does
+ * provider work there, and the caller's later-work check proves none did after
+ * the backup. A pending workspace export on the allocation keeps it ambiguous.
  */
 async function idleWarmSourceRetiresBackup(
   db: Db,
@@ -218,13 +220,9 @@ async function idleWarmSourceRetiresBackup(
   if (!input.claimedByAnother && await priorRestoreClaimStillHolds(db, lease, input)) return false;
   const idleRetainedOrReleased = ["released", "retained"].includes(lease.status)
     && lease.metadata?.pendingCleanupInFlight !== true;
-  const stopOnlyPending = lease.status === "pending_cleanup"
+  const nonExportPendingCleanup = lease.status === "pending_cleanup"
     && !hasNativeWorkspaceExportResume(lease)
-    && readStopOnlyCleanup(lease) !== null;
-  const recoveryDestroyPending = lease.status === "pending_cleanup"
-    && !hasNativeWorkspaceExportResume(lease)
-    && lease.metadata?.pendingCleanupInFlight !== true
-    && Object.hasOwn(lease.metadata ?? {}, "workspaceRecoveryCleanup");
+    && (!hasStopOnlyCleanup(lease) || readStopOnlyCleanup(lease) !== null);
   // Fork: it was given up for another sandbox and waits to be removed. No start gets it any more, however long that takes, but
   // one: the run that tries the only copy of a turn once more. Until that run has ended the conversation is opened nowhere else.
   const replacedPending = lease.status === "pending_cleanup"
@@ -238,7 +236,7 @@ async function idleWarmSourceRetiresBackup(
     if (trying && !TERMINAL_SOURCE_RUN_STATUSES.has(trying.status)) return false;
   }
   if (lease.leasePolicy !== "reuse_by_environment"
-    || (!idleRetainedOrReleased && !stopOnlyPending && !recoveryDestroyPending && !replacedPending)
+    || (!idleRetainedOrReleased && !nonExportPendingCleanup && !replacedPending)
     || !lease.heartbeatRunId || lease.heartbeatRunId === input.currentRunId
     // A restore hold or a pending shutdown settlement still protects the files; reuse skips these too.
     || Object.hasOwn(lease.metadata ?? {}, LEGACY_WORKSPACE_RECOVERY_KEY)

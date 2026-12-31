@@ -1206,6 +1206,7 @@ export const LIVE_EVENT_TYPES = [
   "plugin.worker.crashed",
   "plugin.worker.restarted",
   "agent_setup_progress.updated",
+  "ai_provider.budget_exhausted",
   "cloud_trial.status.updated",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
@@ -1672,6 +1673,13 @@ export const PLUGIN_CAPABILITIES = [
   "events.emit",
   "jobs.schedule",
   "webhooks.receive",
+  /**
+   * Provide an untrusted transport/crypto broker for outbound webhook bindings,
+   * leased event batches, acknowledgements, and channel broker operations.
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  "webhooks.broker.provide",
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
@@ -1682,6 +1690,15 @@ export const PLUGIN_CAPABILITIES = [
   "agent.tools.register",
   // Connectors
   "connectors.provide",
+  "oauth.broker.provide",
+  /**
+   * Provide a transport/crypto broker for hosted MCP control-plane operations
+   * (client mirror sync, revocation index sync, subscription authority
+   * verification, and broker instance identity). Core validates all receipts,
+   * digests, and authority bindings locally and restricts selection strictly
+   * to operator-trusted plugins.
+   */
+  "mcp.broker.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1692,6 +1709,15 @@ export const PLUGIN_CAPABILITIES = [
   "ui.action.register",
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** Generic channel identifiers supported by `webhooks.broker.provide` plugins. */
+export const WEBHOOK_BROKER_CHANNELS = [
+  "slack-events",
+  "slack-forms",
+  "github-app",
+  "photon-receiver",
+] as const;
+export type WebhookBrokerChannel = (typeof WEBHOOK_BROKER_CHANNELS)[number];
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;
 export type PluginDatabaseNamespaceMode = (typeof PLUGIN_DATABASE_NAMESPACE_MODES)[number];
@@ -1761,6 +1787,7 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "sidebarAccountMenuAction",
   "sidebarAccountMenuHeaderMeta",
   "chatSetupMethod",
+  "onboardingStepBanner",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",

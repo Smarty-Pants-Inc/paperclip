@@ -89,6 +89,25 @@ export function searchFilter(request: Pick<SearchRequest, "since" | "until" | "r
   return clauses.length === 0 ? undefined : clauses.length === 1 ? clauses[0] : { $and: clauses };
 }
 
+/** A query longer than the text side accepts is refused, never shortened. */
+function withinCharBudget(query: string): string {
+  if (query.length > LIMITS.queryTextChars) throw new Error("trace_search_query_too_long");
+  return query;
+}
+
+/**
+ * Full-text search skips any word over 255 bytes, in the index and in the query, at Unicode word boundaries
+ * (s3-vectors-ingesting-full-text-data.html, Considerations; s3-vectors-configuring-full-text-search.html, standard
+ * analyzer; read 2026-12-16). Such a query would search without that word, so it is refused instead.
+ */
+const MAX_TEXT_WORD_BYTES = 255;
+const words = new Intl.Segmenter(undefined, { granularity: "word" });
+function withinWordBudget(query: string): void {
+  for (const { segment, isWordLike } of words.segment(query)) {
+    if (isWordLike && Buffer.byteLength(segment) > MAX_TEXT_WORD_BYTES) throw new Error("trace_search_query_word_too_long");
+  }
+}
+
 /** The QueryVectors input for one search; the query vector is supplied for vector and hybrid modes. */
 export function queryInput(request: SearchRequest, queryVector: Float32Array | null, bucket: string,
   maxTopK: number = LIMITS.maxTopK): QueryVectorsCommandInput {
@@ -100,7 +119,8 @@ export function queryInput(request: SearchRequest, queryVector: Float32Array | n
     indexName: traceIndexName(request.companyId),
     topK,
     ...(mode !== "bm25" && queryVector ? { queryVector: { float32: Array.from(queryVector) } } : {}),
-    ...(mode !== "vector" ? { queryTexts: [{ text: request.query.slice(0, LIMITS.queryTextChars), metadataKey: TEXT_FIELD }] } : {}),
+    // The whole query, never a cut of it: a query over the budget is refused before this (searchTracesPage).
+    ...(mode !== "vector" ? { queryTexts: [{ text: withinCharBudget(request.query), metadataKey: TEXT_FIELD }] } : {}),
     ...(filter ? { filter: filter as QueryVectorsCommandInput["filter"] } : {}),
     returnMetadata: true,
     returnScores: mode !== "vector",
@@ -150,10 +170,16 @@ export async function searchTraces(request: SearchRequest, deps: SearchDeps): Pr
   return (await searchTracesCounted(request, deps)).hits;
 }
 
-/** searchTraces, with the number of hits withheld by the output check. */
-export async function searchTracesCounted(request: SearchRequest, deps: SearchDeps): Promise<SearchResult> {
-  const { hits, withheld } = await searchTracesPage(request, deps, undefined, LIMITS.maxTopK);
-  return { hits, withheld };
+/**
+ * searchTraces, with the number of hits withheld by the output check, and whether this one page is incomplete:
+ * something was withheld, the index has more candidates (a continuation), or the page filled the request's top K
+ * (a ranked list that reached its cap can go on past it, with no continuation to say so). A passage the page did
+ * not show is then not a measured miss.
+ */
+export async function searchTracesCounted(request: SearchRequest, deps: SearchDeps): Promise<SearchResult & { incomplete: boolean }> {
+  const { hits, withheld, returned, next } = await searchTracesPage(request, deps, undefined, LIMITS.maxTopK);
+  const topK = Math.min(Math.max(Math.trunc(request.topK ?? 10), 1), LIMITS.maxTopK);
+  return { hits, withheld, incomplete: withheld > 0 || next !== null || returned >= topK };
 }
 
 /**
@@ -168,9 +194,14 @@ export async function searchTracesPage(request: SearchRequest, deps: SearchDeps,
   if (!request.query.trim()) throw new Error("trace_search_query_empty");
   // A query that carries a credential, by the product's or the scanner's rules, is never embedded or sent.
   if (credentialMatches(request.query).length) throw new Error("trace_search_query_refused");
+  // Both sides must search the same, whole query: over either budget it is refused, never cut.
+  withinCharBudget(request.query);
+  if (mode !== "vector") withinWordBudget(request.query);
   let queryVector: Float32Array | null = continuation ? continuation.queryVector : null;
   if (!continuation && mode !== "bm25") {
     if (!deps.embedder) throw new Error("trace_search_embedder_required");
+    // The model reads at most maxTokens tokens, special tokens included; it would drop the rest.
+    if (await deps.embedder.countTokens(request.query) > deps.embedder.maxTokens) throw new Error("trace_search_query_too_many_tokens");
     [queryVector] = await deps.embedder.embed([request.query]);
   }
   const input = queryInput(request, queryVector, deps.bucket ?? traceSearchBucket(), maxTopK);

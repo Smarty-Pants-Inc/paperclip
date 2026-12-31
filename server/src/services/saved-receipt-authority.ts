@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
@@ -167,7 +167,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
 // Fork: a saved answer awaiting an earlier run's files must also respect a
 // Stop on an intervening run even when that run left no recovery hold.
 export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId" | "id">, agentId: string,
-  cutoff: Date, sourceRunId?: string | null, by?: string | null, commentIds: string[] = []): Promise<boolean> {
+  cutoff: Date, sourceRunId?: string | null, by?: string | null, commentIds: string[] = [], except?: SQL): Promise<boolean> {
   const stops = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
     resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
       'personStop', ${heartbeatRuns.resultJson}->'personStop', 'personStopHeld', ${heartbeatRuns.resultJson}->'personStopHeld',
@@ -176,7 +176,7 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
     eq(heartbeatRuns.agentId, agentId),
     or(sourceRunId ? eq(heartbeatRuns.id, sourceRunId) : undefined,
       gte(heartbeatRuns.finishedAt, cutoff), isNull(heartbeatRuns.finishedAt)),
-    sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`,
+    sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`, except && sql`(${except}) is not true`,
   ));
   for (const run of stops) {
     // Fork: "answer this message now" ends a reply for the message that was chosen. It is no Stop for the others: they keep their place.

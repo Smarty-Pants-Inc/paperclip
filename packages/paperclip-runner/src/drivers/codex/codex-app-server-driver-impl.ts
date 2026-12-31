@@ -23,6 +23,7 @@ import type {
 import { NativeSessionProtocolIntegrityError, ProviderStartStoppedError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
 import {
   HarnessReconciliationError,
+  causeChainMatches,
   isRunnerResumeStateUnavailable,
   PROVIDER_PROCESS_CRASHED,
   PROVIDER_SIDE_EFFECT_PENDING,
@@ -700,6 +701,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         return {
           recovered: false,
           reason: "provider resumed with a different tagged session identity",
+          failureClass: PROVIDER_STATE_INCOMPATIBLE,
         };
       }
       const checkpointedActiveTurnId = restored.activeTurnId ?? null;
@@ -951,6 +953,12 @@ export class CodexAppServerDriver implements HarnessDriver {
       const classified = runnerRecoveryFailureClass(error);
       const resumeStateUnavailable = !classified && isRunnerResumeStateUnavailable(error)
         && !persistedSessionInFlight(snapshot);
+      const adoptedIdentityMismatch = !classified && causeChainMatches(
+        error,
+        (current) =>
+          current instanceof Error &&
+          /\bnative_adopted_provider_identity_mismatch\b/.test(current.message),
+      );
       // The reason below carries only "Provider request failed" for a typed
       // refusal. Keep the typed failure beside it so the host can log it.
       const providerFailure = providerFailureFromError(error);
@@ -959,10 +967,10 @@ export class CodexAppServerDriver implements HarnessDriver {
       // None of them is proof that the saved session is bad, so all take the
       // road that keeps it. Without this class a timeout was unclassified and
       // the runtime replaced the conversation at once.
-      const startFailure = classified || resumeStateUnavailable ? null
+      const startFailure = classified || resumeStateUnavailable || adoptedIdentityMismatch ? null
         // Fork: silence while the thread is read, or past the controller's own wait, is a start with no answer too.
         : providerStartFailure(providerFailure, error) ?? savedSessionReopenNoAnswer(error);
-      const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
+      const failureClass = classified ?? (resumeStateUnavailable || adoptedIdentityMismatch ? PROVIDER_STATE_INCOMPATIBLE
         : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;
       return withRecoveryCause({

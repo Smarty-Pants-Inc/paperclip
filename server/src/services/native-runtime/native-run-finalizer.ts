@@ -6,7 +6,13 @@ import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
-import { isWorkspaceGitObjectMissing, isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspaceSaveRestCause } from "./native-workspace-failure.js";
+import {
+  isWorkspaceGitObjectMissing,
+  isWorkspaceGitOperationInProgress,
+  workspaceGitSettingRefusal,
+  readWorkspaceFailureCause,
+  workspaceSaveRestCause,
+} from "./native-workspace-failure.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
@@ -26,6 +32,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
+import { answerCustody } from "../question-response-delivery.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -348,18 +355,7 @@ async function claimCoordinator(input: {
   return claimed;
 }
 
-/**
- * A workspace copy-back cause is server-built text in a fixed grammar (see
- * remoteWorkspaceFailureCause and the native post-result diagnostic). Re-check the shape before it reaches the run:
- * no paths, no line breaks, bounded length. The one exception is a refused Git
- * setting, which names the repository's path inside the workspace in its own
- * closed grammar.
- */
-export function readWorkspaceFailureCause(value: unknown): string | null {
-  return typeof value === "string" && value.length <= 1024
-    && (/^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value)
-      || workspaceGitSettingRefusal(value) === value) ? value : null;
-}
+export { readWorkspaceFailureCause };
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
   failureCause?: string | null, sandboxDiskFull = false) {
@@ -1601,6 +1597,8 @@ async function recoverCommittedNativeChatResponseInScope(
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
               presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : resolved.decision),
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
+              // The final the reused reply holds (resolver-proven, ids only): the thread pairs them by it.
+              ...(resolved.heldFinal?.commentId === resolved.decision.commentId ? { presentationHeldFinal: resolved.heldFinal } : {}),
             })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
           return false;
@@ -2712,7 +2710,10 @@ export async function finalizeNativeRun(input: {
         await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId: coordinator.issueId });
         const [after] = await projectRun(tx);
-        if (after && input.projectRunStatus) await settleNativeTerminalWake(tx, after);
+        if (after && input.projectRunStatus) {
+          await answerCustody.release(tx, after);
+          await settleNativeTerminalWake(tx, after);
+        }
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;

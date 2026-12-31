@@ -1,7 +1,7 @@
 // Fork integration test: the real queue, heartbeat, executor, finalizer and Runner. Only the Pi program is scripted.
 // After a refused turn the Runner opens the same thread on the listed model.
 import { and, asc, eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { beforeEach, expect, vi } from "vitest";
 import { agents, heartbeatRunEvents, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
@@ -11,6 +11,8 @@ const OPUS = "example/claude-opus-5-5", SOL = "example/gpt-6.1-sol";
 
 describeEmbeddedPostgres("another model after a refused turn, with the real Runner", () => {
   const open = piConversationFixture();
+  // No scheduler runs here, so the finished run itself starts what follows it (heartbeat/runtime-execution.ts).
+  beforeEach(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", "false"); });
   /** One answered turn, then an agent whose model refuses every text. */
   const refusedTask = async (how: { category?: string; answeredBy?: string; calls?: string[] }) => {
     const t = await open();
@@ -48,7 +50,7 @@ describeEmbeddedPostgres("another model after a refused turn, with the real Runn
       providerFailure: { providerCode: "provider_policy_refusal" } } });
     // That one is never followed by another model.
     expect(await t.askedModels()).toEqual(["example/model", OPUS]);
-    expect(issue).toMatchObject({ status: "blocked", assigneeAdapterOverrides: null, unblockDescriptor: { action: expect.stringMatching(/^claude-opus-5-6 refused/) } });
+    expect(issue).toMatchObject({ status: "blocked", assigneeAdapterOverrides: null, unblockDescriptor: { action: expect.stringMatching(/^Claude Opus 5\.6 refused/) } });
     expect(lines).toEqual([]);
   }, 180_000);
 });

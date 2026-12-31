@@ -22,6 +22,7 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { decideNativeReplacement, type NativeReplacementDecision } from "./native-replacement-evidence.js";
+import { answerCustody } from "../question-response-delivery.js";
 import { refuseCapRetry } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-tool-call-limit.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
@@ -864,6 +865,7 @@ export async function reconcileSafeNativeReplacements(
           scheduledRetryAttempt: preClaim ? 1 : current.attempt,
           scheduledRetryReason: NATIVE_SAFE_REPLACEMENT_REASON,
         });
+        await answerCustody.inherit(tx, { companyId: run.companyId, issueId: task.id, agentId: run.agentId, runId: successorRunId }, run.id);
         options.failpoint?.("successor_inserted");
         await tx
           .update(agentWakeupRequests)

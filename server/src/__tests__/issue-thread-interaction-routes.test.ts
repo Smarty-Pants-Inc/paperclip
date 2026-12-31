@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import express from "express";
 import { requestHumanInputExamples } from "../../../packages/paperclip-runner/src/protocol-actions/request-human-input.js";
 import { probeReviewApproval } from "../../../tests/runner-e2e/chat-catalog-domains/external-app-review-probe.js";
@@ -192,6 +193,7 @@ function registerModuleMocks() {
   }));
   vi.doMock("../services/question-response-delivery.js", () => ({
     questionResponseDeliveryService: () => mockQuestionResponseDeliveries,
+    heldAndNotSettled: sql`false`,
   }));
   vi.doMock("../services/index.js", () => ({
     companyService: () => ({
@@ -1539,7 +1541,7 @@ describe("issue thread interaction routes", () => {
       issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       interactionId: "interaction-tool-action",
       actionRequestId: "action-request-1",
-      actor: { agentId: null, userId: "local-board" },
+      actor: { agentId: null, userId: "local-board", canApproveFormalApproval: true },
     });
     const expectedToolAction = {
       toolName: "google_sheets_add_row",

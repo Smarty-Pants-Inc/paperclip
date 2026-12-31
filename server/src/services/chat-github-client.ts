@@ -1,16 +1,13 @@
-import { createHash, createPrivateKey, createSign } from "node:crypto";
+import { createPrivateKey, createSign } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
-  chatEndpointResources,
   chatEndpoints,
-  chatGitHubConfigurations,
   companySecretBindings,
   companySecrets,
   toolConnections,
   type Db,
 } from "@paperclipai/db";
 import { secretService } from "./secrets.js";
-import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js";
 import { HttpError, conflict, forbidden, unprocessable } from "../errors.js";
 import { githubPublicationRetry, githubProviderRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 
@@ -261,7 +258,7 @@ function rememberRepositoryToken(key: string, entry: CachedRepositoryToken) {
  * unreachable. Secret values are not read here.
  */
 async function githubBotRepositoryAuthority(
-  db: Db | DbTransaction,
+  db: Db,
   companyId: string,
   endpointId: string,
 ) {
@@ -358,13 +355,7 @@ async function githubBotRepositoryAuthority(
       ];
     }),
   ]);
-  return {
-    connectionId: row.connectionId,
-    endpointStatus: row.endpointStatus,
-    credentialFingerprint: credentialFingerprint(row.refs),
-    refs,
-    revision,
-  };
+  return { connectionId: row.connectionId, refs, revision };
 }
 
 async function githubBotRepositoryTokenFor(
@@ -464,9 +455,13 @@ export async function githubBotRepositoryToken(
   ).token;
 }
 
+type RepositoryRequestOptions = Parameters<typeof githubBotRequest>[3] & {
+  recheckResponse?: () => Promise<void>;
+};
+
 export type GitHubBotRepositoryRequest = <T>(
   path: string,
-  options?: Parameters<typeof githubBotRequest>[3],
+  options?: RepositoryRequestOptions,
 ) => Promise<T>;
 
 function githubUnauthorized(error: unknown) {
@@ -494,7 +489,7 @@ export async function githubBotRepositoryClient(
   let current = Promise.resolve(
     await githubBotRepositoryTokenFor(db, companyId, endpointId, repositoryId, fetchImpl, { traceRetryWait }),
   );
-  return async <T>(path: string, options?: Parameters<typeof githubBotRequest>[3]) => {
+  return async <T>(path: string, options?: RepositoryRequestOptions) => {
     const used = current;
     const issued = await used;
     try {
@@ -513,472 +508,10 @@ export async function githubBotRepositoryClient(
           { refresh: true, traceRetryWait },
         );
       }
-      return githubBotRequest<T>(fetchImpl, (await current).token, path, options, traceRetryWait);
+      const refreshed = await current;
+      // A rejected write did not land, but the pull may have advanced during refresh.
+      await options?.recheckResponse?.();
+      return githubBotRequest<T>(fetchImpl, refreshed.token, path, options, traceRetryWait);
     }
   };
 }
-
-/**
- * A client for the release step's effects, bound to the minting authority it
- * was built under. A rejected cached token is dropped, but the request is not
- * sent again on a new token: the caller returns to its reconcile, which
- * asserts its whole write predicate before any new intent. `revision()` reads
- * the current authority so an intent can be committed against it.
- */
-export async function githubReleaseEffectClient(
-  db: Db,
-  companyId: string,
-  endpointId: string,
-  repositoryId: string,
-  fetchImpl = fetch,
-) {
-  const issued = await githubBotRepositoryTokenFor(db, companyId, endpointId, repositoryId, fetchImpl);
-  const bound = (await githubBotRepositoryAuthority(db, companyId, endpointId)).revision;
-  return {
-    authorityRevision: bound,
-    currentAuthorityRevision: async () =>
-      (await githubBotRepositoryAuthority(db, companyId, endpointId)).revision,
-    request: async <T>(path: string, options?: Parameters<typeof githubBotRequest>[3]) => {
-      try {
-        return await githubBotRequest<T>(fetchImpl, issued.token, path, options);
-      } catch (error) {
-        if (githubUnauthorized(error) && repositoryTokens.get(issued.key)?.token === issued.token)
-          repositoryTokens.delete(issued.key);
-        throw error;
-      }
-    },
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Review-return read. A separate, narrower path than publication: a
-// read-only token for one repository, minted for one read and never cached or
-// reminted. Before every outbound operation (the mint and each GET) the whole
-// bound authority is re-read and compared, and the caller's own continuing
-// authority check runs in the same transaction. Each operation is sent exactly
-// once: no inline retry and no remint on 401. The caller decides what a failure
-// means and whether a later attempt is made.
-
-type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-
-export const GITHUB_REVIEW_RETURN_TOKEN_PERMISSIONS = {
-  metadata: "read",
-  pull_requests: "read",
-  checks: "read",
-} as const;
-
-const GITHUB_REVIEW_RETURN_REQUEST_TIMEOUT_MS = 25_000;
-const GITHUB_REVIEW_RETURN_TRACE_SETTING = "paperclip.review_return";
-
-/**
- * Authority a review return binds at enqueue and compares before every GitHub
- * operation. It holds digests and ids only, never a secret value.
- */
-export type GitHubReviewReturnAuthority = {
-  endpointId: string;
-  endpointStatus: string;
-  connectionId: string;
-  /** SHA-256 of the mint authority revision: connection, runtime generation, and each mint secret's status, selected version, update time and binding. */
-  mintAuthorityDigest: string;
-  /** Fingerprint of every credential reference on the connection (`credentialFingerprint`). */
-  credentialFingerprint: string;
-  configurationRevision: number;
-  toolsEnabled: boolean;
-  resourceId: string;
-  repositoryId: string;
-  resourceEnabled: boolean;
-  resourceAvailability: string;
-  /** `chat_endpoint_resources.authority_revision`, bumped by trigger on enable, availability and repository changes. */
-  resourceAuthorityRevision: number;
-};
-
-const GITHUB_REVIEW_RETURN_AUTHORITY_FIELDS = [
-  "endpointId",
-  "endpointStatus",
-  "connectionId",
-  "mintAuthorityDigest",
-  "credentialFingerprint",
-  "configurationRevision",
-  "toolsEnabled",
-  "resourceId",
-  "repositoryId",
-  "resourceEnabled",
-  "resourceAvailability",
-  "resourceAuthorityRevision",
-] as const satisfies readonly (keyof GitHubReviewReturnAuthority)[];
-
-async function readGitHubReviewReturnAuthority(
-  db: Db | DbTransaction,
-  ids: { companyId: string; endpointId: string; resourceId: string },
-) {
-  const mint = await githubBotRepositoryAuthority(db, ids.companyId, ids.endpointId);
-  const [resource] = await db
-    .select({
-      id: chatEndpointResources.id,
-      enabled: chatEndpointResources.enabled,
-      availability: chatEndpointResources.availability,
-      repositoryId: sql<string | null>`${chatEndpointResources.metadata}->>'providerRepositoryId'`,
-      authorityRevision: chatEndpointResources.authorityRevision,
-    })
-    .from(chatEndpointResources)
-    .where(
-      and(
-        eq(chatEndpointResources.companyId, ids.companyId),
-        eq(chatEndpointResources.endpointId, ids.endpointId),
-        eq(chatEndpointResources.id, ids.resourceId),
-        eq(chatEndpointResources.type, "repository"),
-      ),
-    );
-  const [configuration] = await db
-    .select({
-      revision: chatGitHubConfigurations.revision,
-      toolsEnabled: sql<boolean | null>`(${chatGitHubConfigurations.configuration}->>'toolsEnabled')::boolean`,
-    })
-    .from(chatGitHubConfigurations)
-    .where(
-      and(
-        eq(chatGitHubConfigurations.companyId, ids.companyId),
-        eq(chatGitHubConfigurations.endpointId, ids.endpointId),
-      ),
-    );
-  if (!resource || !configuration)
-    throw conflict("GitHub repository is not available to this connection");
-  const authority: GitHubReviewReturnAuthority = {
-    endpointId: ids.endpointId,
-    endpointStatus: mint.endpointStatus,
-    connectionId: mint.connectionId,
-    mintAuthorityDigest: createHash("sha256").update(mint.revision).digest("hex"),
-    credentialFingerprint: mint.credentialFingerprint,
-    configurationRevision: configuration.revision,
-    toolsEnabled: configuration.toolsEnabled === true,
-    resourceId: resource.id,
-    repositoryId: resource.repositoryId ?? "",
-    resourceEnabled: resource.enabled,
-    resourceAvailability: resource.availability,
-    resourceAuthorityRevision: Number(resource.authorityRevision),
-  };
-  return { authority, refs: mint.refs };
-}
-
-/**
- * The authority to bind at enqueue. Reads no secret value. Throws 409 when the
- * connection cannot mint at all.
- */
-export async function githubReviewReturnAuthority(
-  db: Db | DbTransaction,
-  ids: { companyId: string; endpointId: string; resourceId: string },
-): Promise<GitHubReviewReturnAuthority> {
-  return (await readGitHubReviewReturnAuthority(db, ids)).authority;
-}
-
-/** True only when this authority could serve a review-return read at all. */
-export function githubReviewReturnAuthorityUsable(authority: GitHubReviewReturnAuthority) {
-  return (
-    ["active", "verifying"].includes(authority.endpointStatus) &&
-    authority.toolsEnabled &&
-    authority.resourceEnabled &&
-    authority.resourceAvailability === "available" &&
-    /^[1-9][0-9]*$/.test(authority.repositoryId) &&
-    Number.isSafeInteger(Number(authority.repositoryId))
-  );
-}
-
-/** The first bound field that differs from the current authority, or null. */
-export function githubReviewReturnAuthorityChange(
-  bound: GitHubReviewReturnAuthority,
-  current: GitHubReviewReturnAuthority,
-): keyof GitHubReviewReturnAuthority | null {
-  for (const field of GITHUB_REVIEW_RETURN_AUTHORITY_FIELDS)
-    if (bound[field] !== current[field]) return field;
-  return null;
-}
-
-export type GitHubReviewReturnOperation = "mint" | "check_run" | "pull";
-
-/** One outbound operation, recorded once it was sent. `providerStatus` is GitHub's status on a failure, null on success or when no response arrived. */
-export type GitHubReviewReturnRequestRecord = {
-  operation: GitHubReviewReturnOperation;
-  ok: boolean;
-  providerStatus: number | null;
-};
-
-export type GitHubReviewReturnReadInput = {
-  companyId: string;
-  endpointId: string;
-  resourceId: string;
-  /** `owner/name` as stored on the review. */
-  repository: string;
-  pullNumber: number;
-  checkRunId: string | number;
-  /** The authority bound at enqueue (`githubReviewReturnAuthority`). */
-  bound: GitHubReviewReturnAuthority;
-  /**
-   * The caller's continuing authority, run in the same transaction right
-   * after the bound-authority compare and before each outbound operation:
-   * opt-in, requester and tool authority, order and owner. Return null to
-   * proceed or a reason to stop with no further request.
-   */
-  recheck: (
-    tx: DbTransaction,
-    before: GitHubReviewReturnOperation,
-  ) => Promise<string | null>;
-  /** Tags this read's transactions as `<returnId>/<phase>` for the request-correlated DB trace. */
-  returnId?: string;
-};
-
-export type GitHubReviewReturnReadResult =
-  | {
-      outcome: "ok";
-      checkRun: { id: number; headSha: string; status: string; conclusion: string | null };
-      pull: {
-        number: number;
-        state: string;
-        merged: boolean;
-        headSha: string;
-        baseRepositoryId: string;
-        headRepository: string | null;
-      };
-      requests: GitHubReviewReturnRequestRecord[];
-    }
-  | { outcome: "invalid_input"; requests: GitHubReviewReturnRequestRecord[] }
-  | { outcome: "unavailable"; before: GitHubReviewReturnOperation; requests: GitHubReviewReturnRequestRecord[] }
-  | {
-      outcome: "authority_changed";
-      field: keyof GitHubReviewReturnAuthority;
-      before: GitHubReviewReturnOperation;
-      requests: GitHubReviewReturnRequestRecord[];
-    }
-  | {
-      outcome: "refused";
-      reason: string;
-      before: GitHubReviewReturnOperation;
-      requests: GitHubReviewReturnRequestRecord[];
-    }
-  | { outcome: "scope_mismatch"; requests: GitHubReviewReturnRequestRecord[] }
-  | {
-      outcome: "github_failed";
-      operation: GitHubReviewReturnOperation;
-      providerStatus: number | null;
-      retryable: boolean;
-      requests: GitHubReviewReturnRequestRecord[];
-    }
-  | {
-      outcome: "invalid_response";
-      operation: GitHubReviewReturnOperation;
-      requests: GitHubReviewReturnRequestRecord[];
-    };
-
-function githubReviewReturnScopeMatches(
-  issued: { permissions?: unknown; repository_selection?: unknown; repositories?: unknown },
-  repositoryId: string,
-) {
-  const permissions = issued.permissions;
-  if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) return false;
-  const granted = Object.entries(permissions as Record<string, unknown>);
-  const requested = Object.entries(GITHUB_REVIEW_RETURN_TOKEN_PERMISSIONS);
-  if (
-    granted.length !== requested.length ||
-    !requested.every(([key, level]) => (permissions as Record<string, unknown>)[key] === level)
-  )
-    return false;
-  if (issued.repository_selection !== "selected" || !Array.isArray(issued.repositories)) return false;
-  return (
-    issued.repositories.length === 1 &&
-    String((issued.repositories[0] as { id?: unknown } | null)?.id) === repositoryId
-  );
-}
-
-function githubReviewReturnFailure(error: unknown) {
-  if (!(error instanceof HttpError)) throw error;
-  const details = (error.details ?? {}) as { providerStatus?: unknown; retryable?: unknown };
-  return {
-    providerStatus: typeof details.providerStatus === "number" ? details.providerStatus : null,
-    retryable: details.retryable === true,
-  };
-}
-
-/**
- * Read a review's check run, then its pull request (last, as the freshness
- * observation), with a read-only installation token restricted to the review's
- * repository. Returns ids, shas and states only; no GitHub text.
- *
- * Sends at most three requests, each once: the mint, the check-run GET and the
- * pull GET. Each is preceded by a fresh read of the bound authority and the
- * caller's `recheck`; any difference ends the read before that request. The
- * publication token and its cache are never used.
- */
-export async function githubReviewReturnRead(
-  db: Db,
-  input: GitHubReviewReturnReadInput,
-  fetchImpl: typeof fetch = fetch,
-): Promise<GitHubReviewReturnReadResult> {
-  const requests: GitHubReviewReturnRequestRecord[] = [];
-  const repositoryId = input.bound.repositoryId;
-  const checkRunId = String(input.checkRunId);
-  const repositoryPath = input.repository.split("/").map(encodeURIComponent).join("/");
-  if (
-    !/^[^/]+\/[^/]+$/.test(input.repository) ||
-    !Number.isSafeInteger(input.pullNumber) ||
-    input.pullNumber <= 0 ||
-    !/^[1-9][0-9]*$/.test(checkRunId) ||
-    !Number.isSafeInteger(Number(checkRunId)) ||
-    input.bound.endpointId !== input.endpointId ||
-    input.bound.resourceId !== input.resourceId ||
-    !githubReviewReturnAuthorityUsable(input.bound)
-  )
-    return { outcome: "invalid_input", requests };
-
-  type Stop = Exclude<GitHubReviewReturnReadResult, { outcome: "ok" }>;
-  const fence = async <T>(
-    before: GitHubReviewReturnOperation,
-    then: (tx: DbTransaction, refs: ToolCredentialRefs) => Promise<T>,
-  ): Promise<Stop | { value: T }> =>
-    db.transaction(async (tx) => {
-      if (input.returnId)
-        await tx.execute(
-          sql`select set_config(${GITHUB_REVIEW_RETURN_TRACE_SETTING}, ${`${input.returnId}/${before === "mint" ? "mint" : "freshness"}`}, true)`,
-        );
-      let current: Awaited<ReturnType<typeof readGitHubReviewReturnAuthority>>;
-      try {
-        current = await readGitHubReviewReturnAuthority(tx, input);
-      } catch (error) {
-        if (error instanceof HttpError && error.status === 409)
-          return { outcome: "unavailable" as const, before, requests };
-        throw error;
-      }
-      const field = githubReviewReturnAuthorityChange(input.bound, current.authority);
-      if (field) return { outcome: "authority_changed" as const, field, before, requests };
-      if (!githubReviewReturnAuthorityUsable(current.authority))
-        return { outcome: "unavailable" as const, before, requests };
-      const reason = await input.recheck(tx, before);
-      if (reason !== null) return { outcome: "refused" as const, reason, before, requests };
-      return { value: await then(tx, current.refs) };
-    });
-  const send = async <T>(
-    operation: GitHubReviewReturnOperation,
-    token: string,
-    path: string,
-    options: { method?: string; body?: unknown } = {},
-  ): Promise<{ value: T } | Stop> => {
-    try {
-      const value = await githubBotRequestOnce<T>(
-        fetchImpl,
-        token,
-        path,
-        options,
-        GITHUB_REVIEW_RETURN_REQUEST_TIMEOUT_MS,
-      );
-      requests.push({ operation, ok: true, providerStatus: null });
-      return { value };
-    } catch (error) {
-      const failure = githubReviewReturnFailure(error);
-      requests.push({ operation, ok: false, providerStatus: failure.providerStatus });
-      return { outcome: "github_failed", operation, ...failure, requests };
-    }
-  };
-
-  // Mint. The three mint secrets are resolved (and audited by the product)
-  // only here, after the fence, in the fenced transaction.
-  const resolved = await fence("mint", async (tx, refs) => {
-    const secrets = secretService(tx);
-    const values: string[] = [];
-    for (const ref of refs)
-      values.push(
-        await secrets.resolveSecretValue(input.companyId, ref.secretId, ref.versionSelector ?? "latest", {
-          consumerType: "tool_connection",
-          consumerId: input.bound.connectionId,
-          configPath: ref.configPath,
-          actorType: "system",
-          actorId: null,
-        }),
-      );
-    return values;
-  });
-  if (!("value" in resolved)) return resolved;
-  const [appId, privateKey, installationId] = resolved.value;
-  if (!appId || !privateKey || !installationId)
-    return { outcome: "unavailable", before: "mint", requests };
-  // Re-read immediately before the POST: a rotation during resolution ends here.
-  const beforeMint = await fence("mint", async () => null);
-  if (!("value" in beforeMint)) return beforeMint;
-  const issued = await send<{
-    token?: unknown;
-    permissions?: unknown;
-    repository_selection?: unknown;
-    repositories?: unknown;
-  }>("mint", githubAppJwt(appId, privateKey), `/app/installations/${encodeURIComponent(installationId)}/access_tokens`, {
-    method: "POST",
-    body: {
-      repository_ids: [Number(repositoryId)],
-      permissions: GITHUB_REVIEW_RETURN_TOKEN_PERMISSIONS,
-    },
-  });
-  if (!("value" in issued)) return issued;
-  if (typeof issued.value?.token !== "string" || !issued.value.token)
-    return { outcome: "invalid_response", operation: "mint", requests };
-  // A token GitHub scoped differently from the request is dropped unused.
-  if (!githubReviewReturnScopeMatches(issued.value, repositoryId))
-    return { outcome: "scope_mismatch", requests };
-  const token = issued.value.token;
-
-  const beforeCheck = await fence("check_run", async () => null);
-  if (!("value" in beforeCheck)) return beforeCheck;
-  const check = await send<{ id?: unknown; head_sha?: unknown; status?: unknown; conclusion?: unknown }>(
-    "check_run",
-    token,
-    `/repos/${repositoryPath}/check-runs/${checkRunId}`,
-  );
-  if (!("value" in check)) return check;
-  if (
-    String(check.value?.id) !== checkRunId ||
-    typeof check.value.head_sha !== "string" ||
-    typeof check.value.status !== "string" ||
-    (check.value.conclusion !== null && typeof check.value.conclusion !== "string")
-  )
-    return { outcome: "invalid_response", operation: "check_run", requests };
-
-  const beforePull = await fence("pull", async () => null);
-  if (!("value" in beforePull)) return beforePull;
-  const pull = await send<{
-    number?: unknown;
-    state?: unknown;
-    merged?: unknown;
-    head?: { sha?: unknown; repo?: { full_name?: unknown } | null };
-    base?: { repo?: { id?: unknown } };
-  }>("pull", token, `/repos/${repositoryPath}/pulls/${input.pullNumber}`);
-  if (!("value" in pull)) return pull;
-  const headRepository =
-    pull.value?.head?.repo === null
-      ? null
-      : typeof pull.value?.head?.repo?.full_name === "string"
-        ? pull.value.head.repo.full_name.toLowerCase()
-        : undefined;
-  if (
-    pull.value?.number !== input.pullNumber ||
-    typeof pull.value.state !== "string" ||
-    typeof pull.value.head?.sha !== "string" ||
-    String(pull.value.base?.repo?.id) !== repositoryId ||
-    headRepository === undefined
-  )
-    return { outcome: "invalid_response", operation: "pull", requests };
-  return {
-    outcome: "ok",
-    checkRun: {
-      id: Number(checkRunId),
-      headSha: check.value.head_sha,
-      status: check.value.status,
-      conclusion: (check.value.conclusion as string | null) ?? null,
-    },
-    pull: {
-      number: input.pullNumber,
-      state: pull.value.state,
-      merged: pull.value.merged === true,
-      headSha: pull.value.head.sha,
-      baseRepositoryId: repositoryId,
-      headRepository,
-    },
-    requests,
-  };
-}
-
-type ToolCredentialRefs = Awaited<ReturnType<typeof githubBotRepositoryAuthority>>["refs"];

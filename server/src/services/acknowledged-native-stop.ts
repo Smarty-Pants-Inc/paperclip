@@ -54,6 +54,18 @@ export function hasRecordedUserStopRequest(run: { resultJson: Record<string, unk
     (Boolean(startup) && typeof startup === "object" && !Array.isArray(startup));
 }
 
+/** What the caller of a Stop asked for, saved on the run by the Stop's first write. */
+export type RecordedStopRequest = {
+  reason: string; errorCode?: string; resultJson?: Record<string, unknown>; suppressImmediateRecovery?: boolean;
+  eventMessage?: string; eventPayload?: Record<string, unknown>;
+};
+
+/** Null for a Stop recorded without its request, as releases before this field did. */
+export function recordedStopRequest(run: { resultJson: Record<string, unknown> | null }): RecordedStopRequest | null {
+  const request = parseObject(parseObject(run.resultJson?.executionCancellation).request);
+  return typeof request.reason === "string" ? request as RecordedStopRequest : null;
+}
+
 export function recordedUserStopRequestSql() {
   const result = heartbeatRuns.resultJson;
   return sql`(coalesce(${result}->>'cancelledByActorType', '') = 'user'
