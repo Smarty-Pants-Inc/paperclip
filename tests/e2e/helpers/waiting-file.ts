@@ -194,12 +194,12 @@ export async function expectWaitsForNextRun(page: Page, scene: Pick<Scene, "row"
 }
 
 /**
- * Nothing offered a Steer that works, tried one or complained. The page tries as soon as it can steer, so there is nothing
+ * Nothing showed a Steer, tried one or complained. The page tries as soon as it can steer, so there is nothing
  * to wait for: every frame it painted since the journey began, and every request it sent, tell.
  */
 export async function expectNeverSteered(scene: Pick<Scene, "seen" | "steers">, id: string) {
   const { rows, complaints } = await scene.seen();
   expect(scene.steers.filter((steered) => steered === id), "Steer requests for this message").toEqual([]);
-  expect((rows[id] ?? []).filter((look) => look.steer === "enabled"), "frames with a Steer that could be pressed").toEqual([]);
+  expect(Object.values(rows).flat().filter((look) => look.steer !== "none"), "frames with a Steer, greyed out or not").toEqual([]);
   expect(complaints, "red lines").toEqual([]);
 }

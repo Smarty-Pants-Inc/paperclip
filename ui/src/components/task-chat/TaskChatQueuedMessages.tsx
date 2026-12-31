@@ -521,6 +521,9 @@ function SortableQueuedMessage({
       ) : conversationMode && queue.steeringDisposition === "temporarily_unavailable" ? (
         <span className="px-1 text-xs text-muted-foreground">{agentStarting ? "Joins this turn when the agent starts"
           : joinsLiveReply && !entry.comment.chatDeliveryIntent?.mode ? "Joins this turn when the agent is ready" : "Queued"}</span>
+      ) : !conversationMode && !showHandoff && !queue.queueId ? (
+        // Fork: the server has not said yet whether Steer can carry this message.
+        <span className="px-1 text-xs text-muted-foreground">Queued</span>
       ) : autoSteerSecondsLeft !== null ? (
         <span className="flex shrink-0 items-center gap-1" data-testid={`task-chat-queued-auto-steer-${entry.comment.id}`}>
           <span className="px-1 text-xs text-muted-foreground tabular-nums">
