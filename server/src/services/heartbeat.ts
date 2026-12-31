@@ -2522,8 +2522,10 @@ export function heartbeatService(
     // A person's Stop records its request first and ends the run a moment later. When preparation fails in between,
     // the failure is not written (yieldToRecordedUserStop) and the Stop is settled here. A failure in its place would
     // lose the Stop, and recovery would continue the work the person stopped.
-    // Fork: the same holds for a run that only waited. Its executor was entered, but it began no turn, and the Stop can come at any moment.
-    const stopDecidesEnd = () => stillPreparing() || endingWaiter !== undefined;
+    // Fork: the same holds for an attempt that entered its executor and ended there before any turn: its wait for the owner ran out, or
+    // the agent's files stayed busy. The Stop can come at any moment, also before it is asked whether a message goes back in line.
+    let endedBeforeTurn = false;
+    const stopDecidesEnd = () => stillPreparing() || endedBeforeTurn || endingWaiter !== undefined;
     const settleRecordedUserStop = async () => {
       // The plain read drops the Stop's record on SQL_ASCII and when the saved result is oversized.
       const stopped = stopDecidesEnd() ? await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null) : null;
@@ -5253,6 +5255,7 @@ export function heartbeatService(
           if (!await runOnlyWaited(db, waiterScope)) err = boundEnd;
           agentDirectoryDeferral = "refused";
         }
+        endedBeforeTurn = timedOut || agentDirectoryDeferral === "refused";
         // Fork: an owner wait past its deadline, or a busy claim out of tries. This claim is not handed back; the run ends below.
         if ((err instanceof NativeWarmOwnerHandoverTimeoutError || agentDirectoryDeferral === "refused") && await runOnlyWaited(db, waiterScope))
           endingWaiter = waiterEnd({ ...waiterScope, preparationFailed: agentDirectoryDeferral === "refused", timedOut });

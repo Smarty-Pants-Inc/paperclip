@@ -347,14 +347,15 @@ export async function waitingClaimEnds(tx: WaiterTx, run: WaiterRun, owner: Wait
 const somethingGoesOn = async (tx: Pick<Db, "select">, run: WaiterRun, issueId: string) =>
   await messagesOwed(tx as Db, { run, issueId }) !== null || await taskGoesOnByItself(tx as Db, run.companyId, issueId);
 
-/** Whether this attempt may end the run as one that only waited: its own live claim, or the wait that it just ended at the bound. */
+/** Whether this attempt may end the run as one that only waited: its own live claim, or the wait that it just ended at the bound.
+ * A recorded Stop is not asked about here: it can come at any moment, so the status write asks under its locks (waiterEnd). */
 async function attemptMayEndWaiter(tx: Pick<Db, "select">, run: WaiterRun, owner: WaiterOwner, leaseOwner: string | undefined) {
   const ownClaim = owner.phase === "observed" && leaseOwner !== undefined && owner.leaseOwner === leaseOwner
     && namedWait(sameRunClaimOwnerWait(owner).waitingForOwner);
   const endedWait = owner.phase === "terminal_failure" && owner.failureCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT && !owner.leaseOwner
     && namedWait(record(owner.failureDetail).waitingForOwner);
   return run.status === "running" && run.runtimeMode === "native" && owner.issueId === run.nativeIssueId && !owner.resultId
-    && Boolean(ownClaim || endedWait) && !waiterStopRecorded(run) && await waiterDidNoWork(tx, run)
+    && Boolean(ownClaim || endedWait) && await waiterDidNoWork(tx, run)
     && await somethingGoesOn(tx, run, owner.issueId);
 }
 
@@ -389,7 +390,7 @@ export function waiterEnd(scope: { companyId: string; runId: string; leaseOwner?
         if (owner.phase !== "terminal_failure" || owner.failureCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT || owner.leaseOwner
           || !namedWait(record(owner.failureDetail).waitingForOwner)) return "not_owned";
       } else if (owner.phase !== "observed" || !scope.leaseOwner || owner.leaseOwner !== scope.leaseOwner) return "not_owned";
-      const asWaiter = failing && await attemptMayEndWaiter(tx, run, owner, scope.leaseOwner);
+      const asWaiter = failing && !waiterStopRecorded(run) && await attemptMayEndWaiter(tx, run, owner, scope.leaseOwner);
       // Reading the owed messages can wait on a wake lock. Check the database clock after that wait.
       if (!scope.timedOut) {
         const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
