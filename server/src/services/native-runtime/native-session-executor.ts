@@ -418,6 +418,7 @@ import { usesLiveApps } from "./app-tool-contract.js";
 import { liveAppsForExecution, warmAppCatalog } from "./live-assigned-mcp-tools.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
+import { memoryNotesAtStart } from "./memory-notes-at-start.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
@@ -15004,7 +15005,12 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
         afterFirstInput, newTurn,
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
-      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
+      // Only the Runner knows whether recovery adopts a turn. In that case it never asks for a new opening.
+      const readNotes = () => memoryNotesAtStart(input, newTurn);
+      let memoryLine = input.restartRecovery ? undefined : readNotes();
+      const openingNotes = async () => (await (memoryLine ??= readNotes())) ?? "";
+      const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine,
+        downloadRemoteAttachment && await openingNotes()].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
@@ -15046,6 +15052,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
           prepareAttachmentPrompt,
         };
       }
+      // Stage local files now as before. Join the notes at the Runner's opening callback so the lookup
+      // overlaps bootstrap here too. The callback appends to both task.prompt and compact events.
+      preparedInput.prepareAttachmentPrompt = openingNotes;
       const stagedPrompt = await prepareAttachmentPrompt();
       if (nativeSha256(input.execution) !== admissionSha256) throw new Error("native_attachment_admission_changed");
       if (stagedPrompt) {
