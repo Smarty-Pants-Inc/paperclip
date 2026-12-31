@@ -1,6 +1,6 @@
 import type { ExecutionProjection, IssueThreadInteraction, TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { IssueChatLinkedRun } from "./issue-chat-messages";
-import { isContinuationReason } from "./runRetryState";
+import { CONTINUATION_WAIT_LABEL, isContinuationReason } from "./runRetryState";
 
 const RETRY_SCHEDULED = "Retry scheduled";
 
@@ -8,6 +8,9 @@ const RETRY_SCHEDULED = "Retry scheduled";
 export function pendingRunWaitLabel(status: string, execution?: ExecutionProjection | null, interruption?: TaskInterruptionPresentation | null): string | null {
   if (status === "succeeded" || status === "stopping") return null;
   if (execution?.phase === "waiting_for_provider") return execution.label;
+  // A turn that broke off is tried again under its own number, so the run stays "running" until then. The server names the next try.
+  if (status === "running" && execution?.phase === "retry_scheduled" && execution.retryAt && new Date(execution.retryAt).getTime() > Date.now())
+    return execution.label === RETRY_SCHEDULED ? CONTINUATION_WAIT_LABEL : execution.label;
   // History, live status and the interruption can arrive in different orders.
   if (status === "running" || interruption?.observedRunStatus === "running") return null;
   const projected = execution?.phase === "retry_scheduled" ? execution.label : null;
