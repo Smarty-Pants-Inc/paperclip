@@ -69,12 +69,16 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
   }
   /** X's agent has asked her something on a card, and she answers. Returns the card. */
   async function sheAnswers() {
+    const card = await answersCard();
+    await expect.poll(async () => (await t.carrying(card)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
+    return card;
+  }
+  async function answersCard() {
     const [card] = await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId, issueId: t.x, createdByAgentId: t.worker, kind: "ask_user_questions",
       status: "pending", title: "Which month?", continuationPolicy: "wake_assignee", addresseeUserId: t.person, payload: { version: 1, questions: [{ id: "month", prompt: "Which month?",
         options: [{ id: "march", label: "March" }, { id: "april", label: "April" }], selectionMode: "single", required: true }] } }).returning();
     const answered = await request(t.asPerson()).post(`/api/issues/${t.x}/interactions/${card!.id}/respond`).send({ answers: [{ questionId: "month", optionIds: ["april"] }] });
     expect(answered.status, JSON.stringify(answered.body)).toBe(200);
-    await expect.poll(async () => (await t.carrying(card!.id)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
     return card!.id;
   }
   /** X's agent has asked her for a yes, and she gives it. Returns the card. */
@@ -782,6 +786,14 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
       await goesThrough(await change(t.as(own), { status: "done" }));
       await t.end(own);
       expect(await t.heard(hers)).toBe(true);
+    }, 60_000);
+
+    it.each(["a message", "an answer"] as const)("when the task has no agent whom %s could reach", async what => {
+      await set({ assigneeAgentId: null, status: "todo" });
+      if (what === "an answer") await answersCard();
+      else expect((await request(t.asPerson()).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." })).status).toBe(201);
+      await goesThrough(await byY({ status: "cancelled" }), "cancelled");
+      expect(await t.wakesOf(), "nothing was to bring it").toEqual([]);
     }, 60_000);
 
     describe("when nobody brings her message any more:", () => {
