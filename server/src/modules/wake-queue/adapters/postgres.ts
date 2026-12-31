@@ -88,6 +88,7 @@ import {
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { heardBlockedQuestion, scopeWaitingAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
   authorizeFailedChatRunRetryWake,
@@ -661,7 +662,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return { liveNonSelfCommentIds, containedSelfAuthoredComment, deliveredCommentIds: [...delivered] };
     },
 
-    async cancelDeferredWake({ companyId, wakeId, agentId, reason, now }) {
+    async cancelDeferredWake({ companyId, wakeId, agentId, reason, now, consumedByRunId }) {
       const [existing] = await tx
         .select({ payload: agentWakeupRequests.payload })
         .from(agentWakeupRequests)
@@ -680,7 +681,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatInboundWakeNotices(tx, { companyId, ...(issueId ? { issueId } : {}) });
       const rows = await tx
         .update(agentWakeupRequests)
-        .set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
+        // Cancellation frees the question-response key and lets the worker send the same answer again.
+        .set(consumedByRunId
+          ? { status: "coalesced", runId: consumedByRunId, finishedAt: now, error: null, updatedAt: now }
+          : { status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
         .where(
           and(
             eq(agentWakeupRequests.id, wakeId),
@@ -817,7 +821,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async hasConsumedInteractionResponse(input) {
-      return hasConsumedInteractionResponse(tx, input);
+      return await hasConsumedInteractionResponse(tx, input) ||
+        (task?.status === "blocked" && !input.parkedSource && await heardBlockedQuestion(tx, input));
     },
 
     async owedInteractionAnswer({ companyId, issueId, wakeId, actorId, payload }) {
@@ -1036,6 +1041,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       delete input.contextSnapshot.recordedContinuationDecision;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
+      await scopeWaitingAnswer(tx, { companyId: input.companyId, issueId: input.issue.id,
+        agentId: input.deferredAgent.id, context: input.contextSnapshot });
       const newRun = await insertIssueRun(tx, {
         id: receivingRunId,
         companyId: input.deferredAgent.companyId,
