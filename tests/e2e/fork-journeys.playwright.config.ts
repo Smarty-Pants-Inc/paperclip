@@ -9,7 +9,7 @@ import base from "./playwright.config";
 // runs alone on one worker, because its specs change instance-wide state.
 // It needs a scripted provider behind the real Runner: tests/e2e/playwright-chat-question-keeps-turn.config.ts runs it (native-configs.json).
 const OWN_CONFIG = ["chat-question-keeps-turn.fork.journey.ts"];
-const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts"];
+const SERIAL = ["for-you-blocked-zero-count.fork.journey.ts", "admin-sets-primary.fork.journey.ts", "seen-card.fork.journey.ts", "send-during-upload.fork.journey.ts"];
 const workers = Number.parseInt(process.env.PAPERCLIP_E2E_WORKERS ?? "", 10)
   || Math.max(1, Math.min(4, Math.floor(os.availableParallelism() / 2)));
 const chromium = base.projects?.[0] ?? {};

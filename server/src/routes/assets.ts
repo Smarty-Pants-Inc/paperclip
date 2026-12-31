@@ -32,6 +32,7 @@ import {
   isAllowedContentType,
   isInlineAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  normalizeUploadAttachmentContentType,
 } from "../attachment-types.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, markPrivateThreadAnswer } from "./authz.js";
 import { streamStoredContent } from "./stream-stored-content.js";
@@ -115,6 +116,8 @@ export function assetRoutes(db: Db, storage: StorageService) {
   const contentCache = getAssetContentCache(storage);
   const assetUpload = multer({
     storage: multer.memoryStorage(),
+    // Browser FormData sends unlabelled filename parameters as UTF-8.
+    defParamCharset: "utf8",
     limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
   });
   const companyLogoUpload = multer({
@@ -181,7 +184,16 @@ export function assetRoutes(db: Db, storage: StorageService) {
       res.status(400).json({ error: "Invalid profile image namespace; expected 'profiles/<userId>'" });
       return;
     }
-    const contentType = (file.mimetype || "").toLowerCase();
+    // Draft pictures should accept the same generic browser uploads as
+    // issue attachments, without changing avatar or other asset policies.
+    const contentType = namespaceSuffix === "issues/drafts"
+      ? normalizeUploadAttachmentContentType({
+          contentType: file.mimetype,
+          originalFilename: file.originalname,
+          inferCommonExtensions: true,
+          isAllowedContentType: (type) => type === SVG_CONTENT_TYPE || (type.startsWith("image/") && isAllowedContentType(type)),
+        })
+      : (file.mimetype || "").toLowerCase();
     if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
       res.status(422).json({ error: `Unsupported file type: ${contentType || "unknown"}` });
       return;
