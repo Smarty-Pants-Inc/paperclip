@@ -134,9 +134,9 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
   if (readFailedBeforeProviderTurnRecord({ failedBeforeProviderTurn: row.proof })) return row;
   // Fork: the server wrote, as this start fell, that no Runner had been asked for. The computer's stop doesn't count: it comes
   // after the end of the run or never, and that end and the next start must hear the same answer. But not when this start found
-  // out that the state of the conversation's last Runner is gone from the sandbox: the next one would fall there again.
+  // out that the state of the conversation's last Runner is gone from the sandbox, or is another one's: the next one would fall there again.
   if (row.detail?.noRunnerAskedFor === true && row.detail.beforeFirstTurn === true) {
-    if (row.detail.runnerStateInSandbox === "gone") return null;
+    if (row.detail.runnerStateInSandbox === "gone" || row.error === "Plugin Runner checkpoint identity mismatch") return null;
     return ["native_session_interrupted", "native_continuation_requires_reconciliation"].includes(row.errorCode ?? "")
       && row.phase === "terminal_failure" && !row.journal && (row.attempt ?? 2) <= 1 && (row.generation ?? 2) <= 1
       && !await hasNativeExecutionStartEvidence(db, row) ? { ...row, keptOnce: true as const } : null;
