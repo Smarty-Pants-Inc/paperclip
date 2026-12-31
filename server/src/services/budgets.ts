@@ -11,6 +11,7 @@ import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./rete
 import { addCents, compareCents, normalizeCents } from "@paperclipai/shared";
 import { and, desc, eq, inArray, sql, or, isNull, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { cancelPrograms } from "./sandbox-program-stop.fork.js";
 
 import {
   agents,
@@ -548,6 +549,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       const [project] = await db.select({ pausedAt: projects.pausedAt }).from(projects)
         .where(and(eq(projects.id, policy.scopeId), eq(projects.companyId, policy.companyId))).for("update");
       if (!project || project.pausedAt !== null) return;
+      await cancelPrograms(db, policy.companyId, { projectId: policy.scopeId, pause: true });
       await notifyRunDispatch(db, { companyId: policy.companyId });
       await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
       await db
@@ -563,6 +565,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
     const scope = await resolveScopeRecord(db, "company", policy.scopeId);
     if (scope.paused) return;
+    await cancelPrograms(db, policy.companyId, { pause: true });
     await notifyRunDispatch(db, { companyId: policy.companyId });
     await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
     await notifyCompanyRetentionWork(db, policy.companyId);

@@ -1,4 +1,6 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
+import { monitorProgramId } from "../sandbox-program-monitor.fork.js";
+import { isPauseNotice } from "../sandbox-program.fork.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
@@ -1292,7 +1294,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 // A review's request stands in place of the task's brief, which carries the notice.
                 nativeReviewRequest ? taskNotice(issueContext) : null,
               ].filter(Boolean).join("\n\n");
-            const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
+            const pauseNotice = context.serviceName === "still-running:paused" && typeof context.monitorNotes === "string" &&
+              isPauseNotice(context.monitorNotes);
+            const programNotice = context.source === "issue.monitor" && (monitorProgramId(context.serviceName) || pauseNotice) &&
+              typeof context.monitorNotes === "string" ? readNonEmptyString(maskForProvider(context.monitorNotes)) : null;
+            const assignment = [taskMarkdownText, ownSections, programNotice].filter(Boolean).join("\n\n");
             // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
             // Fork: masked once for this prompt. It holds the task's whole history.
             const maskedWake = maskForProvider(context.paperclipWake);
@@ -1306,7 +1312,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               agentKeyId: agentIdentity?.keyId,
               companyId: agent.companyId,
               runId: run.id,
-              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId, notice: taskNotice(issueContext) },
+              issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId, notice: programNotice
+                ? [taskNotice(issueContext), programNotice].filter(Boolean).join("\n") : taskNotice(issueContext) },
               taskPrompt: assignment,
               // Fork: a failed provider terminal can only be rebound with the accepted-transport pin.
               resumeAcceptedTurn: resumedSession && previousNativeRun?.errorCode === "native_provider_terminal_failed",

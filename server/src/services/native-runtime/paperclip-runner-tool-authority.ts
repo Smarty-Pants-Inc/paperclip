@@ -62,6 +62,8 @@ import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepository
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import { reserveProgram, type ProgramBinding } from "../sandbox-program-monitor.fork.js";
+import { PROGRAM_SERVICE, programLimits, ProgramRefusal, programRefused } from "../sandbox-program.fork.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { maskedProjection } from "../withheld-answers.js";
@@ -356,6 +358,8 @@ type NativeDocumentContent = { id: string | null; documentId: string; body: stri
 const UNKNOWN_DOCUMENT_REVISION_BODY = "[Document revision content omitted: historical source trust could not be established.]";
 
 type Binding = {
+  programRunner?: ProgramBinding["programRunner"];
+  programLeaseId?: ProgramBinding["programLeaseId"];
   /** Server-derived scope for one addressed native completion review. */
   nativeReview?: NativeReviewAssignmentContext;
   companyId: string;
@@ -1794,7 +1798,21 @@ export class PaperclipRunnerToolAuthority {
         (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
       case "set_task_title": return this.#setTaskTitle(input);
-      case "set_task_monitor": return this.#setTaskMonitor(input);
+      case "set_task_monitor": {
+        if (record(input.monitor).serviceName !== PROGRAM_SERVICE) return this.#setTaskMonitor(input);
+        if (!programLimits()) return programRefused("Background programs are not available");
+        // Before a committed receipt no command can have been sent. Return
+        // a normal tool result; never replay a command to decide its state.
+        try { return await this.#setTaskMonitor(input); }
+        catch (error) {
+          if (error instanceof ProgramRefusal) return programRefused(error.message, error.advice);
+          if (error instanceof Error && error.message === "paperclip_runner_tool_idempotency_conflict") {
+            return { programStarted: false, message: "This request key was used before; check the previous result and do not start another copy." };
+          }
+          logger.warn({ runId: this.binding.runId }, "Sandbox program request refused before launch");
+          return programRefused("A background test is not available here");
+        }
+      }
       case "set_dependencies": return this.#setDependencies(input);
       case "register_deliverable": return this.#registerDeliverable(input);
       default: throw new Error("paperclip_runner_tool_not_bound");
@@ -4266,6 +4284,7 @@ export class PaperclipRunnerToolAuthority {
 
   async #setTaskMonitor(value: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
     const input = setTaskMonitorSchema.parse(value);
+    let launch: (() => Promise<string>) | undefined;
     if (input.monitor?.externalRef) input.monitor.externalRef = redactIssueMonitorExternalRef(input.monitor.externalRef);
     const targetId = input.taskId ?? this.binding.issueId;
     let publication: Parameters<typeof publishActivity>[0] | null = null;
@@ -4303,10 +4322,10 @@ export class PaperclipRunnerToolAuthority {
           !["in_progress", "in_review"].includes(target.status)) {
         throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
       }
-      return { target, actor };
+      return { target, actor, restricted: taskTrust.kind === "low_trust_review" || runTrust.kind === "low_trust_review" };
     };
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
-      const { target, actor } = await authorizeTarget(tx, context);
+      const { target, actor, restricted } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
       // Keep the durable receipt in the existing run ledger, without a new table.
       // A connection-data deletion keeps an earlier run's receipt only under the hash of its key, without its input.
@@ -4332,7 +4351,23 @@ export class PaperclipRunnerToolAuthority {
         return { taskId: target.id, status: target.status, monitor: replayMonitor };
       }
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
-      const patch = prepareIssueMonitorUpdate(target, input.monitor, actor);
+      let monitorInput = input.monitor;
+      let programDeadline: string | undefined, programStartMs: number | undefined;
+      if (programLimits() && input.monitor?.serviceName?.startsWith(`${PROGRAM_SERVICE}:`)) {
+        throw forbidden("This monitor identifier is reserved for the server");
+      }
+      if (programLimits() && input.monitor?.serviceName === PROGRAM_SERVICE) {
+        if (restricted || this.binding.firstPartyOnly || this.binding.dotRuntime || this.binding.museRuntime ||
+            this.binding.nativeReview || this.binding.executionTargetKind !== "remote") {
+          throw forbidden("This session cannot start sandbox programs");
+        }
+        const program = await reserveProgram(tx, this.binding, target, input.monitor, this.db);
+        launch = program.launch;
+        programDeadline = program.deadline;
+        programStartMs = program.startMs;
+        monitorInput = setTaskMonitorSchema.parse({ idempotencyKey: input.idempotencyKey, monitor: program.monitor }).monitor;
+      }
+      const patch = prepareIssueMonitorUpdate(target, monitorInput, actor);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyStatusCardIssueChange(tx, this.binding.companyId);
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() })
@@ -4346,10 +4381,11 @@ export class PaperclipRunnerToolAuthority {
         entityType: "issue", entityId: target.id,
         details: { identifier: target.identifier, nextCheckAt: monitor.nextCheckAt,
           notes: monitor.notes, scheduledBy: monitor.scheduledBy, serviceName: monitor.serviceName,
+          ...(programDeadline ? { programDeadline, programStartMs } : {}),
           timeoutAt: monitor.timeoutAt, maxAttempts: monitor.maxAttempts, recoveryPolicy: monitor.recoveryPolicy },
       });
       publication = activity.publication;
-      return { taskId: updated.id, status: updated.status, monitor };
+      return { taskId: updated.id, status: updated.status, monitor, ...(programDeadline ? { programDeadline } : {}) };
     }, { receiptOnly, beforeReceiptReplay: async (tx, context) => {
       const { target } = await authorizeTarget(tx, context);
       replayed = true;
@@ -4358,7 +4394,15 @@ export class PaperclipRunnerToolAuthority {
     } });
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
-    return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
+    // Only the writer of a fresh receipt launches. A lost reply is checked
+    // by the durable monitor, never by starting the script a second time.
+    const reply = launch && !replayed ? await launch().catch(() => "unknown") : undefined;
+    if (reply === "refused") return programRefused("The sandbox refused the background start");
+    const confirmation = reply === undefined ? {} : reply === "started" ? { programStarted: true } : {
+      programStarted: false, message: "The sandbox did not confirm the start; do not start another copy while the monitor checks it.",
+    };
+    return { ...record(result), ...confirmation,
+      ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
   }
 
   async #setDependencies(input: Record<string, unknown>): Promise<unknown> {
@@ -5017,6 +5061,11 @@ export class PaperclipRunnerToolAuthority {
       }
     };
     return measureToolPhase("receipt", () => this.db.transaction(async tx => {
+      if (operationId === "set_task_monitor" && programLimits() && record(input.monitor).serviceName === PROGRAM_SERVICE) {
+        // STOP takes NO KEY UPDATE now. A foreign-key lock would miss the
+        // press; take the sandbox-start lock before the issue/run locks.
+        await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, this.binding.companyId)).for("share");
+      }
       if (operationId === "create_task") {
         // Company serialization waits are lock time, not receipt persistence.
         await measureToolPhase("authorize", async () => {

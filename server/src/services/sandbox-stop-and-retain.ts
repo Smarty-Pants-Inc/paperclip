@@ -250,11 +250,12 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
  * stop already in progress and a sandbox another lease holds are left alone;
  * the caller verifies that the run has ended, or that its company is on Emergency STOP (`metadata` then says so). */
 export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
-  metadata?: Record<string, unknown>) {
+  metadata?: Record<string, unknown>, recovery?: { sandboxProgramCancelled: true }) {
   if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId
     || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)
     || (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") return null;
-  return prepareStopAndRetain(db, lease, lease.status, {}, metadata && { leasePolicy: lease.leasePolicy, metadata });
+  if (recovery?.sandboxProgramCancelled) await notifyDeliveryWork(db, DELIVERY_QUEUES.sandboxProgramStops, lease.companyId);
+  return prepareStopAndRetain(db, lease, lease.status, recovery, metadata && { leasePolicy: lease.leasePolicy, metadata });
 }
 
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},
@@ -285,7 +286,17 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     sql`${environmentLeases.provider} is not distinct from ${lease.provider}`,
     sql`${environmentLeases.providerLeaseId} is not distinct from ${lease.providerLeaseId}`,
     sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`,
-    condition, forHolder ? undefined : sandboxNotLeftToHolder(),
+    // A retained program is no longer the other controller's live turn
+    // only with its own committed finalizer AND that controller's close.
+    // Never shorten the emergency holder grace on an assumption about age.
+    condition, forHolder ? undefined : fromStatus === "retained" && recovery.sandboxProgramCancelled === true
+      ? sql`(${sandboxNotLeftToHolder()} or exists (
+          select 1 from native_run_finalizations f join heartbeat_runs r on r.id = f.run_id and r.company_id = f.company_id
+          where f.run_id = ${lease.heartbeatRunId} and f.company_id = ${lease.companyId} and f.issue_id = ${environmentLeases.issueId}
+            and r.status = 'succeeded' and f.phase = 'committed'
+            and f.controller_boot_id::text = ${environmentLeases.metadata}#>>'{leaseController,bootId}'
+            and f.failure_detail#>>'{warmSessionClosed,controllerBootId}' = f.controller_boot_id::text))`
+      : sandboxNotLeftToHolder(),
   )).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return updated ?? null;
 }

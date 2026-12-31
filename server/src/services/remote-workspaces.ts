@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
+import { programLimits } from "./sandbox-program.fork.js";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
@@ -1138,6 +1139,9 @@ export async function saveRemoteWorkspace(input: {
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
   /** Check physical exit outside the transaction, then the exact Stop binding under the publication locks. */
   stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
+  /** A detached program may publish to the clean, idle folder only. It does
+   * not reserve a writer or reopen the finished turn's final boundary. */
+  idleProgram?: { id: string; assertBinding: (tx: Db) => Promise<void> };
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
   /**
@@ -1147,9 +1151,14 @@ export async function saveRemoteWorkspace(input: {
   ordinaryRunEnd?: boolean;
 }) {
   const saveStarted = performance.now();
-  const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
+  const target = requireRemoteWorkspaceTarget(input.target);
+  const idle = input.idleProgram;
+  const boundary = idle ? `program:${idle.id}` : input.boundary ?? "final";
   const expected = readRemoteWorkspaceAuthority(input.workspace.metadata);
   if (!expected?.location || expected.location.providerLeaseId !== input.lease.providerLeaseId || expected.location.leaseId !== input.lease.id) throw new Error("remote_workspace_save_binding_mismatch");
+  if (idle && (!expected.snapshotId || expected.dirty || expected.writerRunId || awaitingRecoverySetup(input.workspace, expected))) {
+    throw new Error("remote_workspace_authority_changed");
+  }
   if (!expected.snapshotId || awaitingRecoverySetup(input.workspace, expected)) {
     await joinInitialSave(input, expected);
     // A failed replacement may reach recovery or finalization under a different boundary.
@@ -1171,6 +1180,10 @@ export async function saveRemoteWorkspace(input: {
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== expected.epoch || (current.writerRunId !== input.runId && current.dirty)) throw new Error("remote_workspace_authority_changed");
+    if (idle) {
+      if (current.writerRunId || current.dirty || !sameExportLocation(current.location, expected.location!)) throw new Error("remote_workspace_authority_changed");
+      await idle.assertBinding(tx as unknown as Db);
+    }
     await input.stoppedWriter?.assertBinding(tx as unknown as Db);
     // A writer that ended without changing its files keeps its saved version.
     // A stopped SSH writer that reached the provider always needs the full capture.
@@ -1335,13 +1348,27 @@ export async function saveRemoteWorkspace(input: {
         archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
     };
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
-    captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
+    const remoteCwd = expected.location.remoteCwd;
+    const capture = async () => captureRemoteWorkspaceArchive({ remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
       operationId: operation.id, timing,
       compressFiles: input.ordinaryRunEnd === true && loadRemoteWorkspaceSnapshotCompression()
         && await runBeganTurn(input.db, input.workspace.companyId, input.runId),
       ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+    captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await capture().catch(async error => {
+      // The real writer wins. Only a refused capture (no immutable archive)
+      // permits this one recapture, never a failed upload or lost ownership.
+      if (!programLimits() || idle || !expected.dirty || expected.writerRunId !== input.runId ||
+          target.transport !== "sandbox" || !target.runner || target.leaseId !== input.lease.id || target.remoteCwd !== remoteCwd ||
+          !(error instanceof Error) || !/^remote_workspace_archive_changed(?::|$)/.test(error.message)) throw error;
+      await input.assertOwned();
+      const { yieldProgramsToWriter } = await import("./sandbox-program-monitor.fork.js");
+      if (!await yieldProgramsToWriter(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id,
+        runId: input.runId, leaseId: input.lease.id, cwd: remoteCwd, runner: target.runner })) throw error;
+      await input.assertOwned();
+      return capture();
+    });
     await input.assertOwned();
     const uploadStarted = performance.now();
     if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
@@ -1380,7 +1407,9 @@ export async function saveRemoteWorkspace(input: {
           eq(workspaceOperations.heartbeatRunId, input.runId))).for("update");
         if (published?.status === "succeeded" && published.metadata?.reusedSnapshotId === saved.id) return;
       }
-      if (!current || current.epoch !== expected.epoch || current.writerRunId !== input.runId || current.snapshotId !== snapshot.parentSnapshotId
+      if (idle) await idle.assertBinding(tx as unknown as Db);
+      if (!current || current.epoch !== expected.epoch || current.writerRunId !== (idle ? null : input.runId)
+        || idle && (current.dirty || !sameExportLocation(current.location, expected.location!)) || current.snapshotId !== snapshot.parentSnapshotId
         || unchanged && !sameExportLocation(current.location, expected.location!)) {
         if (!unchanged && current?.epoch === expected.epoch && current.snapshotId === saved.id) return;
         throw new Error("remote_workspace_publication_fenced");
@@ -1395,7 +1424,7 @@ export async function saveRemoteWorkspace(input: {
         if (!parent) throw new Error("remote_workspace_snapshot_publication_changed");
       }
       const authority: RemoteWorkspaceAuthority = { ...current, snapshotId: saved.id,
-        dirty: boundary !== "final", writerRunId: boundary !== "final" ? input.runId : null };
+        dirty: !idle && boundary !== "final", writerRunId: !idle && boundary !== "final" ? input.runId : null };
       const [committed] = unchanged
         ? await tx.update(executionWorkspaceSnapshots).set({ status: "deleted", deleteAfter: null, updatedAt: at }).where(and(
           eq(executionWorkspaceSnapshots.id, snapshot.id), eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
@@ -1439,7 +1468,7 @@ export async function saveRemoteWorkspace(input: {
         metadata: sql`coalesce(${workspaceOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ snapshotId: saved.id, sha256: saved.sha256,
           ...(unchanged ? { reusedSnapshotId: saved.id } : {}) })}::jsonb` })
         .where(eq(workspaceOperations.id, operation.id));
-      await persistRunReference(tx, workspace.companyId, input.runId, reference(workspace.id, authority, boundary === "final" ? "saved" : "prepared"));
+      if (!idle) await persistRunReference(tx, workspace.companyId, input.runId, reference(workspace.id, authority, boundary === "final" ? "saved" : "prepared"));
       await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
         action: unchanged ? "workspace.snapshot_skipped_unchanged" : "workspace.snapshot_saved", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
         details: { snapshotId: saved.id, generation: saved.generation, epoch: current.epoch, boundary } });

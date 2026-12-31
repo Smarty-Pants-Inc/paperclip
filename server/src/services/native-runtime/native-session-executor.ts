@@ -1,4 +1,5 @@
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
+import { programLimits } from "../sandbox-program.fork.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
@@ -18338,6 +18339,9 @@ async function executePaperclipNativeSessionAttempt(
         museRuntime,
         workspaceRoot: cloudArtifactRoot ?? remoteTarget?.remoteCwd ?? input.execution.workspace.cwd ?? undefined,
         executionTargetKind: target.kind,
+        ...(programLimits() && input.execution.provider.kind === "pi_rpc" &&
+          input.execution.session.lifecyclePolicy.mode === "warm" && activeRemoteCommandRunner
+          ? { programRunner: activeRemoteCommandRunner, programLeaseId: remoteTarget?.leaseId } : {}),
         installRemoteArtifact: usesPluginTask
           ? warmState.pluginWorkspaceBindings?.installRemoteArtifact
           : activeRemoteWorkspaceBindings?.installRemoteArtifact,
@@ -25100,6 +25104,9 @@ async function createRunnerdBackendWithinSessionClaim(
     assertBridgeAuthority: input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8" ? (database = input.db) => assertExternalNativeRunAuthority(input.db, input.execution, database) : undefined,
     workspaceRoot: cloudArtifactRoot ?? input.dotWorkspaceRoot ?? remoteTarget?.remoteCwd ?? input.execution.workspace.cwd ?? undefined,
     executionTargetKind: target.kind,
+    ...(programLimits() && input.execution.provider.kind === "pi_rpc" && !pluginTask &&
+      input.execution.session.lifecyclePolicy.mode === "warm" && remoteTarget?.transport === "sandbox"
+      ? { programRunner: remoteTarget.runner, programLeaseId: remoteTarget.leaseId } : {}),
     installRemoteArtifact: remoteWorkspaceBindings?.installRemoteArtifact,
     extractRemoteGitPatch: remoteWorkspaceBindings?.extractRemoteGitPatch,
     imageGeneration: nativeReview || pluginTask ? undefined

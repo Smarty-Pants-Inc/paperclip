@@ -61,7 +61,10 @@ import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import type { Db } from "@paperclipai/db";
+import { sandboxPrograms, type Db } from "@paperclipai/db";
+import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import { settleProgram } from "../sandbox-program-stop.fork.js";
+import { monitorProgramId, programDelivery, programMonitorAt } from "../sandbox-program-monitor.fork.js";
 import type { issueService } from "../issues.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import type { createHeartbeatRetries, HeartbeatRetryDependencies } from "./retries.js";
@@ -715,6 +718,7 @@ export function createHeartbeatScheduling(
       now: input.now,
     });
     const recoveryPolicy = monitorRecoveryPolicy(monitor);
+    const programId = monitorProgramId(monitor?.serviceName);
     const monitorMetadata = {
       serviceName: monitor?.serviceName ?? null,
       timeoutAt: monitor?.timeoutAt ?? null,
@@ -837,6 +841,8 @@ export function createHeartbeatScheduling(
           if (scheduled.outcome === "retry_exhausted") wakeTarget = true;
         }
       }
+      if (programId && await programDelivery(db, claimed.companyId, claimed.id, targetAgentId, programId,
+        `issue-monitor:${claimed.id}:${scheduledAtIso}`, claimed.monitorNotes) === "delivered") wakeTarget = false;
       if (wakeTarget) {
         let executionDeferredCause: string | null = null;
         let executionDeferredRecoveryActionId: string | null = null;
@@ -851,6 +857,7 @@ export function createHeartbeatScheduling(
           triggerDetail: input.triggerDetail,
           reason: wakeReason,
           idempotencyKey: `issue-monitor:${claimed.id}:${scheduledAtIso}`,
+          ...(programId ? { allowRunCoalescing: false } : {}),
           payload: {
             issueId: claimed.id,
             nextCheckAt: scheduledAtIso,
@@ -895,7 +902,7 @@ export function createHeartbeatScheduling(
       const consumed = await db.transaction(async tx => {
         await notifyStatusCardIssueChange(tx, claimed.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        return tx.update(issues)
+        const updated = await tx.update(issues)
         .set({
           ...monitorOnlyDispatchPatch(buildIssueMonitorTriggeredPatch({
             issue: claimed,
@@ -906,6 +913,13 @@ export function createHeartbeatScheduling(
         })
         .where(issueMonitorClaimCondition(claimed))
         .returning({ id: issues.id });
+        if (programId && updated.length) {
+          await notifyEnvironmentCleanup(tx);
+          await tx.update(sandboxPrograms).set(settleProgram).where(and(eq(sandboxPrograms.companyId, claimed.companyId),
+            eq(sandboxPrograms.issueId, claimed.id), eq(sandboxPrograms.agentId, targetAgentId), eq(sandboxPrograms.id, programId),
+            eq(sandboxPrograms.outcome, claimed.monitorNotes!)));
+        }
+        return updated;
       });
       if (consumed.length === 0) return { outcome: "triggered" as const };
 
@@ -1090,6 +1104,7 @@ export function createHeartbeatScheduling(
           and(
             eq(issues.id, issueId),
             noActiveNativeMonitorRun(),
+            sql`${programMonitorAt()} is not null`,
             sql`${issues.monitorNextCheckAt} is not null`,
             isNull(issues.assigneeUserId),
             sql`${issues.assigneeAgentId} is not null`,
@@ -1124,6 +1139,7 @@ export function createHeartbeatScheduling(
 
   async function tickDueIssueMonitors(now: Date, canContinue: () => boolean) {
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
+    const dueAt = sql`${programMonitorAt()} <= ${now.toISOString()}::timestamptz`;
     const dueMonitors = await db
       .select(issueMonitorDispatchColumns)
       .from(issues)
@@ -1133,7 +1149,7 @@ export function createHeartbeatScheduling(
           eq(companies.status, "active"),
           noActiveNativeMonitorRun(),
           sql`${issues.monitorNextCheckAt} is not null`,
-          lte(issues.monitorNextCheckAt, now),
+          dueAt,
           eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
           isNull(issues.assigneeUserId),
           sql`${issues.assigneeAgentId} is not null`,
@@ -1165,7 +1181,7 @@ export function createHeartbeatScheduling(
               eq(issues.id, due.id),
               noActiveNativeMonitorRun(),
               sql`${issues.monitorNextCheckAt} is not null`,
-              lte(issues.monitorNextCheckAt, now),
+              dueAt,
               eligibleDeferredMonitorCondition(now, monitorWakeHeldByManualPause()),
               isNull(issues.assigneeUserId),
               sql`${issues.assigneeAgentId} is not null`,
@@ -1219,7 +1235,7 @@ export function createHeartbeatScheduling(
 
   async function nextIssueMonitorAt(): Promise<number | null> {
     if ((await getSchedulingSuppression(true)).suppressed) return null;
-    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql(monitorWakeHeldByManualPause()) })
+    const [row] = await db.select({ at: nextIssueMonitorAtSelectSql(monitorWakeHeldByManualPause(), programMonitorAt()) })
       .from(issues).innerJoin(companies, eq(companies.id, issues.companyId))
       .where(and(eq(companies.status, "active"), noActiveNativeMonitorRun(),
         sql`${issues.monitorNextCheckAt} is not null`, nextIssueMonitorWhereCondition(monitorWakeHeldByManualPause()),

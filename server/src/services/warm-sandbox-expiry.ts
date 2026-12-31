@@ -5,6 +5,7 @@ import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
 import { logger } from "../middleware/logger.js";
+import { noProgramHold } from "./sandbox-program-stop.fork.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { readEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
@@ -96,6 +97,7 @@ function warmExpiryDueAtSql() {
 export function warmSandboxExpiryCandidateCondition() {
   return and(
     sql`${environmentLeases.status} = 'retained'`,
+    noProgramHold(),
     eq(environmentLeases.leasePolicy, "reuse_by_environment"),
     sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,

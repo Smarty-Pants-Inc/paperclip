@@ -2,6 +2,7 @@ import { and, Column, desc, eq, inArray, is, sql, type AnyColumn, type SQL } fro
 import { executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionBlocker, type RemoteWorkspaceRunReference } from "@paperclipai/shared";
 import { z } from "zod";
+import { verifiedProgramSuccessor } from "./sandbox-program-save.fork.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readNativeWorkspaceSyncReference, type NativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { readMigratedLegacyWorkspaceSourcesForRuns } from "./legacy-workspace-recovery-migration.js";
@@ -159,7 +160,7 @@ async function resolveWorkspaceRepairBatch(
   companyId: string,
   runs: readonly WorkspaceRepairRunInput[],
   knownActionsById?: ReadonlyMap<string, KnownRecoveryActionForRepair>,
-  options?: { includeAbandonedAndReleased?: boolean },
+  options?: { includeAbandonedAndReleased?: boolean; programHead?: string },
 ): Promise<{ receiptIdByRunId: Map<string, string>; verifiedRunIds: Set<string> }> {
   const receiptIdByRunId = new Map<string, string>();
   const verifiedRunIds = new Set<string>();
@@ -225,7 +226,8 @@ async function resolveWorkspaceRepairBatch(
     snapshotIds.length
       ? db.select().from(executionWorkspaceSnapshots).where(and(
         eq(executionWorkspaceSnapshots.companyId, companyId), inArray(executionWorkspaceSnapshots.id, snapshotIds),
-        sql`${executionWorkspaceSnapshots.status} = 'committed'`,
+        options?.programHead ? inArray(executionWorkspaceSnapshots.status, ["committed", "superseded"])
+          : sql`${executionWorkspaceSnapshots.status} = 'committed'`,
       ))
       : [],
   ]);
@@ -301,10 +303,14 @@ async function resolveWorkspaceRepairBatch(
       if (!op || !proof || typeof proof.recoveryActionId !== "string") continue;
       const authority = readRemoteWorkspaceAuthority(workspaceMetaById.get(remote.workspaceId));
       if (!authority || authority.dirty || authority.writerRunId || authority.epoch !== remote.epoch
-        || authority.snapshotId !== remote.snapshotId || proof.storage !== "remote_workspace"
+        || !authority.snapshotId || proof.storage !== "remote_workspace"
         || proof.leaseId !== remote.leaseId || proof.providerLeaseId !== remote.providerLeaseId || proof.epoch !== remote.epoch) continue;
       const snapshot = remote.snapshotId ? snapshotsById.get(remote.snapshotId) : undefined;
       if (!snapshot || snapshot.executionWorkspaceId !== remote.workspaceId || snapshot.sha256 !== proof.sha256 || snapshot.generation !== proof.generation) continue;
+      if (authority.snapshotId !== remote.snapshotId) {
+        if (snapshot.status !== "superseded" || authority.snapshotId !== options?.programHead ||
+            !await verifiedProgramSuccessor(db, { companyId, issueId: e.issueId, runId: e.run.id, reference: remote, head: authority.snapshotId })) continue;
+      } else if (snapshot.status !== "committed") continue;
       addActionId(proof.recoveryActionId);
       receiptCandidates.push({
         kind: "remote_saved", run: e.run, issueId: e.issueId, opId: op.id, recoveryActionId: proof.recoveryActionId,
@@ -444,8 +450,8 @@ async function resolveWorkspaceRepairBatch(
 /** Only the host writes workspace operations. Adapter output and a user-supplied
  * repair note cannot substitute for this exact copyback receipt. Stop/authority
  * are checked separately at every continuation admission. */
-export async function verifiedWorkspaceRepairReceipt(db: Db, run: WorkspaceRepairRunInput) {
-  return (await resolveWorkspaceRepairBatch(db, run.companyId, [run])).receiptIdByRunId.get(run.id) ?? null;
+export async function verifiedWorkspaceRepairReceipt(db: Db, run: WorkspaceRepairRunInput, programHead?: string) {
+  return (await resolveWorkspaceRepairBatch(db, run.companyId, [run], undefined, { programHead })).receiptIdByRunId.get(run.id) ?? null;
 }
 
 /**

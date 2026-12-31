@@ -285,13 +285,13 @@ export async function resolveScheduledMonitorDeferralUpdate(
   };
 }
 
-export function nextIssueMonitorAtSelectSql(heldWake?: SQL) {
+export function nextIssueMonitorAtSelectSql(heldWake?: SQL, dueAt: SQL | typeof issues.monitorNextCheckAt = issues.monitorNextCheckAt) {
   const parked = parkedSql(heldWake);
   const nonWakeTimeout = nonWakeOwnerTimeoutAtSql();
   const retryAt = matchingDeferredRetryAtSql();
   return sql<string | null>`min(case
     when ${parked}
     then greatest(${nonWakeTimeout}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
-    else greatest(${issues.monitorNextCheckAt}, ${retryAt}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
+    else greatest(${dueAt}, ${retryAt}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
   end)`;
 }

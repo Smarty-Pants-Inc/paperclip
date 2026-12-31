@@ -1,3 +1,4 @@
+import { cancelPrograms } from "./sandbox-program-stop.fork.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { notifyBudgetResumeAgentReady } from "./budget-resume-continuation.js";
 import { readmitAgentContinuations } from "./recovery/continuation-delivery-attempt.js";
@@ -66,6 +67,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
       await notifyMuseContactVerification(tx, { companyId, agentId });
     },
     async beforeStatusChange(tx, companyId, agentId, before, after) {
+      if (after === "paused" || after === "terminated") await cancelPrograms(tx, companyId, { agentId, pause: after === "paused" });
       await notifyAttentionRetentionWork(tx, { companyId });
       const becameInvokable = !isAgentStatusInvokable(before) && isAgentStatusInvokable(after);
       if (before !== after) {
@@ -185,6 +187,7 @@ export async function applyAgentBudgetHoldInTransaction(tx: Db, companyId: strin
   return updated;
 }
 
-export function fenceActiveCompanyAgentStopsInTransaction(tx: Db, companyId: string, status: "paused" | "archived", agentId?: string) {
+export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, companyId: string, status: "paused" | "archived", agentId?: string) {
+  await cancelPrograms(tx, companyId, { pause: status === "paused", agentId });
   return fenceActiveCompanyStops(tx, createAgentLifecycleEffects(), companyId, status, agentId);
 }
