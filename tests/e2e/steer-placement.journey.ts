@@ -70,16 +70,16 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     await editor.press("Enter");
   };
   const conversation = () => page.request.get(`/api/companies/${company.id}/chats/${agent.id}`).then(json);
-  const expectSteered = async () => {
+  const expectSteered = async (body = text) => {
     const chat = await conversation();
     await expect.poll(async () => {
       const comments = await json(await page.request.get(`/api/issues/${chat.id}/comments`));
-      const message = comments.find((entry: { body: string }) => entry.body === text);
+      const message = comments.find((entry: { body: string }) => entry.body === body);
       const events = await json(await page.request.get(`/api/issues/${chat.id}/activity`));
       return events.some((event: { action: string; details: { commentId: string } }) =>
         event.action === "issue.queued_comment_steered" && message && event.details.commentId === message.id);
     }, { timeout: 30_000 }).toBe(true);
-    await expect(page.getByTestId("task-chat-history-content").getByText(text, { exact: true }).first()).toBeVisible();
+    await expect(page.getByTestId("task-chat-history-content").getByText(body, { exact: true }).first()).toBeVisible();
   };
   const stop = async () => {
     const chat = await conversation();
@@ -173,16 +173,17 @@ for (const order of orders) {
       const expected = { file: ["feed"], text: ["feed"], queued: ["feed"] };
       expect(await placements(page)).toEqual(expected);
       if (starting) rmSync(join(chat.dir, "hold"));
-      await chat.expectSteered();
+      await chat.expectSteered(file);
+      await chat.expectSteered(text);
       const history = page.getByTestId("task-chat-history-content");
-      // The two that wait are outlined wherever they stand, the text the reply took is not.
+      // The one that waits is outlined wherever it stands. The file joined the reply as the text did.
       const unheard = page.locator('[data-delivery-state="unheard"]');
-      await expect(unheard.filter({ hasText: file })).toHaveCount(1);
+      await expect(unheard.filter({ hasText: file })).toHaveCount(0);
       await expect(unheard.filter({ hasText: queued })).toHaveCount(1);
       for (const waiting of [file, queued]) await expect(history.getByText(waiting, { exact: true }).first()).toBeVisible();
       await expect(history.getByText("checklist.txt").first()).toBeVisible();
       await expect(page.getByTestId(/^task-chat-queued-message-/)).toHaveCount(0);
-      // The text is in the reply and the two others wait: all three still stand in the order sent, also after a reload.
+      // Only Queue waits: all three still stand in the order sent, also after a reload.
       const sentOrder = order.split(" ").slice(0, 3).map((action) => action === "file" ? file : action === "queue" ? queued : text);
       await expectOrder(page, sentOrder);
       expect(await placements(page)).toEqual(expected);
@@ -360,7 +361,7 @@ for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the fi
         await sendNow.click();
         await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
       } else if (ending === "answer now") {
-        // A message with a file always waits for the next reply; it can end the running one.
+        // The person explicitly queued this file; Answer now can end the running reply.
         await page.getByRole("button", { name: "Stop this reply and answer this message now" }).click();
         await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
         await expect(waiting).toHaveCount(1);

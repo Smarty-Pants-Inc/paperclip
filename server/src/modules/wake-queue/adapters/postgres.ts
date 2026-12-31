@@ -10,6 +10,7 @@ import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../servic
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { steeredReleaseHoldsChat } from "../../../services/pending-steered-wake-release.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
@@ -86,6 +87,7 @@ import {
   type DurableChatWakeupRequest,
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
+import { retryDeadlockVictim } from "../../../services/transient-lock-contention.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
@@ -102,6 +104,7 @@ import { withRecoveryContext } from "../../../services/recovery/status-only-cont
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  HANDED_ON_FOR,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
@@ -309,16 +312,17 @@ async function deferredRunRetrySource(tx: Db, issueId: string, wake: DeferredWak
 }
 
 export type WakeQueuePostgresAdapterDeps = {
-  resolveResponsibleUserId: WakeQueueHost["resolveResponsibleUserId"];
-  getRoutineEnv: WakeQueueHost["getRoutineEnv"];
-  resolveSessionBeforeForWakeup: WakeQueueHost["resolveSessionBeforeForWakeup"];
+  [Port in keyof WakeQueueHost]: (
+    input: Parameters<WakeQueueHost[Port]>[0],
+    reader: Pick<Db, "select">,
+  ) => ReturnType<WakeQueueHost[Port]>;
 };
 
-function buildHost(_tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
+function buildHost(tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   return {
-    resolveResponsibleUserId: deps.resolveResponsibleUserId,
-    getRoutineEnv: deps.getRoutineEnv,
-    resolveSessionBeforeForWakeup: deps.resolveSessionBeforeForWakeup,
+    resolveResponsibleUserId: (input) => deps.resolveResponsibleUserId(input, tx),
+    getRoutineEnv: (input) => deps.getRoutineEnv(input, tx),
+    resolveSessionBeforeForWakeup: (input) => deps.resolveSessionBeforeForWakeup(input, tx),
   };
 }
 
@@ -383,6 +387,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              // The assignment goes first. If no assignment run was requested, the usual backoff makes the return due.
+              or(sql`${agentWakeupRequests.payload}->>${HANDED_ON_FOR}::text is null`, sql`${agentWakeupRequests.requestedAt} < now() - interval '30 seconds'`,
+                and(eq(agentWakeupRequests.agentId, run.agentId), run.finishedAt ? sql`${agentWakeupRequests.requestedAt} < ${run.finishedAt.toISOString()}::timestamptz` : undefined)),
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -1349,7 +1356,7 @@ export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string
         inner join status_decision_effects retry_effect on retry_effect.company_id = retry_decision.company_id
           and retry_effect.issue_id = retry_decision.issue_id and retry_effect.decision_id = retry_decision.id
         where retry_decision.company_id = ${agentWakeupRequests.companyId}
-          and retry_decision.issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
+          and retry_decision.issue_id = ${canonicalExecutionUuid(sql`${agentWakeupRequests.payload}->>'issueId'`)}
           and retry_decision.run_id::text = ${runId}::text
           and retry_effect.effect_kind = 'schedule_retry' and retry_effect.target_type = 'agent_wakeup_request'
           and retry_effect.target_id = substr(${agentWakeupRequests.requestedByActorId}, ${"native-status-wake-dispatch:".length + 1})
@@ -1940,7 +1947,8 @@ export function createPostgresIssueWakeAdmission(db: Db) {
     }) => Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow>>,
   ): Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow> | null> {
     try {
-      return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
+      let evaluating = false;
+      const admit = () => db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
         // Archive locks the company before cancelling deferred receipts. Take
         // the same order here: promotion updates a receipt before run insertion.
         const status = await lockCompanyForAdmission(tx, companyId);
@@ -1981,6 +1989,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
         });
+        evaluating = true;
         return evaluate(tx, {
           lockedIssue,
           lockIssue,
@@ -2025,6 +2034,19 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           fresh: createFreshIssueRunStore(tx, companyId),
         });
       }));
+      // PostgreSQL ends one transaction of a deadlock and rolls it back whole. A lost wake is not sent again, so run the
+      // whole transaction again, but only while `evaluate` has not started. From then on, hand the error out as a result,
+      // so that the retry does not see it.
+      const attempt = await retryDeadlockVictim(async () => {
+        try {
+          return { outcome: await admit() };
+        } catch (error) {
+          if (evaluating) return { error };
+          throw error;
+        }
+      });
+      if ("error" in attempt) throw attempt.error;
+      return attempt.outcome;
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;
       throw error;
@@ -2184,6 +2206,12 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 
         const issueRow =
           (contextIssueId ? candidateIssues.find((candidate) => candidate.id === contextIssueId) : candidateIssues[0]) ?? null;
+
+        // A stale-lock sweep or another server may have moved the issue on to a different run.
+        // Releasing this lock is safe, but no drain may pass the unfinished handback.
+        if (issueRow?.conversationAgentId && await steeredReleaseHoldsChat(tx, input.companyId, issueRow.id)) {
+          return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        }
 
         // A queue interrupt authorizes only its original pending queue. Replays
         // after dispatch or deleting the final message cannot launch other work.
