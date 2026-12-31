@@ -61,6 +61,7 @@ import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } fro
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
+import { resolveTaskToolArguments } from "./task-ref-resolver.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
@@ -906,7 +907,8 @@ export class PaperclipRunnerToolAuthority {
       return this.#recoverPaperclipScript(call, run, context.issue);
     }
     if (RECOVERABLE_READ_OPERATIONS.has(call.tool)) return this.#recoverRead(call);
-    const input = record(call.arguments);
+    const resolvedArguments = await this.#resolveTaskArguments(call.tool, call.arguments);
+    const input = record(resolvedArguments);
     if (call.tool === "create_project") {
       const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
       const token = this.#apiToken(context);
@@ -933,6 +935,7 @@ export class PaperclipRunnerToolAuthority {
     else if (call.tool === "request_human_input") recovered = await this.#requestHumanInput(input, null, true);
     else if (call.tool === "reassign_task") recovered = await this.#reassignTask(input, true);
     else if (call.tool === "set_task_monitor") recovered = await this.#setTaskMonitor(input, true);
+    else if (call.tool === "set_dependencies") recovered = await this.#setDependencies(input, true);
     else if (typeof input.idempotencyKey === "string" && input.idempotencyKey.trim()) {
       // The other semantic mutations retain their original input and use
       // requiredString for their retry key. A null effect is receipt-only.
@@ -946,7 +949,7 @@ export class PaperclipRunnerToolAuthority {
       let request = call.arguments;
       if (Object.hasOwn(TASK_API_PATHS, call.tool)) {
         if (!this.#hasDefinition(call.tool)) return null;
-        const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
+        const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(resolvedArguments);
         if (!parsed.success) return null;
         request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>);
       } else if (call.tool === "hire_agent") request = hireAgentApiRequest(input, this.binding);
@@ -1102,6 +1105,10 @@ export class PaperclipRunnerToolAuthority {
     return nativeToolTelemetryOperation(tool, { assignedMcpTool: Boolean(this.binding.assignedMcpTools?.has(tool)) });
   }
 
+  #resolveTaskArguments(tool: string, args: unknown): Promise<unknown> {
+    return resolveTaskToolArguments(this.db, this.binding.companyId, tool, args);
+  }
+
   #assertToolScope(tool: string): Promise<void> {
     return measureToolPhase("authorize", () => this.#assertToolScopeUntimed(tool));
   }
@@ -1191,7 +1198,7 @@ export class PaperclipRunnerToolAuthority {
       if (!this.#hasDefinition(call.tool)) throw forbidden("Tool is not available to this run");
       const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
       if (!parsed.success) return { outcome: "failed", code: "runner_bridge_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
-      const input = parsed.data as Record<string, any>;
+      const input = await this.#resolveTaskArguments(call.tool, parsed.data) as Record<string, any>;
       if (call.tool.startsWith("workspace_")) {
         const authorize = async (current?: typeof bound) => {
           current ??= await this.#boundContext({ tool: call.tool });
@@ -1361,7 +1368,7 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_not_advertised");
     }
-    const input = record(call.arguments);
+    let input = record(call.arguments);
     const cachedPage = call.tool === "get_task_context" && input.view === "full" && Number(input.offset) > 0 &&
       input.contextDigest === this.#fullContextSnapshot?.snapshot.contextDigest;
     const context = await this.#boundContext({ tool: call.tool, omitTaskText: cachedPage });
@@ -1429,6 +1436,7 @@ export class PaperclipRunnerToolAuthority {
     // Fork: Plan mode writes the plan and nothing else.
     const planRefusal = planModeToolRefusal(context.issue.workMode, call.tool, input);
     if (planRefusal) return planRefusal;
+    input = record(await this.#resolveTaskArguments(call.tool, input));
     switch (call.tool) {
       case "submit_complaint":
       case "submit_suggestion":
@@ -3774,13 +3782,16 @@ export class PaperclipRunnerToolAuthority {
       .update(canonicalJson(input))
       .digest("hex");
     /** Why this run may not add a child under `parent`, or null when it may. */
-    const parentWriteDenial = async (tx: Db, run: LockedMutationRun, parent: typeof issues.$inferSelect) => {
+    const parentWriteDenial = async (tx: Db, run: LockedMutationRun, parent: typeof issues.$inferSelect, named = false) => {
       for (const action of ["issue:read", "issue:mutate"] as const) {
         const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(run), action, resource: {
           type: "issue", companyId: this.binding.companyId, issueId: parent.id, projectId: parent.projectId,
           parentIssueId: parent.parentId, assigneeAgentId: parent.assigneeAgentId, assigneeUserId: parent.assigneeUserId, status: parent.status,
         }, scope: { issueId: parent.id, projectId: parent.projectId, parentIssueId: parent.parentId } });
         if (!decision.allowed) {
+          if (action === "issue:read" && named) {
+            throw new Error("paperclip_runner_task_not_found");
+          }
           if (decision.interactionDenial) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
           return decision.explanation;
         }
@@ -3792,6 +3803,7 @@ export class PaperclipRunnerToolAuthority {
       issue: typeof issues.$inferSelect;
       actor: typeof agents.$inferSelect;
     }) => {
+      await this.#assertReadableBlockers(tx, context.run, blockedByIssueIds);
       const resolvedResultSchemaRef = rawResultSchemaRef
         ? await assertSchemaExists(tx, this.binding.companyId, rawResultSchemaRef)
         : null;
@@ -3812,11 +3824,11 @@ export class PaperclipRunnerToolAuthority {
           eq(issues.id, requestedParentId), eq(issues.companyId, this.binding.companyId),
         ));
         if (!parent) throw new Error("paperclip_runner_task_not_found");
+        const denied = await parentWriteDenial(tx, context.run, parent, true);
+        if (denied) throw forbidden(denied);
         if (parent.conversationAgentId) {
           throw forbidden("A conversation cannot be a parent; omit parentTaskId to create a top-level task");
         }
-        const denied = await parentWriteDenial(tx, context.run, parent);
-        if (denied) throw forbidden(denied);
         // A watchdog run may only add work inside its watched subtree, as on the
         // issues route.
         if (watchdogScope.kind !== "none") {
@@ -4180,6 +4192,7 @@ export class PaperclipRunnerToolAuthority {
           parentIssueId: target.parentId, assigneeAgentId: action === "tasks:assign" ? assigneeAgentId : target.assigneeAgentId,
           assigneeUserId: action === "tasks:assign" ? assigneeUserId : target.assigneeUserId, status: target.status,
         }, scope: { issueId: taskId, projectId: target.projectId, parentIssueId: target.parentId, assigneeAgentId, assigneeUserId } });
+        if (!decision.allowed && action === "issue:read") throw new Error("paperclip_runner_task_not_found");
         if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       }
       if (assigneeAgentId) await assertAssignableAgent(tx, this.binding.companyId, assigneeAgentId, { kind: "work" });
@@ -4414,6 +4427,7 @@ export class PaperclipRunnerToolAuthority {
           type: "issue", companyId: this.binding.companyId, issueId: target.id,
           status: target.status, assigneeAgentId: target.assigneeAgentId, assigneeUserId: target.assigneeUserId,
         } });
+        if (!decision.allowed && action === "issue:read") throw notFound("Task not found");
         if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       }
       const project = target.projectId
@@ -4489,18 +4503,26 @@ export class PaperclipRunnerToolAuthority {
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
   }
 
-  async #setDependencies(input: Record<string, unknown>): Promise<unknown> {
+  // Reads the whole list in the transaction that saves it, also when a receipt
+  // is replayed.
+  async #assertReadableBlockers(tx: Db, run: LockedMutationRun, blockerIds: string[]) {
+    if (!blockerIds.length) return;
+    const decisions = await authorizationService(tx).decideReads(this.#privacyActor(run),
+      [...new Set(blockerIds)].map(issueId => ({ type: "issue", companyId: this.binding.companyId, issueId })),
+      { requireExistingIssues: true });
+    if (decisions.some(decision => !decision.allowed)) {
+      throw unprocessable("Blocked-by issues must belong to the same company");
+    }
+  }
+
+  async #setDependencies(input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
     const idempotencyKey = requiredString(input.idempotencyKey);
     if (!Array.isArray(input.blockedByTaskIds)) {
       throw new Error("paperclip_runner_tool_input_invalid");
     }
     const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
     return this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
-      if (this.binding.museRuntime) for (const issueId of blockedByIssueIds) {
-        const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
-          resource: { type: "issue", companyId: this.binding.companyId, issueId } });
-        if (!decision.allowed) throw forbidden("Dependency task is unavailable");
-      }
+      await this.#assertReadableBlockers(tx, context.run, blockedByIssueIds);
       const updated = await issueService(tx).update(this.binding.issueId, {
         blockedByIssueIds,
         actorAgentId: this.binding.agentId,
@@ -4514,7 +4536,7 @@ export class PaperclipRunnerToolAuthority {
         entityRefs: [updated.id, ...blockedByIssueIds],
         scheduledWakeIds: [],
       };
-    });
+    }, { receiptOnly, beforeReceiptReplay: (tx, context) => this.#assertReadableBlockers(tx, context.run, blockedByIssueIds) });
   }
 
   async #registerDeliverable(input: Record<string, unknown>): Promise<unknown> {

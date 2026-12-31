@@ -4762,7 +4762,7 @@
           ]
         },
         "taskId": {
-          "description": "Owned task UUID. Omit for the active task.",
+          "description": "Owned task ID (UUID or short number like SMA-123). Omit for the active task.",
           "type": "string"
         }
       },
