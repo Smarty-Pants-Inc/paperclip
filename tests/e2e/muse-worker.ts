@@ -15,7 +15,7 @@ export class MuseWorker {
   #loop: Promise<void> | undefined;
 
   constructor(readonly base: string, readonly headers: Record<string, string>, readonly bindingId: string,
-    readonly onWork: (work: { offer: Json; tool: (name: string, args: Json) => Promise<Json> }) => Promise<void>) {}
+    readonly onWork: (work: { offer: Json; tool: (name: string, args: Json, afterSubmit?: (requestId: string) => Promise<void>) => Promise<Json> }) => Promise<void>) {}
 
   async #fetch(path: string, init: { method?: string; json?: unknown; form?: Record<string, string>; token?: boolean } = {}) {
     const response = await fetch(`${this.base}/api/muse/v1/${path}`, {
@@ -47,9 +47,10 @@ export class MuseWorker {
   async #query(body: Json) { return (await this.#fetch("queries", { method: "POST", token: true, json: { version: 1, ...body } })).json; }
 
   /** A command and its durable receipt. The same request id is asked for until the server has decided. */
-  async #settle(assignmentId: string, body: Json) {
+  async #settle(assignmentId: string, body: Json, afterSubmit?: (requestId: string) => Promise<void>) {
     const requestId = randomUUID();
     let result = (await this.#fetch("commands", { method: "POST", token: true, json: { version: 1, requestId, assignmentId, ...body } })).json;
+    await afterSubmit?.(requestId);
     while (!this.#stopped && ["pending", "reserved", "dispatched", "admitted"].includes(result.status)) {
       await new Promise(resolve => setTimeout(resolve, 100));
       result = await this.#query({ query: "operation.receipt", assignmentId, requestId });
@@ -60,7 +61,8 @@ export class MuseWorker {
   async #work(assignmentId: string) {
     const offer = await this.#query({ query: "assignment.read", assignmentId });
     if ((await this.#settle(assignmentId, { command: "accept" })).status !== "accepted") return;
-    const tool = (name: string, args: Json) => this.#settle(assignmentId, { command: "tool", name, arguments: args });
+    const tool = (name: string, args: Json, afterSubmit?: (requestId: string) => Promise<void>) =>
+      this.#settle(assignmentId, { command: "tool", name, arguments: args }, afterSubmit);
     await this.onWork({ offer, tool });
     if (this.#stopped) return;
     const contract = offer.completionContract ?? {}, criteria: string[] = contract.criterionIds ?? ["objective"];
