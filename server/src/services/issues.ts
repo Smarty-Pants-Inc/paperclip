@@ -14488,8 +14488,8 @@ export function issueService(db: Db) {
           });
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
         }
-        // Fork: this answer counts, because the task is locked here. An agent that has no run names the company. The end of a native turn names neither,
-        // and can't be refused.
+        // Fork: this answer counts, because the task is locked here. An agent that has no run names the company, and so does the agents' own tool,
+        // which changes only tasks that its run doesn't work on. The end of a native turn names neither, and can't be refused.
         if (actorAgentId && (actorRunId || (companyGuard && !actorUserId))) await assertNoPersonMessageWaits(tx as Db, receiptExisting, { ...patch, blockedByIssueIds }, actorRunId ?? null);
         if (blockedByIssueIds !== undefined) {
           await assertOnboardingFirstTaskDependenciesAllowed(tx as Db, {
