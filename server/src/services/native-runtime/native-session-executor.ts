@@ -649,6 +649,7 @@ type ActiveNativeSession = {
   cancellationSettled?: Promise<void>;
   /** Fork: the turn that a confirmed Stop interrupted last, and when. */
   stoppedTurn?: { turnId: string; at: Date };
+  unconfirmedStopTurnId?: string;
   cancelStoppedTurn?: (stoppedAt: Date) => Promise<unknown>;
   restartDetach?: Promise<void>;
 };
@@ -15600,10 +15601,16 @@ export async function interruptNativeTurn(input: { runId: string; reason: string
         timeout = setTimeout(() => reject(new Error("native_turn_interrupt_timeout")), input.timeoutMs ?? 10_000);
       }),
     ]);
+  } catch (error) {
+    if (input.reason === "person_stop" && !input.onlyIfHeldIdle) active.unconfirmedStopTurnId = turnId;
+    throw error;
   } finally {
     if (timeout) clearTimeout(timeout);
   }
-  if (input.reason === "person_stop" && !input.onlyIfHeldIdle) awaitStoppedTurn(input.runId, active, turnId);
+  if (input.reason === "person_stop" && !input.onlyIfHeldIdle) {
+    active.unconfirmedStopTurnId = undefined;
+    awaitStoppedTurn(input.runId, active, turnId);
+  }
   return { turnId };
 }
 
@@ -16072,6 +16079,7 @@ async function performNativeCancellation(
             const cleanup = active.session.cancel({
               reason,
               signal: cancellationAbort.signal,
+              ...(runStop && active.unconfirmedStopTurnId ? { unconfirmedStopTurnId: active.unconfirmedStopTurnId } : {}),
             }).cleanup;
             let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([
@@ -21554,17 +21562,32 @@ async function executePaperclipNativeSessionAttempt(
           || hasAcknowledgedNativeGitHubSupersessionStopIntent(stoppedRun)
           || (stoppedRun.status === "cancelled" && hasAcknowledgedNativeRunStopReceipt(stoppedRun))
           || (error instanceof NativeCancellationPendingRecoveryError && (hasAcknowledgedNativeRunStopReceipt(stoppedRun) || withdrawnBeforeTurn(stoppedRun))))) {
-          const [settled] = await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
-            phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
-            leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null,
-            updatedAt: new Date(),
-          }).where(and(
-            eq(nativeRunFinalizations.runId, input.execution.binding.runId),
-            eq(nativeRunFinalizations.companyId, input.execution.binding.companyId),
-            eq(nativeRunFinalizations.leaseOwner, leaseOwner),
-            eq(nativeRunFinalizations.attempt, attempt),
-            isNull(nativeRunFinalizations.resultId),
-          )).returning({ runId: nativeRunFinalizations.runId }), { companyId: input.execution.binding.companyId, runId: input.execution.binding.runId });
+          const unanswered = error instanceof Error && error.message === "native_stopped_turn_unanswered"
+            && stoppedRun.status === "cancelled" && stoppedRun.resultJson?.cancelledByActorType === "user";
+          const settle = () => writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], async tx => {
+            const [released] = await tx.update(nativeRunFinalizations).set({
+              phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
+              leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null,
+              updatedAt: new Date(),
+            }).where(and(
+              unanswered ? failureCoordinatorOwner : and(
+                eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
+                eq(nativeRunFinalizations.leaseOwner, leaseOwner), eq(nativeRunFinalizations.attempt, attempt),
+              ),
+              isNull(nativeRunFinalizations.resultId),
+            )).returning({ runId: nativeRunFinalizations.runId });
+            // A controller timeout is not a provider terminal: the open turn must not become a resumable save.
+            if (released && unanswered) await appendHeartbeatRunEvent(tx, {
+              companyId, agentId, runId, eventType: "native.stopped_turn_unanswered", stream: "system", level: "warn",
+              message: "Stopped waiting for the cancelled turn. The provider did not report its end.",
+              payload: { providerTerminalObserved: false },
+            });
+            return released;
+          }, { companyId, runId });
+          // A statement timeout rolls the event and release back together. Retry that transaction, never the interrupt.
+          const settled = unanswered ? await retryTransientLockContention(settle, 2, {
+            shouldRetry: cause => postgresErrorCode(cause) === "57014",
+          }) : await settle();
           if (settled) {
             await stoppedLeaseRenewal;
             if (warmSessionId !== null && lifecyclePolicy.mode === "warm") {
