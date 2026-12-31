@@ -46,9 +46,9 @@ suite("the recovery fence on a repeated tool call", () => {
       return row!.id;
     };
     /** A non-read call the run made, and how it ended. */
-    const call = async (runId: string, toolName: string, status: ToolInvocationStatus) => {
+    const call = async (runId: string, toolName: string, status: ToolInvocationStatus, policyExplanation: Record<string, unknown> | null = null) => {
       const [row] = await db.insert(toolInvocations).values({ companyId, issueId, runId, agentId,
-        connectionId: connection!.id, toolName, riskLevel: "write", status, startedAt: new Date() }).returning();
+        connectionId: connection!.id, toolName, riskLevel: "write", status, policyExplanation, startedAt: new Date() }).returning();
       return row!.id;
     };
     const fenced = (runId: string, toolName: string, tool: { providerType?: string; upstreamToolName?: string } = {}) =>
@@ -92,6 +92,16 @@ suite("the recovery fence on a repeated tool call", () => {
     const id = await call(source, "other:begin_review", "failed");
     expect(await fenced(await run("running", source), "other:begin_review",
       { providerType: "mcp_remote_http", upstreamToolName: "begin_review" })).toBe(id);
+  }, 60_000);
+
+  it("does not fence a call with files whose action certainly did not run", async () => {
+    const { run, call, fenced } = await task();
+    const source = await run("failed");
+    await call(source, "app:upload", "failed", { mcpFiles: "a", mcpFileAction: "not_run" });
+    const successor = await run("running", source);
+    expect(await fenced(successor, "app:upload")).toBeNull();
+    const unknown = await call(source, "app:upload", "failed", { mcpFiles: "b" });
+    expect(await fenced(successor, "app:upload")).toBe(unknown);
   }, 60_000);
 
 });
