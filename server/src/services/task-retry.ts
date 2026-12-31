@@ -102,6 +102,34 @@ export function readTaskRetryIntent(payload: Record<string, unknown> | null | un
   return result.success ? result.data : null;
 }
 
+/** The canonical receipt of a click or the Retry a person's message
+ * requested. Restart and limit recovery also record a user as their actor,
+ * but neither is a new request from that person. Channel replay, model
+ * changes and accepted confirmations have their own admission checks. */
+export async function waitingPersonRetry(db: Pick<Db, "select">, wake: typeof agentWakeupRequests.$inferSelect) {
+  if (wake.reason !== "task_retry" || wake.source !== "on_demand" || wake.triggerDetail !== "manual" ||
+      wake.requestedByActorType !== "user" || !wake.idempotencyKey?.startsWith("task-retry:") || wake.runId) return null;
+  const intent = readTaskRetryIntent(wake.payload);
+  if (!intent || intent.generationId !== wake.id || intent.canonicalIntentId || intent.actorId !== wake.requestedByActorId ||
+      !["evaluate", "continue"].includes(intent.strategy) || intent.chatActionId || intent.queuedChatRequestId ||
+      intent.boardMessageOrigin || intent.acceptedConfirmationOrigin || intent.modelCorrection) return null;
+  if (!intent.initiatedBy || intent.initiatedBy === "person_comment") return intent;
+
+  // A click can join an earlier automatic request. Only that same person's
+  // click for this exact source gives the shared receipt permission to reopen.
+  const [joined] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
+    eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "coalesced"), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, intent.actorId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${wake.payload?.issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${intent.sourceRunId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}' = ${wake.id}`,
+    sql`coalesce(${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}', 'person_comment') = 'person_comment'`,
+  )).limit(1);
+  const click = readTaskRetryIntent(joined?.payload);
+  return click?.generationId === wake.id && click.actorId === intent.actorId ? click : null;
+}
+
 /** A board message has its own accepted user identity, not an external inbound
  * receipt. Certify its exact unchanged source and retained pre-provider evidence;
  * this selects the canonical Retry owner and never substitutes chat authority.
@@ -266,22 +294,35 @@ export async function deferRetryDuringSetupCleanup(tx: Parameters<Parameters<Db[
   return true;
 }
 
-/** Caller holds the issue dispatch lock. Newer work supersedes an unadmitted
- * Retry; retiring its authority does not acknowledge or discard saved input. */
+/** Caller holds the issue dispatch lock. True means this earlier receipt is
+ * not available for dispatch or for a new click to join. A live intervening
+ * turn takes that decision away from admission, not the person's question:
+ * its release checks which inputs it actually answered. */
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId),
-    or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  const [latest] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.companyId),
+      or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
+    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
-  const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
   )).for("update");
   if (!wake) return false;
+  if (latest && latest.agentId === wake.agentId && wake.status === "deferred_issue_execution" &&
+      wake.payload?.issueId === input.issueId && (await waitingPersonRetry(db, wake))?.sourceRunId === input.sourceRunId) {
+    const [issue] = await db.select({ originKind: issues.originKind, executionRunId: issues.executionRunId,
+      status: issues.status, conversationAgentId: issues.conversationAgentId }).from(issues).where(and(
+      eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), eq(issues.assigneeAgentId, wake.agentId)));
+    // A queued run has no executionRunId yet. Conversely, an ended turn may
+    // still hold the task between recording its answer and draining the queue.
+    if (issue && issue.originKind !== "chat_channel" && (latest.status === "queued" || latest.status === "running" ||
+        (issue.executionRunId === latest.id && (issue.status === "done" || issue.conversationAgentId)))) return true;
+  }
   await notifyStrandedAgentStatus(db, { companyId: input.companyId, agentId: wake.agentId });
   await notifyExternalConversationSettlement(db, input);
   const retired = await db.update(agentWakeupRequests).set({ status: "skipped", error: "task_retry_superseded",

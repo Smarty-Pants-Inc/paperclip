@@ -6,6 +6,7 @@ import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-tur
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
+import { historyReadDeliveredCommentIds } from "./queued-comment-delivery.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
 
@@ -21,6 +22,8 @@ function retrySourceRunId(payload: unknown): string | null {
  * Caller holds the issue lock and already authenticated the person's Retry. */
 export async function personRetryOwedQuestionIds(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean;
+  /** The issue's release drain has authenticated an accepted, still waiting Retry. */
+  deferred?: boolean;
 }): Promise<string[] | null> {
   const [source] = await tx.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, sessionId: heartbeatRuns.nativeSessionId,
     status: heartbeatRuns.status,
@@ -32,7 +35,9 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
       and (select e.payload->'remoteRunnerRecovery' @> '{"stage":"process_verification","reason":"process_not_running","runnerLifecycle":"connecting"}' from heartbeat_run_events e where e.run_id = heartbeat_runs.id and e.event_type = 'native.remote_runner_recovery_failed' order by e.seq desc limit 1)
       and not exists (select 1 from heartbeat_run_events e where e.run_id = heartbeat_runs.id and (e.event_type like 'turn.%' or e.event_type like 'tool.%')))`,
   }).from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId),
-    eq(issues.assigneeAgentId, input.agentId), eq(issues.conversationUserId, input.userId))).where(and(
+    eq(issues.assigneeAgentId, input.agentId), input.deferred
+      ? or(isNull(issues.conversationAgentId), and(eq(issues.conversationAgentId, input.agentId), eq(issues.conversationUserId, input.userId)))
+      : eq(issues.conversationUserId, input.userId))).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId),
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`),
     // Failed runs keep their original test. A run the system cut (an agent termination or another lifecycle
@@ -43,7 +48,10 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
         and ${heartbeatRuns.resultJson}#>>'{cancellation,initiator,type}' = 'system'
         and not coalesce(${heartbeatRuns.resultJson} ?| array['personStop', 'personStopHeld', 'cancelledByUserId', 'pauseTurnStop', 'treeHoldTurnStop'], false))` : undefined,
   )).limit(1);
-  if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) return null;
+  if (!source || (source.context.conversationSessionGeneration != null && source.context.conversationSessionGeneration !== source.generation)) {
+    // Never fall through to an unbound chat turn on a stale receipt.
+    return input.deferred ? [] : null;
+  }
   const { readFirstTurnQueuedInputReceipt } = await import("./native-runtime/first-turn-queued-input.js");
   const sealed = readFirstTurnQueuedInputReceipt({ id: source.id, contextSnapshot: source.context });
   const steering = record(source.result?.queuedSteeringAcknowledgements), inherited = record(source.result?.continuedSessionInput);
@@ -67,7 +75,11 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
   if (!handed.length) return null;
   // A file-read notice leaves resending up to the person. A later comment must not repeat that request.
   const notices = record(source.result?.fileReadNotices);
-  const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed.filter(id => !notices[id]));
+  const owed = await unansweredHandedInputs(tx, input.companyId, input.issueId, handed.filter(id => !notices[id]),
+    undefined, input.deferred ? input.userId : undefined);
+  // A task reply can also acknowledge input through its accepted evidence.
+  const handled = input.deferred && owed.length
+    ? await historyReadDeliveredCommentIds(tx, { ...input, commentIds: owed }) : null;
   const parked = owed.length ? new Set((await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -85,7 +97,7 @@ export async function personRetryOwedQuestionIds(tx: Db, input: {
       if (systemCut || (wake.payload?.steeredWakeReleasedFromRun === source.id && acknowledged.includes(id))) parked.add(id);
     }
   }
-  return owed.filter(id => !parked.has(id));
+  return owed.filter(id => !parked.has(id) && !handled?.has(id));
 }
 
 function record(value: unknown): Record<string, unknown> {
