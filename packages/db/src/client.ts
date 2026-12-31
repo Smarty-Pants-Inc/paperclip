@@ -1069,6 +1069,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0601_human_assignment_wake_index.sql",
   "0606_onepassword_pointer_index.sql",
   "0618_response_reservation_transactions.sql",
+  "0693_coalesced_owner_lookup.sql",
 ]);
 
 async function applyPendingMigrationsManually(

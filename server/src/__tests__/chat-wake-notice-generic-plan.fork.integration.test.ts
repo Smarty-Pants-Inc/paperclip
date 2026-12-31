@@ -170,7 +170,7 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     await db.$client.unsafe(
       "analyze chat_actions, agent_wakeup_requests, issues, chat_conversations, chat_deliveries, chat_endpoints, chat_publications, issue_comments",
     );
-    return { companyId, endpointId, conversationId, issueId, commentId, actionId };
+    return { companyId, agentId, endpointId, conversationId, issueId, commentId, actionId };
   }
 
   async function captureChatActionSelects(fn: () => Promise<unknown>) {
@@ -209,11 +209,13 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     const scans: string[] = [];
     let blocks = 0;
     let rows = 0;
+    let ownerIndexProbes = 0;
     const plan = (row!["QUERY PLAN"] as Array<{ Plan: PlanNode }>)[0]!.Plan;
     const totalBlocks = Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
     const walk = (node: PlanNode) => {
       rows += Number(node["Actual Rows"] ?? 0) * Number(node["Actual Loops"] ?? 1);
       const index = String(node["Index Name"] ?? "");
+      if (index === "agent_wakeup_requests_coalesced_owner_idx") ownerIndexProbes += Number(node["Actual Loops"]);
       if (node["Relation Name"] === "chat_actions" || index.startsWith("chat_actions_")) {
         scans.push(`${String(node["Node Type"] ?? "")}:${index}`);
         blocks += Number(node["Shared Hit Blocks"] ?? 0) + Number(node["Shared Read Blocks"] ?? 0);
@@ -221,20 +223,31 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       for (const child of (node.Plans as PlanNode[] | undefined) ?? []) walk(child);
     };
     walk(plan);
-    return { scans, blocks, totalBlocks, rows, tempWrites: Number(plan["Temp Written Blocks"]) };
+    return { scans, blocks, totalBlocks, rows, ownerIndexProbes, tempWrites: Number(plan["Temp Written Blocks"]) };
   }
 
   // Soft, so one run reports every statement that misses its index.
-  function expectPartialIndexPlan(result: { scans: string[]; blocks: number }, label: string) {
+  function expectIndexedPlan(result: { scans: string[]; blocks: number }, label: string, byId = false) {
     const plan = `${label}: ${result.scans.join(", ")}; ${result.blocks} blocks`;
     expect.soft(result.scans.length, plan).toBeGreaterThan(0);
     expect.soft(result.scans.filter((scan) => scan.startsWith("Seq Scan")), plan).toEqual([]);
-    expect.soft(result.scans.some((scan) => /:chat_actions_(company_issue_kind|wake_notice_created)_idx$/.test(scan)), plan).toBe(true);
+    const expected = byId ? /:chat_actions_pkey$/ : /:chat_actions_(company_issue_kind|wake_notice_created)_idx$/;
+    expect.soft(result.scans.some((scan) => expected.test(scan)), plan).toBe(true);
     expect.soft(result.blocks, plan).toBeLessThan(CHAT_ACTIONS_BLOCK_BOUND);
   }
 
-  it("pages, discovers scopes and authorizes notices through chat_actions partial indexes under force_generic_plan", async () => {
+  it("pages, discovers scopes and authorizes notices through chat_actions indexes under force_generic_plan", async () => {
     const s = await seed();
+    // Make the completed receipts actual settled chat wakes. A company or
+    // instance sweep should look up the open action, not visit all 5,000.
+    await db.$client.unsafe(`
+      insert into chat_actions (id, company_id, endpoint_id, delivery_id, conversation_id, principal_id,
+        kind, provider_action_id, status, payload)
+      select r.id, a.company_id, a.endpoint_id, a.delivery_id, a.conversation_id, a.principal_id,
+        a.kind, 'history-' || r.id, a.status, a.payload || r.payload
+      from chat_actions a join agent_wakeup_requests r on r.company_id = a.company_id
+      where a.id = $1 and r.status = 'completed'`, [s.actionId]);
+    await db.$client.unsafe("analyze chat_actions");
     const authorizationChange = new Error("authorization changed");
     const notices = createInboundWakeNotices(db, {
       authorizeInboundWakeup: (async () => {
@@ -277,11 +290,32 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       .find((statement) => statement.sql.includes("'commentId'"));
     expect(authorization).toBeDefined();
 
-    expectPartialIndexPlan(await genericPlanChatActions(globalPage!), "global page");
-    expectPartialIndexPlan(await genericPlanChatActions(scopeDiscovery!), "scope discovery");
-    expectPartialIndexPlan(await genericPlanChatActions(issuePage!), "issue page");
-    expectPartialIndexPlan(await genericPlanChatActions(authorization!), "publication authorization");
+    for (const mode of ["force_generic_plan", "force_custom_plan"]) {
+      for (const statement of [globalPage!, scopeDiscovery!]) {
+        const plan = await genericPlanChatActions(statement, mode);
+        expectIndexedPlan(plan, mode, true);
+        expect(plan.ownerIndexProbes, mode).toBeGreaterThan(0);
+        expect(plan.totalBlocks, mode).toBeLessThan(300);
+      }
+    }
+    expectIndexedPlan(await genericPlanChatActions(issuePage!), "issue page");
+    expectIndexedPlan(await genericPlanChatActions(authorization!), "publication authorization");
   }, 60_000);
+
+  it("discovers coalesced actions even when the owner names a different task", async () => {
+    const { companyId, agentId, issueId, actionId } = await seed();
+    const owner = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: owner, companyId, agentId, source: "on_demand", status: "deferred_issue_execution", payload: { issueId: randomUUID() },
+    });
+    await db.update(agentWakeupRequests).set({ status: "coalesced", payload: { issueId, coalescedIntoWakeupRequestId: owner } })
+      .where(eq(agentWakeupRequests.id, actionId));
+    const notices = candidateNotices();
+    const scope = { companyId, issueId };
+    expect(await notices.loadInboundWakeNoticeScopes({ companyId })).toEqual([scope]);
+    expect(await notices.loadInboundWakeNoticeScopes()).toContainEqual(scope);
+    expect((await notices.reconcileInboundWakeNotices({ scope, limit: 1 })).nextCursor?.id).toBe(actionId);
+  });
 
   const BUSY = { tasks: 200, conversations: 300, wakes: 400, endpointActions: 8_000 };
   // Rows handed on by all steps of the plan, and pages read. With the wakes read once: about 0.1 million rows and
@@ -333,17 +367,19 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
               when g % 59 = 0 then ${key("task", `1 + task % ${BUSY.tasks}`)}::text else ${key("task", "task")}::text end,
             'sessionGeneration', case when g % 61 = 0 then 9 else 1 + (conversation % 50 = 0)::int end,
             'requestedByActorType', 'user', 'requestedByActorId', 'user-1') from ${wake}`);
-      await run(`insert into agent_wakeup_requests (id, company_id, agent_id, source, status, payload)
-        select ${key("wake", "g")}, $1::uuid, $3::uuid, 'on_demand',
+      await run(`insert into agent_wakeup_requests (id, company_id, agent_id, source, run_id, status, payload)
+        select ${key("wake", "g")}, $1::uuid, $3::uuid, 'on_demand', case when fate < 50 then gen_random_uuid() end,
           case when fate < 50 then 'completed' when fate < 75 then 'deferred_issue_execution' when fate < 84 then 'cancelled'
             when fate < 92 then 'failed' else 'skipped' end,
           jsonb_build_object('issueId', ${key("task", "task")})
             || case when extra < 6 and g > 1 then jsonb_build_object('coalescedIntoWakeupRequestId', ${key("wake", "g - 1")}) else '{}'::jsonb end
             || case when extra > 96 then '{"silentSettlement": true}'::jsonb else '{}'::jsonb end from ${wake}`);
+      // Include visible notices for removed comments, even after a run or a prior not_started.
       const queued = `wake:' || ${owner} || ':queued:' || $2::uuid || ':' || ${key("conversation", "conversation")}`;
       await run(`insert into chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, state, provider_message_id, payload)
         select ${key("notice", "g")}, $1::uuid, $2::uuid, ${key("conversation", "conversation")}, ${key("task", "task")}, ${key("comment", "g")},
-          '${queued}, 'published', 'notice-' || g, '{"text": "Queued"}'::jsonb from ${wake} where fate >= 50 and g % 3 <> 0 on conflict do nothing`);
+          '${queued}, 'published', 'notice-' || g, '{"text": "Queued"}'::jsonb from ${wake}
+        where (fate >= 50 and g % 3 <> 0) or g % 9 = 0 on conflict do nothing`);
       await run(`insert into chat_message_links (company_id, endpoint_id, conversation_id, publication_id, provider_message_id, direction)
         select p.company_id, p.endpoint_id, p.conversation_id, p.id, p.provider_message_id, 'outbound' from chat_publications p
         where p.company_id = $1::uuid and p.provider_message_id like 'notice-%' and p.provider_message_id not like '%7'`);
@@ -371,7 +407,7 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     });
   }
 
-  it("reads the settled wakes of a busy endpoint once, whatever the plan, and finds the same notices", async () => {
+  it("bounds work at a busy endpoint, whatever the plan, and finds the same notices", async () => {
     const { companyId } = await seedBusyEndpoint();
     const notices = candidateNotices();
     const statements: Record<string, Captured> = {};
@@ -404,15 +440,16 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       }
     }
 
-    // Reading the wakes first is only an order of work: the same statement on the table itself returns the same rows.
+    // Removing the owner filter must leave the exact same scopes and ordered page.
     for (const [name, statement] of Object.entries(statements)) {
-      const direct = statement.sql.replace(/\(\s*select \* from "chat_actions"[\s\S]*? offset 0\) "chat_actions"/, '"chat_actions"');
+      const direct = statement.sql.replace(/\(\s*with notice_owners [\s\S]*? wake offset 0\) "chat_actions"/, '"chat_actions"');
       expect.soft(direct, name).not.toBe(statement.sql);
       const rows = async (text: string) => db.$client.begin(async (tx) => {
         await tx.unsafe("set local enable_nestloop = off");
         // The narrower inner read repeats the company, so its parameters are written out.
         const written = text.replace(/\$(\d+)/g, (_match, position) => literal(statement.params[Number(position) - 1]));
-        return (await tx.unsafe(written)).map((row) => JSON.stringify(row)).sort();
+        const result = (await tx.unsafe(written)).map((row) => JSON.stringify(row));
+        return name === "a page" ? result : result.sort();
       });
       const found = await rows(statement.sql);
       expect(found.length, name).toBeGreaterThan(20);

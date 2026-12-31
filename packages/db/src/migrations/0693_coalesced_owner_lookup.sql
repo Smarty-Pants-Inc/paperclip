@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "agent_wakeup_requests_coalesced_owner_idx" ON "agent_wakeup_requests" USING btree (("payload" ->> 'coalescedIntoWakeupRequestId')) WHERE length("agent_wakeup_requests"."payload" ->> 'coalescedIntoWakeupRequestId') = 36;

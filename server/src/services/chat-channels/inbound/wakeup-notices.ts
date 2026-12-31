@@ -185,15 +185,45 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       .as("chat_notice_visible_queue");
     const noticeSourceRemoved = sql<boolean>`coalesce(${removedCommentState.ok}, false)`;
     const noticeHasVisibleQueue = sql<boolean>`coalesce(${visibleQueueState.ok}, false)`;
-    // Fork: read the settled wakes first, once, and join their tasks, conversations and receipts to them by key.
-    // The conditions below look far more selective to the planner than they are. Joined freely, it reads every wake
-    // again for each conversation, or pairs every wake with every receipt of the company. OFFSET 0 keeps the read
-    // apart from the joins without forcing every settled payload into a temporary file. One task uses its own index.
+    // Outside a single task, start from possible owners. Only unstarted deferred wakes
+    // can qualify without a visible queue notice. A published queue can also need
+    // retirement after a decline or source removal, even if the owner has run.
+    // Find joined receipts by owner ID, not the owner's task: the action's task
+    // can differ. The exact key, link, comment and settlement checks below still
+    // decide. Keep the ID probes separate from the conversation joins (OFFSET 0).
     const settledWakes = scope?.issueId ? chatActions : new Subquery(sql`
-      select * from ${chatActions}
-      where ${chatActions.kind} = 'inbound_wakeup' and ${chatActions.status} in ('processed', 'failed')
-        ${scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``}
-      offset 0`, getTableColumns(chatActions), getTableName(chatActions)) as unknown as typeof chatActions;
+      with notice_owners as materialized (
+        select id from agent_wakeup_requests
+        where status = 'deferred_issue_execution' and run_id is null
+          ${scope ? sql`and company_id = ${scope.companyId}` : sql``}
+        union
+        select queued_owner.id from chat_publications queued
+        cross join lateral (
+          select id, run_id, status from agent_wakeup_requests
+          where id = ${payloadUuid(sql`split_part(queued.idempotency_key, ':', 2)`)}
+            and company_id = queued.company_id
+          offset 0
+        ) queued_owner
+        where queued.state = 'published' and queued.idempotency_key like 'wake:%:queued:%'
+          and queued.comment_id is not null
+          ${scope ? sql`and queued.company_id = ${scope.companyId}` : sql``}
+          and ((queued_owner.run_id is null and queued_owner.status in ('cancelled', 'failed', 'skipped'))
+            or exists (select 1 from issue_comments removed
+              where removed.id = queued.comment_id and removed.deleted_at is not null))
+      ), notice_receipts as (
+        select id from notice_owners
+        union
+        select receipt.id from notice_owners
+        join agent_wakeup_requests receipt
+          on receipt.payload->>'coalescedIntoWakeupRequestId' = notice_owners.id::text
+          and length(receipt.payload->>'coalescedIntoWakeupRequestId') = 36
+      )
+      select wake.* from notice_receipts
+      cross join lateral (
+        select * from chat_actions where id = notice_receipts.id
+          and kind = 'inbound_wakeup' and status in ('processed', 'failed')
+        offset 0
+      ) wake offset 0`, getTableColumns(chatActions), getTableName(chatActions)) as unknown as typeof chatActions;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
     return db
@@ -267,12 +297,6 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           eq(owner.companyId, chatActions.companyId),
           sql`${owner.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
           sql`${agentWakeupRequests.payload}->>${SILENT_CHAT_WAKE_SETTLEMENT_KEY} is distinct from 'true'`,
-          // Without a visible queued notice, only an unstarted deferred owner can qualify.
-          // Screen a company sweep against possible receipts before probing each comment;
-          // the exact publication, outbound link and removal tests still decide below.
-          scope && !scope.issueId ? sql`((${owner.runId} is null and ${owner.status} = 'deferred_issue_execution')
-            or ${payloadCommentId} in (select comment_id from chat_publications
-              where company_id = ${scope.companyId} and state = 'published' and idempotency_key like 'wake:%:queued:%'))` : undefined,
           or(
             and(
               isNull(owner.runId),

@@ -127,6 +127,12 @@ export const agentWakeupRequests = pgTable(
       table.companyId,
       sql`(${table.payload} ->> 'issueId')`,
     ),
+    // Find receipts folded into a pending notice owner. Only UUID text can match;
+    // never put an unbounded payload value in the index.
+    coalescedOwnerIdx: index("agent_wakeup_requests_coalesced_owner_idx")
+      .on(sql`(${table.payload} ->> 'coalescedIntoWakeupRequestId')`)
+      .where(sql`length(${table.payload} ->> 'coalescedIntoWakeupRequestId') = 36`)
+      .concurrently(),
     companyActiveIssueIdx: index("agent_wakeup_requests_company_active_issue_idx")
       .on(table.companyId, sql`(${table.payload} ->> 'issueId')`)
       .where(sql`${table.status} IN ('queued', 'deferred_issue_execution', 'claimed')`)
