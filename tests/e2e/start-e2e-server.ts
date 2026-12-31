@@ -463,6 +463,23 @@ try {
 
   process.env.DATABASE_URL = db.connectionString;
 
+  // Only this process needs a theme list. Leave the shared build alone, even on a killed run.
+  if (process.env.PAPERCLIP_E2E_FLOAT_THEME === "1") {
+    const index = path.join(REPO_ROOT, "server", "ui-dist", "index.html");
+    fs.readFileSync = new Proxy(fs.readFileSync, {
+      apply(read, receiver, args) {
+        const page = Reflect.apply(read, receiver, args);
+        if (args[0] !== index || typeof page !== "string") return page;
+        if (/<meta\b[^>]*\sname\s*=\s*["']?paperclip-ui-themes(?:["'\s/>]|$)/i.test(page)) {
+          throw new Error(`${index} already lists UI themes; the Float journeys need an unthemed build.`);
+        }
+        if (page.split("<head>").length !== 2) throw new Error(`${index} needs exactly one <head> for the Float test theme.`);
+        return page.replace("<head>", '<head>\n    <meta name="paperclip-ui-themes" content="plain:Plain" />');
+      },
+    });
+    fs.readFileSync(index, "utf8"); // Fail at startup, not on the first browser request.
+  }
+
   const started = await serverModule.startServer();
   shutdownServer = started.shutdown;
 } catch (error) {
