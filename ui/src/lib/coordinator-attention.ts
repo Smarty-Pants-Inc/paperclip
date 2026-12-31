@@ -56,6 +56,7 @@ export function coordinatorCardDetail(item: AttentionItem, detailLine: string | 
     const holding = count > 0 ? `It's holding up ${count} ${count === 1 ? "task" : "tasks"}, and no` : "No";
     return `${holding} one is working on it. Unblock it, reassign it, or nudge its owner.`;
   }
+  if (item.sourceKind === "sign_in_notice") return `${new Date(item.createdAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}. ${item.whyNow}`;
   return detailLine ?? item.whyNow;
 }
 export const coordinatorAttentionSummaryQueryKey = (companyId: string, userId: string | null) => [...queryKeys.attention(companyId), userId, "coordinator", "summary"] as const;

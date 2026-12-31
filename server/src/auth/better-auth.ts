@@ -23,6 +23,7 @@ import {
   type BetterAuthSessionResult,
   type BetterAuthSessionUser,
 } from "./session-cache.js";
+import { CLIENT_ADDRESS_HEADER, noteSignIn, visitorAddress } from "./sign-in-places.js";
 import {
   workspaceLoginHandoffPlugin,
   type WorkspaceHandoffExpectedIdentity,
@@ -323,6 +324,12 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
           }),
         },
       },
+      session: {
+        create: {
+          after: async (session: { userId: string; userAgent?: string | null }, ctx: unknown) =>
+            noteSignIn(db, session, ctx as Parameters<typeof noteSignIn>[2]),
+        },
+      },
     },
     emailAndPassword: {
       enabled: !isPasswordAuthDisabled(),
@@ -425,6 +432,9 @@ export function createBetterAuthHandler(auth: BetterAuthHandlerTarget): RequestH
     if (verifiedIp) {
       req.headers[PAPERCLIP_VERIFIED_CLIENT_IP_HEADER] = verifiedIp;
     }
+    delete req.headers[CLIENT_ADDRESS_HEADER];
+    const ownAddress = visitorAddress(req);
+    if (ownAddress) req.headers[CLIENT_ADDRESS_HEADER] = ownAddress;
     const invalidation = prepareAuthMutationInvalidation(auth, req, defaultSessionCookieNames());
     invalidation?.onBefore();
     let finalized = false;
