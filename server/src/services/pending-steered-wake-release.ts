@@ -32,11 +32,13 @@ export async function ensureSteeredWakeRelease(db: Db, input: Turn) {
 
 /** Called under the issue lock, both for new input and for promotion. A broken release must not
  * close a chat forever. Allow five minutes beyond the ten-minute save guard, measured from the
- * original finish, never from the last attempt. Expiry lets work pass; it does NOT erase the debt. */
-export async function steeredReleaseHoldsChat(tx: Pick<Db, "select">, companyId: string, issueId: string) {
+ * original finish, never from the last attempt. Expiry lets work pass; it does NOT erase the debt.
+ * `settledRunId`: the caller has just handed this turn's messages back. A second pass may have written its note again since, but owes nothing more. */
+export async function steeredReleaseHoldsChat(tx: Pick<Db, "select">, companyId: string, issueId: string, settledRunId?: string) {
   const [row] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(pending, ended, sql`${heartbeatRuns.id} in (
     select lately.id from (select r.id from heartbeat_runs r where r.company_id = ${companyId}::uuid and r.finished_at is not null
-      and r.finished_at > now() - interval '15 minutes' and coalesce(r.native_issue_id, r.issue_id) = ${issueId}::uuid offset 0) lately)`)).limit(1);
+      and r.finished_at > now() - interval '15 minutes' and coalesce(r.native_issue_id, r.issue_id) = ${issueId}::uuid
+      ${settledRunId ? sql`and r.id <> ${settledRunId}::uuid` : sql``} offset 0) lately)`)).limit(1);
   return Boolean(row);
 }
 

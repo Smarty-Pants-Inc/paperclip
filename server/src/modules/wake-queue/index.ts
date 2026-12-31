@@ -128,12 +128,13 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       });
       await retryLock(() => ensureSteeredWakeRelease(db, input));
       if (input.resumeStrandedQueue && await answerStillBeingSaved(db, input)) return { outcome: { kind: "released" as const }, postCommitEffects: [] };
-      try { await retryLock(() => releaseUncoveredSteeredWakes(db, input)); }
+      let steeredWakesReleased = false;
+      try { await retryLock(() => releaseUncoveredSteeredWakes(db, input)); steeredWakesReleased = true; }
       catch (err) {
         // Release the issue lock as usual, but the locked drain will not promote past the note.
         logger.warn({ err, runId: input.runId }, "could not release uncovered steered wakes");
       }
-      return releaseIssue(input);
+      return releaseIssue({ ...input, steeredWakesReleased });
     },
     async admitIssueWake(
       target: IssueAdmissionTarget,
