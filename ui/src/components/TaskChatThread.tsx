@@ -259,6 +259,7 @@ import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } fro
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { localAutoSteerChoices } from "@/lib/local-comment-send";
+import { useQueuedEditDraft } from "./task-chat/useQueuedEditDraft";
 import { TaskChatPresentationProvider } from "@/components/task-chat/presentation-mode";
 import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
@@ -1378,26 +1379,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ),
     [queuedMessageQueue, sentCommentIds, hiddenQueuedCommentIds],
   );
-  const [queuedEdit, setQueuedEdit] = useState<{
-    commentId: string;
-    body: string;
-    revision: string;
-    stale?: boolean;
-  } | null>(null);
+  const { edit, begin: startEdit, change: changeQueuedEdit, settle: settleQueuedEdit } =
+    useQueuedEditDraft(currentUserId, companyId, issueId);
+  // An empty display queue during a cold return is not a delivery receipt.
+  const queuedEdit = edit && serverQueueOrder && !serverQueueOrder.includes(edit.commentId)
+    ? { ...edit, stale: true } : edit;
 
   const beginQueuedEdit = useCallback(
     (commentId: string) => {
       const entry = queuedMessageQueue?.entries.find(
         (candidate) => candidate.comment.id === commentId,
       );
-      if (!entry?.canEdit || !queuedMessageQueue) return;
-      setQueuedEdit({
-        commentId,
-        body: entry.comment.body,
-        revision: queuedMessageQueue.revision,
-      });
+      if (!entry?.canEdit || !queuedMessageQueue || edit?.commentId === commentId) return;
+      startEdit({ commentId, body: entry.comment.body, revision: queuedMessageQueue.revision });
     },
-    [queuedMessageQueue],
+    [queuedMessageQueue, startEdit, edit?.commentId],
   );
 
   const saveQueuedEdit = useCallback(
@@ -1437,41 +1433,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           payload?.status === 409 &&
           (code === "queued_comment_stale_target" ||
             code === "queued_comment_not_pending");
-        if (stale) {
-          setQueuedEdit((current) =>
-            current?.commentId === commentId
-              ? { ...current, stale: true }
-              : current,
-          );
+        if (stale) settleQueuedEdit(body, { stale: true });
+        // Keep the optimistic lock through navigation. Only a rejected save
+        // (which refreshes the queue and warns the writer) permits a retry.
+        if (payload?.status === 409 && issueId &&
+          (code === "queued_comment_revision_conflict" || code === "queued_comment_stale_queue")) {
+          const latest = queryClient.getQueryData<IssueQueuedCommentQueue>(queryKeys.issues.queuedComments(issueId));
+          const revision = latest?.entries.some(entry => entry.comment.id === commentId && entry.canEdit)
+            ? latest.revision : queuedEdit.revision;
+          // Back may already have mounted a different composer. Publish the
+          // warning and the revision it permits the writer to retry together.
+          settleQueuedEdit(body, { revision, conflict: true });
         }
         throw error;
       }
     },
-    [onAdd, onEditQueuedComment, queuedEdit],
+    [onAdd, onEditQueuedComment, queuedEdit, settleQueuedEdit, issueId, queryClient],
   );
-
-  useEffect(() => {
-    if (!queuedEdit || queuedEdit.stale) return;
-    const targetStillQueued = queuedMessageQueue?.entries.some(
-      (entry) => entry.comment.id === queuedEdit.commentId,
-    );
-    if (!targetStillQueued) {
-      setQueuedEdit((current) =>
-        current ? { ...current, stale: true } : current,
-      );
-    } else if (
-      queuedMessageQueue &&
-      queuedEdit.revision !== queuedMessageQueue.revision
-    ) {
-      // A concurrent reorder/edit refreshes the optimistic-lock token without
-      // replacing the Markdown currently in the editor.
-      setQueuedEdit((current) =>
-        current
-          ? { ...current, revision: queuedMessageQueue.revision }
-          : current,
-      );
-    }
-  }, [queuedEdit, queuedMessageQueue]);
 
   const liveWorkLinks = useMemo(
     () =>
@@ -6972,7 +6950,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     await onDiscardQueuedComment(commentId, revision);
     if (queuedEdit?.commentId === commentId)
-      setQueuedEdit(null);
+      settleQueuedEdit();
   };
   // Fork: a message that waits in the log keeps its actions on the message itself, until the agent has it. The strip still
   // owns the queue: it says what may be done now, with its own guards, and does it (TaskChatQueuedMessages, onRowActions).
@@ -7449,8 +7427,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           mobile={isMobile}
                           draftKey={draftKey}
                           queuedEdit={queuedEdit}
+                          onQueuedEditChange={changeQueuedEdit}
                           onSaveQueuedEdit={saveQueuedEdit}
-                          onCancelQueuedEdit={() => setQueuedEdit(null)}
+                          onCancelQueuedEdit={settleQueuedEdit}
                           pause={composerPause}
                           takeover={composerTakeover}
                           onWelcomeChoicesRevealed={historyRevealed && selectedPendingInput?.kind === "durable"

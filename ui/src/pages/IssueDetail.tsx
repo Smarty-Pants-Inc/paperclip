@@ -3489,7 +3489,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
-            hiddenQueuedCommentIds={hiddenQueuedCommentIds} waitingInLogCommentIds={waitingInLogCommentIds} serverQueueOrder={serverQueueOrder}
+            hiddenQueuedCommentIds={hiddenQueuedCommentIds} waitingInLogCommentIds={waitingInLogCommentIds} serverQueueOrder={authoritativeQueuedCommentQueue ? serverQueueOrder : undefined}
             onRetainedSubmissionChange={setRetainedSubmissionId}
             onRestoreReady={onRestoreReady}
             onEditQueuedComment={editQueuedComment}

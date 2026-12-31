@@ -52,7 +52,7 @@ import {
   type ComposerSendRequest,
 } from "@/lib/composer-draft";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
-import { describeError, errorStatus } from "@/api/errors";
+import { describeError, errorCopy, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
@@ -223,9 +223,10 @@ interface TaskChatComposerProps {
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;
   /** When set, the main composer temporarily edits this queued message. */
-  queuedEdit?: { commentId: string; body: string; stale?: boolean } | null;
+  queuedEdit?: { commentId: string; body: string; stale?: boolean; revision?: string; conflict?: boolean } | null;
+  onQueuedEditChange?: (body: string) => void;
   onSaveQueuedEdit?: (commentId: string, body: string) => Promise<void>;
-  onCancelQueuedEdit?: () => void;
+  onCancelQueuedEdit?: (savedBody?: string) => void;
   pause?: TaskComposerPause | null;
   takeover?: TaskChatComposerTakeover | null;
   onWelcomeChoicesRevealed?: () => void;
@@ -429,6 +430,7 @@ export function TaskChatComposer({
   mobile = false,
   draftKey,
   queuedEdit = null,
+  onQueuedEditChange,
   onSaveQueuedEdit,
   onCancelQueuedEdit,
   pause = null,
@@ -606,6 +608,10 @@ export function TaskChatComposer({
       return;
     }
     setBody(value);
+    if (queuedEdit) {
+      onQueuedEditChange?.(value);
+      return;
+    }
     const pending = pendingDraftRef.current;
     if (!pending || pending.draftKey !== draftKey ||
         loadDraftSubmission(pending.draftKey)?.attemptId !== pending.attemptId) return;
@@ -675,12 +681,17 @@ export function TaskChatComposer({
   }, [takeover?.id]);
   useEffect(() => setTakeoverCollapsed(false), [takeover?.openRequests]);
 
+  // Restore the warning before the new revision can be saved, including
+  // when an earlier composer received the rejection. Typing doesn't reset it.
+  const conflictRevision = queuedEdit?.conflict && !queuedEdit.stale ? queuedEdit.revision : undefined;
+  useLayoutEffect(() => {
+    setActionError(conflictRevision !== undefined ? errorCopy("queued_comment_revision_conflict").body : null);
+  }, [queuedEdit?.commentId, conflictRevision]);
+
   useEffect(() => {
     const previousId = previousQueuedEditIdRef.current;
     const nextEdit = queuedEdit;
     const nextId = nextEdit?.commentId ?? null;
-    // A save error belongs to the edit that produced it.
-    if (previousId !== nextId) setActionError(null);
 
     if (nextEdit && previousId !== nextId) {
       if (!queuedEditBackupRef.current) {
@@ -1360,14 +1371,30 @@ export function TaskChatComposer({
       return;
     }
 
+    // A queued edit is not a new send. Leave the exact text in place through
+    // a failed or slow save, and never restore it into the ordinary draft.
+    if (queuedEdit) {
+      if (!onSaveQueuedEdit) return;
+      submittingRef.current = true;
+      setSubmitting(true);
+      setActionError(null);
+      try {
+        await onSaveQueuedEdit(queuedEdit.commentId, submittedBody);
+        onCancelQueuedEdit?.(submittedBody);
+      } catch (error) {
+        if (mountedTaskKey.current === draftKey && queuedEditRef.current?.commentId === queuedEdit.commentId)
+          setActionError(describeError(error, { action: "save this queued message" }).body);
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+      return;
+    }
+
     const refLines = attachedRefs
       .map((item) => `${isImage(item) ? "!" : ""}[${escapeMarkdownLabel(item.name)}](${item.contentPath})`)
       .join("\n");
-    // A queued edit must preserve the complete Markdown source. Normal sends
-    // keep the longstanding trimmed-body behavior.
-    const fullBody = queuedEdit
-      ? submittedBody
-      : [trimmed, refLines].filter(Boolean).join("\n\n");
+    const fullBody = [trimmed, refLines].filter(Boolean).join("\n\n");
     const hasReassignment =
       showAssignee && assigneeValue !== currentAssigneeValue;
     const reassignment = hasReassignment
@@ -1385,7 +1412,7 @@ export function TaskChatComposer({
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
     }
-    if (draftKey && !queuedEdit) {
+    if (draftKey) {
       if (
         submittedAttachments.some(
           (item) => item.status === "attached" && item.attachmentId,
@@ -1401,7 +1428,7 @@ export function TaskChatComposer({
     editorRef.current?.clear?.();
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setActionError(null);
-    if (!queuedEdit) setInterruptNoticeDraftKey(null);
+    setInterruptNoticeDraftKey(null);
     submittingRef.current = true;
     setSubmitting(true);
     let attemptId: string | null = null;
@@ -1409,20 +1436,6 @@ export function TaskChatComposer({
     let request: ComposerSendRequest | null = null;
     const requestOwner = draftOwner;
     try {
-      if (queuedEdit) {
-        if (!onSaveQueuedEdit) return;
-        setActionError(null);
-        try {
-          await onSaveQueuedEdit(queuedEdit.commentId, fullBody);
-        } catch (error) {
-          // A rejected edit keeps its text below; say why it was not saved.
-          if (mountedTaskKey.current === draftKey && queuedEditRef.current?.commentId === queuedEdit.commentId)
-            setActionError(describeError(error, { action: "save this queued message" }).body);
-          throw error;
-        }
-        onCancelQueuedEdit?.();
-        return;
-      }
       if (sendMode !== workMode && onWorkModeChange) {
         await onWorkModeChange(sendMode);
       }
@@ -1519,7 +1532,7 @@ export function TaskChatComposer({
       }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
-      if (!queuedEdit && classifySendFailure(error) === "rejected")
+      if (classifySendFailure(error) === "rejected")
         setActionError(describeError(error, { action: "send this message" }).body);
       const nextDraft = bodyRef.current;
       // Not delivered, or not known to be: keep it and resend with the same
@@ -2245,7 +2258,7 @@ export function TaskChatComposer({
             {queuedEdit ? (
               <button
                 type="button"
-                onClick={onCancelQueuedEdit}
+                onClick={() => onCancelQueuedEdit?.()}
                 disabled={submitting}
                 className="h-8 shrink-0 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
               >
