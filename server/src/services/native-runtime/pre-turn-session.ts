@@ -543,9 +543,13 @@ export async function carryReplacedSession(db: Db, binding: Required<Source>, re
 export async function replacePinnedSession(db: Db, binding: Required<Source>, userId: string | null, context: Record<string, unknown>,
   goesOn: boolean, undecided: Record<string, unknown> | null) {
   const own = record(context.preTurnRetrySession), pinned = own.receivingRunId === binding.runId && !own.failedStartId && !own.refused;
+  const conditionOf = ({ id, lastRunId, sessionId, driverKind }: Record<string, unknown>) => ({ id, lastRunId, sessionId, driverKind, receivingRunId: binding.runId });
   if (goesOn) {
     // A later try then knows that this start left nothing undecided.
     if (pinned) context.preTurnRetrySession = { ...own, resumes: true };
+    // What is saved now fits, but another record can have come in the place of the one that the message waited for. So that one stays a
+    // condition here too, until a turn is admitted.
+    if (undecided) context.replacesSavedSession ??= conditionOf(undecided);
     return;
   }
   // A next try can be pinned anew, to what is saved by then. The first of its starts says what the message waited for.
@@ -557,8 +561,7 @@ export async function replacePinnedSession(db: Db, binding: Required<Source>, us
   // A start that had already opened the conversation when the server stopped goes on under its pin.
   if (runIds.has(binding.runId) || !runs.some(run => run.actors.some(actor => actor !== null && actor !== userId))) return;
   delete context.preTurnRetrySession;
-  const { id, lastRunId, sessionId, driverKind } = saved;
-  context.replacesSavedSession = { id, lastRunId, sessionId, driverKind, receivingRunId: binding.runId };
+  context.replacesSavedSession = conditionOf(saved);
   context.forceFreshSession = true;
 }
 

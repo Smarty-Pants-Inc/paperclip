@@ -57,7 +57,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
 
   /** The message waits, bound to the saved record: the recovery pass met it before the worker that settled the failed start's files gave
    * its release. That release is the server's own, held here until `workerReleases`. */
-  async function waiting(settings: Settings = "an own secret") {
+  async function waiting(settings: Settings = "an own secret", ownTurnBefore = false) {
     const { db, companyId, agentId, issueId, heartbeat } = t, writer = randomUUID();
     await db.insert(authUsers).values({ id: writer, name: "Writer", email: `${writer}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalId: writer, principalType: "user", status: "active", membershipRole: "owner" });
@@ -97,8 +97,19 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     t.provider.reopenRecordedFolder = true;
     await t.writeMonthOnNextTurn();
     await t.thinkOnNextTurn(THOUGHT);
-    const [first] = await t.wake();
+    let own: typeof agentTaskSessions.$inferSelect | undefined;
+    if (ownTurnBefore) {
+      await post(writer, "comments", { body: "Check January first." });
+      await expect.poll(async () => (await t.runs()).length).toBe(1);
+      const [turn] = await t.drain();
+      expect(turn, turn!.error ?? "the writer's own turn").toMatchObject({ status: "succeeded", responsibleUserId: writer });
+      await savedTurn(turn!);
+      [own] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.taskKey, issueId)));
+      await t.say("Check March.");
+    }
+    const first = (own ? await t.drain() : await t.wake()).at(-1);
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    expect(first!.nativeSessionId).not.toBe((own?.sessionParamsJson as { sessionId?: string } | undefined)?.sessionId);
     await savedTurn(first!);
     if (since) {
       // The rule does not apply yet, so this message still goes on in the saved conversation.
@@ -108,7 +119,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
       expect(turn, turn.error ?? "second turn").toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
       await savedTurn(turn);
     }
-    const turns = since ? 2 : 1;
+    const turns = since || own ? 2 : 1;
     let uploads = 1;
     t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && uploads > 0 && uploads-- > 0;
     await t.say(FIRST, { refreshTools: true });
@@ -157,7 +168,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
       await release();
       await heartbeat.promoteDueScheduledRetries(now);
     };
-    return { first: first!, turns, writer, message, post, saved, pass, release,
+    return { first: first!, own, turns, writer, message, post, saved, pass, release,
       refuseUploads: (count: number) => { uploads = count; },
       async workerReleases() { go.happens(); await Promise.all(work); },
       /** Passes until this run is there, and until it has ended unless it is only to begin. */
@@ -312,10 +323,10 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
       await w.release();
       await t.drain();
     } },
-    "a preparation that the server's end cut off": { reason: "transient_failure_retry", async fail() { await endServerWhilePreparing(); } },
-    "a preparation that ended before it was decided": { reason: "transient_failure_retry", async fail() {
+    "a preparation that the server's end cut off": { reason: "transient_failure_retry", async fail(_w: Waiting) { await endServerWhilePreparing(); } },
+    "a preparation that ended before it was decided": { reason: "transient_failure_retry", async fail(w: Waiting) {
       // So the release before left it: the pin still says what the message waited for, and nothing says what became of it.
-      const run = await endServerWhilePreparing(), { replacesSavedSession: pin, forceFreshSession: _fresh, ...context } = run.contextSnapshot!;
+      const run = await endServerWhilePreparing(w.turns + 1), { replacesSavedSession: pin, forceFreshSession: _fresh, ...context } = run.contextSnapshot!;
       expect(pin).toMatchObject({ receivingRunId: run.id });
       await t.db.update(heartbeatRuns).set({ contextSnapshot: { ...context, preTurnRetrySession: pin } }).where(eq(heartbeatRuns.id, run.id));
     } },
@@ -329,7 +340,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
       return () => t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
     } },
   } satisfies Record<string, { reason: string; fail(w: Waiting): Promise<unknown> }>;
-  async function endServerWhilePreparing() {
+  async function endServerWhilePreparing(index = 2) {
     const other = await t.otherServer(), reached = event(), go = event();
     t.provider.before = async method => {
       if (method !== "environmentAcquireLease" && method !== "environmentResumeLease") return;
@@ -338,7 +349,7 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     };
     void other.releaseWaiting().catch(() => undefined);
     await reached.happened;
-    const run = (await t.runs())[2]!, ended = new Promise(resolve => other.child.once("exit", resolve));
+    const run = (await t.runs())[index]!, ended = new Promise(resolve => other.child.once("exit", resolve));
     expect(run).toMatchObject({ status: "running", runtimeMode: "legacy" });
     other.child.kill("SIGKILL");
     await ended;
@@ -355,6 +366,19 @@ describeEmbeddedPostgres("a message that waits behind a failed start and needs a
     const run = await w.until(4);
     expect(run.contextSnapshot?.wakeReason).toBe(TRIES[way].reason);
     await expectOutcome(w, 4, change === "unchanged", left);
+  }, 240_000);
+
+  // The first try ended before it was decided. Meanwhile the record became the writer's own earlier conversation, which would fit the next one.
+  boxIt("a next try does not go on in another conversation that came in the place of the saved one, though it could", async () => {
+    const w = await waiting("an own secret", true);
+    await TRIES["a preparation that ended before it was decided"].fail(w);
+    await w.workerReleases();
+    const { lastRunId, sessionDisplayId, sessionParamsJson } = w.own!;
+    await t.db.update(agentTaskSessions).set({ lastRunId, sessionDisplayId, sessionParamsJson, updatedAt: new Date() })
+      .where(and(eq(agentTaskSessions.companyId, t.companyId), eq(agentTaskSessions.taskKey, t.issueId)));
+    const left = await w.saved();
+    await w.until(w.turns + 3);
+    await expectOutcome(w, w.turns + 3, false, left);
   }, 240_000);
 
   boxIt("a replacement does not name the message, and is bound to its record all the same", async () => {
