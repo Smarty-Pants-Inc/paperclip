@@ -140,9 +140,14 @@ one answers as it does for a project that does not exist:
   `projects.getWorkspaceForIssue` also asks whether the plugin may read the task.
   `projects.getInstanceSecrets` and `projects.readSnapshots` report it as
   unavailable. `authorization.audit.search` leaves out the project's own rows.
+  It also leaves out the rows of a deleted project, because nothing shows any more
+  whether that project was private.
 - **Writes** — a task or a managed routine cannot be put into it, and its
-  authorization policy cannot be changed or previewed.
-- **Events** — `project.*` events about it are not sent.
+  authorization policy cannot be changed or previewed. If a managed routine's
+  `projectRef` names it, the routine gets the status `missing_refs`. A routine that
+  is already in the project stays there.
+- **Events** — `project.*` events about it are not sent. If the database does not
+  answer the question, the event and those after it wait until it does.
 - **Managed projects** — when a person makes the plugin's own managed project
   private, the plugin gets the status `missing`. Reconcile and reset then change
   nothing and make no second project.
