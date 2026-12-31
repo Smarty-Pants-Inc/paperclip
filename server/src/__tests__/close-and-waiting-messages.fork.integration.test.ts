@@ -9,7 +9,7 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, channels, chatConversations, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
+import { agents, agentWakeupRequests, authUsers, channels, chatConversations, chatMessageLinks, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions,
   principalPermissionGrants } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
@@ -67,6 +67,16 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
   async function goesThrough(answer: { status: number; body: unknown }, status = "done") {
     expect(answer.status, JSON.stringify(answer.body).slice(0, 300)).toBe(200);
     expect((await t.task()).status).toBe(status);
+  }
+  /** The same database, with one step right after the first transaction whose result fits. */
+  function onceSaved(fits: (result: unknown) => boolean, step: () => Promise<void>) {
+    let over = false;
+    const save = t.db.transaction.bind(t.db);
+    return Object.assign(Object.create(t.db) as typeof t.db, { transaction: async (...args: Parameters<typeof save>) => {
+      const result: unknown = await save(...args);
+      if (!over && fits(result)) { over = true; await step(); }
+      return result;
+    } }) as typeof t.db;
   }
   /** X's agent has asked her something on a card, and she answers. Returns the card. */
   async function sheAnswers() {
@@ -386,6 +396,25 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
         expect(await t.hearers(hers)).toEqual([t.worker]);
       } finally { await own.close(); }
     }, 60_000);
+    // The queue has entered the run in its task, and no checkout has followed: a task in review gets none when its run starts. Her message arrives after the
+    // request has checked the task out and before the change is saved. The refusal takes back no more than that request took: the run still works on the task.
+    it("has begun on the task in review, takes it up again and cancels it, and she writes in that moment: the task stays the run's", async () => {
+      await set({ status: "in_review" });
+      const own = await t.realRunOn(t.x, 8_000);
+      try {
+        expect((await request(t.as(own.id)).patch(`/api/issues/${t.x}`).send({ status: "in_progress" })).status).toBe(200);
+        expect(await t.entered()).toEqual({ checkoutRunId: null, executionRunId: own.id });
+        let hers = "";
+        const through = onceSaved(result => Object.hasOwn(Object(result), "checkoutRunId"), async () => { hers = await t.personWrites(); });
+        const answer = await request(t.as(own.id, t.worker, through)).patch(`/api/issues/${t.x}`).send({ status: "cancelled" });
+        expect(hers, "she has written after the request had taken the task").not.toBe("");
+        expect({ status: answer.status, code: answer.body.details?.code }, JSON.stringify(answer.body).slice(0, 300)).toEqual({ status: 409, code: "person_message_waits" });
+        expect((await t.entered()).executionRunId, "the task is still its run's").toBe(own.id);
+        await own.over();
+        expect(await t.listens(hers, 30_000)).toBe(true);
+        expect(await t.hearers(hers)).toEqual([t.worker]);
+      } finally { await own.close(); }
+    }, 60_000);
     // A new blocker lets the start for an answer fail, for good. A message's start goes on.
     it.each(["an answer", "a message"] as const)("adds a blocker while %s waits: an answer refuses it, and she is heard next", async what => {
       const own = await t.realRunOn(t.x, 3_000);
@@ -453,6 +482,35 @@ describe.skipIf(!support.supported)("a run closes a task on which a person's mes
     await expect.poll(async () => (await t.carrying(said.body.id)).length, { timeout: 20_000, interval: 50 }).toBeGreaterThan(0);
     await isRefused(() => byY({ status: "done" }));
     expect(await t.heard(said.body.id)).toBe(true);
+  }, 60_000);
+
+  // The same moment, a little later: her message is saved on the open task, and then a person closes it. That is the last word.
+  it.each(["done", "cancelled"] as const)("a person sets the task to %s right after another person's message is saved: it stays closed", async status => {
+    const second = `person-${randomUUID()}`;
+    await t.db.insert(authUsers).values({ id: second, name: "Second", email: `${second}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalType: "user", principalId: second, status: "active", membershipRole: "admin" });
+    let closed = 0;
+    const through = onceSaved(result => Object.hasOwn(Object(result), "authorUserId"), async () => {
+      closed = (await request(t.asPerson(second)).patch(`/api/issues/${t.x}`).send({ status })).status;
+    });
+    const said = await request(t.asPerson(t.person, through)).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." });
+    expect([said.status, closed], JSON.stringify(said.body)).toEqual([201, 200]);
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    expect((await t.task()).status).toBe(status);
+    expect((await t.runsOf(t.x)).filter(run => ["queued", "running"].includes(run.status)), "nothing starts on the closed task").toEqual([]);
+  }, 60_000);
+  it("a run closes the task just before her message is saved, and a person opens and closes it right after: it stays closed", async () => {
+    let first = 0;
+    const last: number[] = [], save = t.db.transaction.bind(t.db), through = Object.assign(Object.create(t.db) as typeof t.db, { transaction: async (...args: Parameters<typeof save>) => {
+      if (!first) { first = 1; first = (await byY({ status: "done" })).status; }
+      const result: unknown = await save(...args);
+      if (!last.length && Object.hasOwn(Object(result), "authorUserId")) for (const status of ["todo", "done"]) last.push((await request(t.asPerson()).patch(`/api/issues/${t.x}`).send({ status })).status);
+      return result;
+    } });
+    const said = await request(t.asPerson(t.person, through as typeof t.db)).post(`/api/issues/${t.x}/comments`).send({ body: "Please wait, April is missing." });
+    expect([said.status, first, ...last], JSON.stringify(said.body)).toEqual([201, 200, 200, 200]);
+    await new Promise(resolve => setTimeout(resolve, 1_000));
+    expect((await t.task()).status).toBe("done");
   }, 60_000);
 
   // The request takes the free task for its run first. Refused after that, it gives the task back, and what was put off behind that run starts by itself. On a

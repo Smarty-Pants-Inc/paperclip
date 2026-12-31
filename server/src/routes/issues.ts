@@ -395,7 +395,7 @@ import type {
   TaskWatchdogServiceDeps,
   taskWatchdogService,
 } from "../services/task-watchdogs.js";
-import { logger } from "../middleware/logger.js";
+import { contentFreeError, logger } from "../middleware/logger.js";
 import { startTime as httpRequestStartTime } from "pino-http";
 import {
   badRequest,
@@ -483,7 +483,7 @@ import {
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
 } from "../services/issues.js";
-import { assertNoPersonMessageWaits, giveTaskBack, isPersonMessageWaits } from "../services/person-message-waits.fork.js";
+import { assertNoPersonMessageWaits, giveTaskBack, isPersonMessageWaits, savedOnDoneTask } from "../services/person-message-waits.fork.js";
 import {
   loadParentChainWith,
   placeTaskParent,
@@ -6637,7 +6637,7 @@ export function issueRoutes(
   const refuseEarlyWhilePersonWaits = async (issue: Parameters<typeof assertNoPersonMessageWaits>[1], change: Parameters<typeof assertNoPersonMessageWaits>[2], runId: string | null) => {
     await assertNoPersonMessageWaits(db, issue, change, runId).catch((error: unknown) => {
       if (isPersonMessageWaits(error)) throw error;
-      logger.warn({ err: error, issueId: issue.id }, "failed to ask early whether a person's message waits");
+      logger.warn({ err: contentFreeError(error), issueId: issue.id }, "failed to ask early whether a person's message waits");
     });
   };
   /**
@@ -24821,13 +24821,22 @@ export function issueRoutes(
         ]);
         let wakeIssueSnapshot = refetchedWakeIssue ?? currentIssue;
         // Fork: somebody closed the task after this request had read it as open and before the comment was saved. A person's message opens a task that
-        // is done again, here as well. From now on no other run can close it: the comment is saved.
-        if (wakeIssueSnapshot.status === "done" && currentIssue.status !== "done" && shouldImplicitlyMoveCommentedIssueToTodo({
+        // is done again, here as well. Whoever closes it after the comment has the last word: only the close that the comment has found is taken back.
+        const closedBefore = actor.actorType === "user" && !["done", "cancelled"].includes(currentIssue.status) ? savedOnDoneTask.get(comment) : undefined;
+        if (closedBefore && wakeIssueSnapshot.status === "done" && shouldImplicitlyMoveCommentedIssueToTodo({
           issueStatus: "done", conversation: isConversation(wakeIssueSnapshot), assigneeAgentId: wakeIssueSnapshot.assigneeAgentId, actorType: actor.actorType,
           actorId: actor.actorId, actorRunId: actor.runId, checkoutRunId: wakeIssueSnapshot.checkoutRunId, executionRunId: wakeIssueSnapshot.executionRunId,
-        }) && actor.actorType === "user") {
-          const open = await db.transaction(async tx => (await svc.getByIdForUpdate(currentIssue.id, tx))?.status === "done" ? svc.update(currentIssue.id, { status: "todo" }, tx) : null)
-            .catch(err => { logger.warn({ err, issueId: currentIssue.id }, "failed to reopen a task that was closed while a person wrote"); return null; });
+        })) {
+          const { id: issueId, companyId } = currentIssue;
+          const reopen = () => db.transaction(async tx => {
+            const [found] = await tx.select({ status: issueRows.status, completedAt: issueRows.completedAt }).from(issueRows)
+              .where(and(eq(issueRows.id, issueId), eq(issueRows.companyId, companyId))).for("update");
+            if (found?.status !== "done" || found.completedAt?.getTime() !== closedBefore.completedAt?.getTime()) return null;
+            return svc.update(issueId, { status: "todo", companyGuard: companyId }, tx);
+          });
+          const open = await (resumeRequested === true ? withIssueReopenResumeEvidence({ issueId, reopenedFrom: "done", actorType: actor.actorType, actorId: actor.actorId,
+            agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId }, reopen) : reopen())
+            .catch(err => { logger.warn({ err: contentFreeError(err), issueId }, "failed to reopen a task that was closed while a person wrote"); return null; });
           if (open) {
             wakeIssueSnapshot = { ...wakeIssueSnapshot, ...open };
             reopened = true;
@@ -25598,7 +25607,7 @@ export function issueRoutes(
   // Fork: a request that is refused for a person's message gives the task back that it has just taken.
   router.use(async (error: unknown, req: Request, _res: Response, next: NextFunction) => {
     const taken = takenBy.get(req);
-    if (taken && isPersonMessageWaits(error)) await giveTaskBack(db, taken).catch(err => logger.warn({ err, issueId: taken.issueId }, "failed to give a task back after a refusal"));
+    if (taken && isPersonMessageWaits(error)) await giveTaskBack(db, taken).catch(err => logger.warn({ err: contentFreeError(err), issueId: taken.issueId }, "failed to give a task back after a refusal"));
     next(error);
   });
 
