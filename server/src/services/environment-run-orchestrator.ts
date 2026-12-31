@@ -48,6 +48,7 @@ import type {
 import {
   resolveRunnerEnvironmentForRun,
   resolveRunnerReconnectGraceMsForRun,
+  runnerIdleTimeoutOverrideMs,
   runnerLifecycleDefaultNeedsLeaseProbe,
   resolveWarmRunnerIdleTimeoutMsForRun,
 } from "./runner-environment-lifecycle.js";
@@ -722,6 +723,7 @@ export function environmentRunOrchestrator(
     }
 
     // Step 2: Acquire lease
+    const idleOverrideMs = runnerIdleTimeoutOverrideMs(input.adapterConfig);
     const warmRunnerIdleTimeoutMs = resolveWarmRunnerIdleTimeoutMsForRun(
       selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, lifecycleDefaultContext,
     );
@@ -743,7 +745,10 @@ export function environmentRunOrchestrator(
       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
       adapterType: input.adapterType ?? null,
       newRunHarness: newTaskHostRunHarness(environment.driver, input),
-      warmRunnerIdleTimeoutMs,
+      // Plugin tasks hash the resolved environment for placement. Keep this
+      // run's override separate, just like a sandbox provider's warm window.
+      warmRunnerIdleTimeoutMs: environment.driver === "plugin" && environment.config.runnerLifecycleMode === "warm"
+        ? idleOverrideMs : warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
       ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
     };
@@ -864,6 +869,12 @@ export function environmentRunOrchestrator(
       [, executionTransport] = await allSettledOrThrow([activityLogPromise, resolveTransportPromise] as const);
     }
     const preResolvedSandboxConfig = toPreResolvedSandboxTargetConfig(environment);
+    if (preResolvedSandboxConfig && warmRunnerIdleTimeoutMs !== undefined && idleOverrideMs !== undefined) {
+      // Change just the target, not the environment checked against the saved
+      // boot binding. Explicit agent warmth otherwise reads legacy idleTimeoutMs.
+      preResolvedSandboxConfig.runnerIdleTimeoutMs = idleOverrideMs;
+      if (input.adapterConfig?.lifecycleMode === "warm") preResolvedSandboxConfig.runnerLifecycleMode = "warm";
+    }
     return {
       environment, lease: leaseRecord.lease, leaseContext: leaseRecord.leaseContext, executionTransport,
       ...(input.deferActivityLog ? { activityLogPromise } : {}),
