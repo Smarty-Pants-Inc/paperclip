@@ -49,8 +49,9 @@ const { spawn } = require('node:child_process');
 const { appendFileSync, existsSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
+const piExit = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'pi-exit';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  ...(policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
+  ...(piExit || policy || readFileSync(${JSON.stringify(mode)}, 'utf8') === 'accepted-then-failed' ? ['--fail-turn-immediately']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap' ? [] : ['--terminal-result-file', ${JSON.stringify(report)}]),
   '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -58,6 +59,8 @@ const requests = new Map();
 let threadId;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  if (piExit && frame.method === 'turn/completed' && frame.params.turn.status === 'failed')
+    frame.params.turn.error = { message: 'Pi exited unexpectedly (SIGSEGV)' };
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -99,6 +102,7 @@ createInterface({input:process.stdin}).on('line', line => {
     appendFileSync(${JSON.stringify(join(root, "request-order"))}, JSON.stringify(JSON.stringify(params.input ?? []).match(/(?:Earlier|Latest) request from the user, message [a-f0-9-]+:/g) ?? []) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-off-note"))}, String(Number(JSON.stringify(params.input ?? []).includes('was cut off before it finished'))) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-turn"))}, String(JSON.stringify(params.input ?? []).split('The last turn was cut short and may already have taken action.').length - 1) + '\\n');
+    if (piExit) appendFileSync(${JSON.stringify(join(root, "failed-inputs"))}, JSON.stringify(params.input) + '\\n');
     // The provider got the turn and ended before it accepted it.
     if (readFileSync(${JSON.stringify(mode)}, 'utf8') === 'exit-turn') { child.stdin.end(); process.exit(1); }
   }

@@ -1351,6 +1351,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               runId: run.id,
               workspaceFinalizeStatus,
+              piTurnFailed: !!adapterResult.resultJson?.nativePiTurnFailure,
               preserveProviderAttempt: Boolean(nativeWorkspaceSync || remoteWorkspaceAuthority),
             }));
             await dispatchNativeStatusWakeFallback?.({ companyId: run.companyId });
