@@ -33,6 +33,7 @@ import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { InvitesSection } from "@/components/access/InvitesSection";
 import { describeError } from "@/api/errors";
@@ -58,6 +59,7 @@ export function CompanyAccess() {
   // Invites render as a tab of this page; `company.invites` hides just that
   // tab while `company.members` (the route gate) hides the whole page.
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const { short } = useShortMenus();
   const hideInvitesTab = hidesCompanyPage(hiddenSettings, "company.invites");
   const requestedTab = searchParams.get("tab") === "invites" ? "invites" : "members";
   const activeTab = hideInvitesTab ? "members" : requestedTab;
@@ -280,6 +282,10 @@ export function CompanyAccess() {
   const access = membersQuery.data?.access;
   const pendingHumanJoinRequests =
     joinRequestsQuery.data?.filter((request) => request.requestType === "human") ?? [];
+  // The short Settings has no other list of join requests, so agents' requests stand here too.
+  const pendingAgentJoinRequests = short
+    ? joinRequestsQuery.data?.filter((request) => request.requestType === "agent") ?? []
+    : [];
   const joinRequestActionPending =
     approveJoinRequestMutation.isPending || rejectJoinRequestMutation.isPending;
   const activeReassignmentUsers = members.filter(
@@ -296,7 +302,7 @@ export function CompanyAccess() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <ShieldCheck className="h-5 w-5 text-muted-foreground" />
-          <h1 className="text-lg font-semibold">Organization Members</h1>
+          <h1 className="text-lg font-semibold">{short ? "People" : "Organization Members"}</h1>
         </div>
         {hasPluginMembersHeaderAction ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -376,6 +382,26 @@ export function CompanyAccess() {
                 />
               ))}
             </div>
+          </div>
+        ) : null}
+
+        {access?.canApproveJoinRequests && pendingAgentJoinRequests.length > 0 ? (
+          <div className="space-y-3 wrap-anywhere">
+            <h3 className="text-sm font-semibold">Pending agent joins</h3>
+            {pendingAgentJoinRequests.map((request) => (
+              <PendingJoinRequestCard
+                key={request.id}
+                title={request.agentName || "Unknown agent requester"}
+                subtitle={request.capabilities || request.requestIp}
+                context={request.adapterType ?? "Agent join request"}
+                detail={`Submitted ${new Date(request.createdAt).toLocaleString()}`}
+                approveLabel="Approve agent"
+                rejectLabel="Reject agent"
+                disabled={joinRequestActionPending}
+                onApprove={() => approveJoinRequestMutation.mutate(request.id)}
+                onReject={() => rejectJoinRequestMutation.mutate(request.id)}
+              />
+            ))}
           </div>
         ) : null}
 
