@@ -42,7 +42,7 @@ export interface InstanceGeneralSettings {
   reasoningDisplayDefault?: ReasoningDisplay;
   /**
    * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
-   * this server in both directions while it is set; absent or `false` means off.
+   * this server in both directions while it is set. Only shown to instance admins while on.
    */
   primaryAgentLinksStopped?: boolean;
   /** A theme the served page offers; null is the build's own look. */
@@ -196,8 +196,8 @@ export interface InstanceExperimentalSettings {
    */
   enableOwnerInstanceAdmin: boolean;
   /**
-   * Guard for links between a person's primary agents in two companies. Off (absent): no link can be made,
-   * and every link is paused as if the kill switch were on. Present only when on.
+   * Guard for links between a person's primary agents in two companies. When off, no link can be made
+   * and every link is paused. Settings responses include the value only for instance admins.
    */
   enablePrimaryAgentLinks?: boolean;
   /**
