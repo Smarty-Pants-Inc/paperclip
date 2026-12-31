@@ -1,7 +1,7 @@
 /** AFFiNE's editor (BlockSuite, MIT) as a page: our services, our keyboard on phones, our comments. No canvas. */
 import {
   ColorScheme, CommentProviderExtension, DataViewRootUILogic, type EditorElement, effects, type ExtensionType, FeatureFlagService, getInternalStoreExtensions,
-  getInternalViewExtensions, InlineCommentViewExtension, IS_MOBILE, signal, type Store, StoreExtensionManager, ThemeExtensionIdentifier, ViewExtensionManager, VirtualKeyboardProvider,
+  getInternalViewExtensions, InlineCommentViewExtension, IS_MOBILE, nothing, signal, type Store, StoreExtensionManager, ThemeExtensionIdentifier, ViewExtensionManager, VirtualKeyboardProvider,
 } from "smarts-editor";
 
 import type { Comments } from "./comments";
@@ -29,6 +29,23 @@ function tablesLeaveCursorsAlone() {
       before = now;
     });
   };
+}
+
+/**
+ * A picture on another site would be fetched by the browser of everybody who opens the document, and tell that site, or
+ * AFFiNE's own server in between, who reads it. No menu here puts one in, but a document brought over from AFFiNE may
+ * hold some. A card stays without its picture, and a table's cell shows the address in words.
+ * (At our pinned commit: affine/shared/src/adapters/middlewares/proxy.ts, affine/data-view/src/property-presets/image.)
+ */
+const NO_PICTURE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E";
+function cardsAskNobody(store: Store) {
+  store.get<{ buildUrl: (picture: string) => string }>({ identifierName: "StoreExtension", variant: "image-proxy" }).buildUrl = () => NO_PICTURE;
+}
+function cellsAskNobody() {
+  // The editor makes its cells known when it draws its first page, and this comes right after, before a cell is drawn.
+  void customElements.whenDefined("affine-database-image-cell").then(({ prototype }) => {
+    (prototype as { value?: string | null; render(): unknown }).render = function () { return this.value ?? nothing; };
+  });
 }
 
 /** The parts of a line's own editor that this file reaches into, at our pinned commit. */
@@ -73,6 +90,7 @@ export function editorManagers() {
   if (!ready) {
     effects();
     tablesLeaveCursorsAlone();
+    cellsAskNobody();
     managers = { store: new StoreExtensionManager(getInternalStoreExtensions()), view: new ViewExtensionManager(partsHere(getInternalViewExtensions())) };
     managers.view.configure(InlineCommentViewExtension, { enabled: true }); // without this, commented words are not marked
     if (IS_MOBILE) void fitSlashMenu();
@@ -85,6 +103,7 @@ export function editorManagers() {
 export const scheme$ = signal<"light" | "dark">(ColorScheme.Light);
 
 export function makeEditor(store: Store, comments: Comments | null): EditorElement {
+  cardsAskNobody(store);
   const flags = store.get(FeatureFlagService);
   flags.setFlag('enable_mobile_keyboard_toolbar', true);
   flags.setFlag('enable_mobile_linked_doc_menu', true);

@@ -1,6 +1,6 @@
 import "./smarts.css";
 
-import { type Awareness, computed, DocEngineStep, type EditorDoc, effect, IS_MOBILE, nanoid, signal, type Store, TestWorkspace, Text, Y } from "smarts-editor";
+import { type Awareness, computed, DocEngineStep, type EditorDoc, effect, IS_MOBILE, nanoid, type ReadonlySignal, signal, type Store, TestWorkspace, Text, Y } from "smarts-editor";
 
 import { Comments } from "./comments";
 import { Connection } from "./connection";
@@ -46,6 +46,12 @@ function markFloats() {
 const until = (check: () => boolean, on: (look: () => void) => () => void) =>
   check() ? Promise.resolve() : new Promise<void>(done => { const off = on(() => { if (check()) { off(); done(); } }); });
 
+/** Each value a signal gets from now on, not the one it has. */
+const changesOf = (one$: ReadonlySignal<unknown>) => (happened: () => void) => {
+  let now = true;
+  return one$.subscribe(() => { if (now) now = false; else happened(); });
+};
+
 /** The first of these to happen, each listened for from now on. */
 const next = (...listen: ((happened: () => void) => () => void)[]) => new Promise<void>(done => {
   const offs = listen.map(on => on(() => { offs.forEach(off => off()); done(); }));
@@ -54,6 +60,7 @@ const next = (...listen: ((happened: () => void) => () => void)[]) => new Promis
 /**
  * An empty document gets its first lines once, from whoever opens it first; the service lets one page at a time do that.
  * The others don't ask again by the clock: the service tells them when the lines are there, or that it may be their turn.
+ * Whoever was refused because the document was locked just then asks again when their right to write changes.
  */
 async function seedOnce(ws: TestWorkspace, conn: Connection, smart: Smart) {
   for (let failed = 0; !conn.isOver; ) {
@@ -61,7 +68,7 @@ async function seedOnce(ws: TestWorkspace, conn: Connection, smart: Smart) {
     if (!conn.isOpen) { await next(conn.onOpen.bind(conn)); continue; }
     await until(() => conn.may$.peek().write, look => conn.may$.subscribe(() => queueMicrotask(look)));
     // From before the question on, so that no signal falls between its answer and the wait.
-    const signal = next(it => conn.onMessage(msg => { if (msg.t === "seed-changed") it(); }), conn.onOpen.bind(conn));
+    const signal = next(it => conn.onMessage(msg => { if (msg.t === "seed-changed") it(); }), conn.onOpen.bind(conn), changesOf(conn.may$));
     const seed = await conn.request({ t: "seed" }).catch(() => null);
     if (seed?.done) return;
     if (seed ? !seed.granted : !conn.isOpen) { await signal; continue; }
@@ -118,12 +125,23 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     const conn = new Connection(liveAddress(smart.id), user.id);
     conn.may$.value = smart.may;
     offs.push(() => conn.close());
-    conn.onClose(() => {
-      const again = (wait: number) => void setTimeout(() => {
-        if (!conn.isOver && !conn.isOpen) conn.ensureOpen().catch(() => again(Math.min(wait * 2, RETRY_MOST_MS)));
-      }, wait);
-      again(250);
-    });
+    // A live connection that doesn't open never says why. Paperclip does, so it is asked after each try that failed.
+    // Only its own no ends the document. An error, or no answer in time, is neither yes nor no.
+    const askWhy = async () => {
+      try { conn.isStill((await smartsApi.get(smart.id, AbortSignal.timeout(RETRY_MOST_MS))).you.id); }
+      catch (err) { if (err instanceof SmartRefusal && err.ends) conn.end(err.ends, err.message); }
+    };
+    let trying = false;
+    const openAgain = async () => {
+      if (trying) return; // a try that failed closes the connection too
+      trying = true;
+      for (let wait = 250; !conn.isOver && !conn.isOpen; wait = Math.min(wait * 2, RETRY_MOST_MS)) {
+        await new Promise(r => setTimeout(r, wait));
+        if (!conn.isOver) await conn.ensureOpen().catch(askWhy);
+      }
+      trying = false;
+    };
+    conn.onClose(() => void openAgain());
     // Until the document is there its place would be empty. That can take 20 seconds while the service starts again, and nothing says so then.
     shell.wait("One moment", "This document isn’t here yet. It opens by itself as soon as it can.");
 
@@ -164,13 +182,21 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     // What somebody typed and the service hasn't saved stays in this browser, from here until it has.
     const words = new KeptWords(user.id, smart.id);
     const parts = new Map([[ws.doc.guid, ws.doc], [doc.spaceDoc.guid, doc.spaceDoc]]);
-    if (conn.may$.peek().write) for (const [part, data] of await words.left()) if (parts.has(part)) Y.applyUpdate(parts.get(part)!, data, "kept words");
+    const putBack = async () => { for (const [part, data] of await words.left()) if (parts.has(part)) Y.applyUpdate(parts.get(part)!, data, "kept words"); };
+    // Who may only read just now can't send them. They are told, and the words go in once they may write again.
+    const mayWrite = conn.may$.peek().write;
+    if (mayWrite) await putBack();
+    const mustWait = !mayWrite && await words.isWaiting();
     for (const [part, ydoc] of parts) {
       const keep = (data: Uint8Array, _origin: unknown, _doc: Y.Doc, change: Y.Transaction) => { if (change.local) words.keep(part, data); };
       ydoc.on("update", keep);
       offs.push(() => ydoc.off("update", keep));
     }
     offs.push(effect(() => { if (save$.value === "saved") words.saved(); }), () => void words.close());
+    if (mustWait) {
+      let still = true;
+      offs.push(effect(() => { if (still && conn.may$.value.write) { still = false; void putBack(); } }));
+    }
 
     const together = (change: () => void) => source.together([...parts.values()], change);
     const comments = new Comments(ws.doc, store, user, together);
@@ -232,6 +258,7 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
     const live = await shell.open({ user, editor, comments, people$, save$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore });
     if (closed) return;
     offs.push(effect(() => { if (conn.full$.value) shell.say(conn.full$.value, 60_000); }));
+    if (mustWait && !conn.may$.peek().write) shell.say("What you typed here last time isn’t saved yet. This browser keeps it for 30 days. It goes in as soon as you may write here again.", 60_000);
     if (IS_MOBILE) offs.push(keepLineInView(live));
     // The editor picks a cursor colour of its own as it starts; ours comes after.
     setTimeout(() => awareness.setLocalStateField("color", hue(user.id)), 150);

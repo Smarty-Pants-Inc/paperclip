@@ -70,7 +70,7 @@ declare module "smarts-editor" {
     readonly: boolean;
     load(): void;
     addBlock(flavour: string, props: object, parent?: string | null): string;
-    get<T>(service: new () => T): T;
+    get<T>(service: (new () => T) | { identifierName: string; variant: string }): T;
     getAllModels(): BlockModel[];
     getModelById(id: string): BlockModel | null;
     captureSync(): void;

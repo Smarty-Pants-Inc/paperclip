@@ -18,8 +18,9 @@ type Smart = { id: string; key: string; title: string; task: { id: string; ident
 type Tab = Page & {
   /** While it is cut, nothing of a document gets to the server or back. */
   cut: (on: boolean) => Promise<void>;
-  /** What the page has sent over the live connection, by kind. */
+  /** What the page has sent over the live connection, by kind, and what it has got. */
   sent: string[];
+  got: string[];
   /** Keeps this kind of message back from here on, on its way to the server. The returned function lets them go. */
   hold: (kind: string) => () => void;
 };
@@ -133,7 +134,7 @@ async function makeSmart(world: World): Promise<Smart> {
 async function openTab(context: BrowserContext): Promise<Tab> {
   const tab = await context.newPage();
   let cut = false;
-  const sent: string[] = [], held = new Map<string, (() => void)[]>();
+  const sent: string[] = [], got: string[] = [], held = new Map<string, (() => void)[]>();
   const wires = new Set<{ close: () => Promise<void> }>();
   await tab.routeWebSocket(/\/api\/smarts\/[^/]+\/live/, async page => {
     if (cut) return page.close();
@@ -147,9 +148,13 @@ async function openTab(context: BrowserContext): Promise<Tab> {
       if (waiting) waiting.push(send);
       else send();
     });
-    server.onMessage(message => { if (!cut) page.send(message); });
+    server.onMessage(message => {
+      if (cut) return;
+      got.push(String(JSON.parse(String(message)).t));
+      page.send(message);
+    });
   });
-  return Object.assign(tab, { sent, hold: (kind: string) => {
+  return Object.assign(tab, { sent, got, hold: (kind: string) => {
     held.set(kind, []);
     return () => { const waiting = held.get(kind) ?? []; held.delete(kind); waiting.forEach(send => send()); };
   }, cut: async (on: boolean) => {
@@ -166,6 +171,27 @@ const slashMenu = (tab: Page) => tab.locator("affine-slash-menu").locator("icon-
 /** What the document holds, not what the screen shows. */
 const written = (tab: Page) => tab.locator(".smarts .live editor-host").evaluate(host =>
   (host as unknown as { store: { getBlocksByFlavour(kind: string): { model: { text: object } }[] } }).store.getBlocksByFlavour("affine:paragraph").map(block => String(block.model.text)));
+
+/**
+ * The browser has stored every word typed until now. The page writes one turn after another, and what waits goes into
+ * the next one. So whatever was typed is in once three turns, each asked for after the one before, have come and gone.
+ */
+const stored = (tab: Page) => tab.evaluate(async () => {
+  const database = await new Promise<IDBDatabase>((resolve, reject) => {
+    const opening = indexedDB.open("paperclip-smarts");
+    opening.onsuccess = () => resolve(opening.result);
+    opening.onerror = () => reject(opening.error);
+  });
+  for (let turn = 0; turn < 3; turn += 1) {
+    await new Promise<void>((resolve, reject) => {
+      const mine = database.transaction("unsaved", "readwrite");
+      mine.objectStore("unsaved").count();
+      mine.oncomplete = () => resolve();
+      mine.onerror = () => reject(mine.error);
+    });
+  }
+  database.close();
+});
 
 async function openSmart(tab: Page, smart: Smart) {
   await tab.goto(smart.url);
@@ -317,6 +343,7 @@ test("words typed without a connection come back after the tab was closed, and r
   expect(await written(ada)).toEqual(["Before."]);
 
   const context = ben.context();
+  await stored(ben);
   await ben.close();
   const again = await openTab(context);
   await openSmart(again, smart);
@@ -343,26 +370,81 @@ test("words typed without a connection are all kept when the browser's storage i
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
+    const counted = window as unknown as { turns: number };
+    counted.turns = 0;
     const busy = () => {
       const turn = database.transaction("unsaved", "readwrite"), until = performance.now() + 150;
       const again = () => { if (performance.now() < until) turn.objectStore("unsaved").count().onsuccess = again; };
       again();
-      turn.oncomplete = busy;
+      turn.oncomplete = () => { counted.turns += 1; busy(); };
     };
     busy();
   });
+  const turns = () => other.evaluate(() => (window as unknown as { turns: number }).turns);
 
   await toEndOf(ben, lines(ben).last());
   await ben.keyboard.type(` ${typed}`);
   await expect.poll(() => written(ben)).toEqual([`Before. ${typed}`]);
-  const context = ben.context();
-  await ben.waitForTimeout(600); // two such turns, and a little more
+  const context = ben.context(), before = await turns();
+  // The one under way, and two more: the page writes what waits together, so it needs no more than that.
+  await expect.poll(turns, { intervals: [20], timeout: 20_000 }).toBeGreaterThanOrEqual(before + 3);
   await ben.close();
   await other.close();
   const again = await openTab(context);
   await openSmart(again, smart);
   await expect.poll(() => written(again), { timeout: 20_000 }).toEqual([`Before. ${typed}`]);
   await saved(again);
+});
+
+const lock = (world: World, smart: Smart, on: boolean) => ask(world.api, world.origin, "POST", `issues/${smart.task.id}/documents/${smart.key}/${on ? "lock" : "unlock"}`, {});
+
+test("words typed without a connection wait while the document is locked: their author is told, and they go in when it opens again", async ({ world, smart, open }) => {
+  const ada = await open(world.ada), ben = await open(world.ben);
+  await openSmart(ada, smart);
+  await openSmart(ben, smart);
+  await toEndOf(ben, lines(ben).last());
+  await ben.cut(true);
+  await expect(ben.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+  await ben.keyboard.type("Typed on the train.");
+  await expect.poll(() => written(ben)).toEqual(["Typed on the train."]);
+  const context = ben.context();
+  await stored(ben);
+  await ben.close();
+
+  await lock(world, smart, true);
+  const again = await openTab(context);
+  await openSmart(again, smart);
+  await expect(again.getByTestId("smart-save")).toHaveAttribute("data-state", "reading");
+  await expect(again.locator(".smarts .toast")).toContainText("isn’t saved yet");
+  expect(await written(ada)).toEqual([""]);
+  await lock(world, smart, false);
+  for (const tab of [again, ada]) await expect.poll(() => written(tab), { timeout: 20_000 }).toEqual(["Typed on the train."]);
+  await saved(again);
+});
+
+test("a large text on a slow line is saved, and the connection isn't given up meanwhile", async ({ world, smart, open }) => {
+  const count = (tab: Tab, kind: string) => tab.sent.filter(one => one === kind).length;
+  const ada = await open(world.ada), ben = await open(world.ben);
+  await openSmart(ada, smart);
+  await openSmart(ben, smart);
+  await toEndOf(ben, lines(ben).last());
+  await saved(ben);
+  // On such a line everything after the text waits behind it.
+  const text = "All of the old plan. ".repeat(10_000).trim(), arrives = [ben.hold("push"), ben.hold("ping")];
+  ben.sent.length = 0;
+  await ben.evaluate(words => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", words);
+    document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  }, text);
+  await expect.poll(() => count(ben, "push")).toBe(1);
+  // The page asks every 5 seconds whether the line is still there, and gives it 4 to answer. The third time, two answers are late.
+  await expect.poll(() => count(ben, "ping"), { timeout: 30_000 }).toBeGreaterThanOrEqual(3);
+  await expect(ben.getByTestId("smart-save")).toHaveAttribute("data-state", "saving");
+  expect(count(ben, "pull"), "still the same connection").toBe(0);
+  for (const arrive of arrives) arrive();
+  await saved(ben);
+  await expect.poll(async () => (await written(ada)).join("").length, { timeout: 20_000 }).toBe(text.length);
 });
 
 test("words the server never got wait for the person who typed them, also after a sign-out", async ({ world, smart, open }) => {
@@ -448,6 +530,23 @@ test("two people open a new document at the same moment: one of them begins it, 
   release();
 });
 
+test("a new document that is locked for a moment, just as its first page opens, opens once it is unlocked", async ({ world, smart, open }) => {
+  const ada = await open(world.ada);
+  const release = ada.hold("seed");
+  await ada.goto(smart.url);
+  await ada.getByRole("link", { name: `Open ${smart.key}.md` }).first().click();
+  await expect.poll(() => ada.sent.includes("seed")).toBe(true);
+  await lock(world, smart, true);
+  await expect.poll(() => ada.got.includes("may"), { timeout: 20_000 }).toBe(true);
+  release();
+  await expect.poll(() => ada.got.includes("seed")).toBe(true);
+  await lock(world, smart, false);
+  await ready(ada);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("It works.");
+  await saved(ada);
+});
+
 test("the documents' process ends suddenly: an open page loses no word, and a new one says so and opens by itself", async ({ world, smart, open }) => {
   const ada = await open(world.ada), ben = await open(world.ben);
   await openSmart(ben, smart);
@@ -531,6 +630,113 @@ test("who may only read can't write and is told why, and who is removed is out a
   await expect(smartIn(ben)).not.toContainText("For everybody here.");
   expect(await written(ada)).toEqual(["For everybody here."]);
   await ask(world.api, world.origin, "PATCH", `companies/${world.company.id}/members/${ben1.id}`, { status: "active" });
+});
+
+test("who loses access while the connection is down is out too: removed, signed out elsewhere, somebody else signed in, or the document deleted", async ({ world, smart, open, playwright }) => {
+  const closed = async (tab: Tab, why: string) => {
+    await expect(smartIn(tab)).toContainText("This document is closed to you now", { timeout: 15_000 });
+    await expect(smartIn(tab)).toContainText(why);
+    await expect(smartIn(tab)).not.toContainText("For the team only.");
+  };
+  const ada = await open(world.ada), ben = await open(world.ben);
+  await openSmart(ada, smart);
+  await toEndOf(ada, lines(ada).last());
+  await ada.keyboard.type("For the team only.");
+  await saved(ada);
+  await openSmart(ben, smart);
+  await expect.poll(() => written(ben)).toEqual(["For the team only."]);
+
+  // The documents' process ends, and before it is back Ben is removed.
+  const { members } = await ask(world.api, world.origin, "GET", `companies/${world.company.id}/members`);
+  const ben1 = members.find((one: { user?: { email?: string } }) => one.user?.email === world.ben.email);
+  world.endSmartsProcess();
+  await ask(world.api, world.origin, "POST", `companies/${world.company.id}/members/${ben1.id}/archive`, {});
+  try { await closed(ben, "can't open the task"); }
+  finally { await ask(world.api, world.origin, "PATCH", `companies/${world.company.id}/members/${ben1.id}`, { status: "active" }); }
+  await smartsAre(world, "ready");
+  await saved(ada);
+
+  // A sign-in of his own for this browser, which is then ended from elsewhere.
+  const laptop = await open(null);
+  const signIn = (who: Account) => ask(laptop.request, world.origin, "POST", "auth/sign-in/email", { email: who.email, password: who.password });
+  const openAndCut = async () => {
+    await laptop.cut(false);
+    await openSmart(laptop, smart);
+    await laptop.cut(true);
+    await expect(laptop.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+  };
+  await signIn(world.ben);
+  await openAndCut();
+  const elsewhere = await playwright.request.newContext({ storageState: await laptop.context().storageState() });
+  await ask(elsewhere, world.origin, "POST", "auth/sign-out", {});
+  await elsewhere.dispose();
+  await closed(laptop, "You're signed out of Paperclip.");
+  await signIn(world.ben);
+  await openAndCut();
+  await signIn(world.ada);
+  await closed(laptop, "Somebody else has signed in in this browser.");
+
+  await ada.cut(true);
+  await expect(ada.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+  await ask(world.api, world.origin, "DELETE", `issues/${smart.task.id}/documents/${smart.key}`);
+  await closed(ada, "This document doesn't exist");
+});
+
+test("without a connection, and with the database away for a moment, nobody is thrown out", async ({ world, smart, open }) => {
+  const ben = await open(world.ben);
+  await openSmart(ben, smart);
+  await toEndOf(ben, lines(ben).last());
+  await ben.keyboard.type("Before.");
+  await saved(ben);
+  const answers = new Set<number>();
+  ben.on("response", one => { if (new URL(one.url()).pathname === `/api/smarts/${smart.id}`) answers.add(one.status()); });
+  await ben.cut(true);
+  await expect(ben.getByTestId("smart-save")).toHaveAttribute("data-state", "offline");
+  const database = new URL(world.databaseUrl), name = database.pathname.slice(1);
+  database.pathname = "/postgres";
+  const sql = createRequire(path.resolve("packages/db/package.json"))("postgres")(database.href, { max: 1 });
+  try {
+    await sql.unsafe(`alter database "${name}" allow_connections false`);
+    await sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = ${name}`;
+    await ben.keyboard.type(" And meanwhile.");
+    await expect.poll(() => [...answers], { message: "neither yes nor no", timeout: 20_000 }).toContain(503);
+  } finally {
+    await sql.unsafe(`alter database "${name}" allow_connections true`);
+    await sql.end();
+  }
+  await smartsAre(world, "ready");
+  await ben.cut(false);
+  await saved(ben);
+  expect(await written(ben)).toEqual(["Before. And meanwhile."]);
+  expect([...answers].filter(status => ![200, 503].includes(status))).toEqual([]);
+});
+
+test("a card or a table with pictures of another site asks nobody for them", async ({ world, smart, open }) => {
+  const ada = await open(world.ada);
+  const outside: string[] = [];
+  // Whatever would leave is written down and stopped here.
+  await ada.route(url => url.protocol.startsWith("http") && url.origin !== world.origin, route => { outside.push(route.request().url()); return route.abort(); });
+  await openSmart(ada, smart);
+  // No menu here makes them. A document that was brought over from AFFiNE may have them.
+  await ada.locator(".smarts .live editor-host").evaluate(host => {
+    const { store } = host as unknown as { store: { getBlocksByFlavour(kind: string): { model: { id: string } }[]; addBlock(kind: string, props: object, parent: string): string; updateBlock(id: string, props: object): void } };
+    const note = store.getBlocksByFlavour("affine:note")[0]!.model.id, at = "https://pictures.invalid/";
+    store.addBlock("affine:bookmark", { url: `${at}card`, title: "A card", icon: `${at}icon.png`, image: `${at}image.png` }, note);
+    store.addBlock("affine:bookmark", { url: `${at}other`, title: "Another card", icon: `${at}api/worker/image-proxy?url=icon`, image: `${at}api/worker/image-proxy?url=image` }, note);
+    store.addBlock("affine:embed-github", { url: "https://github.com/made-up/thing/pull/1", owner: "made-up", repo: "thing", githubType: "pr", githubId: "1", title: "A change", image: `${at}change.png` }, note);
+    const table = store.addBlock("affine:database", { views: [], columns: [], cells: {} }, note), row = store.addBlock("affine:paragraph", {}, table);
+    store.updateBlock(table, {
+      columns: [{ id: "name", type: "title", name: "Name", data: {} }, { id: "face", type: "image", name: "Face", data: {} }],
+      cells: { [row]: { face: { columnId: "face", value: `${at}face.png` } } },
+      views: [{ id: "all", name: "All", mode: "table", columns: [{ id: "name" }, { id: "face" }], filter: { type: "group", op: "and", conditions: [] }, header: { titleColumn: "name", iconColumn: "face" } }],
+    });
+  });
+  await saved(ada);
+  const pictures = ada.locator(".smarts .live").locator("affine-bookmark, affine-embed-github-block").locator("img");
+  await expect(pictures).toHaveCount(5);
+  await expect.poll(() => pictures.evaluateAll(all => all.every(one => (one as HTMLImageElement).complete))).toBe(true);
+  await expect(ada.locator(".smarts .live affine-database affine-database-image-cell").first()).toHaveText("https://pictures.invalid/face.png");
+  expect(outside).toEqual([]);
 });
 
 test("an older version opens from the history and comes back", async ({ world, smart, open }) => {

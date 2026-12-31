@@ -23,7 +23,7 @@ export function editorServices(editor: EditorElement): ExtensionType[] {
     setEditorMode: (mode: DocMode) => editor.switchEditor(mode),
   };
   return [
-    // No fonts from elsewhere: a document makes no call outside its own origin.
+    // No fonts from elsewhere: a document makes no call outside its own origin (pictures: editor.ts).
     FontConfigExtension([]),
     EditorSettingExtension({ setting$: defaultEditorSetting() }),
     ParseDocUrlExtension({ parseDocUrl: () => undefined }),

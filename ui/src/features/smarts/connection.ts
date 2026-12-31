@@ -16,7 +16,11 @@ export type Ended = { how: "gone" | "deleted" | "off"; say: string };
 
 const HEARTBEAT_MS = 5_000;
 const HEARTBEAT_TIMEOUT_MS = 4_000;
-const PULL_TIMEOUT_MS = 60_000;
+/** A document coming in, or an edit of this many letters going out, may take a slow line longer than a heartbeat. */
+const LARGE = 64 * 1024;
+const LARGE_TIMEOUT_MS = 60_000;
+/** The slowest line on which a large edit still arrives, in letters a millisecond. */
+const SLOWEST = 16;
 
 /** A refused edit: the service's code, and its words for the person. */
 export class Refused extends Error {
@@ -53,7 +57,9 @@ export class Connection {
   private ws: WebSocket | null = null;
   private opening: Promise<void> | null = null;
   private nextId = 1;
-  private pulling = 0;
+  /** Large messages under way, in either direction. */
+  private large = 0;
+  private heardAt = 0;
   private closed = false;
   private heartbeat: ReturnType<typeof setInterval> | undefined;
   private readonly waiting = new Map<number, { resolve: (m: Msg) => void; reject: (e: Error) => void }>();
@@ -75,8 +81,16 @@ export class Connection {
   /** No further try: the document is over, or the page was left. */
   get isOver() { return this.closed || this.ended$.peek() !== null; }
 
-  private end(how: Ended["how"], say: string) {
+  /** The document is over for this person: the service said so, or Paperclip did while there was no connection. */
+  end(how: Ended["how"], say: string) {
     this.ended$.value ??= { how, say };
+  }
+
+  /** Whether whoever is signed in now is the person this page was opened for. What it still holds isn't anybody else's. */
+  isStill(person: string | undefined): boolean {
+    if (person === this.viewer) return true;
+    this.end("gone", "Somebody else has signed in in this browser. Open this document again.");
+    return false;
   }
 
   ensureOpen(): Promise<void> {
@@ -91,10 +105,8 @@ export class Connection {
         if (msg.t === "editing") return void (this.room$.value = msg.on === true);
         if (msg.t === "may") return void (this.may$.value = { read: true, write: msg.write === true, why: msg.why as Why | undefined });
         if (msg.t === "welcome") {
-          if ((msg.user as { id?: string } | undefined)?.id !== this.viewer) {
-            // Someone else has signed in in this browser since. What this page still holds isn't theirs.
+          if (!this.isStill((msg.user as { id?: string } | undefined)?.id)) {
             reject(new Error("signed in as someone else"));
-            this.end("gone", "Somebody else has signed in in this browser. Open this document again.");
             return this.drop("signed in as someone else");
           }
           welcomed = true;
@@ -118,6 +130,7 @@ export class Connection {
         }
       };
       ws.onmessage = ev => {
+        this.heardAt = performance.now();
         let msg: Msg;
         try { msg = JSON.parse(String(ev.data)) as Msg; } catch { return; }
         receive(msg);
@@ -134,9 +147,9 @@ export class Connection {
   private beat(ws: WebSocket) {
     clearInterval(this.heartbeat);
     this.heartbeat = setInterval(() => {
-      // An answer waits behind a document still arriving, which can take longer than this on a slow line.
-      if (this.pulling > 0) return;
-      const late = setTimeout(() => { if (this.ws === ws && this.pulling === 0) this.drop("no heartbeat"); }, HEARTBEAT_TIMEOUT_MS);
+      const asked = performance.now();
+      // The answer waits behind a large message that is still on its way. Anything heard since shows that the line is there.
+      const late = setTimeout(() => { if (this.ws === ws && this.large === 0 && this.heardAt < asked) this.drop("no heartbeat"); }, HEARTBEAT_TIMEOUT_MS);
       this.request({ t: "ping" }).catch(() => {}).finally(() => clearTimeout(late));
     }, HEARTBEAT_MS);
   }
@@ -183,12 +196,16 @@ export class Connection {
     });
   }
 
-  async pull(msg: Msg): Promise<Msg> {
-    this.pulling += 1;
+  pull(msg: Msg): Promise<Msg> {
+    return this.patiently(this.request(msg), LARGE_TIMEOUT_MS);
+  }
+
+  private async patiently(answer: Promise<Msg>, ms: number): Promise<Msg> {
+    this.large += 1;
     const ws = this.ws;
-    const patience = setTimeout(() => { if (this.ws === ws) this.drop("the document did not arrive"); }, PULL_TIMEOUT_MS);
-    try { return await this.request(msg); }
-    finally { clearTimeout(patience); this.pulling -= 1; }
+    const patience = setTimeout(() => { if (this.ws === ws) this.drop("a large message did not arrive"); }, ms);
+    try { return await answer; }
+    finally { clearTimeout(patience); this.large -= 1; }
   }
 
   private expect(id: number) {
@@ -199,8 +216,9 @@ export class Connection {
     if (this.ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("not connected"));
     const id = this.nextId++;
     const answer = this.expect(id);
-    this.ws.send(JSON.stringify({ ...msg, id }));
-    return answer;
+    const text = JSON.stringify({ ...msg, id });
+    this.ws.send(text);
+    return text.length > LARGE ? this.patiently(answer, LARGE_TIMEOUT_MS + text.length / SLOWEST) : answer;
   }
 
   /** Several edits that are saved together or not at all. Each gets its own answer. */

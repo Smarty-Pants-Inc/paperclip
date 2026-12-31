@@ -14,10 +14,16 @@ export type Smart = {
 };
 export type Version = { seq: string; from: string; to: string; edits: number; people: Person[] };
 
+/** What Paperclip's no means for a document that is open. Every other status says nothing about the person. */
+const ENDS: Record<number, "gone" | "off"> = { 401: "gone", 403: "gone", 404: "gone", 409: "off" };
+
 /** A refusal of the documents' service, in its own words. */
 export class SmartRefusal extends Error {
-  constructor(readonly status: number, readonly code: string, words: string) {
-    super(words);
+  /** Set if Paperclip itself said no. A proxy's error page has no words of Paperclip's, and is no answer. */
+  readonly ends: "gone" | "off" | undefined;
+  constructor(readonly status: number, readonly code: string, words: string | undefined) {
+    super(words ?? `That didn’t work (${status}).`);
+    this.ends = words === undefined ? undefined : ENDS[status];
   }
 }
 
@@ -25,13 +31,13 @@ async function call(path: string, init?: RequestInit): Promise<Response> {
   const res = await apiFetch(`/api${path}`, { credentials: "same-origin", ...init });
   if (res.ok) return res;
   const body = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
-  throw new SmartRefusal(res.status, body.code ?? "", body.error ?? `That didn’t work (${res.status}).`);
+  throw new SmartRefusal(res.status, body.code ?? "", body.error);
 }
 
 const at = (id: string, rest = "") => `/smarts/${encodeURIComponent(id)}${rest}`;
 
 export const smartsApi = {
-  get: async (id: string) => (await call(at(id))).json() as Promise<Smart>,
+  get: async (id: string, signal?: AbortSignal) => (await call(at(id), { signal })).json() as Promise<Smart>,
   history: async (id: string) => ((await (await call(at(id, "/history"))).json()) as { versions: Version[] }).versions,
   version: async (id: string, seq: string) => new Uint8Array(await (await call(at(id, `/at/${encodeURIComponent(seq)}`))).arrayBuffer()),
   picture: async (id: string, key: string) => (await call(at(id, `/files/${encodeURIComponent(key)}`))).blob(),

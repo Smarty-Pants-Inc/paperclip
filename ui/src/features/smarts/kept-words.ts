@@ -7,8 +7,8 @@ import { Y } from "smarts-editor";
  *
  * It also outlives a sign-out, as every other only copy of something a person
  * has sent does (`lib/account-browser-data.ts`): it waits for the person who
- * typed it. After 30 days it goes, whoever it belongs to and whether or not
- * its document can still be opened.
+ * typed it. After 30 days it goes, the next time anybody opens a living
+ * document in this browser, whoever it belongs to and whichever document that is.
  */
 const DATABASE = "paperclip-smarts", TABLE = "unsaved";
 const KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -65,14 +65,22 @@ export class KeptWords {
   /** Everything typed until now is saved. What is typed while this waits its turn comes after it, and stays. */
   saved() {
     this.batch = null;
+    const putBack = new Set(this.putBack); // what is put back from here on isn't saved yet
     void this.inTurn(async rows => {
-      for (const row of (await done(rows.index("owner").getAll(this.owner))) as Row[]) if (row.tab === this.tab || this.putBack.has(row.id!)) rows.delete(row.id!);
+      for (const row of (await done(rows.index("owner").getAll(this.owner))) as Row[]) if (row.tab === this.tab || putBack.has(row.id!)) rows.delete(row.id!);
     }, undefined);
   }
 
-  /** What was left behind last time, one edit for each part of the document. */
+  private mine(): Promise<Row[]> {
+    return this.inTurn(async rows => (await done(rows.index("owner").getAll(this.owner))) as Row[], []);
+  }
+
+  /** Whether something was left behind last time. */
+  async isWaiting() { return (await this.mine()).length > 0; }
+
+  /** What was left behind last time, one edit for each part of the document. It is taken as put back into the page. */
   async left(): Promise<Map<string, Uint8Array>> {
-    const all = await this.inTurn(async rows => (await done(rows.index("owner").getAll(this.owner))) as Row[], []);
+    const all = await this.mine();
     const parts = new Map<string, Uint8Array[]>();
     for (const row of all) this.putBack.add(row.id!);
     for (const row of all) parts.set(row.doc, [...(parts.get(row.doc) ?? []), row.data]);
