@@ -1365,28 +1365,31 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         const fenced = await svc.fenceClosedWorkspaceDestruction({
           workspaceId: id,
           capturedGeneration,
-          destroy: async () => {
-            if (readRemoteWorkspaceAuthority(workspace.metadata)) return svc.cleanupRemoteStorage(workspace);
+          destroy: async (assertHeld) => {
+            if (readRemoteWorkspaceAuthority(workspace.metadata)) return svc.cleanupRemoteStorage(workspace, assertHeld);
             await environmentRuntime.destroyReusableSandboxLeases({
+              assertHeld,
               companyId: existing.companyId,
               executionWorkspaceId: existing.id,
               failureReason: "execution_workspace_closed",
             });
             await stopRuntimeServicesForExecutionWorkspace({
-              db,
+              db, assertHeld,
               executionWorkspaceId: existing.id,
               workspaceCwd: existing.cwd,
             });
             if (workspace.providerType === "plugin") {
-              await removePluginWorkspace(db, opts.pluginWorkerManager, workspace, readiness.git?.headSha ?? null);
+              await removePluginWorkspace(db, opts.pluginWorkerManager, workspace, readiness.git?.headSha ?? null, undefined, undefined, assertHeld);
               return { cleaned: true, warnings: [] };
             }
             return cleanupExecutionWorkspaceArtifacts({
+              assertHeld,
               workspace: existing,
               projectWorkspace,
               teardownCommand: configForCleanup?.teardownCommand ?? projectPolicy?.workspaceStrategy?.teardownCommand ?? null,
               cleanupCommand: configForCleanup?.cleanupCommand ?? null,
               recorder: workspaceOperationsSvc.createRecorder({
+                beforeRun: assertHeld,
                 companyId: existing.companyId,
                 executionWorkspaceId: existing.id,
               }),
