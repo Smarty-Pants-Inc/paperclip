@@ -644,6 +644,13 @@ export class ToolGatewayHttpError extends Error {
   }
 }
 
+/** Only a live call can receive the current block. Keep the text out of HTTP error messages and audit details. */
+export class RunInstructionsChanged extends ToolGatewayHttpError {
+  constructor(readonly connectionId: string, readonly instructions: string) {
+    super(409, "Connection instructions changed", "connection_instructions_changed");
+  }
+}
+
 /** Repeated discovery rows are one tool; conflicting bindings stay ambiguous. */
 export function deduplicateToolDescriptors(tools: readonly ToolGatewayDescriptor[]): ToolGatewayDescriptor[] {
   const unique = new Map<string, ToolGatewayDescriptor>();
@@ -675,7 +682,8 @@ type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
   | { runTarget: RunToolBinding & {
-      ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void;
+      ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string;
+      refreshedInstructions?: ReadonlyMap<string, string>; onResolved?: (tool: ToolGatewayDescriptor) => void;
       /** A background read cannot initiate an approval on the person's behalf. */
       allowOnly?: true;
     }; tool?: string }
@@ -15529,11 +15537,6 @@ export function createToolGatewayService(
         try {
           const { tool: verifiedTool, digest } = await verifyRunTool(session, input.runTarget, input.signal, input);
           runDigest = digest;
-          const required = verifiedTool.requiredInstructions;
-          if (required && !deliveredConnectionInstructions(input.runTarget.deliveredInstructions ?? "", required)) {
-            throw new ToolGatewayHttpError(409, "Continue with updated connection instructions before calling this action.",
-              "connection_instructions_changed", { digest: hashToolValue(required) });
-          }
           if (input.tool !== undefined && verifiedTool.name !== input.tool) {
             throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
           }
@@ -15541,6 +15544,25 @@ export function createToolGatewayService(
           input.runTarget.onResolved?.(tool);
           if (tool.connectionId !== verifiedTool.connectionId || tool.catalogEntryId !== verifiedTool.catalogEntryId) {
             throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+          }
+          const required = verifiedTool.requiredInstructions;
+          const refreshed = input.runTarget.refreshedInstructions;
+          const latest = tool.connectionId ? refreshed?.get(tool.connectionId) : undefined;
+          if (required && (latest !== undefined
+            ? latest !== required
+            : !deliveredConnectionInstructions(input.runTarget.deliveredInstructions ?? "", required))) {
+            // Invocation candidates already have a grant, but their per-tool policy is checked later.
+            // Check it without spending a call before disclosing any guidance.
+            if (refreshed && tool.connectionId) {
+              const parameters = await governedToolArguments(session, tool, input.parameters ?? {});
+              const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }));
+              if (!decision.allowed && decision.decision !== "require_approval") {
+                throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+              }
+              throw new RunInstructionsChanged(tool.connectionId, required);
+            }
+            throw new ToolGatewayHttpError(409, "Continue with updated connection instructions before calling this action.",
+              "connection_instructions_changed", { digest: hashToolValue(required) });
           }
         } catch (error) {
           if (error instanceof ToolGatewayHttpError) await writeAudit({

@@ -84,7 +84,6 @@ import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
-import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
@@ -1165,11 +1164,6 @@ export class PaperclipRunnerToolAuthority {
       try {
         result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
       } catch (error) {
-        if (error instanceof ToolGatewayHttpError && error.reasonCode === "connection_instructions_changed"
-            && typeof error.details.digest === "string" && this.binding.enqueueWakeup) {
-          await this.#queueConnectionRefresh(error.details.digest);
-          throw new Error("Connection instructions changed. A continuation with updated instructions is queued. Finish independent work, then yield.");
-        }
         throw formatAssignedToolGatewayError(error);
       }
       const presentation = this.binding.assignedToolResultPresentation;
