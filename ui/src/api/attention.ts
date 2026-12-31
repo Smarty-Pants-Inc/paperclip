@@ -24,7 +24,10 @@ export const attentionApi = {
     requestOptions
       ? api.get<AttentionSummary>(`/companies/${companyId}/attention/summary`, requestOptions)
       : api.get<AttentionSummary>(`/companies/${companyId}/attention/summary`),
-  taskIndex: (companyId: string) => api.get<AttentionTaskIndex>(`/companies/${companyId}/attention/tasks`),
+  taskIndex: (companyId: string, requestOptions?: RequestOptions) =>
+    requestOptions
+      ? api.get<AttentionTaskIndex>(`/companies/${companyId}/attention/tasks`, requestOptions)
+      : api.get<AttentionTaskIndex>(`/companies/${companyId}/attention/tasks`),
   runHistory: (companyId: string, before?: { at: string; id: string }) => {
     const query = before ? `?${new URLSearchParams(before)}` : "";
     return api.get<AttentionRunHistoryEntry[]>(`/companies/${companyId}/attention/run-history${query}`);

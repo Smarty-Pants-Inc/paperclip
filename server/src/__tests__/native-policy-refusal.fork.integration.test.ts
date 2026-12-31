@@ -4,9 +4,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
+import { chatTaskHandoffs, issueRelations, issueThreadInteractions, workAssessments, agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
   issues, issueTreeHolds, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
-import { attentionService } from "../services/attention.js";
+import { attentionService, invalidateAttentionSummaryCache } from "../services/attention.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
@@ -249,5 +249,108 @@ describeEmbeddedPostgres("a provider refused a task turn", () => {
     const feed = await attentionService(db).list(companyId, { userId, view: "all" });
     expect(feed.items.filter(item => item.subject.id === issueId && item.sourceKind === "blocker_attention" &&
       item.dedupKey.startsWith("blocked-owner:"))).toMatchObject([{ whyNow: task!.unblockDescriptor?.action }]);
+
+    if (scenario !== "policy") return;
+
+    // Exercise the actual refusal receipt above. A second task waits on this
+    // one, so the owner and the terminal blocker are one badge obligation.
+    const setting = "PAPERCLIP_REFUSED_TASK_CARD_DELAY_COMPANY_IDS";
+    const first = decision.appliedAt!.getTime();
+    const hour = first + 60 * 60_000;
+    const both = ["blocked-owner", "blocker"];
+    const change = (values: Partial<typeof issues.$inferInsert>) =>
+      db.update(issues).set(values).where(eq(issues.id, issueId));
+    const waitingId = randomUUID(), questionId = randomUUID();
+    await db.insert(issues).values({ companyId, id: waitingId, title: "Assemble the report", status: "blocked",
+      createdByAgentId: agentId, assigneeAgentId: agentId, responsibleUserId: userId, blockedTransitionAt: new Date() });
+    await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: waitingId, type: "blocks" });
+
+    const check = async (at: number, placement: "mine" | "company" | "closed", extra = 0) => {
+      const svc = attentionService(db, { now: () => at });
+      const deadline = placement === "company" ? new Date(hour).toISOString() : undefined;
+      const badge = (placement === "mine" ? 1 : 0) + extra;
+      for (const view of ["mine", "company"] as const) {
+        const page = await svc.list(companyId, { userId, view });
+        const cards = page.items.filter(item => item.subject.id === issueId && item.sourceKind === "blocker_attention");
+        expect.soft(cards.map(item => item.dedupKey.split(":")[0]).sort(), view).toEqual(view === placement ? both : []);
+        if (extra && view === "mine") {
+          expect.soft(page.items.some(item => item.sourceKind === "issue_thread_interaction" && item.subject.id === questionId)).toBe(true);
+        }
+        expect.soft(page.deskBadgeCount).toBe(badge);
+        expect.soft(page.nextSnoozeAt).toBe(deadline);
+      }
+      const summary = await svc.summary(companyId, { userId });
+      expect.soft(summary.deskBadgeCount).toBe(badge);
+      expect.soft(summary.nextSnoozeAt).toBe(deadline);
+    };
+    const before = async (placement: "mine" | "company" | "closed", extra = 0) => {
+      // Direct fixture writes don't publish the normal invalidation events.
+      invalidateAttentionSummaryCache(db, companyId);
+      await check(hour - 60_000, placement, extra);
+    };
+    vi.stubEnv(setting, companyId);
+    await before("mine"); // A person made it.
+    await change({ createdByUserId: null, createdByAgentId: agentId, originKind: "routine_execution" });
+    await before("mine");
+    await change({ originKind: "manual" });
+    const otherCompany = randomUUID();
+    await db.insert(companies).values({ id: otherCompany, name: "Other", issuePrefix: "OTH" });
+    for (const off of [undefined, "", otherCompany]) {
+      vi.stubEnv(setting, off);
+      await before("mine");
+    }
+    vi.stubEnv(setting, ` , ${otherCompany}, ${companyId} `);
+    await change({ unblockDescriptor: board });
+    await before("mine");
+    await change({ unblockDescriptor: { owner: { userId }, action: task!.unblockDescriptor!.action } });
+    await before("mine");
+    await change({ unblockDescriptor: task!.unblockDescriptor });
+    await db.update(statusDecisions).set({ applicationState: "proposed" }).where(eq(statusDecisions.id, decision.id));
+    await before("mine");
+    await db.update(statusDecisions).set({ applicationState: "applied" }).where(eq(statusDecisions.id, decision.id));
+    await before("company");
+    await check(hour + 1, "mine");
+
+    // A second refusal, fifty minutes later, must not buy a second hour.
+    const later = new Date(first + 50 * 60_000);
+    const [assessment] = await db.select().from(workAssessments).where(eq(workAssessments.id, decision.assessmentId));
+    const assessmentId = randomUUID();
+    await db.insert(workAssessments).values({ ...assessment!, id: assessmentId, inputDigest: randomUUID(), createdAt: later });
+    const again = { owner: "board" as const, action: "The provider declined the second turn." };
+    await db.insert(statusDecisions).values({ ...decision, id: randomUUID(), assessmentId, decisionVersion: decision.decisionVersion + 1,
+      decisionDigest: randomUUID(), createdAt: later, appliedAt: later, decisionJson: { ...decision.decisionJson, unblockDescriptor: again } });
+    await change({ blockedTransitionAt: later, unblockDescriptor: again });
+    await before("company");
+    // Cross the boundary inside the summary cache TTL, without invalidation.
+    invalidateAttentionSummaryCache(db, companyId);
+    await check(hour - 1, "company");
+    await check(hour, "mine");
+
+    // The agent finished its chat turn after handing off a part. The
+    // in-progress parent has no live run and waits for that part.
+    const [chat] = await db.insert(issues).values({ companyId, title: "Report chat", status: "in_progress",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", createdByUserId: userId }).returning();
+    const [parent] = await db.insert(issues).values({ companyId, title: "Report", status: "in_progress",
+      createdByAgentId: agentId, assigneeAgentId: agentId, responsibleUserId: userId }).returning();
+    await db.insert(chatTaskHandoffs).values({ companyId, agentId, taskId: parent!.id, conversationId: chat!.id, sessionGeneration: 0 });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
+      nativeIssueId: parent!.id, finishedAt: new Date(first), resultJson: { reportedWorkDisposition: "yielded" } });
+    await change({ parentId: parent!.id });
+    await before("company");
+    await check(hour + 1, "mine");
+    await change({ parentId: null });
+
+    // An independent question on the waiter is personal throughout.
+    await db.insert(issueThreadInteractions).values({ id: questionId, companyId, issueId: waitingId, createdByAgentId: agentId, addresseeUserId: userId,
+      kind: "ask_user_questions", payload: { version: 1, questions: [{ id: "q", prompt: "Which month?",
+        selectionMode: "single", options: [{ id: "jan", label: "January" }] }] } });
+    await before("company", 1);
+    await check(hour + 1, "mine", 1);
+    // Resolving the dependency releases the waiter. Leaving it blocked
+    // with no cause would create its own unrelated stalled card.
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, waitingId));
+    await change({ status: "done", unblockDescriptor: null });
+    await before("closed", 1);
+    await check(hour + 1, "closed", 1);
   });
 });

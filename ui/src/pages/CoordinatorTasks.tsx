@@ -10,7 +10,7 @@ import { ListChecks, SearchX } from "lucide-react";
 import { accessApi } from "@/api/access";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { companyLabelsQuery } from "@/lib/company-labels-query";
-import { attentionApi } from "@/api/attention";
+import { attentionTasksQuery } from "@/lib/attention-query";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { EmptyState } from "@/components/EmptyState";
@@ -32,7 +32,7 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSha
 import { collectLiveIssueIds } from "@/lib/liveIssueIds";
 import { formatUserLabel } from "@/lib/assignees";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
-import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
+import { useAttentionDeadline } from "@/hooks/useAttentionDeadline";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedParams, writeIssueUpdatedParams, type IssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
@@ -169,8 +169,8 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     getNextPageParam: (last, _pages, offset) => last.hasNextPage ? offset + pageSize : undefined,
     enabled: !!companyId && !needsAttention && (!archivedView || !!userId),
   });
-  const attention = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
-    queryFn: () => attentionApi.taskIndex(companyId!), enabled: !!companyId && !!userId && needsAttention });
+  const attention = useQuery({ ...attentionTasksQuery(companyId!, userId), enabled: !!companyId && !!userId && needsAttention });
+  useAttentionDeadline(companyId, userId, needsAttention ? attention.data : undefined, attention.dataUpdatedAt);
   // Resolve every pending task in bounded index batches, including tasks outside
   // the first list page. Keep full task enrichment out of the collection read.
   const attentionScope = JSON.stringify([companyId, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, originKind, includeBlockedBy]);
