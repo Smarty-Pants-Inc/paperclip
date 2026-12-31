@@ -85,7 +85,8 @@ export function registerScheduledWork(
   return { routines, monitors, timers, coordination };
 }
 
-function timerLeadership() {
+export function timerLeadership() {
+  if (!crossProcessWorkEnabled()) return "leader";
   const { self, peers } = readRunControllerReadiness();
   if (!self) return "unready";
   if (peers.some(peer => peer.epoch < self.epoch

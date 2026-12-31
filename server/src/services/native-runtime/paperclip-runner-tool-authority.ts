@@ -63,6 +63,7 @@ import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_S
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { bookWakeWhen } from "../issue-monitor-wake-when.fork.js";
+import { attachGitHubWatches, bookGitHubWatches } from "../github-wake.fork.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor, validateMonitorDates } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { ownCardInstruction } from "../answer-first-cards.fork.js";
@@ -4432,10 +4433,10 @@ export class PaperclipRunnerToolAuthority {
           !["in_progress", "in_review"].includes(target.status)) {
         throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
       }
-      return { target, actor };
+      return { target, actor, trusted: taskTrust.kind === "standard" && runTrust.kind === "standard" };
     };
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
-      const { target, actor } = await authorizeTarget(tx, context);
+      const { target, actor, trusted } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
       // Keep the durable receipt in the existing run ledger, without a new table.
       // A connection-data deletion keeps an earlier run's receipt only under the hash of its key, without its input.
@@ -4462,8 +4463,10 @@ export class PaperclipRunnerToolAuthority {
       }
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
       validateMonitorDates(input.monitor);
-      const booking = await bookWakeWhen(tx, actor, target.companyId, input.monitor);
+      const booking = await bookWakeWhen(tx, actor, target.companyId, input.monitor,
+        names => bookGitHubWatches(this.db, target, names, trusted));
       const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
+      attachGitHubWatches(target, patch, booking.github ?? null);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyStatusCardIssueChange(tx, this.binding.companyId);
       const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() })
