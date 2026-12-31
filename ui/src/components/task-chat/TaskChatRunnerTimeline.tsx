@@ -4,7 +4,7 @@ import { useNativeRunReasoning } from "@/components/transcript/useNativeRunReaso
 import { useFinishedInlineReasoning } from "./reasoning-display";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { Terminal } from "lucide-react";
-import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity } from "./TaskChatRunnerActivityGroup";
+import { ActivityDisclosureButton, CompletedActivityLabel, ExpandedActivity, foldReadRuns, foldShownActivities, HistoryRows } from "./TaskChatRunnerActivityGroup";
 import { TaskChatExpansionState, ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { taskChatAuthoredEventSeq } from "./TaskChatAnswerPlacement";
@@ -23,6 +23,12 @@ function callName(item: Activity): string | undefined {
   if (item.kind === "protocol" && item.surface === "provider_activity" && item.family === "tool_execution") {
     return item.details.find(detail => detail.label === "Name")?.value || item.title;
   }
+}
+
+/** Ours: here each call keeps its row, except look-ups in a row, which are one. */
+function lookupRows(activities: Activity[]) {
+  return foldReadRuns(activities).flatMap(row => row.kind === "reads"
+    ? row.items.map((item, index) => ({ kind: "single" as const, item: item as Activity, index })) : [row]);
 }
 
 function commandLabel(count: number, name: string | null | undefined, checks: boolean) {
@@ -183,6 +189,7 @@ function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expande
   const fold = completed && Boolean(label);
   const single = names.length === 1 || (!names.length && activities.length === 1);
   const historyMessage = history?.message;
+  const drawn = new Map(foldShownActivities(activities, full).map(item => [item.id, item]));
   if (!rows.length && !fold) return null;
   return (
     <div className="flex min-w-0 flex-col gap-2" data-testid="task-chat-turn-timeline" data-work-disclosure={fold ? "" : undefined}>
@@ -200,8 +207,10 @@ function RunnerWorkFold({ turnId, rows, completed, history, renderChild, expande
             {(fold || inlineFragment) && row.kind === "activity_phase" ? <>
               {row.interstitial && <TaskChatMessageBody item={row.interstitial} testId="task-chat-phase-interstitial" />}
               {expanded && (!inlineFragment || row.items.length > 0) && <ol className="flex min-w-0 flex-col gap-1 pl-2" aria-label="Activity history">
-                {row.items.map(item => <ExpandedActivity key={item.id} item={item} active={false}
-                  showDetails={!full && single && (Boolean(callName(item)) || activities.length === 1)} />)}
+                {lookupRows(row.items.flatMap(item => drawn.get(item.id) ?? [])).map(entry => entry.kind === "single"
+                  ? <ExpandedActivity key={entry.item.id} item={entry.item} active={false}
+                      showDetails={!full && single && (Boolean(callName(entry.item)) || activities.length === 1)} />
+                  : <HistoryRows key={entry.items[0]!.id} rows={[entry]} live={() => false} />)}
               </ol>}
             </> : renderChild(row)}
           </div>
