@@ -1190,6 +1190,7 @@ export function environmentRoutes(
       config: await normalizeEnvironmentConfigForPersistence({
         db,
         operation: "create",
+        applyProviderDefaults: true,
         companyId,
         environmentName: req.body.name,
         driver: req.body.driver,
@@ -1355,6 +1356,8 @@ export function environmentRoutes(
         ? {
             config: await normalizeEnvironmentConfigForPersistence({
               db,
+              // Another driver starts a new config. The same driver edits the saved one, which stays as it is.
+              applyProviderDefaults: nextDriver !== existing.driver,
               companyId: companyIdForSecrets!,
               environmentName: nextName,
               driver: nextDriver,
