@@ -26,7 +26,7 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
   it.each(["idle", "first wait", "peer claim", "peer claim then restart scan",
     "first wait names the turn before", "peer claim then restart scan names the turn before",
     "names the turn before on another server", "names a later turn", "names a turn of another conversation",
-    "stopped, names the turn before",
+    "stopped, names the turn before", "stopped after it opened the session", "stopped after its turn was dispatched",
     "other owner", "successor starting", "new work", "replaced",
     "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"] as const)(
     "allows only close commands while an untouched follow-up waits for this owner: %s", async scenario => {
@@ -89,9 +89,13 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
           await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: id, phase: "observed" });
           await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId: id,
             retryAt: new Date(), waitingForOwner });
-          // A person stopped the follow-up, and the task still points at it: it waits for nothing any more.
-          if (scenario === "stopped, names the turn before") await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
-          else if (!scenario.startsWith("first wait")) {
+          // A person stopped the follow-up, and the task still points at it: it waits for nothing any more. When it never had the session,
+          // the save is still this owner's: refused, the owner could never close, and the next message would wait behind it.
+          if (scenario.startsWith("stopped")) {
+            if (scenario === "stopped after it opened the session") await db.insert(heartbeatRunEvents).values({ companyId, runId: id, agentId, seq: 1, eventType: "session.resumed" });
+            await db.update(heartbeatRuns).set({ status: "cancelled",
+              ...(scenario === "stopped after its turn was dispatched" ? { resultJson: { firstTurnDispatchCommitted: true } } : {}) }).where(eq(heartbeatRuns.id, id));
+          } else if (!scenario.startsWith("first wait")) {
             const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "peer", runIds: [id] });
             expect(claim).toMatchObject({ runId: id, attempt: 0 });
             const scanned = scenario !== "peer claim" && scenario !== "new work";
@@ -126,7 +130,7 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
         const before = (await loadNativeRunnerCheckpoint(db, binding))!;
         authority.queueCommand(scenario === "new work" ? "turn.start" : "runner.drain", {}, "idle-close");
         if (["other owner", "names the turn before on another server", "names a later turn", "names a turn of another conversation",
-          "stopped, names the turn before", "successor starting", "new work", "replaced",
+          "stopped after it opened the session", "stopped after its turn was dispatched", "successor starting", "new work", "replaced",
           "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"].includes(scenario)) {
           await expect(authority.flushCheckpoint()).rejects.toThrow("native_runner_checkpoint_owner_lost");
           expect((await loadNativeRunnerCheckpoint(db, binding))!.records).toEqual(before.records);

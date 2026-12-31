@@ -13,6 +13,7 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { warmHolderStartWait } from "./warm-holder-request.fork.js";
 
 const WORDS = "Can you look at April as well?";
 
@@ -30,8 +31,11 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     stopSignals = async () => { await signals.stop(); await coordinator.stop(); };
     await signals.ready();
   });
+  // These are the waits of a run whose start did not get the session in its first seconds.
+  const startWait = warmHolderStartWait.ms;
+  beforeEach(() => { warmHolderStartWait.ms = 0; });
   const crossProcessWork = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
-  afterEach(async () => { vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcessWork); await stopSignals?.(); await t?.close(); });
+  afterEach(async () => { warmHolderStartWait.ms = startWait; vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcessWork); await stopSignals?.(); await t?.close(); });
 
   /** One turn on the other server, which keeps the session warm. Then a comment starts a run here, and it waits. */
   async function commentWaits(status: "in_progress" | "blocked", dependency: boolean) {

@@ -19,12 +19,15 @@ import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { registerProviderTraceRetentionWork } from "../provider-trace-retention-work.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
+import { warmHolderStartWait } from "./warm-holder-request.fork.js";
 
 const WORDS = "Can you look at April as well?";
 
 describeEmbeddedPostgres("a waiting run that ends while the other server closes its session", () => {
+  const startWait = warmHolderStartWait.ms;
   // Hooks run in list order: close the warm sessions before nativeRestartFixture closes the database.
   afterEach(async () => {
+    warmHolderStartWait.ms = startWait;
     for (const worker of workers.splice(0)) await worker.stop();
     await stopSignals?.();
     await t?.close();
@@ -85,6 +88,8 @@ describeEmbeddedPostgres("a waiting run that ends while the other server closes 
       if (input[1] === "environmentStopLease") stops.push(await closed(first!.id));
       return call(...input);
     };
+    // This run did not get the session in the first seconds of its start.
+    warmHolderStartWait.ms = 0;
     await t.say(WORDS);
     await startWorkers();
     await expect.poll(async () => {
@@ -112,9 +117,11 @@ describeEmbeddedPostgres("a waiting run that ends while the other server closes 
     expect(t.boxes.size).toBe(1);
   }, 260_000);
 
-  boxIt("answers a message written right after the Stop", async () => {
+  boxIt.each([["waits for the session once it has prepared", 0], ["asks for the session as it starts", startWait]])(
+    "answers a message written right after the Stop, whose run %s", async (_when, wait) => {
     const { first, second, stops } = await commentWaits();
     expect(await api(person()).post(`/api/heartbeat-runs/${second.id}/cancel`).send({})).toMatchObject({ status: 200 });
+    warmHolderStartWait.ms = wait;
     await t.say("And May.");
     await expect.poll(() => closed(first.id), { timeout: 40_000, interval: 100 }).toBe(true);
     // The other server's own word gives the sandbox back, not the next look at it 30 seconds later.
@@ -122,5 +129,8 @@ describeEmbeddedPostgres("a waiting run that ends while the other server closes 
     expect(stops).not.toContain(false);
     const opens = await t.opens();
     expect(opens.slice(1), "the same conversation").toEqual([{ event: "resume", thread: opens[0]!.thread }]);
+    // The stopped run's sandbox was given back in the same moment. The next run has it, and keeps it to its end.
+    await expect.poll(async () => (await t.runs())[2]?.status, { timeout: 20_000, interval: 100 }).toBe("succeeded");
+    expect(t.boxes.size).toBe(1);
   }, 260_000);
 });

@@ -37,6 +37,7 @@ import { registerQueuedRunDispatchWork, registerRunDispatchWork, registerSchedul
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
+import { waitForWarmHolder } from "./native-runtime/warm-holder-request.fork.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
@@ -4013,6 +4014,12 @@ export function heartbeatService(
       }));
       let preparedWorkspace;
       try {
+        // Fork: this start goes on in the saved conversation. Another server that still holds it closes it now, before this run touches
+        // the box that server's Runner is in. A claimed retry or recovery asked when it was claimed.
+        if (issueId && preparedSession.taskSessionForRun?.lastRunId && preparedSession.taskResumeSessionId && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery) {
+          const held = { lastRunId: preparedSession.taskSessionForRun.lastRunId, sessionId: preparedSession.taskResumeSessionId };
+          await timePreparation("wait_warm_settled", () => waitForWarmHolder(db, { ...run, issueId }, held, executionControl.controller.signal));
+        }
         executionControl.controller.signal.throwIfAborted();
         preparedWorkspace = await prepareWorkspace();
       } catch (error) {

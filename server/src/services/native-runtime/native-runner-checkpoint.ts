@@ -343,6 +343,13 @@ export async function validateNativeRunnerCheckpointOwner(
             .where(eq(nativeRunFinalizations.runId, heartbeatRuns.id))))) : [];
     const [unstartedSuccessor] = !successor && !preparingSuccessor && !waitingSuccessor && task?.executionRunId && task.executionRunId !== owner.runId
       ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId) : [];
+    // Fork: that run was stopped before it did anything with this session. The Stop may have taken it off its task since the task
+    // was read, and another run can be named there now: that one is judged as any successor is.
+    if (unstartedSuccessor?.status === "cancelled") {
+      const [now] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+        .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId)));
+      if (now?.executionRunId && now.executionRunId !== task!.executionRunId) return validateNativeRunnerCheckpointOwner(tx, owner, owned, newWork);
+    }
     // Fork: a newer start of the task that runs another conversation writes nothing of this one, and its own save has a place
     // of its own. The settled owner's last turn may still be saved while that start is at work, or when it is over. Not beside a
     // start that no server holds: anybody can still take it up.
@@ -442,12 +449,12 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
     notExists(tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, successorRunId),
       inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES])))));
-  const admitted = and(eq(nativeRunFinalizations.companyId, owner.companyId), eq(nativeRunFinalizations.issueId, owner.issueId),
-    or(eq(nativeRunFinalizations.attempt, 0), untouchedRetryPastFirstAttempt), isNull(nativeRunFinalizations.resultId),
-    eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, owner.issueId),
+  const ofThisConversation = and(eq(nativeRunFinalizations.companyId, owner.companyId), eq(nativeRunFinalizations.issueId, owner.issueId),
+    isNull(nativeRunFinalizations.resultId), eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, owner.issueId),
     sql`${heartbeatRuns.nativeSessionId} = (select source.native_session_id from heartbeat_runs source
       where source.id = ${owner.runId} and source.company_id = ${owner.companyId})`,
-    or(noProcess, sql`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' = ${owner.runId}`),
+    or(noProcess, sql`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId' = ${owner.runId}`));
+  const admitted = and(ofThisConversation, or(eq(nativeRunFinalizations.attempt, 0), untouchedRetryPastFirstAttempt),
     or(
       and(eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.leaseOwner),
         isNull(nativeRunFinalizations.leaseExpiresAt), isNull(nativeRunFinalizations.failureCode),
@@ -469,15 +476,24 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
         claimIndex === history.length - 1 ? waitsOnlyForOwner(claimWait) : namesOwner(claimWait),
       ) : undefined,
     ));
-  return tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
+  // Fork: a Stop can end the successor while this save waits for its row. One that was still preparing, or was in its first attempt
+  // at this conversation, and that dispatched no turn, opened no session, saved nothing and has no process, never took this owner's
+  // session. It never will either, because a turn is only dispatched for a run that is at work: the state is still this owner's to save.
+  const stopped = and(eq(heartbeatRuns.status, "cancelled"), sql`${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' is null`,
+    coordinator ? and(ofThisConversation, eq(nativeRunFinalizations.attempt, 0))
+      : and(isNull(nativeRunFinalizations.runId), eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.issueId, owner.issueId), noProcess),
+    notExists(tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, successorRunId),
+      inArray(heartbeatRunEvents.eventType, [...NATIVE_SESSION_PROVIDER_EVENT_TYPES])))));
+  return tx.select({ runId: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
     .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(
-      eq(heartbeatRuns.id, successorRunId), eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.id, successorRunId), eq(heartbeatRuns.companyId, owner.companyId),
       notExists(tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, successorRunId)))),
       notExists(tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
         eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, successorRunId),
         isNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES])))),
-      coordinator ? admitted : preparing,
+      or(stopped, and(eq(heartbeatRuns.status, "running"), coordinator ? admitted : preparing)),
     ));
 }
 
