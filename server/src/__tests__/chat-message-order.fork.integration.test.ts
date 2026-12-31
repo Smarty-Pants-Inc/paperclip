@@ -324,15 +324,15 @@ if (process.argv[2] === "--report-server") {
         : change === "edit" ? [words[5], words[1], words[2]] : [words[0], words[2]]);
     }, 120_000);
 
-    it("a live Queue holds later text and the board predicts the hold", async () => {
+    it("a later text joins the running reply although one was put aside with Queue, and the board says so", async () => {
       const finish = hold(0);
       await start(); await send("Prepare the garden."); const live = await turn(0);
       await send(words[0]!, live.run);
       const board = await queue();
       await send(words[1]!); await look(); finish();
-      expect(await settled()).toEqual([[""], [words[0]], [words[1]]]);
-      expect(board.sendWouldSteer).toBe(false);
-      expect(board.entries[0].automaticHold).toBe("next_run");
+      expect(await settled()).toEqual([["", words[1]], [words[0]]]);
+      expect(board.sendWouldSteer).toBe(true);
+      expect(board.entries[0].automaticHold ?? null).toBe(null);
     }, 120_000);
 
     it("Pause and Resume respect the /new session between saved messages", async () => {

@@ -393,8 +393,7 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
     ordinary: sql<boolean>`${w.idempotencyKey} = 'conversation-comment:' || ${c.id}::text and ${c.authorType} = 'user'
       and ${w.requestedByActorType} = 'user' and ${w.requestedByActorId} = ${c.authorUserId}
       and (${w.runId} is not null or ${w.payload}#>'{_paperclipWakeContext,wakeCommentIds}' = jsonb_build_array(${c.id}))`,
-    held: sql<boolean>`${w.status} = 'deferred_issue_execution' and (${c.createdAt} < ${activeRun.createdAt.toISOString()}::timestamptz
-      or ${c.chatDeliveryIntent} is not null)`,
+    held: sql<boolean>`${w.status} = 'deferred_issue_execution' and ${c.createdAt} < ${activeRun.createdAt.toISOString()}::timestamptz`,
   }).from(w).leftJoin(c, and(eq(c.companyId, issue.companyId), eq(c.issueId, issue.id), isNull(c.deletedAt),
     sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
