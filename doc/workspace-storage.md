@@ -243,8 +243,9 @@ objects outside the workspace, or a link inside Git storage.
 
 A full capture checks every Git repository in its private copy before it reports
 success: `git fsck --connectivity-only` for the history, `git index-pack
---verify` for each pack, and a hash of each loose object. What passed is named by
-a digest of its content, and the server keeps those digests as
+--verify` for each pack, and a hash of each loose object. The checks run one
+after the other beside the writing of the archive, which is removed if one of them
+fails. What passed is named by a digest of its content, and the server keeps those digests as
 `metadata.gitCheck` of the snapshot, in the transaction that commits it. The next
 capture gets the record of its parent snapshot as an argument:
 

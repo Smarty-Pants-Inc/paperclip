@@ -119,7 +119,23 @@ export async function workspaceArchive(input: {
     fail(`unsupported_git_setting: ${repositoryField(repo)} key=${settingName(key)} reason=${reason}`);
   const failGitFile = (repo: string, file: string, reason: string): never =>
     fail(`unsupported_git_setting: ${repositoryField(repo)} file=objects/${gitFileName(file)} reason=${reason}`);
-  const check = () => input.signal?.throwIfAborted();
+  // Git's checks of the finished copies run beside the rest of a capture, one after the other in their usual order: a
+  // walk through a history keeps one processor busy, and reading the workspace another. The first failure ends the
+  // capture at its next step with that check's own error, and an archive counts only after the last check has passed.
+  let gitChecks: Promise<void> = Promise.resolve(), gitCheckFailure: { error: unknown } | undefined;
+  const checkBeside = (repo: string, work: () => Promise<void>) => {
+    gitChecks = gitChecks.then(() => gitCheckFailure ? undefined : work()).catch((error: unknown) => {
+      gitCheckFailure ??= { error: error instanceof Error ? Object.assign(error, { repository: repositoryField(repo) }) : error };
+    });
+  };
+  // Why a capture failed, once no check of it runs any more: the first check that failed counts, also for whatever it cut off
+  // elsewhere. Whoever asks Git again after that (refuseUnreadable) gets Git's answer and not this failure.
+  const endGitChecks = async (error: unknown) => {
+    const first = gitCheckFailure ?? { error };
+    gitCheckFailure = first; await gitChecks; gitCheckFailure = undefined;
+    return first.error;
+  };
+  const check = () => { input.signal?.throwIfAborted(); if (gitCheckFailure) throw gitCheckFailure.error; };
   const deadline = typeof input.timeoutMs === "number" && Number.isSafeInteger(input.timeoutMs) && input.timeoutMs > 0
     ? Date.now() + input.timeoutMs : undefined;
   const gitTimeoutMs = () => deadline === undefined ? 300_000 : Math.max(1_000, deadline - Date.now());
@@ -969,7 +985,7 @@ export async function workspaceArchive(input: {
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
         if (!singlePass) {
-          await verifyGitObjects(restoredRepo);
+          checkBeside(repo, () => verifyGitObjects(restoredRepo));
           if (await signature(repo) !== gitSignatures.get(relative)) failChanged("git_copy", "signature", relative);
         }
       }
@@ -1097,8 +1113,9 @@ export async function workspaceArchive(input: {
       for (const relative of singlePass ? [] : repositories) {
         if (await signature(path.join(root, relative)) !== gitSignatures.get(relative)) failChanged("git_recheck", "signature", relative);
       }
-      if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
+      await gitChecks; check();
+      if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       // The receipt that carries this record holds 16 KiB. What doesn't fit is left out, smallest packs first, and is
       // checked again at the next save. Without the source checks of a full capture there is no record.
       const states = [...gitStates].slice(0, 150);
@@ -1107,7 +1124,8 @@ export async function workspaceArchive(input: {
       return { schema: compress ? compressedSchema : schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length,
         ...(gitCheckRuns.repositories ? { gitCheckRuns, ...(states.length || packs.length ? { gitCheck: { schema: gitCheckSchema, states, packs } } : {}) } : {}) };
     } catch (error) {
-      return await refuseUnreadable(error, reading);
+      // A capture that fails elsewhere starts no further check, and the running one ends before its copy is removed.
+      return await refuseUnreadable(await endGitChecks(error), reading);
     } finally {
       if (archiveCreated && !completed) await fs.rm(input.archivePath, { force: true });
       await fs.rm(scratch, { recursive: true, force: true });

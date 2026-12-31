@@ -19,7 +19,7 @@ import { withMaintenanceProvider } from "../__tests__/helpers/maintenance/server
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
-import { workspaceArchive } from "./remote-workspace-snapshot-archive.js";
+import { remoteWorkspaceArchiveScript, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 
 const exec = promisify(execFile);
@@ -340,8 +340,34 @@ describe.skipIf(process.platform === "win32")("the Git checks of a save", () => 
     await expect(next.save({ boundary: "damaged" })).rejects.toThrow(/^remote_workspace_/);
   }, 120_000);
 
+  it("run beside the writing of the archive, which doesn't outlive a check that fails late", async () => {
+    const root = path.join(directory, randomUUID()), scratch = path.join(directory, randomUUID()), helper = path.join(directory, `${randomUUID()}.cjs`);
+    await fs.mkdir(root); await fs.mkdir(scratch); await repository(root);
+    await fs.writeFile(helper, remoteWorkspaceArchiveScript());
+    // A history check that ends only once the archive has bytes, and then with the given exit code. It gives up after a minute.
+    const realGit = (await exec("which", ["git"])).stdout.trim();
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = fsck ]; then
+    tries=0
+    while [ ! -s "$ARCHIVE" ]; do tries=$((tries + 1)); [ "$tries" -gt 600 ] && exit 99; sleep 0.1; done
+    [ "$CHECK_EXIT" = 0 ] || exit "$CHECK_EXIT"
+  fi
+done
+exec "${realGit}" "$@"
+`, { mode: 0o755 });
+    const capture = async (checkExit: number) => {
+      const archive = path.join(directory, `${randomUUID()}.pcws`);
+      const outcome = await exec(process.execPath, [helper, "capture", root, archive], { env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, TMPDIR: scratch,
+        ARCHIVE: archive, CHECK_EXIT: String(checkExit) } }).then(({ stdout }) => JSON.parse(stdout).gitCheckRuns, (error: { stderr: string }) => error.stderr);
+      return { outcome, archived: await fs.access(archive).then(() => true, () => false), scratch: await fs.readdir(scratch) };
+    };
+    expect(await capture(0)).toEqual({ outcome: EVERYTHING, archived: true, scratch: [] });
+    expect(await capture(3)).toEqual({ outcome: "remote_workspace_archive_git_repository_unreadable: repo=.", archived: false, scratch: [] });
+  }, 120_000);
+
   it("know an index in every form that Git writes, and check one split over two files each time", async () => {
-    const helper = path.join(directory, `${randomUUID()}.cjs`), { remoteWorkspaceArchiveScript } = await import("./remote-workspace-snapshot-archive.js");
+    const helper = path.join(directory, `${randomUUID()}.cjs`);
     await fs.writeFile(helper, remoteWorkspaceArchiveScript());
     const capture = async (root: string, checked?: { states: string[]; packs: string[] }) => {
       const archivePath = path.join(directory, `${randomUUID()}.pcws`);
