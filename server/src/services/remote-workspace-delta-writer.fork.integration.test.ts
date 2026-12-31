@@ -272,10 +272,13 @@ describe("a save that keeps only what has changed", () => {
   }, 240_000);
 
   describe("whose base the store has lost", () => {
-    it.each([["is gone", true], ["is gone", false], ["is cut short", true]] as const)("is whole, and the loss goes on record (the base %s, a change in the folder: %s)", async (how, change) => {
+    it.each([["is gone", true], ["is gone", false], ["is cut short", true], ["is damaged at its full length", true], ["is damaged at its full length", false]] as const)("is whole, and the loss goes on record (the base %s, a change in the folder: %s)", async (how, change) => {
       const work = await wholeSaved(); await turn(work);
       const stored = await object(work.base.id);
-      if (how === "is gone") await stored.remove(); else await stored.write((await stored.read()).subarray(0, 1_000_000));
+      if (how === "is gone") await stored.remove();
+      else if (how === "is cut short") await stored.write((await stored.read()).subarray(0, 1_000_000));
+      // One bit in the middle of the large file. A start would find it, and nothing before that.
+      else { const bytes = await stored.read(); bytes[bytes.length >> 1]! ^= 1; await stored.write(bytes); }
       const next = await turn(work, change ? undefined : async () => undefined);
       expect(next).toMatchObject({ ...WHOLE, unchanged: false });
       expect(await missing(work)).toEqual([expect.objectContaining({ snapshotId: work.base.id, objectKey: work.base.objectKey, setAside: false })]);
@@ -283,11 +286,28 @@ describe("a save that keeps only what has changed", () => {
       expect(await turn(work)).toMatchObject(small(next.id));
     }, 180_000);
 
-    it("is whole when the base's list is damaged in the store, though it has its length", async () => {
+    it("is whole when the base's list is damaged in the store, though it has its length and nothing says what the store called it", async () => {
       const work = await wholeSaved(); await turn(work);
+      await db.update(snapshots).set({ metadata: sql`${snapshots.metadata} - 'storeMark'` }).where(eq(snapshots.id, work.base.id));
       const stored = await object(work.base.id), bytes = await stored.read(); bytes[200]! ^= 1; await stored.write(bytes);
       const next = await turn(work); expect(next).toMatchObject(WHOLE); await opens(work);
     }, 120_000);
+
+    it("reads a base once that the store calls by another name than before, and goes on with it when its bytes are the same", async () => {
+      const work = await wholeSaved(), mark = async () => (await save(work.base.id)).metadata!.storeMark, own = await mark();
+      expect(own).toBe(`"${createHash("md5").update(await (await object(work.base.id)).read()).digest("hex")}"`);
+      /** How often the store is asked for bytes of the base during one turn. */
+      const reads = async () => {
+        let asked = 0; store.onRequest = ({ method, key }) => { if (method === "GET" && key === work.base.objectKey) asked++; };
+        try { expect(await turn(work)).toMatchObject(small(work.base.id)); return asked; } finally { store.onRequest = undefined; }
+      };
+      const usual = await reads();
+      // As after a move into another store.
+      await db.update(snapshots).set({ metadata: sql`${snapshots.metadata} || '{"storeMark": "another"}'::jsonb` }).where(eq(snapshots.id, work.base.id));
+      expect(await reads()).toBeGreaterThan(usual); expect(await mark()).toBe(own);
+      expect(await reads()).toBe(usual);
+      expect(await missing(work)).toEqual([]); await opens(work);
+    }, 180_000);
 
     it("starts over whole when the base goes while the save is being uploaded, with the folder of the first moment", async () => {
       const work = await wholeSaved(); let before: Record<string, string> = {}, kept = "";

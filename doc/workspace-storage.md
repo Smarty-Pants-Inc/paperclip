@@ -713,8 +713,8 @@ such saves. After the first one, don't go back to a build that doesn't.
 - The base is the workspace's newest whole save. It is committed, is within the two
   limits above, has more than 1 MB of files, and has the folder's size on its row. So it
   was made after the setting was turned on for the folder.
-- The store has the base now, at its recorded length. If it doesn't answer within 15
-  seconds, the save is whole.
+- The store has the base now, at its recorded length and not written again since. If it
+  doesn't answer within 15 seconds, the save is whole.
 - The delta before this one was under a quarter of the base.
 - The sandbox still holds the list of exactly that base, in
   `.paperclip-runtime/workspace-save-base/list.json`. A new sandbox has none.
@@ -736,6 +736,15 @@ after a second question, goes on record as `workspace.snapshot_missing` in the c
 activity log, and as an error in the server log. That also happens when nothing in the
 folder has changed. After such a start over, the next save is whole once more, because the
 sandbox still holds the list of the old base.
+
+**A base that was written again.** `metadata.storeMark` of a save is what the store called its
+object when it was written (the ETag). The question about the length brings the present name
+along, so the comparison costs no further request. Another name means that the bytes were
+written again since. Then the server reads the base once: if they are the same, as after a move
+to another store, the row gets the new name and the base stays in use. If they aren't, the base
+counts as lost, although its length is right. A save without a mark, written before this, goes
+by the length alone. A byte that goes bad inside the store without a new name isn't noticed
+here; only a start or a comparison reads all of a base.
 
 **Nothing has changed** goes by the list's digest when the last save is a delta, and only
 while the store has its base. The list holds every file's hash.
