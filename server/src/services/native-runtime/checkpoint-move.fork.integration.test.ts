@@ -1,0 +1,213 @@
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { eq, sql } from "drizzle-orm";
+import { afterEach, describe, expect, it } from "vitest";
+import { agents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
+import { objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
+
+type Entry = { companyId: string; runId: string; contentSha256: string };
+type Point = "upload" | "download";
+describe("manual checkpoint movement", () => {
+  const fixture = nativeRestartFixture();
+  let t: Awaited<ReturnType<typeof sandboxConversation>>;
+  let intercept: ((point: Point, key: string) => Promise<void>) | undefined;
+  const store = objectStorage(fixture, {
+    beforePutReply: async key => { if (key.includes("/runner-checkpoints/")) await intercept?.("upload", key); },
+    beforeGet: async key => { if (key.includes("/runner-checkpoints/")) await intercept?.("download", key); },
+  });
+  afterEach(async () => { intercept = undefined; await t?.close(); });
+
+  function launch(...args: string[]) {
+    const child = spawn(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"),
+      resolve(import.meta.dirname, "../../../scripts/checkpoint-files.ts"), ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", b => { output += b; });
+    child.stderr.on("data", b => { output += b; });
+    const done = new Promise<{ code: number | null; signal: string | null; output: string }>((ok, fail) => {
+      child.once("error", fail);
+      child.once("close", (code, signal) => ok({ code, signal, output }));
+    });
+    return { child, done };
+  }
+  async function move(entries: Entry[], apply = true) {
+    const manifest = join(fixture.current.runtimeRoot, randomUUID() + ".json");
+    await writeFile(manifest, JSON.stringify(entries));
+    return launch("move", t.companyId, "--archive-check", manifest, ...apply ? ["--apply"] : []);
+  }
+  // Independent encoding of every column, taken from the pre-move copy,
+  // including the header. The product never issues its own archive proof.
+  async function comparison(id: string): Promise<Entry> {
+    const rows = await t.db.execute<{company: string; issue: string; id: string; part: string; stamp: string; payload: string}>(sql`
+      select company_id as company, issue_id as issue, run_id as id, part,
+        to_char(updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US') as stamp, material::text as payload
+      from native_runner_checkpoints where run_id=${id}::uuid order by part collate "C"`);
+    const hash = createHash("sha256");
+    for (const r of rows) hash.update(JSON.stringify([r.company, r.issue, r.id, r.part, r.stamp, r.payload]) + "\n");
+    return { companyId: t.companyId, runId: id, contentSha256: hash.digest("hex") };
+  }
+  async function close(id: string, task: string) {
+    await t.db.execute(sql`update issues set status='done', completed_at=now()-interval '4 days' where id=${task}::uuid`);
+    await t.db.execute(sql`update heartbeat_runs set finished_at=now()-interval '4 days' where id=${id}::uuid`);
+  }
+  async function saved(server: Awaited<ReturnType<typeof t.startController>>, task: string) {
+    // A per-turn controller cannot retain an idle warm writer. Do not
+    // synthesize a closure receipt for a controller that did not give one.
+    await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"lifecycleMode":"per_turn"}'::jsonb` })
+      .where(eq(agents.id,t.agentId));
+    const first = await server.wake(task);
+    expect(first.status).toBe("succeeded");
+    expect(await server.pause()).toMatchObject({ failed: 0 });
+    await close(first.id, task);
+    return comparison(first.id);
+  }
+  const parts = async (id: string) => (await t.db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
+    .where(eq(nativeRunnerCheckpoints.runId, id))).map(r => r.part).sort();
+
+  it("previews without writes, refuses a different digest, and resumes ten independently checked conversations", async () => {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController(), entries: Entry[] = [], tasks: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const task = i ? randomUUID() : t.issueId;
+      if (i) await t.db.insert(issues).values({ id: task, companyId: t.companyId, title: "Check a month", status: "in_progress",
+        priority: "medium", assigneeAgentId: t.agentId, responsibleUserId: t.owner, createdByUserId: t.owner });
+      entries.push(await saved(server, task));
+      tasks.push(task);
+    }
+    const original = await t.turns();
+    const dry = await launch("dry", t.companyId).done;
+    expect(dry.output).toContain('"eligible":10');
+    expect((await (await move(entries, false)).done).code).toBe(0);
+    expect(store.snapshot().requests.some(r => r.path.includes("runner-checkpoints/"))).toBe(false);
+    const bad = { ...entries[0]!, contentSha256: "0".repeat(64) };
+    const rejected = await (await move([bad, ...entries.slice(1)])).done;
+    expect(rejected.code).toBe(1);
+    expect(rejected.output).toContain(bad.runId + " archive comparison mismatch");
+    expect(await comparison(bad.runId)).toEqual(entries[0]);
+    const accepted = await (await move([entries[0]!])).done;
+    expect(accepted.code, accepted.output).toBe(0);
+    for (const entry of entries) expect(await parts(entry.runId)).toEqual(["header","moved"]);
+    for (const [i, task] of tasks.entries()) {
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, task));
+      expect((await server.wake(task)).status).toBe("succeeded");
+      expect((await t.turns()).at(-1)).toMatchObject({ thread: original[i]!.thread, before: 1 });
+      expect(await comparison(entries[i]!.runId)).toEqual(entries[i]);
+      await server.pause();
+    }
+  }, 600_000);
+
+  it("survives sender termination, a later save, reopening and deletion while storage is busy", async () => {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController();
+    const entry = await saved(server, t.issueId);
+    const { runId } = entry;
+    const pause = async (point: Point) => {
+      let ready!: () => void, resume!: () => void;
+      const seen = new Promise<void>(accept => { ready = accept; });
+      const go = new Promise<void>(accept => { resume = accept; });
+      intercept = async at => { if (at === point) { ready(); await go; } };
+      const job = await move([await comparison(runId)]);
+      await Promise.race([seen, job.done.then(out => { throw new Error("ended before " + point + ": " + out.output); })]);
+      return { ...job, resume };
+    };
+    for (const point of ["upload", "download"] as const) {
+      const job = await pause(point);
+      try {
+        job.child.kill("SIGKILL");
+        expect((await job.done).signal).toBe("SIGKILL");
+      } finally { job.resume(); }
+      expect(await comparison(runId)).toEqual(entry);
+    }
+
+    // Hold an INSERT after the DELETE in the final transaction. Loss of
+    // the client must roll the entire swap back, never expose either half.
+    intercept = undefined;
+    await t.db.execute(sql`create function block_checkpoint_marker() returns trigger language plpgsql as $$
+      begin perform pg_advisory_xact_lock(17138, 33123); return new; end $$`);
+    await t.db.execute(sql`create trigger hold_marker before insert on native_runner_checkpoints
+      for each row when (new.part='moved') execute function block_checkpoint_marker()`);
+    try {
+      await t.db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(17138, 33123)`);
+        const job = await move([entry]);
+        try {
+          await expect.poll(async () => (await t.db.execute(sql`select 1 from pg_locks
+            where locktype='advisory' and classid=17138 and objid=33123 and not granted`)).length,
+            { timeout: 90_000, interval: 50 }).toBe(1);
+          expect(await comparison(runId)).toEqual(entry);
+        } finally { job.child.kill("SIGKILL"); await job.done; }
+      });
+    } finally {
+      await t.db.execute(sql`drop trigger hold_marker on native_runner_checkpoints`);
+      await t.db.execute(sql`drop function block_checkpoint_marker()`);
+    }
+    expect(await comparison(runId)).toEqual(entry);
+
+    const rewrite = await pause("download");
+    try {
+      await t.db.execute(sql`update native_runner_checkpoints set updated_at=updated_at+interval '1 microsecond'
+        where run_id=${runId}::uuid and part<>'header'`);
+    } finally { rewrite.resume(); }
+    expect((await rewrite.done).code).toBe(1);
+    const latest = await comparison(runId);
+    expect(latest).not.toEqual(entry);
+    const reopen = await pause("download");
+    try { await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId)); }
+    finally { reopen.resume(); }
+    expect((await reopen.done).code).toBe(1);
+    expect(await comparison(runId)).toEqual(latest);
+    await close(runId, t.issueId);
+    const deletion = await pause("upload");
+    try {
+      await t.db.transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout='2s'`);
+        await tx.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, runId));
+      });
+    } finally { deletion.resume(); }
+    expect((await deletion.done).code).toBe(1);
+    expect(await parts(runId)).toEqual([]);
+  }, 600_000);
+
+  it("refuses an unproved recovery or a late writer, then moves only the original closed, settled snapshot", async () => {
+    t = await sandboxConversation(fixture);
+    const server = await t.startController();
+    const entry = await saved(server, t.issueId);
+    const { runId } = entry;
+    const [source] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect((source!.runnerProfileJson!.nativeExecutionInput as any).session.lifecyclePolicy.mode).toBe("per_turn");
+    await t.db.execute(sql`update heartbeat_runs set runner_profile_json=runner_profile_json-'nativeControllerRecovery'
+      where id=${runId}::uuid`);
+    const unproved = await (await move([entry])).done;
+    expect(unproved.output).toContain("unproved recovery");
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: source!.runnerProfileJson }).where(eq(heartbeatRuns.id, runId));
+    await t.db.execute(sql`update heartbeat_runs set runner_profile_json=jsonb_set(runner_profile_json,
+      '{nativeExecutionInput,session,lifecyclePolicy,mode}', '"warm"') where id=${runId}::uuid`);
+    const unclosed = await (await move([entry], false)).done;
+    expect(unclosed.output).toContain("possible late save");
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: source!.runnerProfileJson }).where(eq(heartbeatRuns.id, runId));
+    await t.db.execute(sql`update heartbeat_runs set result_json=coalesce(result_json,'{}'::jsonb) ||
+      '{"recoveredExecutionFailure":{}}'::jsonb where id=${runId}::uuid`);
+    expect((await (await move([entry])).done).output).toContain("recovered or failed execution");
+    await t.db.update(heartbeatRuns).set({ resultJson: source!.resultJson }).where(eq(heartbeatRuns.id, runId));
+    await t.db.update(nativeRunFinalizations).set({ failureCode: "earlier_failure" }).where(eq(nativeRunFinalizations.runId, runId));
+    expect((await (await move([entry])).done).output).toContain("recovered or failed execution");
+    await t.db.update(nativeRunFinalizations).set({ failureCode: null }).where(eq(nativeRunFinalizations.runId, runId));
+    const [header] = await t.db.execute(sql`select material, updated_at::text, xmin::text from native_runner_checkpoints
+      where run_id=${runId}::uuid and part='header'`);
+    const preview = await (await move([entry], false)).done;
+    expect(preview.code, preview.output).toBe(0);
+    expect(await comparison(runId)).toEqual(entry);
+    const moved = await (await move([entry])).done;
+    expect(moved.code, moved.output).toBe(0);
+    expect(await parts(runId)).toEqual(["header","moved"]);
+    const [after] = await t.db.execute(sql`select material, updated_at::text, xmin::text from native_runner_checkpoints
+      where run_id=${runId}::uuid and part='header'`);
+    expect(JSON.stringify(after) === JSON.stringify(header)).toBe(true);
+    const restored = await launch("restore", t.companyId).done;
+    expect(restored.code, restored.output).toBe(0);
+    expect(await comparison(runId)).toEqual(entry);
+  }, 240_000);
+});

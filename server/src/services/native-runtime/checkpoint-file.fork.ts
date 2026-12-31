@@ -49,42 +49,57 @@ function validate(row: SavedRecord) {
     || JSON.parse(row.material)?.scheme !== "local_encrypted_v1") throw new UnreadCheckpoint();
 }
 
-// Format encoder only. It has no database or store access. Each line carries
-// the original jsonb text, not a decoded or re-encrypted journal record.
-export function encodeCheckpoint(run: SavedRun, records: Iterable<SavedRecord>) {
-  const key = randomBytes(32), id = randomUUID(), seen = new Set<string>();
-  const pieces: Piece[] = [], files = new Map<string, Buffer>();
-  let lines: string[] = [], size = 0;
-  function flush() {
-    if (!lines.length) return;
-    const name = objectPrefix(run) + id + "-" + pieces.length;
-    const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(aad(run, name));
-    const body = cipher.update(gzipSync(lines.join("\n"), { level: 1 }));
-    const end = cipher.final();
-    const bytes = Buffer.concat([iv, cipher.getAuthTag(), body, end]);
-    files.set(name, bytes);
-    pieces.push({ name, bytes: bytes.length, rows: lines.length, sha256: digest(bytes) });
-    lines = []; size = 0;
+export function checkpointListing(run: SavedRun, id: string, pieces: Piece[]) {
+  return listing(run, { schema, id, pieces });
+}
+
+export function wrapCheckpointKey(run: SavedRun, index: Listing, key: Buffer) {
+  const plain = Buffer.concat([binding(run, index), key]);
+  try { return createLocalEncryptedCipher("read").encryptBytes(plain); }
+  finally { plain.fill(0); }
+}
+
+export function sealPiece(run: SavedRun, id: string, n: number, key: Buffer, rows: SavedRecord[]) {
+  const lines = rows.map(row => {
+    validate(row);
+    return JSON.stringify([row.part, row.at, row.material]);
+  }).join("\n");
+  if (!rows.length || Buffer.byteLength(lines) > pieceLimit) throw new UnreadCheckpoint();
+  const name = objectPrefix(run) + id + "-" + n;
+  const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(aad(run, name));
+  const body = cipher.update(gzipSync(lines, { level: 1 }));
+  const end = cipher.final();
+  const bytes = Buffer.concat([iv, cipher.getAuthTag(), body, end]);
+  return { bytes, piece: { name, bytes: bytes.length, rows: rows.length, sha256: digest(bytes) } };
+}
+
+export function* pieceGroups(records: Iterable<SavedRecord>) {
+  const seen = new Set<string>();
+  let group: SavedRecord[] = [], size = 0;
+  for (const row of records) {
+    if (seen.has(row.part)) throw new UnreadCheckpoint();
+    seen.add(row.part);
+    const length = Buffer.byteLength(JSON.stringify([row.part, row.at, row.material])) + 1;
+    if (group.length && size + length > 2 * MiB) { yield group; group = []; size = 0; }
+    size += length; group.push(row);
   }
+  if (group.length) yield group;
+}
+
+// In-memory encoder for synthetic fixtures. The command instead seals a
+// single group at a time and does not wrap its key until the final swap.
+export function encodeCheckpoint(run: SavedRun, records: Iterable<SavedRecord>) {
+  const key = randomBytes(32), id = randomUUID();
+  const pieces: Piece[] = [], files = new Map<string, Buffer>();
   try {
-    for (const row of records) {
-      validate(row);
-      if (seen.has(row.part)) throw new UnreadCheckpoint();
-      seen.add(row.part);
-      const line = JSON.stringify([row.part, row.at, row.material]);
-      const length = Buffer.byteLength(line) + 1;
-      if (size + length > 2 * MiB) flush();
-      if (length > pieceLimit) throw new UnreadCheckpoint();
-      size += length; lines.push(line);
+    for (const group of pieceGroups(records)) {
+      const { bytes, piece } = sealPiece(run, id, pieces.length, key, group);
+      files.set(piece.name, bytes);
+      pieces.push(piece);
     }
-    flush();
-    const index = listing(run, { schema, id, pieces });
-    const plain = Buffer.concat([binding(run, index), key]);
-    try {
-      const wrapped = createLocalEncryptedCipher("read").encryptBytes(plain);
-      return { files, marker: { ...index, key: wrapped, removed: [] as string[] } };
-    } finally { plain.fill(0); }
+    const index = checkpointListing(run, id, pieces);
+    return { files, marker: { ...index, key: wrapCheckpointKey(run, index, key), removed: [] as string[] } };
   } finally { key.fill(0); }
 }
 
