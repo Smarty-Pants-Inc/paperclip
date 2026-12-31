@@ -13,6 +13,8 @@ import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor
 import { lastSavedTurn, newestRealTurn } from "./last-saved-turn.fork.js";
 
 const CUT = "Reconcile the violet ledger.", NEXT = "Check the orange ledger too.";
+/** How often the agent is told these words. The task's objective repeats the newest order as its measure, and that is no second telling. */
+const told = (text: string | null | undefined, words: string) => text!.split(/\\*"criteria\\*":/)[0]!.split(words).length - 1;
 
 describeEmbeddedPostgres("opening the last saved turn a second time", () => {
   const fixture = nativeRestartFixture();
@@ -115,8 +117,8 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
     if (submitted) expect(turns[2]!.text).toContain("acceptance wasn't confirmed");
-    expect(turns[2]!.text!.split(NEXT)).toHaveLength(who === "person" ? 2 : 1);
-    expect(turns[2]!.text!.split(CUT)).toHaveLength(submitted ? 2 : 1);
+    expect(told(turns[2]!.text, NEXT)).toBe(who === "person" ? 1 : 0);
+    expect(told(turns[2]!.text, CUT)).toBe(submitted ? 1 : 0);
     await t.recover();
     expect(await t.turns()).toHaveLength(3);
   }
@@ -173,7 +175,7 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     const turns = await t.turns();
     expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(turns[2]!.text).toContain("Your last turn was cut off");
-    expect(turns[2]!.text!.split(CUT)).toHaveLength(2);
+    expect(told(turns[2]!.text, CUT)).toBe(1);
   }, 300_000);
 
   boxIt.each(["the server", "the person"])("%s resumes the same two turns and delivers each message once", async who => {
@@ -197,8 +199,8 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(turns.map(turn => turn.before)).toEqual([0, 1, 2]);
     expect(new Set(turns.map(turn => turn.thread)).size).toBe(1);
     expect(turns[2]!.text).toContain("Your last turn was cut off");
-    expect(turns[2]!.text!.split(CUT)).toHaveLength(2);
-    expect(turns[2]!.text!.split(NEXT)).toHaveLength(who === "the person" ? 2 : 1);
+    expect(told(turns[2]!.text, CUT)).toBe(1);
+    expect(told(turns[2]!.text, NEXT)).toBe(who === "the person" ? 1 : 0);
     expect(await db.select().from(issueComments).where(eq(issueComments.clientRequestId, `last-saved-turn:${cut}`))).toHaveLength(1);
     await t.recover();
     expect(await t.drain()).toHaveLength(5);
