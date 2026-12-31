@@ -9,7 +9,7 @@ import { nativeSteeringReserved, pendingRoutedSteering } from "../../../services
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
 import { parseObject } from "../domain/values.js";
-import { wakeDispatchOrder, wakeDispatchSlot } from "../dispatch-order.js";
+import { WAKE_PLACE_CHANGED_AT, wakeDispatchOrder, wakeDispatchSlot } from "../dispatch-order.js";
 
 export type ChatDispatchIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "assigneeAgentId">
   & Partial<Pick<typeof issues.$inferSelect, "conversationAgentId" | "conversationUserId" | "conversationSessionGeneration" | "executionRunId">>;
@@ -79,9 +79,11 @@ export async function readChatDispatchGroup(tx: Executor, issue: ChatDispatchIss
   const barrier = members.findIndex(({ comment }) => !undelivered.has(comment.id));
   if (barrier >= 0) members.splice(barrier);
   if (members.length < 2) return null;
+  // Fork: what a person can change, and not the receipt's updatedAt: the server's own checks write that while the messages
+  // wait, and a Send now would be refused though nobody changed anything.
   const revision = groupPrefix + createHash("sha256").update(JSON.stringify([
     issue.conversationSessionGeneration, run?.id,
-    members.map(({ wake, comment, slot }) => [wake.id, wake.updatedAt, comment.id, comment.updatedAt, slot]),
+    members.map(({ wake, comment, slot }) => [wake.id, wake.payload?.[WAKE_PLACE_CHANGED_AT], comment.id, comment.updatedAt, slot]),
   ])).digest("hex");
   return { members, revision, queueId: members[0].wake.id, activeRun: run };
 }

@@ -26,7 +26,7 @@ import {
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
 import { retryTransientLockContention } from "../../../services/transient-lock-contention.js";
 import { decideQueuedCommentReorder, decideQueuedCommentWakeLookup } from "../domain/policy.js";
-import { WAKE_DISPATCH_SLOT } from "../dispatch-order.js";
+import { WAKE_DISPATCH_SLOT, WAKE_PLACE_CHANGED_AT } from "../dispatch-order.js";
 import { isChatDispatchRevision, lockChatDispatchGroup } from "./chat-dispatch-group.js";
 import { markAutomaticHolds, readBoardQueuedComments } from "./queued-comment-board-postgres.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
@@ -84,7 +84,8 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         // An edit creating a reset boundary must not leave any previously
         // permuted wake on the wrong side of its original chronology.
         await tx.update(agentWakeupRequests)
-          .set({ payload: sql`${agentWakeupRequests.payload} - ${WAKE_DISPATCH_SLOT}::text`, updatedAt })
+          .set({ payload: sql`(${agentWakeupRequests.payload} - ${WAKE_DISPATCH_SLOT}::text)
+            || ${JSON.stringify({ [WAKE_PLACE_CHANGED_AT]: updatedAt })}::jsonb`, updatedAt })
           .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, wakeAgentId),
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
@@ -468,7 +469,8 @@ export async function reorderChatDispatchGroup(db: Db, deps: QueuedCommentQueueP
     if (reordered.length) {
       const slots = sql.join(reordered.map(({ id, slot }) => sql`when ${id}::uuid then ${slot}::jsonb`), sql` `);
       await tx.update(agentWakeupRequests).set({ updatedAt: input.now, payload: sql`jsonb_set(${agentWakeupRequests.payload},
-        array[${WAKE_DISPATCH_SLOT}]::text[], case ${agentWakeupRequests.id} ${slots} end)` })
+        array[${WAKE_DISPATCH_SLOT}]::text[], case ${agentWakeupRequests.id} ${slots} end)
+        || ${JSON.stringify({ [WAKE_PLACE_CHANGED_AT]: input.now })}::jsonb` })
         .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.id, reordered.map(row => row.id))));
     }
     const queue = await readBoardQueuedComments({ executor: tx, issue, activeRun: group.activeRun,
