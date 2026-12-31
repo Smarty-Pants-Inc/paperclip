@@ -1,6 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
-import { NavLink } from "@/lib/router";
+import { Link, NavLink } from "@/lib/router";
 import type { IssueNavigationPrefetchHandlers } from "@/hooks/useIssueNavigationPrefetch";
 import { SIDEBAR_SCROLL_RESET_STATE } from "../lib/navigation-scroll";
 import { cn } from "../lib/utils";
@@ -34,6 +34,9 @@ interface SidebarNavItemProps {
    * computed externally (agent rows match `/agents/:ref` across tab suffixes).
    */
   active?: boolean;
+  /** Use a caller-selected current page for both the highlight and aria-current
+   * when matching the URL pathname alone would identify the wrong destination. */
+  currentPage?: boolean;
   /** Rendered after the label, before the right-aligned status cluster. */
   trailing?: ReactNode;
   /** Rendered inside the right-aligned status cluster, before the live dot. */
@@ -58,6 +61,7 @@ export function SidebarNavItem({
   alert = false,
   liveCount,
   active,
+  currentPage,
   trailing,
   liveAccessory,
   linkHandlers,
@@ -67,27 +71,26 @@ export function SidebarNavItem({
   const hasLive = liveCount != null && liveCount > 0;
   const showIconSlot = Boolean(iconNode || Icon || alert);
 
-  return (
-    <NavLink
-      to={to}
-      state={SIDEBAR_SCROLL_RESET_STATE}
-      end={end}
-      {...linkHandlers}
-      onClick={() => { if (isMobile) setSidebarOpen(false); }}
-      className={({ isActive }) =>
-        cn(
-          // One rhythm and one inset pill highlight: mx-2 floats the row off
-          // the sidebar edges, rounded-lg matches the card anchor, px-2 gives
-          // the icon breathing room inside the pill. Rows with hover menus
-          // (agents/projects) reserve extra right padding via className.
-          "flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-left text-(length:--text-compact) font-medium transition-colors",
-          (active ?? isActive)
-            ? "bg-sidebar-accent text-sidebar-accent-foreground"
-            : "text-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-          className,
-        )
-      }
-    >
+  const linkProps = {
+    to,
+    state: SIDEBAR_SCROLL_RESET_STATE,
+    ...linkHandlers,
+    onClick: () => { if (isMobile) setSidebarOpen(false); },
+  };
+  const itemClass = (isActive: boolean) =>
+    cn(
+      // One rhythm and one inset pill highlight: mx-2 floats the row off
+      // the sidebar edges, rounded-lg matches the card anchor, px-2 gives
+      // the icon breathing room inside the pill. Rows with hover menus
+      // (agents/projects) reserve extra right padding via className.
+      "flex items-center gap-2.5 mx-2 rounded-lg px-2 py-1.5 pointer-coarse:py-1 text-left text-(length:--text-compact) font-medium transition-colors",
+      isActive
+        ? "bg-sidebar-accent text-sidebar-accent-foreground"
+        : "text-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+      className,
+    );
+  const content = (
+    <>
       {showIconSlot ? (
         <span data-slot="sidebar-nav-icon" className="relative flex size-4 shrink-0 items-center justify-center">
           {iconNode ?? (Icon ? <Icon className="h-4 w-4" /> : null)}
@@ -144,6 +147,11 @@ export function SidebarNavItem({
           {hasBadge ? badge : null}
         </Badge>
       )}
-    </NavLink>
+    </>
   );
+
+  if (currentPage !== undefined) {
+    return <Link {...linkProps} aria-current={currentPage ? "page" : undefined} className={itemClass(currentPage)}>{content}</Link>;
+  }
+  return <NavLink {...linkProps} end={end} className={({ isActive }) => itemClass(active ?? isActive)}>{content}</NavLink>;
 }

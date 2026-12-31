@@ -14,6 +14,7 @@ import { experimentalSettingKey } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useShortMenus } from "@/hooks/useShortMenus";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -133,6 +134,7 @@ export function InstanceExperimentalSettings() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const { short: shortMenus } = useShortMenus();
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -215,7 +217,8 @@ export function InstanceExperimentalSettings() {
     </header>
   );
 
-  const personalSettings = (
+  // The two older versions of the app; the short menus have neither.
+  const personalSettings = shortMenus ? null : (
     <>
       <LegacyUiSetting />
       <ClassicWorkspaceSetting />

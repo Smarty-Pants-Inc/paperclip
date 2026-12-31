@@ -301,6 +301,7 @@ import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
 import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescriptionBubble";
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { useShortMenus } from "../hooks/useShortMenus";
 import { workModeMetaFor } from "../lib/work-mode-meta";
 import { isImageAttachment, isVideoAttachment } from "../lib/issue-attachments";
 import {
@@ -1763,6 +1764,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onRetryPlacementChange,
   externalReferences,
 }: IssueDetailChatTabProps) {
+  const { short: shortMenus } = useShortMenus();
   const canReadConversationDetails = chatViewer === "owner";
   // Another person's conversation with their Smarty (the sidebar opens it): readable, never writable, unless
   // the viewer is an instance admin (one server-backed answer, shared with the page's controls).
@@ -3534,7 +3536,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
             composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
             composerHint={composerHint}
-            onVote={viewedPrimaryConversation ? undefined : onVote}
+            onVote={viewedPrimaryConversation || shortMenus ? undefined : onVote}
             // The task chat's composer is plain text: its messages are shown exactly as typed.
             onAdd={classicTaskInterfaceEnabled ? onAdd : onPlainAdd}
             imageUploadHandler={onImageUpload}
@@ -7287,6 +7289,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [cancelQueuedComment, restoreQueuedCommentDraft, pushToast],
   );
 
+  const { short: shortMenus } = useShortMenus();
   const feedbackVoteMutation = useMutation({
     mutationFn: (variables: {
       targetType: "issue_comment" | "issue_document_revision";
@@ -7812,7 +7815,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     mentions: mentionOptions,
     externalReferences: externalObjectsState.isEnabled ? externalObjectsState.markdownReferences : undefined,
     imageUploadHandler: async (file) => (await uploadAttachment.mutateAsync({ file, issueLevel: true })).contentPath,
-    onVote: async (revisionId, vote, options) => {
+    // Fork: the short menus have no thumbs. Votes already given stay saved.
+    onVote: shortMenus ? undefined : async (revisionId, vote, options) => {
       await feedbackVoteMutation.mutateAsync({
         targetType: "issue_document_revision", targetId: revisionId, vote,
         reason: options?.reason, allowSharing: options?.allowSharing,
@@ -7822,7 +7826,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     agentMap,
     userProfileMap,
   }), [feedbackVotes, feedbackDataSharingPreference, mentionOptions, externalObjectsState.isEnabled,
-    externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap]);
+    externalObjectsState.markdownReferences, uploadAttachment.mutateAsync, feedbackVoteMutation.mutateAsync, agentMap, userProfileMap, shortMenus]);
 
   const [desktopPanelActivated, setDesktopPanelActivated] = useState(panelVisible);
   useEffect(() => {
