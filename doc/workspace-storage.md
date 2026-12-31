@@ -746,6 +746,10 @@ save of a folder that the setting covers, whole ones too. If a folder has lost m
 half of either since the save before, that save and its base get no end date
 (`metadata.keptBeforeShrink`), and the cleanup leaves them alone.
 
+**After a lost base** a start is refused by name and the loss goes on record. A sandbox that
+still has the task's folder is then the only place with all its files, so the server
+stops it and doesn't remove it. No start uses it by itself.
+
 **`beside` is for a trial.** Every save is whole, written as without the setting, and
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the
 save, and the end of a turn waits at most 30 seconds in the sandbox and 60 on the server
