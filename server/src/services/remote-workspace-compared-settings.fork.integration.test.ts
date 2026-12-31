@@ -15,6 +15,7 @@ import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
+import { createRemoteAttachmentStager } from "./native-runtime/remote-attachment-staging.js";
 import { recordWorkspaceConfigFreshnessOperation } from "./heartbeat/workspaces.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { workspaceOperationService } from "./workspace-operations.js";
@@ -56,8 +57,10 @@ describe("a start that compared its settings and ended before it worked", () => 
     const runner: CommandManagedRuntimeRunner = { syncIn: copy, syncOut: copy, execute: async input => {
       const ended = { timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
       try {
-        const { stdout, stderr } = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd, env: { ...process.env, ...input.env },
+        const running = exec(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd, env: { ...process.env, ...input.env },
           timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+        running.child.stdin?.end(input.stdin ?? "");
+        const { stdout, stderr } = await running;
         return { ...ended, exitCode: 0, stdout, stderr };
       } catch (error) {
         const failed = error as { code?: number; stdout?: string; stderr?: string };
@@ -77,10 +80,11 @@ describe("a start that compared its settings and ended before it worked", () => 
         contextSnapshot: { issueId }, ...run });
       const workspace = await reserveRemoteWorkspace({ db, storage, companyId, issueId, runId, agentId, environmentId, projectId: null,
         projectWorkspaceId: null, existingWorkspaceId, source: { kind: "empty" } });
-      const prepare = async () => {
+      /** In a sandbox of its own, or in one that an earlier start left behind. */
+      const prepare = async (kept?: { lease: EnvironmentLease; target: Awaited<ReturnType<typeof sandbox>> }) => {
         const [lease] = await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, issueId,
-          provider: "daytona", providerLeaseId: `sandbox-${leaseId}`, status: "active" }).returning();
-        const target = await sandbox(lease as EnvironmentLease);
+          provider: "daytona", providerLeaseId: kept?.lease.providerLeaseId ?? `sandbox-${leaseId}`, status: "active" }).returning();
+        const target = kept ? { ...kept.target, leaseId } : await sandbox(lease as EnvironmentLease);
         const prepared = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease: lease as EnvironmentLease, target });
         return { ...prepared, target };
       };
@@ -128,5 +132,26 @@ describe("a start that compared its settings and ended before it worked", () => 
 
     await expect(t.start({ runtimeMode: "native", nativeIssueId: t.issueId })).rejects.toThrow("unfinished writer or save");
     expect(await authority(t.workspaceId)).toMatchObject({ epoch: 2, writerRunId: start.runId, dirty: true });
+  }, 60_000);
+
+  // Without a download address the server itself puts a message's attachment into the sandbox, before the launch is recorded.
+  // A server that dies then never takes it away again. The next start may have the folder, but the file must not become part of it.
+  it("never saves an attachment that a start left behind when its server died before the launch", async () => {
+    const t = await task(), native = { runtimeMode: "native", runtimeModeResolvedAt: new Date(), nativeIssueId: t.issueId } as const, start = await t.start(native);
+    await compare(t.issueId, t.workspaceId, start.runId);
+    const kept = await start.prepare(), sent = Buffer.from("a person's own page, for this one message");
+    const staged = await createRemoteAttachmentStager(kept.remoteRoot, kept.target.runner!)({ body: sent, contentType: "text/plain" });
+    expect(await fs.readFile(path.join(kept.remoteRoot, staged.workspaceRelativePath)), "the agent could read it").toEqual(sent);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "process_lost", finishedAt: new Date() }).where(eq(heartbeatRuns.id, start.runId));
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, kept.lease.id));
+
+    const next = await t.start(native), again = await next.prepare(kept);
+    expect(again.remoteRoot, "the same folder, not a restored one").toBe(kept.remoteRoot);
+    await fs.writeFile(path.join(again.remoteRoot, "april.txt"), "checked\n");
+    await saveRemoteWorkspace({ db, storage, workspace: again.workspace, runId: next.runId, lease: again.lease, target: again.target, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.runId));
+
+    const { remoteRoot } = await (await t.start(native)).prepare();
+    expect((await fs.readdir(remoteRoot)).filter(name => ![".paperclip-runtime", ".gitignore"].includes(name)).sort()).toEqual(["april.txt", "march.txt"]);
   }, 60_000);
 });
