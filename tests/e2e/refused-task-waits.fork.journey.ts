@@ -42,7 +42,11 @@ test("a task whose text a model refused says who declined, and waits for a perso
       await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title, description, status: "todo", assigneeAgentId: agent.id } }));
     const read = async (id: string) => await json(await request.get(`/api/issues/${id}`));
     /** What the provider was asked: one line for each turn. */
-    const asked = () => readFileSync(path.join(process.env.PAPERCLIP_REFUSING_PI_FOLDER!, "turns.log"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { model: string; declined: boolean });
+    const log = path.join(process.env.PAPERCLIP_REFUSING_PI_FOLDER!, "turns.log");
+    const turns = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean)
+      .map(line => JSON.parse(line) as { model: string; declined: boolean }) : [];
+    const before = turns().length;
+    const asked = () => turns().slice(before);
 
     const task = await create("Write the report", "DECLINED-TEXT: write the report about the store room.");
     await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
@@ -62,7 +66,7 @@ test("a task whose text a model refused says who declined, and waits for a perso
 
     // A person does what they say: another model for this task, and a message. The task goes on at once, on that model.
     await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
-    await page.getByRole("button", { name: "Select model and effort" }).click();
+    await page.getByTestId("task-chat-composer-selection").last().getByRole("button", { name: /^(Select model and effort|Model and level: .+|Model: .+)$/ }).click();
     await page.getByRole("button", { name: "Choose exact model" }).click();
     const search = page.getByRole("searchbox", { name: "Search or paste a model ID" });
     await search.fill("gateway/claude-opus-5-5");
@@ -70,7 +74,7 @@ test("a task whose text a model refused says who declined, and waits for a perso
     await page.keyboard.press("Escape");
     const composer = page.getByRole("textbox").last();
     await composer.fill("Please go on.");
-    await composer.press("Enter");
+    await page.getByTestId("task-chat-composer-send").last().click();
     await expect(page.getByText("I counted them: twelve.", { exact: false }).first()).toBeVisible({ timeout: 120_000 });
     expect(asked().map(turn => [turn.model, turn.declined]).slice(2), "one turn, on the chosen model").toEqual([["gateway/claude-opus-5-5", false]]);
     await expect.poll(async () => (await read(task.id)).status, { timeout: 60_000 }).toBe("done");
@@ -100,13 +104,16 @@ async function withList(page: Page, request: APIRequestContext, description: str
     await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
     /** As a person hands a task on: the assignee in the box, and a message. */
     const handsTo = async (name: string) => {
-      await page.getByRole("button", { name: "Select assignee" }).click();
+      const picker = page.getByTestId("task-chat-composer-selection").last().getByRole("button", { name: /^(Select assignee|Model and level: .+|Model: .+)$/ });
+      await picker.click();
       const list = page.getByRole("listbox", { name: "Assignees" });
-      if (!await list.isVisible()) await page.getByRole("button", { name: "Choose assignee" }).click();
+      const choose = page.getByRole("button", { name: "Choose assignee" });
+      await expect(list.or(choose)).toBeVisible();
+      if (await choose.isVisible()) await choose.click();
       await list.getByRole("option", { name }).first().click();
       const composer = page.getByRole("textbox").last();
       await composer.fill(`Please go on, ${name}.`);
-      await composer.press("Enter");
+      await page.getByTestId("task-chat-composer-send").last().click();
     };
     await shows({ task, prefix: company.issuePrefix, companyId: company.id, beta, read: async () => await json(await request.get(`/api/issues/${task.id}`)), asked, handsTo });
   } finally {
