@@ -61,7 +61,7 @@ import { missingTurnsHandoff } from "./missing-turns-handoff.fork.js";
 import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { personStoppedRun, stoppedTurnNeverEnded } from "./ended-turn-unsaved.fork.js";
 import { continueHistoryAfterSave } from "./history-step-back.fork.js";
-import { startsSince } from "./undelivered-attachment.fork.js";
+import { recordRunnerLaunch, startsSince } from "./undelivered-attachment.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -11901,9 +11901,12 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
         if (!archivedStatePath) throw error;
         return readRemoteRunnerState({ runner, stateDirectory: posix.dirname(archivedStatePath), limitMs }).catch(() => { throw error; });
       }
-      await showArchivedState(runner, posix.join(stateDirectory, "runner-state.json"), posix.join(posix.dirname(stateDirectory), "authority-epochs",
-        `epoch-${authorityArchiveKey(prior as unknown as DurableRecoveryIdentity)}`, "runner-state.json")).catch(() => { throw error; });
-      return readRemoteRunnerState({ runner, stateDirectory, limitMs });
+      // Read it where it lies first: only this Runner's own settled state gets its live place back.
+      const archive = posix.join(posix.dirname(stateDirectory), "authority-epochs", `epoch-${authorityArchiveKey(prior as unknown as DurableRecoveryIdentity)}`);
+      const archived = await readRemoteRunnerState({ runner, stateDirectory: archive, limitMs }).catch(() => { throw error; });
+      if (archived.lifecycle !== "suspended" || !REMOTE_RUNNER_IDENTITY_FIELDS.every(field => archived[field] === prior[field])) throw error;
+      await showArchivedState(runner, posix.join(stateDirectory, "runner-state.json"), posix.join(archive, "runner-state.json")).catch(() => { throw error; });
+      return archived;
     });
     // Fork: a start that a person's Stop ended can have written its own state there since.
     if (state.runId !== prior.runId) state = await stateBeforeStoppedStart({ runner: target.runner, stateDirectory, prior: prior as unknown as DurableRecoveryIdentity,
@@ -20222,7 +20225,10 @@ async function executePaperclipNativeSessionAttempt(
                 // Binds a later identity-less stop proof to the host that launched.
                 // The provider attempt opens that attempt's outcome window for
                 // the work-based budget (provider-attempt-outcome.ts).
-                payload: { hostname: hostname(), providerAttempt: attempt, requestedAt: new Date().toISOString() },
+                payload: { hostname: hostname(), providerAttempt: attempt, requestedAt: new Date().toISOString(),
+                  // Fork: only the launcher for other machines writes that receipt, and only for the run that made it.
+                  ...(input.useRunnerd === true && input.backend === undefined && !existingWarmSession && input.runnerExecutionTarget?.kind === "remote"
+                    && !(input.runnerExecutionTarget.transport === "sandbox" && input.runnerExecutionTarget.runnerTask) ? { launchReceipt: true } : {}) },
               });
               // Fail mode (restart chaos only) is a runnerd start that failed before the process existed.
               crashPoint("native.process_start.after_requested_before_spawn", { fail: () => Object.assign(
@@ -25283,6 +25289,8 @@ export function createRemoteRunnerProcessLauncher(input: {
   /** For that fence: rechecked again in a short transaction after the identity wait, which runs outside the fence. */
   retiredAttachRevalidate?: () => (() => Promise<void>) | undefined;
   requireProcessStartFingerprint?: boolean;
+  /** Fork: awaited before the launch command is sent, outside every fence, whose locks the write would wait for. */
+  beforeLaunch?: () => Promise<void>;
   onSpawn?: (meta: {
     pid: number;
     processGroupId: number | null;
@@ -25542,6 +25550,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
         return found;
       };
+      await input.beforeLaunch?.();
       // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
       // such dispatch through the child's post-check identity receipt, not only the first preparation.
       const identity = fence ? await fence(launch) : attachFence ? await attachedLaunch(attachFence) : await launch();
@@ -26162,6 +26171,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     processIdentityPath: posix.join(runnerStateDirectory, "runner-process.identity"), stateDirectory: runnerStateDirectory,
     diagnosticsDirectory: posix.join(remoteRoot, "diagnostics"), runnerInstanceId: input.runnerInstanceId,
     diskReservePath: remoteRunnerDiskReservePath(target),
+    beforeLaunch: () => recordRunnerLaunch(input.db, input.execution.binding),
     requireProcessStartFingerprint: true,
     onSpawn: async meta => { await input.onSpawn?.(meta); identityReady(); },
     onLog: input.onLog, trace: input.trace, onRunnerProcessSpawned: () => spawned() });
@@ -29925,6 +29935,7 @@ async function createRunnerdBackendWithinSessionClaim(
           diagnosticsDirectory: posix.join(remoteSessionRoot!, "diagnostics"),
           runnerInstanceId: stagedRecovery?.targetIdentity.runnerInstanceId ?? effectiveRunnerInstanceId,
           diskReservePath: remoteRunnerDiskReservePath(remoteTarget),
+          beforeLaunch: () => recordRunnerLaunch(input.db, input.execution.binding),
           idleTurnFence: () => savedIdleProof?.dispatch,
           // With a granted receipt the launch always goes through its fence; without host preparation's proof it refuses.
           retiredAttachFence: () => unsentAttachPending()
