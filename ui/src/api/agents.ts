@@ -326,6 +326,10 @@ export const agentsApi = {
     data: AgentWakeRequest,
     companyId?: string,
   ) => api.post<AgentWakeupResponse>(agentPath(id, companyId, "/wakeup"), data),
+  checkRunRetry: (id: string, failedRunId: string, companyId: string, issueId: string) =>
+    api.post<{ throughTask: boolean }>(agentPath(id, companyId, "/check-run-retry"), {
+      source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId, payload: { issueId },
+    }),
   retryFailedRun: async (
     id: string,
     failedRunId: string,
