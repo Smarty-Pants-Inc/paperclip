@@ -177,6 +177,7 @@ export function dashboardService(db: Db) {
             failed: 0,
             recovered: 0,
             other: 0,
+            otherByStatus: {} as Record<string, number>,
             total: 0,
             failedByErrorCode: {} as Record<string, number>,
           },
@@ -207,6 +208,7 @@ export function dashboardService(db: Db) {
           }
         } else {
           bucket.other += count;
+          bucket.otherByStatus[status] = (bucket.otherByStatus[status] ?? 0) + count;
         }
         bucket.total += count;
       }
