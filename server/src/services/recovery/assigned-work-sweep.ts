@@ -46,7 +46,7 @@ import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.j
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
-import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockDecisionSql } from "../interruption-block-release.js";
+import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockDecisionSql, blockedStatusDetailsSql } from "../interruption-block-release.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
@@ -478,7 +478,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       issueRecoveryActionService(database).listActiveForIssues(companyId, ids),
       agentIds.length ? database.select(sweepAgentColumns).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
       database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
-      // Fork: a repeat of the status is not the block, and a person or the task's agent can block the held task at any later time.
+      // Fork: a repeat of the status is not the block. A person or the task's agent can block the held task at any later time, and
+      // whoever may close its hold can close it as blocked.
       blockedRows.length ? database.execute<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(sql`
         select requested.id as "issueId", latest.actor_type as "actorType", latest.actor_id as "actorId",
           latest.agent_id as "agentId", latest.details
@@ -488,7 +489,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           select a.actor_type, a.actor_id, a.agent_id, a.details from activity_log a
           where a.company_id = ${companyId} and a.entity_type = 'issue' and a.entity_id = requested.id
             and a.created_at >= requested.blocked_at - make_interval(secs => ${BLOCK_ATTRIBUTION_WINDOW_MS / 1000})
-            and (a.actor_type = 'user' or (a.actor_type = 'agent' and a.agent_id::text = requested.assignee)
+            and (a.actor_type = 'user' or (a.actor_type = 'agent' and (a.agent_id::text = requested.assignee
+                or a.action = 'issue.recovery_action_resolved'))
               or a.created_at <= requested.blocked_at + make_interval(secs => ${BLOCK_ATTRIBUTION_WINDOW_MS / 1000}))
             and ${blockDecisionSql({ action: sql`a.action`, actorType: sql`a.actor_type`, details: sql`a.details` })}
           order by a.created_at desc limit 1
@@ -1354,7 +1356,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         // move. Put the task back where the block found it.
         const [blocking] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
           eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
-          blockDecisionSql(activityLog), // Fork: a repeat of the status does not name the status before the block.
+          // Fork: a repeat of the status does not name the status before the block, nor does closing a hold as blocked.
+          blockDecisionSql(activityLog), blockedStatusDetailsSql(activityLog.details),
         )).orderBy(desc(activityLog.createdAt)).limit(1);
         restoredTo = recordedPreviousStatus(blocking?.details);
         const hold = fresh.activeRecoveryAction;
