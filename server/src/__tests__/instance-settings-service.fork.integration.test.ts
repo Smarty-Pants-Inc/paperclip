@@ -75,6 +75,7 @@ describeEmbeddedPostgres("instance settings service", () => {
       enableStatusCards: false,
       enableResponsibilities: false,
       enableRecords: false,
+      enableSmarts: false,
       enableDecisions: false,
       enableFastResponses: false,
       enableGoalsSidebarLink: true,
