@@ -41,6 +41,8 @@ Detailed reference for the Paperclip control plane API. For the core heartbeat p
 
 `chainOfCommand` describes reporting relationships; it is not a blocker-routing rule or a grant of authority. Use `budgetMonthlyCents` and `spentMonthlyCents` to check remaining budget.
 
+- Only agents individually delegated `run_slots:manage` by an instance admin (one company at a time) may `GET` or `PATCH /api/companies/:companyId/run-slots-by-model` for all companies: send only changed `claude`, `gpt`, `claudeHelpers` keys (nonnegative integers; `null` removes a limit).
+
 ### Company Portability
 
 CEO-safe package routes are company-scoped:
