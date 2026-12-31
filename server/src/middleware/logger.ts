@@ -14,6 +14,7 @@ import {
   isPrivateDotPrincipalHttpRequest,
   isPrivateToolCallHttpRequest,
   isPrivateChatMessageHttpRequest,
+  isPluginBridgeHttpRequest,
   shouldSilenceHttpSuccessLog,
   isPrivatePersonTextHttpRequest,
   isPrivateWorkHttpRequest,
@@ -214,6 +215,19 @@ export function logPluginMessage(log: Logger, fields: Record<string, unknown>, m
   log.error({ ...context, errorContext: contentFreeErrorCause(err) }, message);
 }
 
+/**
+ * A failed plugin call without its error's words: the kind of error, and which call of which plugin it was. The caller
+ * chooses the action or data key, so a key that does not look like a name is left out.
+ */
+function pluginBridgeErrorContext(error: { details?: unknown }) {
+  const details = (error.details ?? {}) as Record<string, unknown>;
+  const names = ["pluginId", "pluginKey", "bridgeMethod", "actionKey", "dataKey", "bridgeCode"].flatMap((field) => {
+    const value = details[field];
+    return typeof value === "string" ? [[field, /^[\w.:-]{1,100}$/.test(value) ? value : "[REDACTED]"]] : [];
+  });
+  return { ...contentFreeErrorCause(error), ...(names.length ? { details: Object.fromEntries(names) } : {}) };
+}
+
 /** The same as an Error, for a sink that takes one: its type, code and frames under a fixed message. */
 export function contentFreeError(error: unknown): Error {
   const cause = contentFreeErrorCause(error);
@@ -312,6 +326,7 @@ export function createHttpLogger(baseLogger: Logger) {
         || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
         || isPrivateChatMessageHttpRequest(requestClassificationUrl(req))
         || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
+        || isPluginBridgeHttpRequest(req.method, requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
@@ -336,7 +351,8 @@ export function createHttpLogger(baseLogger: Logger) {
         return { ...value, err: { type: "Error", message: "Chat message request failed" } };
       }
       if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
-        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))) {
+        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
+        || isPluginBridgeHttpRequest(req.method, requestClassificationUrl(req))) {
         // An Error, so the logger's error serializer keeps its stack and code; its message and stack header are generic.
         return { ...value, err: contentFreeError(_err ?? (_res as any).err) };
       }
@@ -374,6 +390,10 @@ export function createHttpLogger(baseLogger: Logger) {
                 }
               : {}),
           };
+        }
+        // Stays below the branch above: with tasks.privacy set, a plugin call is logged there, without these names.
+        if (ctx && res.statusCode >= 500 && isPluginBridgeHttpRequest(req.method, requestClassificationUrl(req))) {
+          return { reqBody: "[REDACTED]", errorContext: pluginBridgeErrorContext(ctx.error) };
         }
         const toolCall = isPrivateToolCallHttpRequest(requestClassificationUrl(req));
         const hideBody = toolCall || isPrivateWorkHttpRequest(req.method, requestClassificationUrl(req));

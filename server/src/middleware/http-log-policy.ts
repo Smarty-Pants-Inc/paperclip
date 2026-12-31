@@ -113,6 +113,17 @@ const PRIVATE_WORK_HTTP_PATHS = [
   /^\/api\/plugins\/(?:tools\/execute|[^/]+\/(?:bridge\/(?:data|action)|(?:data|actions|webhooks)\/[^/]+|api(?:\/.*)?))\/?$/i,
 ];
 
+/**
+ * Calls a plugin's page makes to its worker. The worker's error is the plugin's own text and can quote what a person
+ * wrote or said, so the log keeps the plugin, the name of the call and the kind of error, never the error's words.
+ */
+const PLUGIN_BRIDGE_HTTP_PATH = /^\/api\/plugins\/[^/]+\/(?:bridge\/(?:data|action)|(?:data|actions)\/[^/]+)\/?$/i;
+
+export function isPluginBridgeHttpRequest(method: string | undefined, url: string | undefined): boolean {
+  if (!url || method?.toUpperCase() !== "POST") return false;
+  return PLUGIN_BRIDGE_HTTP_PATH.test(normalizePath(url).replace(/^https?:\/\/[^/]*/i, ""));
+}
+
 export function isPrivateWorkHttpRequest(method: string | undefined, url: string | undefined): boolean {
   if (!url || !method || ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return false;
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "").split("?")[0] ?? "";
