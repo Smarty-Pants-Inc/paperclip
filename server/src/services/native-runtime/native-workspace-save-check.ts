@@ -6,8 +6,10 @@ import { logger } from "../../middleware/logger.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
-// Real checks take well under a second. A check cut at this time-out, or by a
-// stop of the run, lets the finish go on as when the check cannot run: the
+// A check costs about one `git fsck --connectivity-only` per repository: well under
+// a second for a small history, about 1.5 s for a Paperclip-sized clone, and more for
+// many deep histories, linked worktrees or a cold disk. A check cut at this time-out,
+// or by a stop of the run, lets the finish go on as when the check cannot run: the
 // save after the turn stays the authority.
 const SAVE_CHECK_TIMEOUT_MS = 15_000;
 export const WORKSPACE_SAVE_CHECK_EVENT_TYPE = "workspace.save_check";
@@ -192,19 +194,15 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
           : ` If you no longer need this linked worktree, git -C ${repo} worktree remove --force . removes it instead.`);
       break;
     case "unsupported_git_setting":
-      repair = setting?.[2] === "promisor_remote_url_not_portable"
-        ? `In ${where}, the partial-clone remote has a fetch or push URL that a restored copy cannot use. Give it a portable https or ssh URL; for a no-push guard use git -C ${repo} remote set-url --push <remote> https://no-push.invalid/<name>.git.`
-        : setting?.[2] === "promisor_remote_without_url"
-          ? `In ${where}, a filtered fetch by URL recorded a partial-clone remote with no url setting. If you fetched from an https or ssh URL, name it: git -C ${repo} config remote.<URL>.url <URL>. A local path or file:// URL is not carried; fetch from a portable URL instead.`
-          : file?.[2] === "alternate_object_store"
-            ? `In ${where}, the object store borrows objects from another store. Run git -C ${repo} repack -a -d, then remove the file ${file[1]} in the repository's Git directory; ${gitPath(file[1]!)}.`
-            : file && !file[1]!.includes("(")
-              ? `In ${where}, the entry ${file[1]} in the repository's Git directory is not a regular file. Remove it; ${gitPath(file[1]!)}.`
-              : file
-                ? `In ${where}, an entry under objects/ in the repository's Git directory is not a regular file; its name is hidden here. Remove it; ${gitPath("objects")}.`
-                : setting && !/\(/u.test(setting[1]!)
-                  ? `In ${where}, the setting ${setting[1]} has a value the save does not carry. Correct it, or remove it with git -C ${repo} config --unset-all ${setting[1]}.`
-                  : `In ${where}, a setting has a value the save does not carry; its remote or branch name is hidden here. Find it with git -C ${repo} config --local --list, then correct or remove it.`;
+      repair = file?.[2] === "alternate_object_store"
+        ? `In ${where}, the object store borrows objects from another store. Run git -C ${repo} repack -a -d, then remove the file ${file[1]} in the repository's Git directory; ${gitPath(file[1]!)}.`
+        : file && !file[1]!.includes("(")
+          ? `In ${where}, the entry ${file[1]} in the repository's Git directory is not a regular file. Remove it; ${gitPath(file[1]!)}.`
+          : file
+            ? `In ${where}, an entry under objects/ in the repository's Git directory is not a regular file; its name is hidden here. Remove it; ${gitPath("objects")}.`
+            : setting && !/\(/u.test(setting[1]!)
+              ? `In ${where}, the setting ${setting[1]} has a value the save does not carry. Correct it, or remove it with git -C ${repo} config --unset-all ${setting[1]}.`
+              : `In ${where}, a setting has a value the save does not carry; its remote or branch name is hidden here. Find it with git -C ${repo} config --local --list, then correct or remove it.`;
       repair += root ? keepRoot : " A repository you do not need can be removed instead.";
       break;
     case "credential_in_git_remote":
@@ -213,6 +211,12 @@ export function workspaceSaveCheckFeedback(check: RemoteWorkspaceSaveCheck): str
     case "invalid_git_repository":
       repair = `${where[0]!.toUpperCase()}${where.slice(1)} is damaged, for example a removed worktree's .git file. Run git worktree prune in its main repository and remove the stale .git entry`
         + (root ? `.${keepRoot}` : ", or remove the directory.");
+      break;
+    case "git_object_missing":
+      // Never offer to remove the .git or the directory here: the repository's commits are real, and removing it loses them.
+      repair = `Git reports an object missing from ${where}; run git -C ${repo} fsck --connectivity-only --no-dangling to list what is missing. `
+        + "Do not remove the repository's .git or its directory: that would lose its commits. "
+        + "Restore the missing object only from a trusted copy of this repository, for example its remote, if you can.";
       break;
     case "unsafe_git_link":
       repair = `${repoPath ? `In ${where}, the .git entry or a file in the repository's Git directory` : "A .git entry, or a file inside one,"} is a symbolic link. Replace it with the real directory or file${root ? `.${keepRoot}` : ", or remove the repository."}`;

@@ -6,10 +6,18 @@ const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
 
 export const PROVIDER_POLICY_REFUSAL = "provider_policy_refusal";
 
+/** OpenAI's own sentence for a request it stopped. */
+const OPENAI_FLAG = /^\s*(?:Error: )?(?:cyber_policy: )?This content was flagged for possible cybersecurity risk\./;
+
 /** Only the driver's typed turn refusal, not an ordinary invalid request or provider prose. */
 export function isPiPolicyRefusal(failure: ProviderFailure | null | undefined): boolean {
   return failure?.provider === "pi_rpc" && failure.phase === "turn" && failure.providerCode === PROVIDER_POLICY_REFUSAL &&
     failure.category === "invalid_request" && failure.retryability === "requires_action";
+}
+
+/** OpenAI's flag is often a false alarm that the same model passes on the next try; other refusals repeat. */
+export function isOpenAiFlagRefusal(failure: ProviderFailure | null | undefined): boolean {
+  return isPiPolicyRefusal(failure) && OPENAI_FLAG.test(failure?.message ?? "");
 }
 
 // Shared by every provider whose selected model is rejected, so it names no specific connection.

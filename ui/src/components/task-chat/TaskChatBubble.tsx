@@ -146,9 +146,11 @@ export function TaskChatAgentIdentity({
   );
 }
 
+const isOwnSide = (item: TaskChatMessageItem) => item.ownSide ?? item.isCurrentUser === true;
+
 /**
- * Viewer-relative message row — the primary legibility signal. Own messages sit
- * right in a solid accent bubble; agents and other humans sit on the left
+ * Message row — the primary legibility signal. Own messages (in a chat, its
+ * owner's) sit right in a solid accent bubble; agents and other humans sit on the left
  * directly on the page surface with their own avatar and name;
  * system notices are centered and recede.
  */
@@ -191,7 +193,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   const questions = useMemo(() => receipt && questionSetForInteraction(receipt), [receipt]);
   const response = useMemo(() => receipt && questions && questionResponseForInteraction(receipt, questions), [receipt, questions]);
   const human = item.author === "human";
-  const ownMessage = human && item.isCurrentUser === true;
+  const ownMessage = human && isOwnSide(item);
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
   return (
     <div
@@ -299,7 +301,7 @@ function TaskChatBubbleContent({
   const isHuman = item.author === "human";
   // Ours: the message's Seen card, if the chat tied one to it, hangs above its footer line.
   const seenCard = isHuman ? null : <TaskChatSeenCard messageId={item.id} />;
-  const isOwnMessage = isHuman && item.isCurrentUser === true;
+  const isOwnMessage = isHuman && isOwnSide(item);
   const sentFromIMessage = isHuman && item.sourceChannel === "imessage-photon";
   // Short notes before the timestamp: the message ran as a swarm, or came from iMessage.
   const footerNotes = [
@@ -388,11 +390,11 @@ function TaskChatBubbleContent({
       {item.chatMessage && <Link to={`/issues/${item.chatMessage.sourceTaskIdentifier}`} className="px-1 text-xs text-muted-foreground underline underline-offset-4">
         From {item.chatMessage.sourceTaskIdentifier}
       </Link>}
-      {isHuman && !item.isCurrentUser && item.actorProfileAttribution ? (
+      {isHuman && !isOwnMessage && item.actorProfileAttribution ? (
         <span className="px-1" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <ActorProfileIdentity attribution={item.actorProfileAttribution} />
         </span>
-      ) : isHuman && !item.isCurrentUser && item.authorName ? (
+      ) : isHuman && !isOwnMessage && item.authorName ? (
         <span className={uiStyle("px-1 text-sm font-semibold text-foreground", "px-1 text-label font-label text-foreground")} data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
@@ -553,7 +555,7 @@ function TaskChatBubbleContent({
         >
           {attachedTurn}
         </div>
-      ) : isOwnMessage ? (
+      ) : isOwnMessage && item.isCurrentUser ? (
         <div className="group/message-toolbar flex items-center gap-1">
           <div className="transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
             {ownMessageActions?.onHover ? <div className="flex items-center gap-0.5">{ownMessageActions.onHover}<TaskChatBubbleActions copyText={item.text} /></div>

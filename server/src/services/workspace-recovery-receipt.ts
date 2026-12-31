@@ -103,7 +103,9 @@ export function workspaceRecoveryDisplay(evidence: Record<string, unknown>, runI
   if (!state || state.runId !== runId) return undefined;
   return { status: state.status, stage: state.stage,
     canRetry: state.status === "blocked" && state.retryable === true,
-    message: state.status === "queued" || state.status === "recovering" ? "Recovering saved work…"
+    message: state.status === "queued" && readSystemRecovery(evidence)?.savedStop
+      ? "A copy of the files was saved. Waiting for confirmation that the computer stopped…"
+      : state.status === "queued" || state.status === "recovering" ? "Recovering saved work…"
       : state.status === "recovered" ? recoveredWorkMessage(run?.status, run?.retryOffered ?? false)
         : blockedWorkspaceRecoveryMessage(evidence) ?? state.message ?? "Recovery of this task's saved work has not finished.",
   };

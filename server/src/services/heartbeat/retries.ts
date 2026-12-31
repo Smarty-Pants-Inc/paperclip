@@ -1,4 +1,5 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { isWorkspacePreparationWait } from "../pre-dispatch-execution-evidence.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { beforeCapTurn, CAP_START_RETRY_KEY, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
@@ -552,6 +553,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
+    // A failed-turn retry deliberately withdrawn before dispatch is not itself a transient failure.
+    if (run.status === "cancelled" && !run.startedAt && run.errorCode === "native_status_retry_superseded") {
+      return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: "The failed-turn retry was superseded." };
+    }
     if (await refuseCapRetry(db, run)) {
       return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
     }
@@ -578,7 +583,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === STORAGE_UNAVAILABLE_CODE) opts = { ...STORAGE_UNAVAILABLE_RETRY, ...opts };
     if (!opts?.retryReason && run.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE) opts = { ...WORKSPACE_RUNTIME_UPDATING_RETRY, ...opts };
-    if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    // Fork: a refused resume of the saved sandbox takes part when its refusal can pass (it then names its environment).
+    if (!opts?.retryReason && (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE || run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE)
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
           // The provider named when it starts sandboxes again, so the quick
@@ -709,7 +715,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const transfer = interruptedPreparationLane ? readPredecessorRetirementFallback(run.resultJson)?.transferRetryAfterMs : undefined;
     const transientRetryNotBefore = transfer !== undefined
       ? transferRetryAt({ failedAt: run.finishedAt ?? now, runId: run.id, attempt: nextAttempt, retryAfterMs: transfer })
-      : transientRecovery?.retryNotBefore ?? null;
+      // Fork: a refused resume that waits for the provider keeps the deadline of the sandbox's last writer.
+      : retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && run.errorCode === REUSABLE_SANDBOX_RESUME_FAILED_CODE
+        ? readTransientRetryNotBeforeFromRun(run)
+        : transientRecovery?.retryNotBefore ?? null;
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
@@ -1022,6 +1031,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          // Fork: a later message's start in this chat can come before this plan, and takes this run's message along.
+          if (issueId && await (await import("../native-runtime/unheard-chat-messages.fork.js")).laterStartHasMessage(tx as unknown as Db, run, issueId))
+            return { outcome: "not_scheduled", errorCode: "issue_execution_lock_changed", issueId, details: { issueId },
+              reason: "A later start in this chat already has this run's message, so it is not planned again." };
           if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
               reason: "The task or its shared workspace wait changed before the retry was scheduled." };
@@ -1291,7 +1304,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           }
           const continuation = issueId && (retryReason === "transient_failure" || retryReason === SERVER_RESTART_RETRY_REASON
             || retryReason === INTERRUPTED_PREPARATION_RETRY_REASON || isPreparationWaitRetryReason(retryReason)
-            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON)
+            // Fork: a run that found the task's folder held never started. Without a next try the person's message would end with it.
+            || retryReason === AGENT_DIRECTORY_BUSY_RETRY_REASON
+            || (retryReason === WORKSPACE_BUSY_RETRY_REASON && isWorkspacePreparationWait(run)))
             ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,

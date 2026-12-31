@@ -150,7 +150,7 @@ async function bareTransport(authorityRunId?: () => string | undefined) {
     choices: [{ key: "cancel", label: "Cancel" }], details: { toolCallId: "tool-7" },
     origin: { adapter: "acpx-runtime-sidecar", provider: "cursor", method: "session/request_permission" },
   } });
-  const emitMarker = () => peer.current!.emit("item.delta", { kind: "agentMessage", text: "marker" });
+  const emitMarker = (text = "marker") => peer.current!.emit("item.delta", { kind: "agentMessage", text });
   return { bundle, iterator, turnId, emitPermission, emitMarker, async close() { await bundle.detachControllerForRestart(); rmSync(root, { recursive: true, force: true }); } };
 }
 
@@ -248,6 +248,22 @@ it.each(["count", "bytes"])("bounds queued permission callback %s without a cons
     expect(handler).not.toHaveBeenCalled();
   } finally { await fixture.close(); }
 });
+
+it.each([["many small", 5_000, 200], ["fewer large", 1_000, 8_000]] as const)("keeps %s events of a turn that another server takes over until its driver reads them", async (_what, count, size) => {
+  const fixture = await bareTransport();
+  try {
+    // The new server gets them all at once, and reads none before it has saved the conversation.
+    for (let i = 0; i < count; i++) fixture.emitMarker(`${i} ${"x".repeat(size)}`);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const read: number[] = [];
+    while (read.length < count) {
+      const { value, done } = await fixture.iterator.next();
+      if (done) break;
+      if (value.method === "item/agentMessage/delta") read.push(Number.parseInt(String((value.params as { delta?: string }).delta), 10));
+    }
+    expect(read).toEqual(Array.from({ length: count }, (_, i) => i));
+  } finally { await fixture.close(); }
+}, 60_000);
 
 it("wakes an idle notification consumer during controller shutdown", async () => {
   const fixture = await bareTransport();

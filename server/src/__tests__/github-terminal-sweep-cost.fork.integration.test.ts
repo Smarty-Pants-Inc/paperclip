@@ -13,7 +13,7 @@ import { seedGitHubReviewWait } from "./helpers/github-review-wait.js";
 
 it("looks up each GitHub request by issue without walking the assigned agent's unrelated runs", async () => {
   const postgres = await startEmbeddedPostgresTestDatabase("github-sweep-");
-  const db = createDb(postgres.connectionString);
+  const db = createDb(postgres.connectionString, { prepare: true, maxConnections: 1 });
   try {
     const { companyId, agentId, endpointId, issueId: other } = await seedGitHubReviewWait(db);
     // Capture the company's real reconstruction page before seeding requests: nothing can be acknowledged.
@@ -31,13 +31,17 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
       const worker = registerGitHubTerminalResponseWork(db, coordinator, async () => {}, () => true);
       worker.invalidate(JSON.stringify({ companyId }));
       worker.invalidate(JSON.stringify({ companyId, deliveryId: requests[0]!.deliveryId }));
+      worker.invalidate(JSON.stringify({ companyId, issueId: requests[0]!.issueId }));
       await worker.ready;
     } finally {
       await coordinator.stop();
     }
     expect(errors).toEqual([]);
-    expect(pages).toHaveLength(2);
-    const [page, targeted] = pages as [Statement, Statement];
+    expect(pages).toHaveLength(3);
+    const [page, targeted, byIssue] = pages as [Statement, Statement, Statement];
+    const pinned = await db.execute<{ statement: string }>(sql`select statement from pg_prepared_statements
+      where statement like 'select /* paperclip:prepare-pin:%' and statement like '%latest_issue_run%'`);
+    expect(pinned.map(row => row.statement)).toEqual([byIssue.query]);
 
     // The serving schema can predate the ordered agent index installed by a later release.
     await db.execute(sql`create index if not exists heartbeat_runs_company_agent_created_id_idx
@@ -78,6 +82,7 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
     const read = ({ query, params }: Statement) => db.$client.unsafe(query, params as never[]).values();
     const rows = await read(page);
     expect(await read(targeted)).toEqual(rows.filter(values => values.includes(requests[0]!.deliveryId)));
+    expect(await read(byIssue)).toEqual(rows.filter(values => values.includes(requests[0]!.issueId)));
     expect(rows).toHaveLength(requests.length);
     for (const r of requests) {
       const row = rows.find(values => values.includes(r.deliveryId));
@@ -96,7 +101,7 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
       return (node.Plans ?? []).reduce((sum, child) => sum + runBuffers(child), 0);
     }
     // Even warm reads must not scale as requests multiplied by the agent's history.
-    for (const { query, params } of [page, targeted, batches[0]!]) {
+    for (const { query, params } of [page, targeted, byIssue, batches[0]!]) {
       const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, params as never[]);
       const [{ Plan: plan }] = explain!["QUERY PLAN"] as [{ Plan: Plan }];
       expect.soft(runBuffers(plan)).toBeLessThan(query === targeted.query ? 1_000 : 10_000);

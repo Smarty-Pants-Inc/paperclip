@@ -484,7 +484,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     (savedHistory.has(run.id) || (hydratedStatusByRun.get(run.id)?.full && hydratedStatusByRun.get(run.id)?.status === run.status)),
   ).map(run => run.id)), [nativeRuns, savedHistory, hydratedStatusByRun]);
   return {
-    terminalFullRunIds,
+    terminalFullRunIds, eventsByRun,
     transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentStartupByRun, errorsByRun, catchingUpRunIds, hydratedRunIds: availableRunIds, terminalHydratedRunIds: availableTerminalRunIds, retry,
     isInitialHydrating: nativeRuns.some((run) => !availableRunIds.has(run.id)),
   };

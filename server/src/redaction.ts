@@ -12,6 +12,7 @@ import {
   protectTransferCapabilityUrlParameters,
 } from "@paperclipai/adapter-utils/transfer-capabilities";
 import { looksLikeCredentialToken } from "@paperclipai/shared";
+import { withoutVariableValues } from "./run-variable-values.fork.js";
 
 export interface RedactionOptions {
   /**
@@ -73,7 +74,7 @@ function isAuditCountField(key: string, value: unknown): boolean {
 }
 const COMMAND_PAYLOAD_KEY_RE =
   /(^command$|^cmd$|command[-_]?line|resolved[-_]?command|PAPERCLIP_RESOLVED_COMMAND)/i;
-const COMMAND_ARGS_PAYLOAD_KEY_RE = /^(commandArgs|command_?args|argv)$/i;
+const COMMAND_ARGS_PAYLOAD_KEY_RE = /^(commandArgs|command_?args|argv|(?:extra_?)?args)$/i; // Fork: args and extraArgs, too.
 // Public protocol discriminators are retained verbatim. A dotted identifier
 // alone is not a credential; JWT detection requires an encoded JSON header.
 const PAPERCLIP_SCHEMA_FIELDS = new Set(["schema", "runtimeSchema"]);
@@ -876,19 +877,19 @@ function isPlainBinding(
   return value.type === "plain" && "value" in value;
 }
 
-function sanitizeCommandArgs(args: unknown[]): unknown[] {
+function sanitizeCommandArgs(args: unknown[], options?: RedactionOptions): unknown[] {
   let redactNext = false;
   return args.map((arg) => {
     if (redactNext) {
       redactNext = false;
       return REDACTED_EVENT_VALUE;
     }
-    if (typeof arg !== "string") return sanitizeValue(arg);
+    if (typeof arg !== "string") return sanitizeValue(arg, options);
     if (CLI_SECRET_FLAG_RE.test(arg.trim())) {
       redactNext = true;
       return arg;
     }
-    return redactSensitiveText(arg);
+    return sanitizeValue(arg, options);
   });
 }
 
@@ -1002,7 +1003,7 @@ export function sanitizeRecord(
       continue;
     }
     if (COMMAND_ARGS_PAYLOAD_KEY_RE.test(key) && Array.isArray(value)) {
-      redacted[key] = sanitizeCommandArgs(value);
+      redacted[key] = sanitizeCommandArgs(value, options);
       continue;
     }
     if (COMMAND_PAYLOAD_KEY_RE.test(key) && typeof value === "string") {
@@ -1157,7 +1158,7 @@ export function redactEventPayload(
 ): Record<string, unknown> | null {
   if (!payload) return null;
   if (!isPlainObject(payload)) return payload;
-  const sanitized = sanitizeRecord(payload, options);
+  const sanitized = sanitizeRecord(withoutVariableValues(payload), options); // Fork: a run's start keeps the names of its variables only.
   if (payload.schema !== NATIVE_RUN_SPAN_SCHEMA) return sanitized;
 
   // Native run span identities are controlled diagnostics emitted by

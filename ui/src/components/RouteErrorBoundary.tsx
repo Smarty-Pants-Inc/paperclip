@@ -1,5 +1,5 @@
 import { describeError } from "@/api/errors";
-import { Component, Suspense, type ErrorInfo, type ReactNode } from "react";
+import { Component, Suspense, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { useLocation, useNavigate } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import {
@@ -103,14 +103,36 @@ class RouteErrorBoundaryInner extends Component<RouteErrorBoundaryInnerProps, Ro
   }
 }
 
+// Suspense runs layout effects only for the branch it actually reveals.
+function RouteView({ onReveal, children }: { onReveal: () => void; children: ReactNode }) {
+  useLayoutEffect(onReveal, [onReveal]);
+  return children;
+}
+
 export function RouteErrorBoundary({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const resetKey = `${location.pathname}${location.search}`;
+  const visiblePath = useRef<string | null>(null);
+  const [pageKey, setPageKey] = useState(0);
+
+  // A hidden chat keeps rendering live replies ahead of Suspense's retry. Drop it
+  // when another page is loading, but keep forms mounted so Back retains edits.
+  // The last requested URL may itself still be loading; use the last revealed one.
+  function onLoading() {
+    const from = visiblePath.current;
+    if (!from || from === location.pathname || !/^\/[^/]+\/(chats|issues)\/[^/]+\/?$/i.test(from)) return;
+    visiblePath.current = null;
+    setPageKey(key => key + 1);
+  }
 
   return (
     <RouteErrorBoundaryInner resetKey={resetKey} onReset={() => navigate(-1)}>
-      <Suspense fallback={<PaperclipLoading className="min-h-full" />}>{children}</Suspense>
+      <Suspense key={pageKey} fallback={
+        <RouteView onReveal={onLoading}><PaperclipLoading className="min-h-full" /></RouteView>
+      }>
+        <RouteView onReveal={() => { visiblePath.current = location.pathname; }}>{children}</RouteView>
+      </Suspense>
     </RouteErrorBoundaryInner>
   );
 }

@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, agentWakeupRequests, companies, createDb, externalObjectMentions, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { INSTANCE_SETTINGS_CACHE_TTL_MS } from "../services/instance-settings-cache.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createBoardQueuedCommentSteering, findAutomaticSteeringHead, readBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { automaticSteeringInput } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
 import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
@@ -180,6 +183,128 @@ const support = await getEmbeddedPostgresTestSupport();
     const parkedBoard = await readBoardQueuedComments({ executor: db, issue: parked.issue, activeRun: parked.run, actor });
     expect(parkedBoard.entries.find(entry => entry.comment.id === parked.kiwiId)?.automaticHold).toBeUndefined();
     expect(await findAutomaticSteeringHead(db, parked.issue, parked.run, false)).toMatchObject({ commentId: parked.kiwiId });
+  }, 60_000);
+
+  it.each([
+    { action: "edit", lock: "plugins" },
+    { action: "edit", lock: "instance_settings" },
+    { action: "discard", lock: "instance_settings" },
+    { action: "edit", lock: null },
+  ] as const)("commits a queued $action with a full pool (locked table: $lock)", async ({ action, lock }) => {
+    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
+    const width = lock ? 1 : 2;
+    const fixtures = await Promise.all(Array.from({ length: width }, async () => {
+      const f = await seed({ kiwiAfterMs: 70_000 });
+      const read = () => readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
+      const board = await read();
+      return { read, input: { issue: f.issue, actor, commentId: f.kiwiId, queueId: board.queueId!, revision: board.revision,
+        body: `reply with PEAR https://example.org/${f.kiwiId}`, now: new Date() } };
+    }));
+    await instanceSettingsService(db).updateExperimental({ enableExternalObjects: action === "edit" });
+    const url = new URL(temporary.connectionString);
+    if (lock) url.searchParams.set("lock_timeout", "100");
+    const pool = createDb(url.toString(), { maxConnections: width });
+    const settings = instanceSettingsService(pool);
+    const pluginWorkerManager = createPluginWorkerManager();
+    const references = issueReferenceService(pool);
+    try {
+      await Promise.all(fixtures.map(({ input, read }) => db.transaction(async blocker => {
+        // Block only the optional read. The activity log also needs settings,
+        // and inserting even an ordinary link can lock the referenced plugins table.
+        if (lock) {
+          await blocker.execute(sql`savepoint before_lock`);
+          await blocker.execute(sql`lock table ${sql.identifier(lock)} in access exclusive mode`);
+        }
+        const links = externalObjectService(pool, {
+          pluginWorkerManager,
+          enabled: async connection => (await settings.getExperimental({ db: connection })).enableExternalObjects === true,
+          detectors: lock === "plugins" ? [{ key: "release-after-plugin-lookup", async detect() {
+            await blocker.execute(sql`rollback to before_lock`);
+            return [];
+          } }] : [],
+        });
+        const queues = createQueuedCommentQueue(pool, {
+          syncCommentReferences: references.syncComment,
+          deleteCommentReferenceSource: references.deleteCommentSource,
+          syncCommentExternalObjectsSafely: await links.prepareCommentSync(),
+        });
+        if (lock === "instance_settings") await blocker.execute(sql`rollback to before_lock`);
+        if (action === "discard") {
+          await queues.discardQueuedComment({ ...input, logActivity: true });
+          expect((await read()).entries).toEqual([]);
+          expect(await db.select().from(issueComments).where(eq(issueComments.id, input.commentId))).toHaveLength(0);
+          return;
+        }
+        const { queue } = await queues.editQueuedComment(input);
+        for (const snapshot of [queue, await read()]) {
+          expect(snapshot.entries).toMatchObject([{ comment: { id: input.commentId, body: input.body } }]);
+        }
+        const mentions = await db.select().from(externalObjectMentions).where(eq(externalObjectMentions.sourceRecordId, input.commentId));
+        expect(mentions.map(row => row.providerKey)).toEqual(lock === "instance_settings" ? [] : ["url"]);
+      })));
+    } finally {
+      await pool.$client.end({ timeout: 0 });
+    }
+  });
+
+  // Her waiting message names /old. A second connection holds the settings table while its links are looked at. What the
+  // server remembers of the link switch, on or off, is taken without a question, so nothing waits. If that memory is too old
+  // the question fails: her edit or cancel is saved, the links stay. If the settings were just changed, the new value counts.
+  it.each([
+    { on: true, memory: "fresh", action: "edit", body: "PEAR https://example.org/new", asked: 0, left: ["https://example.org/new"] },
+    { on: true, memory: "fresh", action: "edit", body: "PEAR", asked: 0, left: [] },
+    { on: true, memory: "fresh", action: "discard", body: null, asked: 0, left: [] },
+    { on: false, memory: "fresh", action: "edit", body: "PEAR https://example.org/new", asked: 0, left: ["https://example.org/old"] },
+    { on: false, memory: "fresh", action: "discard", body: null, asked: 0, left: ["https://example.org/old"] },
+    { on: true, memory: "too old", action: "edit", body: "PEAR", asked: 1, left: ["https://example.org/old"] },
+    { on: true, memory: "too old", action: "discard", body: null, asked: 1, left: ["https://example.org/old"] },
+    { on: false, memory: "overtaken", action: "edit", body: "PEAR https://example.org/new", asked: 1, left: ["https://example.org/new"] },
+  ] as const)("asks for the link switch only without a memory of it (on: $on, memory: $memory, $action: $body)", async ({ on, memory, action, body, asked, left }) => {
+    const actor = { actorType: "user" as const, actorId: "local-board", agentId: null, runId: null, agentApiKeyId: null };
+    const f = await seed({ kiwiAfterMs: 70_000 });
+    await db.update(issueComments).set({ body: "KIWI https://example.org/old" }).where(eq(issueComments.id, f.kiwiId));
+    await externalObjectService(db, { github: false }).syncComment(f.kiwiId);
+    const board = await readBoardQueuedComments({ executor: db, issue: f.issue, activeRun: f.run, actor });
+    await instanceSettingsService(db).updateExperimental({ enableExternalObjects: on });
+    const url = new URL(temporary.connectionString);
+    url.searchParams.set("lock_timeout", "200");
+    const pool = createDb(url.toString(), { maxConnections: 1 });
+    const settings = instanceSettingsService(pool), references = issueReferenceService(pool);
+    const links = externalObjectService(pool, { github: false,
+      enabled: async connection => (await settings.getExperimental({ db: connection })).enableExternalObjects === true });
+    const sent: string[] = [];
+    // The clock stands still, so a slow machine can't make the memory too old.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      expect((await settings.getExperimental()).enableExternalObjects).toBe(on);
+      if (memory === "too old") vi.setSystemTime(Date.now() + INSTANCE_SETTINGS_CACHE_TTL_MS);
+      if (memory === "overtaken") await instanceSettingsService(db).updateExperimental({ enableExternalObjects: true });
+      const record = (_connection: number, query: string) => { sent.push(query); };
+      const sync = await db.transaction(async other => {
+        if (memory !== "overtaken") await other.execute(sql`lock table instance_settings in access exclusive mode`);
+        pool.$client.options.debug = record;
+        try { return await links.prepareCommentSync(); } finally { pool.$client.options.debug = false; }
+      });
+      const queues = createQueuedCommentQueue(pool, {
+        syncCommentReferences: references.syncComment,
+        deleteCommentReferenceSource: references.deleteCommentSource,
+        syncCommentExternalObjectsSafely: async (id, tx) => {
+          pool.$client.options.debug = record;
+          try { await sync(id, tx); } finally { pool.$client.options.debug = false; }
+        },
+      });
+      const input = { issue: f.issue, actor, commentId: f.kiwiId, queueId: board.queueId!, revision: board.revision, now: new Date() };
+      if (body) await queues.editQueuedComment({ ...input, body });
+      else await queues.discardQueuedComment({ ...input, logActivity: true });
+      expect(sent.filter(query => query.includes('"instance_settings"'))).toHaveLength(asked);
+      if (!on && memory === "fresh") expect(sent).toEqual([]);
+      expect(await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.id, f.kiwiId))).toEqual(body ? [{ body }] : []);
+      const mentions = await db.select().from(externalObjectMentions).where(eq(externalObjectMentions.sourceRecordId, f.kiwiId));
+      expect(mentions.map(row => row.sanitizedDisplayUrl)).toEqual(left);
+    } finally {
+      vi.useRealTimers();
+      await pool.$client.end({ timeout: 0 });
+    }
   }, 60_000);
 
   // The edit response and the board read must agree.

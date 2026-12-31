@@ -5,6 +5,7 @@ import {
   issueAttachments, issueComments, issues, runIdentityContexts, type Db,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { wakeNeedsOwnTurn } from "../../../lib/queued-comment-context.js";
 import { logActivity } from "../../activity-log.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { chatMessageSteers } from "../../agent-chat-delivery.js";
@@ -169,7 +170,7 @@ export async function steerGitHubInboundWake(
     if (!wake || wake.status !== "deferred_issue_execution" || wake.runId || wake.payload?.githubSteering) return null;
     assertDurableChatWakeupReceipt(request, wake);
     const context = wake.payload?._paperclipWakeContext as Record<string, unknown> | undefined;
-    if (context?.forceFreshSession || wake.payload?.executionWait || !queuedCommentIdsFromWakePayload(wake.payload).includes(request.commentId)) return null;
+    if (context?.forceFreshSession || wakeNeedsOwnTurn(context) || wake.payload?.executionWait || !queuedCommentIdsFromWakePayload(wake.payload).includes(request.commentId)) return null;
     if (Array.isArray(context?.externalAttachmentOmissions) && context.externalAttachmentOmissions.some(entry =>
       entry?.commentId === request.commentId && entry.reasons && typeof entry.reasons === "object" &&
       Object.values(entry.reasons).some(count => typeof count === "number" && count > 0))) return null;

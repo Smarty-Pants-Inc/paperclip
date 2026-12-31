@@ -173,18 +173,27 @@ const CONTINUE_FROM_SAVED_STATE = "You can use Retry to save them once more, or 
   + "for recovery, not applied.";
 
 /** Saved-work recovery ended on a deterministic workspace state requiring user action before Retry. */
-function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "unsupported_git_setting" | null {
+function userActionWorkspaceSaveRestCause(action: IssueRecoveryAction): "sandbox_disk_full" | "git_operation_in_progress" | "git_object_missing" | "git_repository_unreadable" | "unsupported_git_setting" | null {
   const system = asObject(action.evidence.systemRecovery);
   const failure = asObject(system.failure);
   if (system.state !== "exhausted" || failure.retryClass !== "user_action_required") return null;
   const label = asObject(failure.cause).label;
-  return label === "sandbox_disk_full" || label === "git_operation_in_progress" || label === "unsupported_git_setting" ? label : null;
+  return label === "sandbox_disk_full" || label === "git_operation_in_progress" || label === "git_object_missing" || label === "git_repository_unreadable" || label === "unsupported_git_setting" ? label : null;
 }
 
 /** The server-checked text of a refused Git setting: the repository's path and the setting's key or file. */
 function refusedGitSetting(action: IssueRecoveryAction): string | null {
   const refusal = asObject(asObject(action.evidence.systemRecovery).failure).refusal;
   return typeof refusal === "string" && refusal.startsWith("remote_workspace_archive_unsupported_git_setting") ? refusal : null;
+}
+
+/** The repository that a refused save names: its folder in the workspace, or its place in the save's order when the path is not shown. */
+function refusedGitRepository(action: IssueRecoveryAction): string {
+  const refusal = asObject(asObject(action.evidence.systemRecovery).failure).refusal;
+  const name = typeof refusal === "string"
+    ? /^remote_workspace_archive_(?:git_object_missing|invalid_git_repository|git_repository_unreadable): repo=(.+)$/.exec(refusal)?.[1] : undefined;
+  return !name || name === "(name)" ? "a repository in the workspace" : name === "." ? "the Git repository at the workspace root"
+    : name.startsWith("#") ? `the workspace's Git repository ${name}, whose path is not shown` : `the Git repository at ${name}`;
 }
 
 function isControllerStopRequired(action: IssueRecoveryAction, issueId: string, companyId: string) {
@@ -456,6 +465,12 @@ function RetainedFilesRecovery({ action, issueId, companyId, className, onRecove
         ? "The sandbox disk filled up while Paperclip was saving the files. Use Retry to reclaim caches and save them without repeating the agent’s work."
       : userActionSaveRest === "git_operation_in_progress" && !waiting
         ? "A Git operation (such as a merge or rebase) was still in progress when Paperclip saved the files, so the save cannot finish."
+          + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
+      : userActionSaveRest === "git_object_missing" && !waiting
+        ? `A Git object is missing from ${refusedGitRepository(current ?? action)}, so the save cannot finish.`
+          + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
+      : userActionSaveRest === "git_repository_unreadable" && !waiting
+        ? `Git cannot read ${refusedGitRepository(current ?? action)}, so the save cannot finish.`
           + (retryHeld ? "" : ` ${CONTINUE_FROM_SAVED_STATE}`)
       : userActionSaveRest === "unsupported_git_setting" && !waiting
         ? "A Git repository in the workspace has a setting or file that Paperclip does not save"

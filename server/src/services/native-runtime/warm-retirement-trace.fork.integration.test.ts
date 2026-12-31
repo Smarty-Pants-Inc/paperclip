@@ -114,7 +114,7 @@ describeEmbeddedPostgres("retiring a warm Runner on the next run's path", () => 
           if (road === "canonical-edit") await writeFile(canonical, "Changed instructions");
           const reservation = await createRunPreparationTiming(runId)("instructions", () => reserveWarmNativeInstructionDirectory({
             companyId, agentId, runId, previousRunId, canReuse: unchanged,
-            ...(road === "replaced-environment" ? { target: { kind: "local" as const, environmentId: randomUUID() } } : {}),
+            ...(road === "replaced-environment" ? { target: { kind: "local" as const, environmentId: randomUUID() }, observabilityCompatibilityKey: randomUUID() } : {}),
           }));
           expect(reservation).toBeNull();
           expect(readNativeSessionIdleWork()).toBe("none");
@@ -141,7 +141,10 @@ describeEmbeddedPostgres("retiring a warm Runner on the next run's path", () => 
           .where(eq(heartbeatRunEvents.runId, previousRunId));
         expect(prior.some(r => r.type === "native.warm_predecessor_closed")).toBe(false);
         if (preAdmission) {
-          expect(span("execution.warm_predecessor_retire")).toMatchObject({ reason: "managed agent files changed or environment replaced" });
+          expect(span("execution.warm_predecessor_retire")).toMatchObject({
+            reason: "managed agent files changed or environment replaced",
+            detail: road === "canonical-edit" ? "files_not_reusable" : "observability_changed,target_changed",
+          });
           expect(events).toHaveLength(0);
           return;
         }
@@ -152,6 +155,10 @@ describeEmbeddedPostgres("retiring a warm Runner on the next run's path", () => 
         } else {
           expect(events).toHaveLength(1);
           expect(events[0]).toMatchObject({ companyId, agentId, runId, payload: { road, closeTimingsMs: { totalMs: expect.any(Number) } } });
+          if (road === "configuration_changed") {
+            expect(events[0]!.payload!.causes).toEqual(["refresh_tools", "process_config"]);
+            expect(events[0]!.payload!.changedParts).toEqual(["instructionRoot"]);
+          }
           const timings = Object.entries(events[0]!.payload!.closeTimingsMs as Record<string, number>);
           expect(timings.length).toBeLessThanOrEqual(32);
           expect(timings.every(([key, value]) => /^[A-Za-z]{1,40}$/.test(key) && Number.isInteger(value) && value >= 0)).toBe(true);

@@ -53,9 +53,10 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
 /** Persist stop ownership for involved agents before a company pause commits.
  * Later reactivation may remove the inherited hold, but cannot erase pausing. */
 export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, effects: LifecycleEffects,
-  companyId: string, status: "paused" | "archived") {
+  companyId: string, status: "paused" | "archived", agentId?: string) {
   const active = await tx.selectDistinct({ id: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+    agentId ? eq(heartbeatRuns.agentId, agentId) : undefined,
   )).orderBy(asc(heartbeatRuns.agentId));
   let fenced = 0;
   for (let offset = 0; offset < active.length; offset += 100) {

@@ -3,6 +3,7 @@ import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { closedPlace } from "./new-private-root.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
@@ -75,8 +76,11 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { extractClaimToken, verifyClaimToken } from "./headless-task-queue.js";
+import { assertNoPersonMessageWaits } from "./person-message-waits.fork.js";
 import { cardHoldsUnsettledInput, cardMayReturnHeldInput, cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
+import { markOf, payloadOfNewCard, personsAnswerStartsTurn } from "./question-answer-mark.fork.js";
+import { answerWouldBeHeard } from "./question-answer-reopens.fork.js";
 export {
   eventMatchesFiltersAndAccess,
   filterBoardEventsBatchForSubscriber,
@@ -177,6 +181,8 @@ const SCHEDULE_CONVERSATION_REFUSED = "conversation_write_refused";
 const SCHEDULE_AUTHOR_ACCESS_LOST = "author_access_lost";
 /** An occurrence whose author is gone (both author ids null, as when a purged agent's id is nulled): decided as nobody. */
 const SCHEDULE_AUTHOR_MISSING = "author_missing";
+/** An occurrence for a channel whose default project is closed to new tasks. */
+const SCHEDULE_PROJECT_CLOSED = "project_closed";
 /** The target an author sees for their own schedule into an issue they can no longer read. */
 const UNREADABLE_SCHEDULE_TARGET = "(no longer visible)";
 /** A post someone other than its author cancelled: its activity reason code, and the reason its author sees. */
@@ -250,6 +256,8 @@ export async function askOnIssue(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  /** Fork: the agent's run that asks. */
+  actorRunId?: string | null,
 ): Promise<InteractionView> {
   enforceHeadlessScopes(actor, { action: "interactions.create" });
   const input = OneLineAskSchema.parse(rawInput ?? {});
@@ -322,6 +330,8 @@ export async function askOnIssue(
         status: issue.status,
       });
     }
+    // Fork: the task is locked here, and this card blocks it. Whoever has claimed the task is at work on it.
+    if (actor.principalType === "agent" && issue.claimTokenHash === null) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: "blocked" }, actorRunId ?? null);
 
     const addresseeAgentId = input.agent
       ? await resolveAddresseeAgentId(tx, issue.companyId, input.agent)
@@ -341,6 +351,7 @@ export async function askOnIssue(
     const payload: AskUserQuestionsPayload = {
       version: 1,
       title: null,
+      supersedeOnUserComment: false, // Fork: the default, as on every other way to ask
       questions: [
         {
           id: "q1",
@@ -387,7 +398,7 @@ export async function askOnIssue(
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.agentId ? null : (actor.userId ?? null),
         addresseeAgentId,
-        payload: payload as IssueThreadInteractionPayload,
+        payload: payloadOfNewCard({ kind: "ask_user_questions", continuationPolicy, payload: payload as IssueThreadInteractionPayload }, actor),
       })
       .returning();
 
@@ -497,6 +508,8 @@ export async function confirmOnIssue(
   actor: HeadlessActorContext,
   rawInput: unknown,
   headerToken?: string,
+  /** Fork: the agent's run that asks. */
+  actorRunId?: string | null,
 ): Promise<InteractionView> {
   enforceHeadlessScopes(actor, { action: "interactions.create" });
   const input = OneLineConfirmSchema.parse(rawInput ?? {});
@@ -562,6 +575,8 @@ export async function confirmOnIssue(
         status: issue.status,
       });
     }
+    // Fork: the task is locked here, and this card blocks it. Whoever has claimed the task is at work on it.
+    if (actor.principalType === "agent" && issue.claimTokenHash === null) await assertNoPersonMessageWaits(tx as unknown as Db, issue, { status: "blocked" }, actorRunId ?? null);
 
     const isClaimedPoolTask =
       issue.claimTokenHash !== null && issue.assigneeAgentId === null;
@@ -861,6 +876,11 @@ async function resolveInteractionOnIssue(
         ? input.answer ?? input.note ?? null
         : input.reason ?? input.note ?? null;
 
+    // Ours: on a finished task this answer would open the task again (reopenForAnswer). If nobody would hear it, it's refused here as on the page.
+    if (isAsk && decision === "approve" && issue.status === "done" && Object.keys(markOf(interaction.payload)).length > 0
+        && (actor.agentId || !await answerWouldBeHeard(tx as unknown as Db, interaction, issue)))
+      throw conflict("Interaction is no longer actionable because the issue is closed", { code: "interaction_issue_closed" });
+
     let result: IssueThreadInteractionResult;
     if (isAsk) {
       const questions = Array.isArray((interaction.payload as AskUserQuestionsPayload)?.questions)
@@ -1089,9 +1109,10 @@ async function resolveInteractionOnIssue(
     const heldInputRestored = restoredHere && cardMayReturnHeldInput(updatedInteraction);
     // A question its own chat turn held input on, answered here: the answer goes through the same durable delivery as the respond
     // route, whose wake is the one successor and carries what the card held (settleHeldOnAnswer). The later wake below is not made.
-    const answerDelivered = isAsk && nextStatus === "answered" && Boolean(updatedInteraction.sourceRunId)
-      && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
-        runId: updatedInteraction.sourceRunId! });
+    // So does the answer to a question that the agent left open when it finished the task: the delivery opens the task again.
+    const answerDelivered = isAsk && nextStatus === "answered" && ((issue.status === "done" && personsAnswerStartsTurn(updatedInteraction, issue.assigneeAgentId))
+      || (Boolean(updatedInteraction.sourceRunId) && await cardHoldsUnsettledInput(tx as unknown as Db, { companyId: updatedInteraction.companyId, cardId: updatedInteraction.id,
+        runId: updatedInteraction.sourceRunId! })));
     if (answerDelivered) {
       await notifyDeliveryWork(tx as unknown as Db, DELIVERY_QUEUES.question);
       await tx.insert(issueQuestionResponseDeliveries)
@@ -1928,7 +1949,9 @@ export function createScheduledBoardPostsWorker(
 
             // The same recheck for a channel target, which creates a thread or task (or posts) as the author: an author
             // that is nobody, or whose access to the channel cannot be proven, cancels the series at this occurrence.
-            const channelRefusal = ch ? await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode) : null;
+            const channelRefusal = !ch ? null
+              : await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode)
+                ?? (await closedPlace(tx, row.companyId, { projectIds: [ch.defaultProjectId] }) ? SCHEDULE_PROJECT_CLOSED : null);
             if (channelRefusal) {
               await refuseOccurrence(tx, row, now, channelRefusal);
               continue;

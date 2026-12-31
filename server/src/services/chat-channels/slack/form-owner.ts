@@ -11,6 +11,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "../../delivery-work-notific
 import { resolveChatQuestionFormOpen, type ResolvedChatQuestionFormOpen } from "../../chat-question-forms.js";
 import type { IssueThreadInteraction } from "@paperclipai/shared";
 import { chatInteractionForm } from "../../chat-interaction-forms.js";
+import { withoutMarks } from "../../question-answer-mark.fork.js";
 import { SlackCloudReceiptError } from "./cloud-event.js";
 import { slackFormSetupRecord, parseSlackFormBinding, parseSlackFormPublicEnrollment, projectSlackIssuedFormGrant,
   type SlackFormPublicEnrollment, type SlackFormBinding } from "./cloud-forms.js";
@@ -265,7 +266,8 @@ export async function reconcilePendingSlackFormWork(db: Db, input: { identity: S
 export async function stageSlackFormPublication(tx: Tx, publicationId: string, interaction: IssueThreadInteraction): Promise<string | null> {
   const [currentInteraction] = await tx.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.id, interaction.id),
     eq(issueThreadInteractions.companyId, interaction.companyId), eq(issueThreadInteractions.issueId, interaction.issueId), eq(issueThreadInteractions.status, "pending"))).limit(1);
-  if (!currentInteraction || !isDeepStrictEqual(currentInteraction.payload, interaction.payload)) return null;
+  // Ours: the stored question can have marks of the server's own, which the one that is handed out never shows.
+  if (!currentInteraction || !isDeepStrictEqual(withoutMarks(currentInteraction.payload), interaction.payload)) return null;
   const [publication] = await tx.select().from(chatPublications).where(and(eq(chatPublications.id, publicationId), eq(chatPublications.companyId, interaction.companyId), eq(chatPublications.issueId, interaction.issueId))).limit(1);
   if (!publication || publication.state !== "published" || !publication.providerMessageId) return null;
   const [endpoint] = await tx.select().from(chatEndpoints).where(and(eq(chatEndpoints.id, publication.endpointId), eq(chatEndpoints.companyId, publication.companyId))).limit(1);

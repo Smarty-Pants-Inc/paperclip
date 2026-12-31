@@ -143,8 +143,13 @@ import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } 
 // misclassified as an external provider pack by a string-only comparison.
 const packageRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
-const MAX_NOTIFICATION_COUNT = 2_048;
-const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
+// A server that takes over a turn gets the turn's events again at once and holds them until it has saved the conversation.
+// A turn of some hours has several thousand.
+const MAX_NOTIFICATION_COUNT = 32_768;
+const MAX_NOTIFICATION_BYTES = 32 * 1024 * 1024;
+// Requests of the provider's own that wait for an answer: nobody replays these.
+const MAX_CONTROL_COUNT = 2_048;
+const MAX_CONTROL_BYTES = 4 * 1024 * 1024;
 // How often the event pump retries events that it is holding back itself.
 const PUMP_HELD_RETRY_MS = 5;
 export const ADOPTED_RUNNER_POLL_MS = (() => {
@@ -159,6 +164,8 @@ const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
 // Fork: the ticket of a Runner launched now. Its controller may have to wait 120 s to reach it (runner-prp-outbound).
 const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
+// Fork: tell a cold Pi start how long the controller will wait for admission.
+const COLD_REOPEN_TIMEOUT_MS = coldAdmissionTimeoutMs("pi_rpc", undefined, true);
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
 const CARRIED_SUSPEND_RESTART_GRACE_MS = 30_000;
@@ -674,6 +681,8 @@ function retargetRunAttachPayload(
   coldRotation = false,
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
+  // Fork: the wait belongs to the one command that carried it, never to the next run's.
+  delete payload.providerStartWaitMs;
   const provider = record(payload.provider);
   if (provider.kind === "acpx" || provider.provider === "acpx") {
     provider.runId = desired.runId;
@@ -2487,6 +2496,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   }
   #waiters: Array<() => void> = [];
   #bytes = 0;
+  #controls = { count: 0, bytes: 0 };
   #closed = false;
   #error: Error | null = null;
 
@@ -2504,11 +2514,14 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
 
   #push(entry: NotificationQueueEntry): void {
     if (this.#closed) return;
-    if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES) {
+    const control = entry.kind === "control";
+    if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES
+      || (control && (this.#controls.count >= MAX_CONTROL_COUNT || this.#controls.bytes + entry.bytes > MAX_CONTROL_BYTES))) {
       throw new Error("PRP provider notification queue bound exceeded");
     }
     this.#values.push(entry);
     this.#bytes += entry.bytes;
+    if (control) this.#controls = { count: this.#controls.count + 1, bytes: this.#controls.bytes + entry.bytes };
     this.#waiters.shift()?.();
   }
 
@@ -2532,6 +2545,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
           if (queued !== undefined) {
             this.#bytes -= queued.bytes;
             if (queued.kind === "control") {
+              this.#controls = { count: this.#controls.count - 1, bytes: this.#controls.bytes - queued.bytes };
               // The consumer asks for next only after mapping the previous
               // notification. Start the request here without awaiting the
               // human response, so subsequent provider activity keeps flowing.
@@ -4835,6 +4849,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #preparedWorkingDirectory: string | null = null;
   #closed = false;
   readonly #closedSignal: Promise<void>;
+  readonly #endWaits = new Set<{ failed: (error: unknown) => void; closed?: () => void }>();
   #resolveClosedSignal!: () => void;
   #closePromise: Promise<void> | null = null;
   #closeTimings: CloseTimings = {};
@@ -4842,6 +4857,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
   #closeSettledReported = false;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
+  #closeDrainCommandId: string | null = null;
   #shutdownSettled = false;
   #closeFinished = false;
   // Held from this transport's first skills staging until its close settles.
@@ -4990,7 +5006,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Failure is also observed by request/notification paths. Register an
     // internal handler so a process exit after the owner has closed the
     // session cannot become an unhandled process-level rejection.
-    void this.#failureSignal.catch(() => undefined);
+    void this.#failureSignal.catch(error => { for (const wait of this.#endWaits) wait.failed(error); });
+    void this.#closedSignal.then(() => { for (const wait of this.#endWaits) wait.closed?.(); });
     this.#ownsRoot = options.stateDirectory === undefined;
     this.#turnId = options.resumeActiveTurnId ?? "";
     if (options.resumeActiveTurnId) this.#deliveredProviderTurnStarts.add(options.resumeActiveTurnId);
@@ -5454,7 +5471,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
     let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
     while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
-      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
+      && this.#deferredTurnStartEvents.length < 1_024) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
       const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
@@ -6429,6 +6446,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           || (this.options.recoveryPurpose === "stop_cleanup" && providerStopConfirmed),
         commands: () => core.store.state.commands,
         queueDrain: (commandId) => {
+          this.#closeDrainCommandId = commandId;
           core.queueCommand("runner.drain", {}, commandId, true);
         },
         pump: () => this.#pumpEventsSafely(),
@@ -6454,6 +6472,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
     );
     return false;
+  }
+
+  /** Fork: whether this close's own last request for the remaining events was answered with "all of them are confirmed". An answer
+   * to an earlier close, which a carried journal can still hold, says nothing about the events since. */
+  #drainConfirmedLate(): boolean {
+    const drain = this.#core?.store.state.commands.find(command => command.commandId === this.#closeDrainCommandId);
+    return drain?.status === "completed" && record(record(drain.result).result).retainedEventsDrained === true;
   }
 
   close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void> {
@@ -6770,6 +6795,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let providerDrained = false;
     let cleanupProviderStopConfirmed = false;
     let suspensionRequired = false;
+    this.#closeDrainCommandId = null;
     // runnerd exited on its own, unsuspended, while the session was open: it
     // was lost (killed or crashed), not stopped or broken by this close.
     let runnerLost = false;
@@ -6918,6 +6944,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : suspensionProofRefutation === "identity" ? "wrong_identity"
             : suspensionProofRefutation === "lifecycle" ? "not_suspended_after_settle" : "unreadable_after_window";
       }
+      // Fork: a slow Runner confirms its last events after the time this close had for them. It answers its commands in order, so
+      // once it has suspended that answer is here: it counts as if it had come in time, and the conversation is saved.
+      if (runnerSuspended && !providerDrained) providerDrained = this.#drainConfirmedLate();
       runnerLost = !runnerSuspended && runnerAlreadyGone;
       if (!runnerSuspended) {
         const command = [...this.#core.store.state.commands].reverse().find(
@@ -7696,7 +7725,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     core.persistRunAttachTemplate(runAttachTemplate);
     if (!unclaimedBootstrap) {
       core.queueCommand("run.prepare", runAttachTemplate);
-      const opening: { commandId?: string } | undefined = core.queueCommand("session.open", { reuse: "same_session" });
+      const opening: { commandId?: string } | undefined = core.queueCommand("session.open", {
+        reuse: "same_session",
+        ...this.#coldStartWaits(),
+      });
       this.#openingCommandId = opening?.commandId ?? null;
     }
     const registration = this.options.controlPlaneRegistration
@@ -8427,7 +8459,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         core.stageRunAttachment(sourceAttachmentTarget, runAttachTemplate);
       } else {
         core.persistRunAttachTemplate(runAttachTemplate);
-        const queued = core.queueCommand("run.attach", runAttachTemplate);
+        // Fork: the Runner this command reaches is launched cold and starts the provider inside it. It learns how long this
+        // controller waits, so that its own start ends, and is reported, before that. An older Runner ignores the field.
+        const queued = core.queueCommand("run.attach", { ...runAttachTemplate, ...this.#coldStartWaits() });
         freshlyQueuedRunAttachId = queued.commandId;
       }
     }
@@ -8440,12 +8474,24 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       sourceAttachmentTarget !== null && candidateRunnerState?.pendingProviderCleanup != null
         ? core.prepareTurnStopForProviderCleanup(candidateRunnerState)
         : null;
-    const recoveryProbeCommandId =
-      warmRecovery === null && exactAuthority && runAttachment === null
+    // On takeover the outstanding opening is itself the barrier. A second drain would lose its answer
+    // and cut the promised wait to the ordinary live-adoption deadline.
+    const last = core.store.state.commands.at(-1);
+    const adoptedOpening = this.options.adoptExistingRunner && exactAuthority && !warmRecovery && !sourceAttachmentTarget
+      && provider === "pi_rpc" && last?.status === "pending" && last.payload.providerStartWaitMs === COLD_REOPEN_TIMEOUT_MS
+      && (last.type === "session.open" || (last.type === "runner.drain" && last.commandId.startsWith("command_resume_probe_")))
+      ? last : null;
+    // A completed attachment opened Pi in the previous process. Without a fresh barrier the first
+    // snapshot would have to reopen it with the ordinary command timeout.
+    const recoveryProbeCommandId = adoptedOpening?.commandId ?? (
+      warmRecovery === null && exactAuthority && (runAttachment === null ||
+        (runAttachment.status === "completed" && provider === "pi_rpc" && !this.options.adoptExistingRunner))
         ? `command_resume_probe_${randomUUID().replaceAll("-", "")}`
-        : null;
+        : null);
+    const probeType = sourceAttachmentTarget || adoptedOpening?.type === "session.open" ? "session.open" : "runner.drain";
     if (recoveryProbeCommandId !== null) {
-      core.queueCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", {}, recoveryProbeCommandId);
+      // Fork: on a relaunched Runner this barrier reopens the conversation, so it carries the same wait as run.attach.
+      if (!adoptedOpening) core.queueCommand(probeType, sourceAttachmentTarget ? {} : this.#coldStartWaits(), recoveryProbeCommandId);
       this.#openingCommandId = recoveryProbeCommandId;
     }
     // A controller retry can open the exact authority after run.attach has
@@ -8454,20 +8500,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // If attachment completed, replay only its latest identity event into the
     // transport's in-memory evidence; session events are consumed internally
     // and are not duplicated onto the provider notification stream.
-    this.#eventSourceSeq =
-      runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
-        ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
-          1
-        : core.store.state.ackedSourceSeq;
-    if (warmRecovery === null && exactAuthority && runAttachment === null &&
-      !sourceAttachmentTarget && this.options.applicationFrontier) {
-      this.#resumeFromApplicationFrontier(committedEvents, await this.options.applicationFrontier());
+    const attachedAfter = runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
+      ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq - 1 : null;
+    this.#eventSourceSeq = core.store.state.ackedSourceSeq;
+    // Fork: a server that takes over the second or a later turn of a kept Runner while it works asks the transcript,
+    // too. From the attachment on it would deliver the whole turn again. The live Runner keeps the provider session,
+    // so the identity event applied below is all it needs from before. Nothing recorded yet: from the attachment.
+    let resumesAttached = false;
+    if (warmRecovery === null && exactAuthority && !sourceAttachmentTarget && this.options.applicationFrontier &&
+      (runAttachment === null || (attachedAfter !== null && this.options.adoptExistingRunner !== undefined))) {
+      const frontier = await this.options.applicationFrontier();
+      resumesAttached = attachedAfter !== null && frontier !== null && frontier.sourceSeq > attachedAfter;
+      if (runAttachment === null || resumesAttached) this.#resumeFromApplicationFrontier(committedEvents, frontier);
     }
+    if (attachedAfter !== null && !resumesAttached) this.#eventSourceSeq = attachedAfter;
     // One decision: when the frontier does not deliver the acknowledged
     // events again, delivery resumes after the ACK, and only the reattached
     // turn's agent messages the transcript lacks are delivered again.
     this.#reattachedThroughSourceSeq =
-      warmRecovery === null && exactAuthority && runAttachment === null &&
+      warmRecovery === null && exactAuthority && (runAttachment === null || resumesAttached) &&
       !sourceAttachmentTarget && this.options.recordedTurnItemIds &&
       this.#redeliveredThroughSourceSeq === null
         ? this.#eventSourceSeq
@@ -8829,17 +8880,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         newTransitionRegistration?.ready ?? registration?.ready,
       ));
     }
-    // Only a replacement executor can be restoring a cold Pi process. Share
-    // one deadline across every recovery barrier; live adoption stays at 30 s.
+    // Share a deadline across recovery barriers. Live adoption keeps its ordinary wait
+    // unless the prior controller already promised a cold start more time.
     // Compute after registration readiness so remote runtime staging does not
     // spend the cold recovery admission budget.
     const admissionDeadline = this.#sourceAttachmentDeadline === null
-      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
+      ? this.#coldAdmissionDeadline(adoptedRunner === undefined || adoptedOpening !== null)
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
+    // Fork: a controller that adopts a Runner in the middle of such an attachment waits as long as that command promised.
+    const promisedWait = provider === "pi_rpc" && runAttachment?.status === "pending" && this.#sourceAttachmentDeadline === null
+      && typeof core.getCommand(runAttachment.commandId)?.payload.providerStartWaitMs === "number";
+    const attachDeadline = admissionDeadline ?? (promisedWait ? this.#waitNow() + COLD_REOPEN_TIMEOUT_MS : undefined);
     if (runAttachment) {
       await measureResumeStep("runner.resume.attach_command", async () => {
         try {
-          await this.#waitCommand("run.attach", runAttachment.commandId, admissionDeadline, true);
+          await this.#waitCommand("run.attach", runAttachment.commandId, attachDeadline, true);
         } catch (error) {
           // A restart can cut off this run's own attachment after the runner
           // journaled it. The restored runner settles it as
@@ -8848,9 +8903,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           // provider session.
           const reattachment = cutOffRunAttachmentPayload(core.store.state);
           if (!reattachment) throw error;
+          // Fork: the second command gets what is left of this controller's wait, in steps of 2 s; the Runner keeps 12 s back.
+          if (reattachment.providerStartWaitMs !== undefined && attachDeadline !== undefined) {
+            reattachment.providerStartWaitMs = Math.max(1, Math.ceil((attachDeadline - this.#waitNow()) / 2_000) * 2_000);
+          }
           const retry = core.queueCommand("run.attach", reattachment, undefined, true);
           freshlyQueuedRunAttachId = retry.commandId;
-          await this.#waitCommand("run.attach", retry.commandId, admissionDeadline, true);
+          await this.#waitCommand("run.attach", retry.commandId, attachDeadline, true);
         }
       });
     }
@@ -8896,7 +8955,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     if (recoveryProbeCommandId !== null) {
       await measureResumeStep("runner.resume.recovery_probe", async () => {
-        await this.#waitCommand(sourceAttachmentTarget ? "session.open" : "runner.drain", recoveryProbeCommandId!, admissionDeadline, true);
+        await this.#waitCommand(probeType, recoveryProbeCommandId!, admissionDeadline, true);
         if (this.#checkpointProviderIdentityExpectation !== null) {
           // A replacement runner can restore the exact provider while its fresh
           // session.resumed event is compacted or delayed behind the completed
@@ -9010,7 +9069,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const accepted =
       admission === null
         ? true
-        : await Promise.race([admission.settled, this.#failureSignal]).catch(() => {
+        : await this.#raceEnd(admission.settled).catch(() => {
             throw new SemanticToolNotDispatchedError();
           });
     // An adopted Runner can authenticate and deliver queued tools before the
@@ -9019,11 +9078,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // The owning startup/transport lifetime bounds this wait, and the original
     // authority/epoch checks below still apply after it becomes ready.
     if (!this.#handlerInstalled) {
-      await Promise.race([
-        this.#handlerReady,
-        this.#failureSignal,
-        this.#closedSignal.then(() => { throw new SemanticToolNotDispatchedError(); }),
-      ]).catch(() => { throw new SemanticToolNotDispatchedError(); });
+      await this.#raceEnd(this.#handlerReady, () => { throw new SemanticToolNotDispatchedError(); })
+        .catch(() => { throw new SemanticToolNotDispatchedError(); });
     }
     if (this.#providerStartedTurns()) {
       const providerTurnCallSeq = providerTurnToolCallSourceSeq(core?.store.state.committedEvents ?? [], call.sourceEventId);
@@ -9118,11 +9174,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let delivered!: () => void;
     const barrier = new Promise<void>(resolveBarrier => { delivered = resolveBarrier; });
     this.#queue.pushControl({ id: `provider-turn-order:${sourceSeq}`, method: "paperclip/providerTurnOrder", params: {} }, () => delivered());
-    await Promise.race([
-      barrier,
-      this.#failureSignal,
-      this.#closedSignal.then(() => { throw new SemanticToolNotDispatchedError(); }),
-    ]).catch(() => { throw new SemanticToolNotDispatchedError(); });
+    await this.#raceEnd(barrier, () => { throw new SemanticToolNotDispatchedError(); })
+      .catch(() => { throw new SemanticToolNotDispatchedError(); });
   }
 
   #deliverProviderTurnStart(events: readonly DurableRecoveryCommittedEvent[], sourceSeq: number) {
@@ -9567,6 +9620,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return result;
   }
 
+  /** Fork: what a command that starts Pi on a cold Runner says of this controller's wait. */
+  #coldStartWaits(): { providerStartWaitMs?: number } {
+    return this.options.provider === "pi_rpc" && !this.options.adoptExistingRunner ? { providerStartWaitMs: COLD_REOPEN_TIMEOUT_MS } : {};
+  }
+
   #coldAdmissionDeadline(coldProcess = true): number | undefined {
     const timeout = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, coldProcess);
     // Preserve the existing independent waits for other providers and live adoption.
@@ -9788,11 +9846,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let mapped!: () => void;
     const barrier = new Promise<void>(resolveBarrier => { mapped = resolveBarrier; });
     this.#queue.pushControl({ id: `semantic-call-order:${sourceSeq}`, method: "paperclip/semanticCallOrder", params: {} }, () => mapped());
-    await Promise.race([
-      barrier,
-      this.#failureSignal,
-      this.#closedSignal.then(() => { throw new SemanticToolNotDispatchedError(); }),
-    ]).catch(() => { throw new SemanticToolNotDispatchedError(); });
+    await this.#raceEnd(barrier, () => { throw new SemanticToolNotDispatchedError(); })
+      .catch(() => { throw new SemanticToolNotDispatchedError(); });
   }
 
   /**
@@ -11107,6 +11162,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#failure !== null) throw this.#failure;
   }
 
+  /**
+   * Settle with `work`, or as soon as the transport fails or, with `onClosed`, closes.
+   * The two signals live as long as a warm session. `Promise.race` leaves a reaction on them for every turn and tool
+   * call, and each one keeps its run's callbacks and async context. A wait here takes its entry out when it ends.
+   */
+  #raceEnd<T>(work: Promise<T>, onClosed?: () => T | Promise<T>): Promise<T> {
+    return new Promise<T>((resolveRace, rejectRace) => {
+      const resolved = (value: T) => { this.#endWaits.delete(wait); resolveRace(value); };
+      const failed = (error: unknown) => { this.#endWaits.delete(wait); rejectRace(error); };
+      const closed = onClosed && (() => { void new Promise<T>(settle => settle(onClosed())).then(resolved, failed); });
+      const wait = { failed, closed };
+      this.#endWaits.add(wait);
+      void work.then(resolved, failed);
+      // A settled signal keeps no reaction, and has already told the waits it had.
+      if (this.#failure !== null) void this.#failureSignal.catch(failed);
+      if (this.#closed && closed) void this.#closedSignal.then(closed);
+    });
+  }
+
   async #awaitRegistrationReady(
     ready: (() => Promise<void>) | undefined,
     assertOpen = () => this.#assertStartupOpen(),
@@ -11125,10 +11199,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     const readiness = ready();
     // A close that lets a handover finish keeps waiting for its route.
-    await Promise.race([
-      readiness, this.#failureSignal,
-      this.#closedSignal.then(() => { assertOpen(); return readiness; }),
-    ]);
+    await this.#raceEnd(readiness, () => { assertOpen(); return readiness; });
     assertOpen();
     this.#throwIfFailed();
 
