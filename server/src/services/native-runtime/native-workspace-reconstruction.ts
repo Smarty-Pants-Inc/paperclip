@@ -42,10 +42,10 @@ export function unreconciledNativeExportPredicate() {
       and ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
       and (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
         or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'
-        -- Fork: saved, but the sandbox's stop is still open. A start now would count as a writer and keep the result from being handed back.
-        or (${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'saved'
-          and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'awaiting_evidence'
-          and ${issueRecoveryActions.evidence}->'systemRecovery' ? 'savedStop')))`,
+        -- Fork: saved, but the rescue isn't settled: its stop is still to be booked or confirmed. A start now would count as a
+        -- writer, and the rescue would give up with a card. Its own deadline and number of tries end this wait.
+        or (coalesce(${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state') in ('saved', 'finalized')
+          and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))))`,
   );
 }
 
