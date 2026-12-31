@@ -1473,6 +1473,16 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
   return moved !== null && matches({ ...previous, runtimeContext: moved } as typeof previous);
 }
 
+/** Fork: for the page before a Retry. What rebindNativeSessionCheckpoint refuses by the saved run alone, whatever comes next. */
+export function savedPiRunIsRefused(run: { errorCode: string | null; workMode: string | null; tools: unknown; unsaved: unknown }, nextWorkMode: string): boolean {
+  return REFUSED_SOURCE_CODES.has(run.errorCode ?? "") || isNativeProviderStateUnsaved({ [NATIVE_PROVIDER_STATE_UNSAVED_KEY]: run.unsaved })
+    || (run.workMode !== nextWorkMode && !(PLAN_AND_WORK.has(run.workMode ?? "") && PLAN_AND_WORK.has(nextWorkMode)))
+    || !(["local", "remote"] as const).some(executionTargetKind => resolveValidLockedToolContractFingerprint({
+      executionTargetKind, providerKind: "pi_rpc", lockedFingerprint: run.tools }));
+}
+const REFUSED_SOURCE_CODES: ReadonlySet<string> = new Set([NATIVE_PROVIDER_STATE_INCOMPATIBLE, NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
+  NATIVE_PROVIDER_TERMINAL_FAILED, GITHUB_REVIEW_SUPERSEDED, NATIVE_RESTART_RECOVERY_BLOCKED]);
+
 const PLAN_AND_WORK: ReadonlySet<string> = new Set(["standard", "planning"]);
 
 /**

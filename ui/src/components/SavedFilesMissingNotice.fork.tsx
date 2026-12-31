@@ -7,9 +7,10 @@ import { formatTaskChatTimestamp } from "./task-chat/task-chat-adapter";
 import { Button } from "./ui/button";
 
 /** The task's saved files are missing. Two ways on, each named for what it does: only the second one gives the files up. */
-export function SavedFilesMissingNotice({ missing, canRetry, disabled, pending, takingLonger, onRetry, onGoOnWithout, compact, className }: {
+export function SavedFilesMissingNotice({ missing, canRetry, warning, disabled, pending, takingLonger, onRetry, onGoOnWithout, compact, className }: {
   missing: NonNullable<TaskInterruptionPresentation["savedFilesMissing"]>;
   canRetry: boolean;
+  warning?: string;
   /** Drawn but not enabled: the page still reads whether this run's Retry is current. */
   disabled: boolean;
   pending: boolean;
@@ -38,6 +39,7 @@ export function SavedFilesMissingNotice({ missing, canRetry, disabled, pending, 
             {slow ? <p className="text-muted-foreground">{slow}</p> : null}
           </div>
           {canRetry ? <div className="mt-3 flex flex-col items-start gap-3">
+            {warning && <p data-testid="retry-conversation">{warning}</p>}
             <Button {...button} data-testid="task-execution-retry" onClick={() => { setPressed("again"); onRetry(); }}>
               {waits && pressed === "again" ? "Trying…" : "Try again"}</Button>
             {onGoOnWithout ? <div className="max-sm:w-full">

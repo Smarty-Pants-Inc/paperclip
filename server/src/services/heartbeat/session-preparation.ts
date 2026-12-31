@@ -31,6 +31,7 @@ import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { conversationIdentityOf, conversationKeepRuleIsOn, decideConversationKeep, resetReasonForPerson, PROVIDER_RESET_REASON, SERVER_RESET_REASON, TRUST_RESET_REASON, PERSON_RESET_REASON } from "./conversation-keep-rule.fork.js";
+import { noteRetryFreshReason, retryFreshReason } from "../native-runtime/retry-conversation.fork.js";
 import { boundedLines, settingsChangeLines, settingsChangeNotice } from "./settings-change-notice.fork.js";
 import { savedSandboxChange } from "./sandbox-settings.fork.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
@@ -181,8 +182,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const preTurn = parseObjectValue(context.preTurnRetrySession);
   if (issueRef && preTurn.failedStartId && preTurn.receivingRunId === run.id) {
     const { checkPreTurnOpening } = await import("../native-runtime/pre-turn-session.js");
-    await checkPreTurnOpening(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id },
-      input.config.responsibleUserId ?? null, context);
+    if (await checkPreTurnOpening(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id },
+      input.config.responsibleUserId ?? null, context)) noteRetryFreshReason(context, "another_person");
   }
   const retry = parseObjectValue(run.runnerProfileJson?.personRetryCheckpoint);
   if (taskSession && issueRef && !preTurn.failedStartId && (context.forceFreshSession !== true || retry.digest) &&
@@ -199,6 +200,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
       issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context, verifiedRetrySourceId })) {
       context.forceFreshSession = true;
+      noteRetryFreshReason(context, "another_person");
     } else if (verifiedRetrySourceId) resetContext = { ...context, forceFreshSession: false };
   }
   const earlyResetTaskSession =
@@ -571,12 +573,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   const sessionResetReason = sessionResetReasons.join("; ") || null;
   // Fork: what the person is told in the "New session" line. Without one the line names no reason, as before.
+  const retryReason = retryFreshReason(context, run.retryOfRunId ?? null);
   const personResetReason = keepRule !== null && conversationKeepRuleIsOn() ? resetReasonForPerson({
     wake: { forceFresh: context.forceFreshSession === true,
-      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged }, reset: resetTaskSession,
+      byServer: Boolean(input.task.freshByServer || run.retryOfRunId || context.retryOfRunId || context.recoveryActionId || context.previousRunId), reason: context.wakeReason, workspaceSelectionChanged,
+      retry: retryReason }, reset: resetTaskSession,
     credentialCompatible: taskSessionCredentialCompatible, contentDeleted: sessionResetReasons.includes(DELETED_RUN_CONTENT_RESET_REASON), decision: keepRule, changedCategories: sessionConfigFreshness.changedCategories,
     modelChanged: !piModelMaySwitch && (storedModel ?? null) !== (configuredModel ?? null), assignedToAnother,
-  }) : assignedToAnother ? PERSON_RESET_REASON : null;
+  }) : assignedToAnother ? PERSON_RESET_REASON : resetTaskSession ? retryReason : null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   // Only a candidate here: runtime selection records it once the native checkpoint
   // proves the saved session itself resumed, so a new thread is never reported as kept.
@@ -691,6 +695,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         .filter((id): id is string => id !== null)])],
     notContinued: personResetReason === SERVER_RESET_REASON, // Fork: the agent reads what the person does
     openingRun: { id: run.id, takenIn: () => continuationOriginCommentIds(context) },
+    retryReason: retryReason || typeof context.taskRetryRequestId === "string" ? personResetReason ?? credentialIdentityResetReason : null,
   }) : undefined;
   const previousSessionParams =
     explicitResumeSessionParams ??
