@@ -45,15 +45,16 @@ export async function steeredReleaseHoldsChat(tx: Pick<Db, "select">, companyId:
 export function pendingSteeredWakeReleases(db: Db, scope?: { companyId?: string; requestId?: string; steeredRunId?: string }, cutoff?: Date | null) {
   return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
     .innerJoin(companies, and(eq(companies.id, heartbeatRuns.companyId), eq(companies.status, "active")))
-    .where(and(pending, ended,
+    .where(and(scope?.steeredRunId ? pending : undefined, ended,
       scope?.companyId ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
       scope?.steeredRunId ? eq(heartbeatRuns.id, scope.steeredRunId) : sql`${heartbeatRuns.id} in (
-        select lately.id from (select r.id from companies c
+        select lately.id from (select r.id, r.result_json from companies c
           join heartbeat_runs r on r.company_id = c.id and r.finished_at is not null
             and r.finished_at > now() - ${scope?.companyId ? "1 hour" : "6 hours"}::interval
           join issues chat on chat.id = coalesce(r.native_issue_id, r.issue_id) and chat.conversation_agent_id is not null
           where ${scope?.companyId ? sql`c.id = ${scope.companyId}::uuid` : sql`true`}
             ${scope?.requestId ? sql`and chat.id::text = (select w.payload->>'issueId' from agent_wakeup_requests w
-              where w.id = ${scope.requestId}::uuid and w.company_id = c.id)` : sql``} offset 0) lately)`,
+              where w.id = ${scope.requestId}::uuid and w.company_id = c.id)` : sql``} offset 0) lately
+        where lately.result_json ? 'steeredWakeReleasePending')`,
       cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined));
 }
