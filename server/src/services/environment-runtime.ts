@@ -4796,7 +4796,8 @@ function createPluginEnvironmentDriver(
         driver.warmTaskVersion === 1 &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
       const lifecyclePolicy = warm
-        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
+        ? { mode: "warm", idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+            input.warmRunnerIdleTimeoutMs ?? parsed.config.runnerIdleTimeoutMs, resolveDefaultPaperclipRunnerIdleTimeoutMs()) }
         : { mode: "per_turn", idleTimeoutMs: null };
       const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
       const checkActiveReplay = driver.sessionHandoffVersion === 1 && mayCheckActiveReplay;
@@ -4888,7 +4889,7 @@ function createPluginEnvironmentDriver(
               pluginId: plugin.id,
               driverKey: parsed.config.driverKey,
               driverConfig: parsed.config.driverConfig,
-              runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+              runnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs ?? parsed.config.runnerIdleTimeoutMs,
               lifecycleMode: lifecyclePolicy.mode === "warm" ? "warm" : "per_turn",
               workerProcessToken: workerManager.getWorker(plugin.id)?.processToken ?? null,
             }),
