@@ -23,7 +23,9 @@ const claude = "paperclip/claude-opus-5-5", gpt = "paperclip/gpt-6.3-astra", use
 describe("free run slots by model maker", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: Db;
   let companyId: string, minutes: number;
-  const limits = (runSlotsByModel: { claude?: number; gpt?: number; claudeHelpers?: number }) => instanceSettingsService(db).updateGeneral({ runSlotsByModel });
+  const limits = (values: { claude?: number; gpt?: number; claudeHelpers?: number }) => instanceSettingsService(db).updateGeneral({
+    runSlotsByModel: { claude: null, gpt: null, claudeHelpers: null, ...values },
+  });
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-slots-by-model", { trackPlanning: true });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
@@ -253,7 +255,7 @@ describe("free run slots by model maker", () => {
     });
     app.use("/api", instanceSettingsRoutes(db), errorHandler);
     const patch = (runSlotsByModel: object) => request(app).patch(path).send({ runSlotsByModel });
-    await patch({}).expect(403);
+    await patch({ gpt: null }).expect(403);
     admin = true;
     await patch({ gpt: -1 }).expect(400);
     await patch({ claude: 0.5 }).expect(400);
@@ -266,12 +268,12 @@ describe("free run slots by model maker", () => {
       const held = await turn(claude), a = await turn(gpt), b = await turn(gpt);
       await s.drain();
       expect(s.started).toEqual([a.id]);
-      await patch({ claude: 1, claudeHelpers: 0 }).expect(200);
+      await patch({ claude: 1, claudeHelpers: 0, gpt: null }).expect(200);
       await request(app).patch(path).send({ censorUsernameInLogs: true }).expect(200);
       expect((await request(app).get(path).expect(200)).body.runSlotsByModel).toEqual({ claude: 1, claudeHelpers: 0 });
       await s.drain();
       expect(s.started).toEqual([a.id, b.id]);
-      await patch({}).expect(200);
+      await patch({ claude: null, claudeHelpers: null }).expect(200);
       await s.drain();
       expect(s.started).toEqual([a.id, b.id, held.id]);
     } finally { await pool.$client.end(); }
