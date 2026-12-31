@@ -36,7 +36,7 @@ describe("taking held answers under the task lock", () => {
     await db.insert(agentWakeupRequests).values([{ ...wake, id: wakeId, status: "queued", payload: { issueId } },
       { ...wake, id: answer, status: "cancelled", idempotencyKey: `question-response:${card}`,
         payload: { issueId, interactionId: card, mutation: "interaction", interactionStatus: "answered", heldByPersonStop: randomUUID() } }]);
-    const take = async (wakeCommentId?: unknown) => (await takeHeldAnswers(db, { companyId, wakeId, context: { wakeCommentId } })).context.interactionIds;
+    const take = async (wakeCommentId?: unknown) => (await takeHeldAnswers(db, { companyId, wakeId, context: { wakeCommentId }, responsibleUserId: "person" })).context.interactionIds;
     const run = { companyId, agentId, status: "failed", contextSnapshot: { issueId, interactionIds: [card] } };
     return { issueId, wakeId, card, answer, run, take };
   }
