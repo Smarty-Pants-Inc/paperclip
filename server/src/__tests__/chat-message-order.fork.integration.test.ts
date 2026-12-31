@@ -25,7 +25,9 @@ import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordin
 import * as runs from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { registerNativeCommandTopics } from "../services/native-runtime/native-command-delivery.js";
+import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
+import { handBackRefusedWaiterMessages } from "../services/native-runtime/refused-waiter-handback.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -348,6 +350,42 @@ if (process.argv[2] === "--report-server") {
       expect(await settled()).toEqual([[words[0]], [words[1]]]);
       const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(after?.conversationSessionGeneration).toBe(1);
+    }, 120_000);
+
+    it.each(["kept Queue", "kept edited", "handed-back Queue"])("a %s message from before /new holds nobody up", async kind => {
+      await start(); await send("Prepare the garden."); const { run: ended } = await turn(0); await settled();
+      // The start that should have taken it failed before its turn, so the product's own function saves the message.
+      const id = randomUUID(), at = new Date(), kept = kind.startsWith("kept");
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body: words[0]!,
+        createdAt: at, updatedAt: kind === "kept edited" ? new Date(at.getTime() + 1_000) : at,
+        ...(kind === "kept edited" ? {} : { chatDeliveryIntent: { mode: "queue" as const, runId: ended, revision: randomUUID(), state: "pending" as const } }) }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, status: kept ? "failed" : "claimed", source: "issue", reason: "issue_commented",
+        idempotencyKey: `conversation-comment:${comment!.id}`, requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: comment!.id } }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({ id, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "failed", responsibleUserId: userId,
+        wakeupRequestId: wake!.id, finishedAt: new Date(), errorCode: "setup_failed", error: "runner.ingress.acquire failed",
+        resultJson: { nativePreDispatchFailure: { version: 1, providerWorkStarted: false } },
+        contextSnapshot: { issueId, conversationSessionGeneration: 0, wakeCommentId: comment!.id } }).returning();
+      await db.update(agentWakeupRequests).set({ runId: id }).where(eq(agentWakeupRequests.id, wake!.id));
+      if (kept) {
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, provider: "pi_rpc" } }).where(eq(agents.id, agentId));
+        await requeueNativePreDispatchInput(db, { id, companyId });
+        await db.update(agents).set({ adapterConfig: agent!.adapterConfig }).where(eq(agents.id, agentId));
+      }
+      await send("/new");
+      await waitForCondition("the new session", async () => (await db.select({ generation: issues.conversationSessionGeneration }).from(issues)
+        .where(eq(issues.id, issueId)))[0]?.generation === 1, 30_000);
+      const index = turns.length, next = hold(index);
+      await send(words[1]!); const live = await turn(index);
+      // A run that waited too long for another server hands its message back only now.
+      if (!kept) await db.transaction(tx => handBackRefusedWaiterMessages(tx as never, { run: run!, issueId }));
+      expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")))).toHaveLength(1);
+      const board = await queue();
+      await send(words[2]!); await look();
+      const heard = inputs(live); next();
+      expect(heard).toEqual(words.slice(1, 3));
+      expect(board.sendWouldSteer).toBe(true);
     }, 120_000);
 
     it("does not steer the opening a second time when a deferred receipt still names it", async () => {

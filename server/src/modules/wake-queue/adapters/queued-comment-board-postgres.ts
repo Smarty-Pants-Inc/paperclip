@@ -382,7 +382,8 @@ function waitsForCarriedOpening(run: Pick<IssueQueueRun, "id" | "contextSnapshot
   return opening.size > 1;
 }
 
-/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. */
+/** Lower the line only for ordinary, untouched receipts of the same person, including the one that opened this run. What the queue passes over
+ * holds nobody up: input kept from a failed start (preDispatchInputOnly), and a message from before the person's /new. */
 async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId">,
   activeRun: Pick<AutomaticSteeringRun, "id" | "agentId" | "createdAt" | "contextSnapshot">) {
   const w = agentWakeupRequests, c = issueComments, created = activeRun.createdAt.getTime();
@@ -397,7 +398,8 @@ async function chatSteeringBoundary(executor: IssueQueueDb, issue: Pick<Automati
   }).from(w).leftJoin(c, and(eq(c.companyId, issue.companyId), eq(c.issueId, issue.id), isNull(c.deletedAt),
     sql`${c.id}::text = ${w.payload}->>'commentId'`)).where(and(eq(w.companyId, issue.companyId), eq(w.agentId, activeRun.agentId),
     sql`${w.payload}->>'issueId' = ${issue.id} and ((${w.runId} = ${activeRun.id} and ${w.idempotencyKey} like 'conversation-comment:%')
-      or (${w.status} = 'deferred_issue_execution' and not exists (select 1 from ${issueAttachments}
+      or (${w.status} = 'deferred_issue_execution' and coalesce(${w.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb
+        and (${c.id} is null or ${currentConversationCommentCondition()}) and not exists (select 1 from ${issueAttachments}
         where ${issueAttachments.companyId} = ${c.companyId} and ${issueAttachments.issueCommentId} = ${c.id})))`)).orderBy(c.createdAt, c.id);
   const [opening] = rows;
   if (rows.some(row => row.changed)) return rows.some(row => row.held) ? Infinity : created;
