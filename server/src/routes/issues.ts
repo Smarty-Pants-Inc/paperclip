@@ -18746,12 +18746,9 @@ export function issueRoutes(
         validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0;
       let resolvedLockedOutputBlock: SchemaBlock | null = null;
-      // Fork: an agent does not set a task to work whose refused text still stands. Asked under the task's lock.
-      const assertNoRefusedText = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress")
-        ? (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) =>
-          assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch }) : undefined;
-      // Recheck the actual holder and responsible person under the write lock.
-      const checkLockedTask = handoffTarget || updateFields.assigneeAdapterOverrides !== undefined
+      // Recheck the actual holder and responsible person under the write lock, alongside the refused-text guard.
+      const startsWork = req.actor.type === "agent" && (updateFields.status === "todo" || updateFields.status === "in_progress");
+      const checkLockedTask = startsWork || handoffTarget || updateFields.assigneeAdapterOverrides !== undefined
         ? async (tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>) => {
             if (handoffTarget && (assigneeWillChange || lockedIssue.assigneeAgentId !== handoffTarget)) {
               await assertMainAgentRule(tx as Db, lockedIssue, handoffTarget);
@@ -18767,16 +18764,12 @@ export function issueRoutes(
               }
             }
             await assertSettings(lockedIssue, lockedPatch.assigneeAgentId === undefined ? lockedIssue.assigneeAgentId : lockedPatch.assigneeAgentId, tx as Db);
-          } : undefined;
-      const checkBeforeWrite = assertNoRefusedText || checkLockedTask
-        ? async (...locked: [tx: unknown, lockedIssue: typeof issueRows.$inferSelect, lockedPatch: Partial<typeof issueRows.$inferInsert>]) => {
-            await assertNoRefusedText?.(...locked);
-            await checkLockedTask?.(...locked);
+            if (startsWork) await assertNoRefusedTextForAgent(tx as Db, lockedIssue, { ...lockedIssue, ...lockedPatch });
           } : undefined;
       const issueUpdateData = {
         ...updateFields,
         ...(rawKvLabelsPatch !== undefined ? { kvLabelsPatch: rawKvLabelsPatch } : {}),
-        ...(checkBeforeWrite ? { beforeLockedUpdate: checkBeforeWrite } : {}),
+        ...(checkLockedTask ? { beforeLockedUpdate: checkLockedTask } : {}),
         ...(needsLockedIssueHook
           ? {
               beforeLockedUpdate: async (
@@ -18784,7 +18777,7 @@ export function issueRoutes(
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
-                await checkBeforeWrite?.(tx, lockedIssue, lockedPatch);
+                await checkLockedTask?.(tx, lockedIssue, lockedPatch);
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
                   isAgent: req.actor.type === "agent",
