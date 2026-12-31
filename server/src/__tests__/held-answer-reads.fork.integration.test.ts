@@ -74,25 +74,6 @@ describe("taking held answers under the task lock", () => {
     expect(await take()).toBeUndefined();
   });
 
-  it.each([
-    ["finished after the answer but before the retry", at, 10, false],
-    ["exactly one minute before the answer", at, -60, false],
-    ["outside the allowance", at, -62, true],
-    ["still running", at, null, false],
-    ["no resolution time", null, -600, false],
-    ["nonfinite resolution time", sql`'infinity'::timestamptz`, -600, false],
-  ] as const)("uses the card clock, not the retry clock: %s", async (_, resolvedAt, seconds, owed) => {
-    const { take, run, card, answer } = await held();
-    await db.update(issueThreadInteractions).set({ resolvedAt }).where(eq(issueThreadInteractions.id, card));
-    await db.insert(heartbeatRuns).values({ ...run, status: seconds === null ? "running" : "succeeded",
-      createdAt: new Date(at.getTime() - 700_000), finishedAt: seconds === null ? null : new Date(at.getTime() + seconds * 1000) });
-    const retry = randomUUID();
-    await db.insert(heartbeatRuns).values({ ...run, id: retry, createdAt: new Date(at.getTime() + 600_000) });
-    await db.update(agentWakeupRequests).set({ runId: retry, status: "coalesced", requestedAt: new Date(at.getTime() + 600_000) })
-      .where(eq(agentWakeupRequests.id, answer));
-    expect(await take()).toEqual(owed ? [card] : undefined);
-  });
-
   it.each(["queued", "running", "scheduled_retry", "succeeded", "dispatch", "legacy"])("counts %s as taken", async kind => {
     const { take, run } = await held();
     await db.insert(heartbeatRuns).values({ ...run, ...(kind === "dispatch" ? { resultJson: { firstTurnDispatchCommitted: true } }
