@@ -19,6 +19,7 @@ import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { createScheduledRetryCancellationRecovery } from "../heartbeat/scheduled-retry-cancellation.js";
+import { assignedWorkSweep } from "../recovery/assigned-work-sweep.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 
 const MAY = "And May?", JUNE = "And June?", JULY = "And July?";
@@ -126,9 +127,10 @@ describeEmbeddedPostgres("a start that never began", () => {
     await t.waitForInput();
     await t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: other }, contextSnapshot: { issueId: other, taskId: other } });
     await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(before + 1);
-    await work();
-    await t.releaseAnswer();
-    await t.db.update(issues).set({ status: "done", completedAt: new Date() }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, other)));
+    try { await work(); } finally {
+      await t.releaseAnswer();
+      await t.db.update(issues).set({ status: "done", completedAt: new Date() }).where(and(eq(issues.companyId, t.companyId), eq(issues.id, other)));
+    }
   }
 
   boxIt("goes on in the same conversation after a new comment withdrew the try", async () => {
@@ -474,14 +476,20 @@ describeEmbeddedPostgres("a start that never began", () => {
     await nextTry();
     await t.drain();
     expect((await t.runs()).at(-1), await seen()).toMatchObject({ status: "cancelled", errorCode: "issue_dependencies_blocked", startedAt: null });
-    // Move the recovery clock before occupying the agent. Moving every lease
-    // while the other task is at work can orphan that task's live Runner.
-    await done();
-    for (let round = 0; round < 80 && !(await t.holds()).length; round++) {
-      await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
-      if (!(await t.holds()).length) await advanceStoredTimeBesideWork(t.db, 30_000);
-    }
     await whileBusy(async () => {
+      await done();
+      // Follow the sweep's settling and automatic-retry deadlines only.
+      // Moving all stored dates would expire the worker and competing lease.
+      let at = new Date();
+      const sweep = assignedWorkSweep(t.db, { enqueueWakeup: t.heartbeat.wakeup, now: () => at });
+      const scope = { companyId: t.companyId, issueId: t.issueId };
+      let check = await sweep.checkIssue(scope);
+      while (check?.retryAt && (check.outcome === "settling" || check.outcome === "deferred_rate_limit")) {
+        expect(check.retryAt.getTime()).toBeGreaterThan(at.getTime());
+        at = check.retryAt;
+        check = await sweep.checkIssue(scope);
+      }
+      expect(check?.outcome, await seen()).toBe("repaired");
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
       const replacement = (await t.runs()).find(run => run.contextSnapshot?.issueId === t.issueId && run.status === "queued");
       expect(replacement, await seen()).toMatchObject({ startedAt: null, contextSnapshot: { forceFreshSession: true } });
