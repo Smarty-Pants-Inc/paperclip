@@ -1529,7 +1529,8 @@ export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string
 async function wakesWaitingOnSettledHold(tx: Db, input: { companyId: string; issueId: string; runId: string; holdId: string }) {
   const rows = await tx.select({ id: agentWakeupRequests.id,
     owned: sql<boolean>`(coalesce(${agentWakeupRequests.requestedByActorType}, '') <> 'user' or (${savedActSql}
-        and exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.id} = ${input.holdId} and ${saveHoldSql})))
+        and exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${input.companyId}
+          and ${issueRecoveryActions.id} = ${input.holdId} and ${saveHoldSql})))
       and coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
       and ${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null
       and ${waitedOnSettledHoldSql(input.holdId, input.runId)}`,

@@ -27,6 +27,7 @@ import { environmentRuntimeService } from "../environment-runtime.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { issueService } from "../issues.js";
+import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { notifySecretProposalResolution } from "../secret-proposal-notifications.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 
@@ -101,7 +102,12 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     await t.say("Check April too.");
     await t.drain();
     await expect.poll(async () => {
-      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"));
+      // Told as the product tells it. Otherwise a started server's worker sleeps out the 30 seconds that it had armed for this try.
+      await t.db.transaction(async tx => {
+        const due = await tx.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) }).where(eq(nativeRunFinalizations.phase, "retryable_failure"))
+          .returning({ companyId: nativeRunFinalizations.companyId, runId: nativeRunFinalizations.runId });
+        for (const scope of due) await notifyNativeWorkspaceFinalization(tx, scope);
+      });
       await tries();
       return (await t.drain())[1]!.errorCode;
     }, { timeout: 60_000 }).toBe("native_workspace_sync_out_retry_exhausted");
@@ -1180,6 +1186,36 @@ describeEmbeddedPostgres("an automatic wake while a failed run's files are still
     await press(`/issues/${t.issueId}/tree-holds/${pause}/release`);
     await expectTurns({ person: t.owner, approvalId });
   }), 360_000);
+
+  boxIt("two decisions on secrets during the save each reach the agent", () => onTask("task", async () => {
+    await during("gap", blockedOn(), async () => {
+      for (const configPath of ["env.FIGURES", "env.TOTALS"]) await notifySecretProposalResolution({ issues: issueService(t.db), heartbeat: t.heartbeat as never,
+        userId: t.owner, status: "approved", proposal: { originIssueId: t.issueId, kind: "binding", proposedName: null, configPath } });
+      await expect.poll(waitingWakes, { timeout: 10_000 }).toBe(2).catch(() => undefined);
+      expect(await t.runs()).toHaveLength(2);
+    });
+    await expectTurns({ person: t.owner }, { person: t.owner });
+  }), 360_000);
+
+  boxIt("an answer that waits behind another hold than a save's ends when a person cancels the task with its child tasks", () => onTask("task", async () => {
+    t.provider.result = YIELDED;
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    const card = randomUUID();
+    await t.db.insert(issueThreadInteractions).values({ id: card, companyId: t.companyId, issueId: t.issueId, kind: "ask_user_questions", status: "pending",
+      continuationPolicy: "wake_assignee", createdByAgentId: t.agentId, sourceRunId: first!.id, addresseeUserId: t.owner, requestedResolverPolicy: "human_only",
+      effectiveResolverPolicy: "human_only", payload: { version: 1, questions: [{ id: "month", prompt: "Which month?", selectionMode: "single",
+        options: [{ id: "april", label: "April" }] }] } });
+    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog", ownerType: "board",
+      cause: "legacy_execution_requires_reconciliation", fingerprint: first!.id, evidence: { runId: first!.id }, nextAction: "Verify execution outcome" });
+    await press(`/issues/${t.issueId}/interactions/${card}/respond`, { answers: [{ questionId: "month", optionIds: ["april"] }] });
+    const answer = async () => (await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
+      sql`${agentWakeupRequests.payload}->>'interactionId' = ${card}`))).map(wake => wake.status);
+    await expect.poll(answer, { timeout: 10_000 }).toEqual(["deferred_issue_execution"]).catch(() => undefined);
+    expect(await answer(), await report()).toEqual(["deferred_issue_execution"]);
+    await press(`/issues/${t.issueId}/tree-holds`, { mode: "cancel" });
+    expect(await answer(), await report()).toEqual(["cancelled"]);
+  }), 240_000);
 
   const notices = async () => (await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId), eq(issueComments.authorType, "system"))))
     .map(comment => comment.body).filter(body => body.includes("is saved, but the agent has not started on it"));

@@ -3881,7 +3881,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Fork: a person can close or park the task after an act that waited for a save. Then nothing below starts it, and the task says so.
     await settleKeptActs(db, scope, cutoff).catch(err => {
       scope.onError?.(err);
-      logger.warn({ err }, "an act that the task's state keeps back could not be settled");
+      logger.warn({ failure: err instanceof Error ? err.name : "unknown" }, "an act that the task's state keeps back could not be settled");
     });
 
     // A hold that settles (resolved or cancelled) releases, once, the other saved wakes that waited behind it:

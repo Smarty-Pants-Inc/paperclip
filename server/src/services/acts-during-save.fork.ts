@@ -13,7 +13,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "./issue-dependency-wakeups.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { messageWaitForPersonDecision, PERSON_BACKLOG_WAIT } from "./native-runtime/person-block.fork.js";
-import { saveHoldSql } from "./native-runtime/saved-work-under-way.fork.js";
+import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, saveHoldSql } from "./native-runtime/saved-work-under-way.fork.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
 import { columnPlaceholder, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
@@ -30,9 +30,10 @@ const SECRET_DECIDED = "secret_proposal_resolved";
 const PAUSED = "the task is paused";
 
 /** Whether to keep this act, which has no message and no card, for after the save. A finished dependency has the server's own sweep, and the
- * same act once more brings nothing new. */
+ * same act once more brings nothing new. A decision on a secret doesn't say which secret, so each one is kept. */
 export async function keepsPersonAct(tx: Db, act: { companyId: string; issueId: string; agentId: string; userId: string; reason: string | null; approvalId: unknown }) {
   if (act.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) return false;
+  if (act.reason === SECRET_DECIDED) return true;
   return (await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, act.companyId),
     eq(agentWakeupRequests.agentId, act.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
     sql`${payload}->>'issueId' = ${act.issueId} and ${payload}#>>'{executionWait,personAct}' = 'true'`, eq(agentWakeupRequests.requestedByActorId, act.userId),
@@ -66,21 +67,26 @@ export async function keepActOfRefusedRun(tx: Db, run: typeof heartbeatRuns.$inf
   await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: wake.id });
   await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, error: null, updatedAt: now,
     payload: { ...wake.payload, _paperclipWakeContext: run.contextSnapshot, executionWait: { ...wait, reason: "execution_recovery",
-      message: "Waiting for execution recovery. Your message is saved.", ...(card ? {} : { personAct: true }) } } }).where(eq(agentWakeupRequests.id, wake.id));
+      message: "Waiting for execution recovery. Your message is saved.", ...(card ? {} : { personAct: true }) } } })
+    .where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, wake.id)));
   return wake.id;
 }
 
 /** The run of such an act goes in the name of the task's own person, also when somebody else has spoken last. */
 export async function runsForTaskPerson(tx: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "wakeupRequestId">) {
-  const [wake] = run.wakeupRequestId ? await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
-    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id))) : [];
-  return Boolean(wake) && isSavedAct(wake!);
+  const [act] = run.wakeupRequestId ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id), savedActSql)) : [];
+  return Boolean(act);
 }
 
-/** `isSavedAct` for a query. */
+/** `isSavedAct` for a query, and behind the hold of a save. An answer that waits behind any other hold keeps the rules it had. Literals, not
+ * parameters: some of these lookups are prepared statements that are planned once. */
 export const savedActSql = sql`(coalesce(${agentWakeupRequests.requestedByActorType}, '') = 'user' and coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'
-  and ${payload}#>>'{executionWait,recoveryActionId}' is not null
-  and coalesce(${payload}#>>'{executionWait,personAct}' = 'true' or ${payload}->>'mutation' = 'interaction', false))`;
+  and coalesce(${payload}#>>'{executionWait,personAct}' = 'true' or ${payload}->>'mutation' = 'interaction', false)
+  and exists (select 1 from issue_recovery_actions save where save.company_id = ${agentWakeupRequests.companyId}
+    and save.id = ${canonicalExecutionUuid(sql`${payload}#>>'{executionWait,recoveryActionId}'`)}
+    and save.source_issue_id = ${canonicalExecutionUuid(sql`${payload}->>'issueId'`)}
+    and save.cause in (${sql.raw(NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES.map(cause => `'${cause}'`).join(", "))})))`;
 
 /** Only a decision is worth a word in the task, and reopens a task that the run closed without knowing of it. A card that ran out is none.
  * Whoever starts a run by hand words its reason, so that is no proof of one. */
@@ -198,7 +204,8 @@ async function settleKeptAct(tx: Db, { id, companyId, issueId }: { id: string; c
   const keptBy = (await actDuringSave(tx, task, wake))?.keptBy, now = new Date();
   if (!keptBy || keptBy === PAUSED) return;
   if (!isDecision(wake)) {
-    await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: `Not started: ${keptBy}` }).where(eq(agentWakeupRequests.id, wake.id));
+    await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: `Not started: ${keptBy}` })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake.id)));
     return;
   }
   // Another server can have said it while this one waited for the task.
@@ -210,5 +217,5 @@ async function settleKeptAct(tx: Db, { id, companyId, issueId }: { id: string; c
     body: `${decision} is saved, but the agent has not started on it: ${keptBy}. It goes to the agent when ${mine ? "the task is open again" : "it has the task"}.`,
     presentation: systemNoticePresentation({ tone: "info", title: "Decision saved" }) });
   await tx.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${payload}, '{executionWait,toldAt}', to_jsonb(${place}::text))`, updatedAt: now })
-    .where(eq(agentWakeupRequests.id, wake.id));
+    .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake.id)));
 }
