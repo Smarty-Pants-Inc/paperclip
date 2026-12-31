@@ -1,21 +1,51 @@
-import { useContext, useRef } from "react";
-import { QueryClientContext, useQuery } from "@tanstack/react-query";
-import { useCompanyListQuery } from "@/api/companies-query";
+import { useContext, useMemo } from "react";
+import { QueryClientContext, useQuery, type QueryClient } from "@tanstack/react-query";
+import { agentsApi } from "@/api/agents";
+import { useAccountSessionQuery, useCompanyListQuery } from "@/api/companies-query";
+import { primaryAgentApi } from "@/api/primaryAgent";
 import { useCompany } from "@/context/CompanyContext";
-import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { bindAccount } from "@/lib/account-scope";
 import type { OwnAgentHome } from "@/lib/company-home";
-import { useParams } from "@/lib/router";
+import { queryKeys } from "@/lib/queryKeys";
+import { useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
-import { usePrimaryAgent } from "./usePrimaryAgent";
 import { useShortMenus } from "./useShortMenus";
 
 /** `action` names what could not be read, for the error page. */
 type Answer = OwnAgentHome & { error: unknown; action?: string; retry: () => void };
 
-function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): Answer | undefined {
+let questions = 0;
+
+/**
+ * Asks the server for the person's main agent and its address, with requests of its own: one that is
+ * already under way was sent earlier, so its answer can be older than a change made since then.
+ */
+async function askForOwnAgent(client: QueryClient, companyId: string, userId: string, signal: AbortSignal) {
+  const account = bindAccount(client);
+  const options = { fresh: true, signal };
+  const [preference, firstRoster] = await Promise.all([primaryAgentApi.get(companyId, options), agentsApi.list(companyId, options)]);
+  const id = preference.primaryAgentId;
+  const find = (roster: typeof firstRoster) => roster.find((agent) => agent.id === id);
+  // The list can be a moment older than an agent that was only just made.
+  const roster = id && !find(firstRoster) ? await agentsApi.list(companyId, options) : firstRoster;
+  if (account.isCurrentAccount()) {
+    // The sidebar and the chat read these. An older request still under way must not put its answer over them.
+    const share = async (queryKey: readonly unknown[], data: unknown) => {
+      await client.cancelQueries({ queryKey, exact: true });
+      if (account.isCurrentAccount()) client.setQueryData(queryKey, data);
+    };
+    await Promise.all([share(queryKeys.primaryAgent.mine(companyId, userId), preference), share(queryKeys.agents.list(companyId), roster)]);
+  }
+  const agent = id ? find(roster) : undefined;
+  return { agentRef: agent && agent.status !== "terminated" ? agentRouteRef(agent) : null };
+}
+
+function useAnswer(client: QueryClient, companyIdGiven: string | null | undefined, wanted: boolean): Answer | undefined {
   const { short } = useShortMenus();
   const { selectedCompanyId, loading } = useCompany();
   const { companyPrefix } = useParams<{ companyPrefix?: string }>();
+  const { key: visit } = useLocation();
+  const session = useAccountSessionQuery();
   // The company of the page's address comes first: the selected one follows it a moment later.
   const prefix = companyIdGiven === undefined ? companyPrefix?.toUpperCase() : undefined;
   const list = useCompanyListQuery({ enabled: short && wanted && !!prefix, retry: 1 });
@@ -24,20 +54,19 @@ function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): 
       ? list.data?.companies.find((company) => company.issuePrefix.toUpperCase() === prefix)?.id ?? null
       : selectedCompanyId;
   const asked = short && wanted ? companyId : null;
-  // Another tab, another browser or an administrator can have changed the main agent a moment ago, and
-  // nothing tells this page while another company is open. So each redirect asks the server itself.
-  const preference = usePrimaryAgent(asked, { ask: true });
-  const agentId = preference.data?.primaryAgentId ?? null;
-  const roster = useQuery({ ...companyAgentsQuery(asked!), enabled: !!asked, staleTime: 0 });
-  const question = `${asked}:${preference.userId}`;
-  const known = () => ({ question, preference: preference.dataUpdatedAt, roster: roster.dataUpdatedAt });
-  const before = useRef<ReturnType<typeof known>>(undefined);
-  if (before.current?.question !== question) before.current = known();
+  const userId = session.data?.user?.id ?? session.data?.session?.userId ?? "local-board";
+  // Each arrival is a new question. Another tab, another browser or an administrator can have changed
+  // the main agent a moment ago, and nothing tells this page while another company is open.
+  const question = useMemo(() => ++questions, [asked, userId, visit]);
+  const home = useQuery({
+    queryKey: queryKeys.primaryAgent.home(asked ?? "__none__", userId, question),
+    queryFn: ({ signal }) => askForOwnAgent(client, asked!, userId, signal),
+    enabled: !!asked && session.isSuccess,
+    staleTime: Infinity,
+    gcTime: 0,
+  });
   if (!short || !wanted) return undefined;
-  const retry = () => {
-    void preference.retry();
-    if (asked && agentId) void roster.refetch();
-  };
+  const retry = () => void (session.isError ? session.refetch() : home.refetch()); // query-error-ok: retry dispatch targets the failed read
   const answer = (loaded: boolean, agentRef: string | null) => ({ loaded, agentRef, error: null, retry });
   if (prefix && !companyId) {
     // The list this browser saved can be older than the company in the address, so nothing is
@@ -48,16 +77,9 @@ function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): 
     }
   }
   if (!asked) return answer(!loading, null);
-  // What was known before never stands in for an answer that is under way, waits for the connection, or failed.
-  const undecided = (read: { isFetching: boolean; error: unknown; data?: unknown; dataUpdatedAt: number }, knownAt: number) =>
-    read.isFetching || (!read.error && (!read.data || read.dataUpdatedAt === knownAt));
-  if (undecided(preference, before.current.preference) || (agentId && undecided(roster, before.current.roster))) {
-    return answer(false, null);
-  }
-  const error = preference.error ?? (agentId ? roster.error : null);
-  if (error) return { loaded: false, agentRef: null, error, action: "load your main agent", retry };
-  const agent = roster.data?.find((item) => item.id === agentId && item.status !== "terminated");
-  return answer(true, agent ? agentRouteRef(agent) : null);
+  if (home.data && !home.isFetching) return answer(true, home.data.agentRef);
+  const error = home.isFetching ? null : session.error ?? home.error;
+  return error ? { loaded: false, agentRef: null, error, action: "load your main agent", retry } : answer(false, null);
 }
 
 /**
@@ -67,5 +89,5 @@ function useAnswer(companyIdGiven: string | null | undefined, wanted: boolean): 
 export function useOwnAgentHome(companyId: string | null | undefined, wanted: boolean): Answer | undefined {
   const client = useContext(QueryClientContext);
   // A component keeps its provider for its whole life, so the order of hooks does not change.
-  return client ? useAnswer(companyId, wanted) : undefined;
+  return client ? useAnswer(client, companyId, wanted) : undefined;
 }
