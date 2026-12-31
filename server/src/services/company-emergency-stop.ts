@@ -18,7 +18,7 @@ import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
-import { logActivity } from "./activity-log.js";
+import { logActivityAfterCommit } from "./activity-log.js";
 import type { CompanyActivityActor } from "./companies.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -379,7 +379,7 @@ export async function emergencyStopCompany(
     }).from(environmentLeases).where(and(
       unconfirmedCompanyLease(companyId), inArray(environmentLeases.status, ["active", "retained"]),
     ));
-    await logActivity(tx, {
+    await logActivityAfterCommit(tx, {
       companyId,
       actorType: input.actor.actorType,
       actorId: input.actor.actorId,
@@ -599,7 +599,7 @@ export async function emergencyResumeCompany(
       })
       .where(eq(companies.id, companyId));
 
-    await logActivity(tx as unknown as Db, {
+    await logActivityAfterCommit(tx, {
       companyId,
       actorType: input.actor.actorType,
       actorId: input.actor.actorId,

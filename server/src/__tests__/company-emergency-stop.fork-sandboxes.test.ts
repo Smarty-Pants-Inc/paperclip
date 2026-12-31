@@ -6,6 +6,7 @@ import { agents, companies, createDb, environmentLeases, heartbeatRuns, sandboxC
 import { emergencyResumeCompany, emergencyStopCompany, getCompanyStopStatus } from "../services/company-emergency-stop.js";
 import { nextEnvironmentCleanupAt } from "../services/environment-cleanup-state.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { requireSandboxProvider } from "../services/sandbox-provider-runtime.js";
 import { prepareUnconfirmedSourceSandboxStop } from "../services/sandbox-stop-and-retain.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -33,6 +34,26 @@ suite("sandbox work during Emergency STOP", () => {
     await db.delete(environmentLeases);
   });
   afterAll(async () => { await database?.cleanup(); });
+
+  it("notifies open pages only once the company change commits", async () => {
+    const companyId = randomUUID();
+    const actor = { actorType: "user" as const, actorId: randomUUID() };
+    await db.insert(companies).values({ id: companyId, name: "Live changes", issuePrefix: "LIV" });
+    const actions: unknown[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+      if (event.type === "activity.logged" && event.payload.entityType === "company") actions.push(event.payload.action);
+    });
+    try {
+      await emergencyStopCompany(db, companyId, { actor });
+      await db.transaction(async tx => {
+        await emergencyResumeCompany(tx as unknown as typeof db, companyId, { actor });
+        expect(actions).toEqual(["company.emergency_stopped"]);
+      });
+      expect(actions).toEqual(["company.emergency_stopped", "company.emergency_resumed"]);
+    } finally {
+      unsubscribe();
+    }
+  });
 
   it("another press retries the unconfirmed computer without moving the STOP; Resume ends that STOP", async () => {
     const companyId = randomUUID(), stillUp = randomUUID(), down = randomUUID();

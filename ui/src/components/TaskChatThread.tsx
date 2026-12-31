@@ -1103,7 +1103,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A live event can rebuild these with the same entries.
   const agentMap = useShared(suppliedAgentMap);
   const mentions = useShared(suppliedMentions);
-  const companyPrefix = useOptionalCompany()?.companies.find(company => company.id === companyId)?.issuePrefix ?? null;
+  const company = useOptionalCompany()?.companies.find(item => item.id === companyId);
+  const companyPrefix = company?.issuePrefix ?? null;
+  const companyState = company?.status === "active" ? "active"
+    : company?.status === "paused" && company.pauseReason === "emergency_stop" ? "stopped" : undefined;
   const queryClient = useQueryClient();
   const { userId: reasoningViewerId } = useResolvedViewerId();
   // The draft key is stable even before the chat has its backing issue.
@@ -1313,7 +1316,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
 
   const attemptedAutoSteer = useRef(new Set<string>());
   const autoSteerChoices = localAutoSteerChoices(queryClient);
-  const queuedMessageQueue = queuedCommentQueue;
+  // The wake records why it was saved, not whether the company is still stopped.
+  // Keep custody and controls unchanged until the queue itself advances.
+  const queuedMessageQueue = useMemo(() => {
+    if (companyState !== "active" || queuedCommentQueue?.executionWait?.reason !== "company.inactive") return queuedCommentQueue;
+    return {
+      ...queuedCommentQueue,
+      executionWait: { ...queuedCommentQueue.executionWait, message: "Message saved. Your agent will pick it up." },
+    };
+  }, [companyState, queuedCommentQueue]);
   // Ordinary chat delivery belongs to the server; only the sending tab runs the opt-in timer.
   const browserSteerDelayMs = conversationMode && !queuedMessageAutoSteerDelayMs ? null : queuedMessageAutoSteerDelayMs;
   const locallySubmittedCommentIds = useLocalCommentSendIds(companyId, issueId, browserSteerDelayMs == null ? null : queuedMessageQueue);
@@ -7006,11 +7017,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const QueuedMessagesComponent = resolvedTaskChatQueuedMessages ?? LazyTaskChatQueuedMessages;
 
   const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
-  const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
+  const assigneeNotice = assignedAgentForNotice && !isTerminalIssueStatus(issueStatus) &&
+    (companyState === "stopped" || assignedAgentForNotice.status === "paused") ? (
     <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
       !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
         agent={assignedAgentForNotice}
+        companyState={companyState}
         issueStatus={issueStatus}
         onResume={onResumeAssignee}
         resuming={resumeAssigneePending}
