@@ -646,7 +646,7 @@ describe("a free place goes to the most important waiting task", () => {
       // Before the claim takes the server's lock. Behind it, a start that hangs holds up every other one, hers too.
       let answer!: () => void;
       const answered = new Promise<null>(resolve => { answer = () => resolve(null); });
-      if (why.startsWith("four")) s.deps.budgets.getInvocationBlock.mockImplementation(async (_company: string, agentId: string) =>
+      if (why.startsWith("four")) s.deps.budgets.getInvocationBlock.mockImplementation(async (_company: string, agentId: string | null) =>
         stuck.some(run => run.agentId === agentId) ? await answered : null);
       const letGo = await held(async tx => {
         if (why.startsWith("the line")) await tx.execute(sql`select 1 from issues where id in (${sql.join(stuck.map(run => sql`${run.issueId}`), sql`, `)}) for update`);
