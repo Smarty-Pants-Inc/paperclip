@@ -22,8 +22,11 @@ does not make a note good.
   Do not change prefixes or remove notes to try to clear this hold.
 * **Never run against a database restored from a backup made without
   `pg_dump`.** The other backup path cuts timestamps to milliseconds.
-  Equality here includes PostgreSQL's microseconds. Keep the database
-  backup and all the objects; neither is a substitute for the other.
+  Equality here includes PostgreSQL's microseconds. **Check the backup
+  method before resetting notes: lost precision alone can make almost every
+  run look like `rows_lost`, and the copier does not automatically stop or
+  preserve the previous notes in that case.** Keep the database backup
+  and all the objects; neither is a substitute for the other.
 * Provide `DATABASE_URL` and the server's ordinary storage configuration.
   Allow scratch space for all compressed files of one run, the proposed
   copy and its read-back. These are private, unnamed local files. Check
@@ -65,8 +68,11 @@ a commit from a missing reply. Check the census on the next call.
 ## What an attempt checks
 
 It commits a database-clock start and store before listing the run folder.
-The name is
-`<company>/run-event-copies/v2/<run>/<start-in-epoch-microseconds>-<uuid>.jsonl.gz`.
+The stored key is
+`<prefix>/<company>/run-event-copies/v2/<run>/<start-in-epoch-microseconds>-<uuid>.jsonl.gz`.
+Trim whitespace and leading and trailing slashes from the configured S3
+prefix. If empty, omit it and the following slash. The database object key
+starts at the company UUID; do not prepend the prefix twice.
 The command lists *all* pages and stages every file, including unnoted ones,
 before the first row snapshot. A broken list or GET fails the attempt.
 There is no open database transaction during store requests.
@@ -96,6 +102,80 @@ checks the second sum and the whole staged read-back and conditionally
 updates only this attempt's note. The note keeps its store and start even
 after a failed attempt. A note cannot detect an in-place edit that leaves
 finish and next sequence unchanged; this is why a restore needs the reset.
+
+## Reproducing the file and its checksums
+
+The file is **one gzip member** containing UTF-8 without a byte-order mark.
+Use compact JSON, in the exact field order below. End **every** line, even
+the footer, with one LF byte (`0a`), never CRLF. Hash the uncompressed
+bytes. Write all SHA-256 digests as lowercase hexadecimal.
+
+1. **Header**: `form` (the string `paperclip.run-event-copy.v1`), `companyId`,
+   `runId` (canonical lowercase UUID strings), `count` (integer), `firstSeq`,
+   `lastSeq` (minimum and maximum integer sequence numbers), `columns` (an
+   array of objects, each with `name` then `type`). For an empty run write
+   count 0, **both bounds null**, the usual columns and no event lines.
+2. **Event lines**, in ascending numeric `seq` order:
+   `{"sha256":"<row digest>","row":<array>}`. Hash just the UTF-8 JSON text
+   of the array **including the brackets**, not the envelope or LF.
+3. **Footer**: `{"count":<integer>,"sha256":"<content digest>"}`. The count
+   repeats the row count. For `contentSha256`, hash the complete header and
+   event lines, including their envelopes and LFs, **excluding the entire
+   footer**. The uncompressed byte count includes the footer and its LF.
+
+Read all rows of the specified company and run in one PostgreSQL snapshot.
+Use these settings for the text conversions:
+
+```sql
+SET LOCAL TimeZone = 'UTC';
+SET LOCAL DateStyle = 'ISO, MDY';
+SET LOCAL IntervalStyle = 'postgres';
+SET LOCAL extra_float_digits = 1;
+SET LOCAL bytea_output = 'hex';
+
+SELECT attname::text AS name, format_type(atttypid, atttypmod) AS type
+FROM pg_attribute
+WHERE attrelid = 'heartbeat_run_events'::regclass
+  AND attnum > 0 AND NOT attisdropped
+ORDER BY attnum;
+```
+
+For a new file take the column order and exact type spellings from this
+query (for example `timestamp with time zone`, not `timestamptz`). For an
+existing file use **its** order, checking each name and type against this
+query. Write the header and footer with compact `JSON.stringify` encoding.
+For each event build the array in PostgreSQL as
+`to_json(ARRAY[e."id"::text, e."company_id"::text, ...])::text`, substituting
+the entire ordered list of quoted column identifiers. Use the resulting
+text verbatim, not as a quoted string. SQL NULL becomes JSON `null`; all
+other entries are JSON **strings**, including integers, timestamps with
+their stored precision and the original PostgreSQL text of JSONB. Do not
+parse and reformat payloads or decode escaped zero characters first.
+
+For a byte-level check on a local copy, this prints the content digest
+after checking the row digests and footer (Python 3):
+
+```python
+import gzip, hashlib, json, sys
+
+digest = hashlib.sha256()
+with gzip.open(sys.argv[1], "rb") as stream:
+    header = stream.readline()
+    digest.update(header)
+    count = json.loads(header)["count"]
+    for _ in range(count):
+        line = stream.readline()
+        row = line.split(b',"row":', 1)[1][:-2]  # remove } and LF
+        assert line.endswith(b'}\n')
+        assert hashlib.sha256(row).hexdigest() == json.loads(line)["sha256"]
+        digest.update(line)
+    footer = stream.readline()
+    assert footer.endswith(b'\n') and not stream.read(1)
+    assert json.loads(footer) == {"count": count, "sha256": digest.hexdigest()}
+print(digest.hexdigest())
+```
+
+This checks the bytes, not whether they match the independent archive.
 
 ## After restoring an earlier database
 
@@ -141,10 +221,17 @@ node_modules/.bin/tsx scripts/run-event-copy.ts put-back "$company" "$run"
 
 This locks the run, checks both digests, restores missing events and full
 payloads, and clears the mark only if the resulting sum is the original.
-A changed retained row, wrong store, changed columns or unreadable file
-fails closed. Later receipts at or above the saved sequence stay in the
-database, appear after the file's events and survive restoration. Such a
-run is held out of copying as `shortened_run_changed` until put back.
+Only the file's columns participate in both sums and the page read. New
+columns get their database defaults on reinserted rows; existing rows
+keep their newer values. A missing file column, changed type, changed
+retained event, wrong store or unreadable file blocks restoration.
+
+Later receipts at or above the saved sequence survive restoration unless
+they repeat a removed event's source key. In that case the original wins
+only if every file field except database `id`, `seq` and `created_at` matches.
+A different event with either source key causes `replay_conflict` and no
+change. A run with later receipts is held out of copying as
+`shortened_run_changed` until put back.
 No command removes an object.
 
 ## Shortening (manual, off by default)
@@ -156,12 +243,24 @@ the server, and do not enable content deletion on another process.
 
 ```sh
 node_modules/.bin/tsx scripts/run-event-copy.ts shorten "$company" "$run" "$another"
-node_modules/.bin/tsx scripts/run-event-copy.ts shorten "$company" --limit 10
+node_modules/.bin/tsx scripts/run-event-copy.ts shorten "$company" --days 3 --max-content-mb 30 --limit 10
 node_modules/.bin/tsx scripts/run-event-copy.ts shorten "$company" --limit 1 --archive-check "$manifest" --apply
 ```
 
 One company UUID and either a list of run UUIDs or a positive limit up to
-10,000 are mandatory. Selection is oldest finish first. Without `--apply`
+10,000 are mandatory. Selection is oldest finish first. By default a run
+over 30 MB of **uncompressed** content stays whole: every page would have
+to read the whole file. Use `--max-content-mb` with a positive whole number
+(1 MB = 1,000,000 bytes) to change the ceiling. Oversized runs are excluded
+before the limit is applied.
+
+Each attempted run gets a `results` entry with its `runId` and `outcome`.
+A refusal includes a `reason`, does not undo earlier successes and does not
+stop subsequent attempts. Any refusal makes the final exit code 1; the
+top-level `reason` gives the first failure. Invalid options or an unreadable
+manifest stop the command before any attempt.
+
+Without `--apply`
 the command reads and compares, returning proposed counts and whether
 the external check was supplied. It never writes persistent event data.
 With `--apply`, the command also requires a local JSON array from a trusted
@@ -177,12 +276,11 @@ with `--apply` selects only runs in that manifest.
 Only settled runs that ended at least `--days` days ago (14 unless you say
 otherwise, never fewer than 3) with a verified copy and a closed
 task qualify. A pending question, approval, wake, recovery, monitor,
-dependent task or active execution can hold them back. The latest two
-runs of a conversation wait until the task has been quiet for as many days
-for that agent. Do not change dates to bypass this hold.
-
-The number of days decides how large the event table stays: it always holds
-that many days of whole events, and only the short form of the rest.
+dependent task or active execution can hold them back. A running, queued
+or retrying session also holds its runs on other tasks in the same company.
+The last two runs wait for the same quiet window, including use of the
+session on another task. With `--days 3`, both the minimum age and the
+quiet window are 72 hours. Do not change dates to bypass this hold.
 
 Each run has its own transaction. After a private download, the command
 locks the run and its events, checks eligibility and both sums again,
