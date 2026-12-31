@@ -319,6 +319,47 @@ for (const held of ["its early answer is on its way", "the line is down after it
   });
 }
 
+test("Reviews repeats the card read once after reconnecting without a chat", async ({ page, request }) => {
+  const { id: companyId, issuePrefix } = await company(request);
+  const task = await call(request, "POST", `companies/${companyId}/issues`, { title: "Tile layout", status: "backlog" });
+  const cards = `issues/${task.id}/interactions`;
+  const card = await call(request, "POST", cards, {
+    kind: "request_confirmation", title: "Tile layout", continuationPolicy: "none",
+    payload: { version: 1, prompt: "Use the blue tiles?", acceptLabel: "Confirm", rejectLabel: "Decline" },
+  });
+  const written = gate(), back = gate();
+  const line = await pageLine(page, n => n === 1 ? undefined : back.opened);
+  line.heard = data => { if (data.includes("issue.document_created") && data.includes(task.id)) written.open(); };
+  // No plugin on this server. Only the queue row is made up; it points at the real card.
+  const row = { request: { id: randomUUID(), issueId: task.id, interactionId: card.id } };
+  await page.route(`**/companies/${companyId}/tools/action-requests?*`, async route => {
+    await line.opened[0]!.opened;
+    await route.fulfill({ json: { actionRequests: [row] } });
+  });
+  const read = await holdFirst(page, task.id, /\/interactions$/);
+  let reads = 0;
+  page.on("request", sent => { if (new URL(sent.url()).pathname === `/api/${cards}`) reads++; });
+
+  await page.goto(`/${issuePrefix}/apps/review`, { waitUntil: "commit" });
+  await read.asked.opened;
+  expect(JSON.parse(read.old)).toContainEqual(expect.objectContaining({ id: card.id, status: "pending" }));
+  // The document change joins the pending read first. The reconnect needs a repeat even without a chat picture.
+  await call(request, "PUT", `issues/${task.id}/documents/layout`, { title: "Layout", format: "markdown", body: "Two rows." });
+  await written.opened;
+  line.drop();
+  await line.closed.opened;
+  await call(request, "POST", `${cards}/${card.id}/accept`, {});
+  line.muted = true;
+  back.open();
+  await line.opened[1]!.opened;
+  read.release.open();
+
+  const queue = page.getByRole("list", { name: "Requests to review" });
+  await expect(queue.getByText("Confirmed", { exact: true })).toBeVisible();
+  await expect(queue.getByRole("button", { name: /^(Confirm|Decline)$/ })).toHaveCount(0);
+  expect(reads).toBe(2);
+});
+
 for (const [size, viewport] of Object.entries({ desktop: { width: 1280, height: 900 }, phone: { width: 390, height: 844 } })) test.describe(size, () => {
   test.use({ viewport });
 

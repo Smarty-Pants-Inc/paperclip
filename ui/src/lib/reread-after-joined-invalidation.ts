@@ -23,13 +23,19 @@ export function useRereadAfterJoinedInvalidation(
   }, [queryClient, hash, enabled]);
 }
 
-const rereadAfterInFlight = new WeakSet<Query>();
+const rereadAfterInFlight = new WeakMap<Query, { defer?: () => void }>();
 
 /** Read a query once more after its in-flight read settles, without restarting that read. */
-export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Query,
-  readAgain: () => void = () => void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true })): void {
-  if (query.state.fetchStatus !== "fetching" || rereadAfterInFlight.has(query)) return;
-  rereadAfterInFlight.add(query);
+export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Query, defer?: () => void): void {
+  if (query.state.fetchStatus !== "fetching") return;
+  const pending = rereadAfterInFlight.get(query);
+  if (pending) {
+    // A chat can wait for its first picture only if every caller can. Reviews has no chat.
+    if (!defer) delete pending.defer;
+    return;
+  }
+  const repeat = { defer };
+  rereadAfterInFlight.set(query, repeat);
   const cache = queryClient.getQueryCache();
   const unsubscribe = cache.subscribe((event) => {
     if (event.query !== query) return;
@@ -39,7 +45,9 @@ export function readAgainAfterInFlightRead(queryClient: QueryClient, query: Quer
     if (!settled) return;
     unsubscribe();
     rereadAfterInFlight.delete(query);
-    if (event.type !== "removed") readAgain();
+    if (event.type === "removed") return;
+    if (repeat.defer) repeat.defer();
+    else void queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
   });
 }
 
