@@ -570,8 +570,10 @@ export async function findAutomaticSteeringHead(
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
-  // What opened this reply is in it already. An answered card's wake-up names it once more, and must not stand before the texts written since.
-  const opened = new Set([activeRun.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(activeRun.contextSnapshot)]);
+  // What opened this reply or joined it is in it already. An answered card's wake-up names the text it was asked about once more, and must not stand
+  // before the texts written since.
+  const taken = new Set([activeRun.contextSnapshot?.wakeCommentId, ...queuedCommentIdsFromRunContext(activeRun.contextSnapshot),
+    ...Object.entries(parseObject(activeRun.resultJson?.queuedSteeringAcknowledgements)).flatMap(([id, ack]) => parseObject(ack).status === "acknowledged" ? [id] : [])]);
   // A chat's saved card answer closes the live turn at its next idle and runs as the next turn. Another agent's message is not steered into the turn that is to close: the reply publisher attributes only
   // a person's messages, so it waits for the next turn with the answer.
   const answerWaits = wakes.some(wake => isInteractionWake(wake) && chatAnswerGoesAsNextTurn(issue, wake));
@@ -601,7 +603,7 @@ export async function findAutomaticSteeringHead(
       }
       continue;
     }
-    const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id) && !opened.has(id) && !skip?.has(id));
+    const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimed.has(id) && !taken.has(id) && !skip?.has(id));
     if (!ids.length) continue;
     const comments = await executor.select().from(issueComments).where(and(
       eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
