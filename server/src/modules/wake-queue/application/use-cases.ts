@@ -130,6 +130,20 @@ export type ReleaseIssueExecutionInput = {
 
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
 
+// Promotion takes input from both the payload and the saved context. A read of
+// one answer cannot retire another card, a separate message or a resume request.
+function carriesOnlyAnswer(candidate: DeferredWakeCandidate, sourceCommentId: string | null) {
+  const { payload, deferredContextSeed } = candidate;
+  const only = (ids: unknown, expected: unknown) => ids == null || (Array.isArray(ids) && ids.every(id => id === expected));
+  return [payload, deferredContextSeed].every(part =>
+    part.resumeIntent !== true && (part.interactionId == null || part.interactionId === payload.interactionId) &&
+    only(part.interactionIds, payload.interactionId) && only(part.wakeCommentIds, sourceCommentId) &&
+    (!Array.isArray(part.wakeReasons) || part.wakeReasons.length <= 1) &&
+    (!Array.isArray(part.carriedQuestionCommentIds) || !part.carriedQuestionCommentIds.length) &&
+    [part.sourceCommentId, part.commentId, part.wakeCommentId].every(id => id == null || id === sourceCommentId)) &&
+    [...candidate.queuedCommentIds, ...candidate.deferredCommentIds].every(id => id === sourceCommentId);
+}
+
 /**
  * Drains the deferred-wake queue for the issue a run just released, in
  * `requestedAt` order, promoting at most one wake. When the queue empties
@@ -195,20 +209,13 @@ async function runReleaseDrain(
       continue;
     }
 
-    // Settle only the exact response this successful live run already read.
-    // Completion of the task is independent of delivery of its answer. Keep
-    // unrelated input coalesced into the receipt, and explicit resume intent.
-    // A card read is not delivery proof for its person's source comment.
+    // A different turn may release the queue. The successful reader must be
+    // the wake's assignee, not necessarily the run doing this drain. Keep
+    // unrelated input, including a source message the reader didn't receive.
     const sourceCommentId = readNonEmptyString(candidate.payload.sourceCommentId);
-    const interactionIds = candidate.payload.interactionIds;
     if (
-      run.status === "succeeded" &&
-      run.agentId === issue.assigneeAgentId && candidate.agentId === run.agentId &&
-      run.contextSnapshot.issueId === issue.id && !candidate.authorizedFailedChatRetry &&
-      candidate.payload.mutation === "interaction" &&
-      candidate.payload.resumeIntent !== true && candidate.deferredContextSeed.resumeIntent !== true &&
-      (!Array.isArray(interactionIds) || interactionIds.every(id => id === candidate.payload.interactionId)) &&
-      [...candidate.queuedCommentIds, ...candidate.deferredCommentIds].every(id => id === sourceCommentId)
+      candidate.agentId === issue.assigneeAgentId && !candidate.authorizedFailedChatRetry &&
+      candidate.payload.mutation === "interaction" && carriesOnlyAnswer(candidate, sourceCommentId)
     ) {
       const sourceDelivery = sourceCommentId ? await ports.transaction.getQueuedCommentLiveness({
         companyId: run.companyId,
@@ -224,13 +231,13 @@ async function runReleaseDrain(
       if ((!parkedSource || (issue.status === "in_progress" && !locked.handoffAssigneeAgentId &&
         !input.resumeStrandedQueue)) &&
         await ports.transaction.hasConsumedInteractionResponse({ companyId: run.companyId, issueId: issue.id,
-          runId: run.id, agentId: run.agentId, payload: candidate.payload, ...(parkedSource ? { parkedSource } : {}) })) {
+          runId: run.id, agentId: candidate.agentId, payload: candidate.payload, ...(parkedSource ? { parkedSource } : {}) })) {
         // Consuming the answer replaces its continuation's checkout as well as
         // its delivery. Otherwise the answered card leaves a false review wait.
         if (issue.status === "in_review") {
           let resumed;
           try {
-            resumed = await ports.transaction.resumeConsumedInteractionIssue({ companyId: run.companyId, issueId: issue.id, agentId: run.agentId });
+            resumed = await ports.transaction.resumeConsumedInteractionIssue({ companyId: run.companyId, issueId: issue.id, agentId: candidate.agentId });
           } catch {
             // A checkout refusal must not wedge release or discard the continuation.
             preservedWakeIds.push(candidate.id);
@@ -240,7 +247,7 @@ async function runReleaseDrain(
           issue = resumed;
         }
         await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
-          reason: "Interaction response consumed by the successful live run", now: input.now });
+          reason: "Interaction response consumed by a successful run", now: input.now });
         continue;
       }
     }
