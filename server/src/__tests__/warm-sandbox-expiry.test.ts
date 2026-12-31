@@ -49,9 +49,9 @@ suite("warm sandbox expiry", () => {
     await temporary?.cleanup();
   });
 
-  async function run(status: string) {
+  async function run(status: string, task: Partial<typeof heartbeatRuns.$inferInsert> = { issueId }) {
     const id = randomUUID();
-    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, invocationSource: "on_demand", status, nextEventSeq: 1 });
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, ...task, invocationSource: "on_demand", status, nextEventSeq: 1 });
     return id;
   }
 
@@ -152,6 +152,24 @@ suite("warm sandbox expiry", () => {
 
     expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 0 });
     expect(await row(leaseId)).toEqual(before);
+  });
+
+  it("holds a sandbox only for work on its own task, whichever column names the task", async () => {
+    // Work without a task, and on another one, holds nobody. A sandbox without a task isn't held by either.
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work" }).returning();
+    const [idle, loose] = [await warmRetained({ releasedAgoMs: 8 * MINUTE }), await warmRetained({ releasedAgoMs: 8 * MINUTE })];
+    await db.update(environmentLeases).set({ issueId: null }).where(eq(environmentLeases.id, loose));
+    await run("running", {});
+    await run("running", { issueId: other!.id });
+    const native = await run("running", { nativeIssueId: issueId });
+
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    expect((await row(idle)).status).toBe("retained");
+    expect((await row(loose)).status).toBe("pending_cleanup");
+
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, native));
+    expect(await stopWarmSandboxesPastWindow(db)).toEqual({ stopping: 1 });
+    expect((await row(idle)).status).toBe("pending_cleanup");
   });
 
   it("keeps a sandbox whose own run has not ended", async () => {

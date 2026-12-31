@@ -115,10 +115,12 @@ export function warmSandboxExpiryCandidateCondition() {
     sql`not exists (select 1 from environment_leases other where other.id <> ${environmentLeases.id}
       and other.provider = ${environmentLeases.provider} and other.provider_lease_id = ${environmentLeases.providerLeaseId}
       and other.status in ('active', 'retained', 'pending_cleanup'))`,
-    sql`not exists (select 1 from heartbeat_runs other where other.company_id = ${environmentLeases.companyId}
-      and other.id <> ${environmentLeases.heartbeatRunId} and other.status = 'running'
-      and ${environmentLeases.issueId} is not null
-      and (other.issue_id = ${environmentLeases.issueId} or other.native_issue_id = ${environmentLeases.issueId}))`,
+    // Fork: the tasks at work are read once, not once for each sandbox. The lease's own run needs no exception here:
+    // a lease whose run is still at work is already left out above.
+    sql`(${environmentLeases.issueId} is null or (${environmentLeases.companyId}, ${environmentLeases.issueId}) not in (
+      select other.company_id, task.id from heartbeat_runs other
+      cross join lateral (values (other.issue_id), (other.native_issue_id)) task(id)
+      where other.status = 'running' and task.id is not null))`,
   );
 }
 
