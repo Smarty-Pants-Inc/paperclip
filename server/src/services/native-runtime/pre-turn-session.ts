@@ -144,8 +144,8 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
     return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
   }
   // Fork: the Runner ended by itself before it listened, on every try of this run (its port was taken), and its exit is
-  // confirmed; or the server was killed before a Runner signed in. The journal shows that nothing was delivered: the
-  // conversation is still its last writer's.
+  // confirmed; or none was ever launched for it. The journal shows that nothing was delivered: the conversation is still its
+  // last writer's.
   if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.providerEventsExist === false && row.journal &&
       checkpoint.cursor == null && record(checkpoint.identity).runId === row.id && (row.detail.runnerExitedBeforeSessionOpen === true ||
         await attachmentNeverLeft(db, { companyId: row.companyId, runId: row.id }))) {

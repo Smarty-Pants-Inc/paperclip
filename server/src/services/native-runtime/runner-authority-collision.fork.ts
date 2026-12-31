@@ -469,10 +469,12 @@ export async function resolveRunnerAuthorityCollision(input: {
 }
 
 /** Fork: the good state lies in its archive, and its live place is empty: a server that has not put it aside itself reads it
- * there. The archive stays; the ordinary step takes the copy away again when it finds the two alike. */
+ * there. The archive stays; the ordinary step takes the copy away again when it finds the two alike. The copy has a name of its
+ * own and only gets the live name when it is whole and nothing has that name yet. An interrupted one is never read or written again. */
 export async function showArchivedState(runner: Pick<CommandManagedRuntimeRunner, "execute">, live: string, archived: string): Promise<void> {
   const shown = await runner.execute({ command: "sh", args: ["-c",
-    'set -eu; umask 077; test -f "$2" && test ! -L "$2" && test ! -e "$1" && test ! -L "$1"; cp -- "$2" "$1.shown"; ln -- "$1.shown" "$1"; rm -f -- "$1.shown"',
+    'set -eu; umask 077; if test -L "$2" || test ! -f "$2" || test -e "$1" || test -L "$1"; then exit 1; fi; ' +
+    'copy=$(mktemp "$1.shown.XXXXXXXX"); trap \'rm -f -- "$copy"\' EXIT; cat -- "$2" > "$copy"; ln -- "$copy" "$1"',
     "paperclip-runner-archived-state-show", live, archived], bypassSession: true, timeoutMs: 10_000 });
   if (shown.exitCode !== 0 || shown.timedOut) throw new Error("runner_remote_authority_archive_failed");
 }

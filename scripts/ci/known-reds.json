@@ -1709,6 +1709,60 @@
    "since": "2026-12-24",
    "by": "6ece0c0fceda4636c1924178d1818d9773417cd8: a task given back to its agent goes on in the same conversation",
    "twin": "server/src/__tests__/settings-change-keeps-conversation.fork.integration.test.ts > a change of settings starts the process anew, never the conversation (fork) > a task given back to its agent goes on in the same conversation, and the agent reads what was written meanwhile"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a resumed workspace lease: fresh (isolated)",
+   "file": "server/src/services/native-runtime/native-session-executor.test.ts",
+   "error": "AssertionError: expected [Function] to throw error including 'fixture_stop_after_launch_staging' but got 'db.execute is not a function'",
+   "at": "await expect(launched.completion).rejects.toThrow(\"fixture_stop_after_launch_staging\");",
+   "since": "2026-12-31",
+   "by": "a Runner's launch on another machine is written down before it is sent; this case's stand-in for the database has no write",
+   "twin": "server/src/services/native-runtime/native-session-executor.moved-guards.fork.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a resumed workspace lease: fresh (isolated)"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a resumed workspace lease: fresh (preconfigured)",
+   "file": "server/src/services/native-runtime/native-session-executor.test.ts",
+   "error": "AssertionError: expected [Function] to throw error including 'fixture_stop_after_launch_staging' but got 'db.execute is not a function'",
+   "at": "await expect(launched.completion).rejects.toThrow(\"fixture_stop_after_launch_staging\");",
+   "since": "2026-12-31",
+   "by": "a Runner's launch on another machine is written down before it is sent; this case's stand-in for the database has no write",
+   "twin": "server/src/services/native-runtime/native-session-executor.moved-guards.fork.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a resumed workspace lease: fresh (preconfigured)"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a resumed workspace lease: external_checkpoint (isolated)",
+   "file": "server/src/services/native-runtime/native-session-executor.test.ts",
+   "error": "AssertionError: expected [Function] to throw error including 'fixture_stop_after_launch_staging' but got 'db.execute is not a function'",
+   "at": "await expect(launched.completion).rejects.toThrow(\"fixture_stop_after_launch_staging\");",
+   "since": "2026-12-31",
+   "by": "a Runner's launch on another machine is written down before it is sent; this case's stand-in for the database has no write",
+   "twin": "server/src/services/native-runtime/native-session-executor.moved-guards.fork.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a resumed workspace lease: external_checkpoint (isolated)"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a replacement workspace lease: fresh (isolated)",
+   "file": "server/src/services/native-runtime/native-session-executor.test.ts",
+   "error": "AssertionError: expected [Function] to throw error including 'fixture_stop_after_launch_staging' but got 'db.execute is not a function'",
+   "at": "await expect(launched.completion).rejects.toThrow(\"fixture_stop_after_launch_staging\");",
+   "since": "2026-12-31",
+   "by": "a Runner's launch on another machine is written down before it is sent; this case's stand-in for the database has no write",
+   "twin": "server/src/services/native-runtime/native-session-executor.moved-guards.fork.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a replacement workspace lease: fresh (isolated)"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a replacement workspace lease: fresh (preconfigured)",
+   "file": "server/src/services/native-runtime/native-session-executor.test.ts",
+   "error": "AssertionError: expected [Function] to throw error including 'fixture_stop_after_launch_staging' but got 'db.execute is not a function'",
+   "at": "await expect(launched.completion).rejects.toThrow(\"fixture_stop_after_launch_staging\");",
+   "since": "2026-12-31",
+   "by": "a Runner's launch on another machine is written down before it is sent; this case's stand-in for the database has no write",
+   "twin": "server/src/services/native-runtime/native-session-executor.moved-guards.fork.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a replacement workspace lease: fresh (preconfigured)"
+  },
+  {
+   "title": "@paperclipai/server src/services/native-runtime/native-session-executor.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a replacement workspace lease: external_checkpoint (isolated)",
+   "file": "server/src/services/native-runtime/native-session-executor.test.ts",
+   "error": "AssertionError: expected [Function] to throw error including 'fixture_stop_after_launch_staging' but got 'db.execute is not a function'",
+   "at": "await expect(launched.completion).rejects.toThrow(\"fixture_stop_after_launch_staging\");",
+   "since": "2026-12-31",
+   "by": "a Runner's launch on another machine is written down before it is sent; this case's stand-in for the database has no write",
+   "twin": "server/src/services/native-runtime/native-session-executor.moved-guards.fork.test.ts > runnerd provider runtime wiring > bootstraps only an untouched provider session in a replacement workspace lease: external_checkpoint (isolated)"
   }
  ],
  "jobs": [],
