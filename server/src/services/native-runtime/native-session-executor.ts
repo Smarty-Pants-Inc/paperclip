@@ -19905,8 +19905,12 @@ async function executePaperclipNativeSessionAttempt(
       }
       const [[reviewRun], reboundAssignedMcp, remoteBackupOwner] = await Promise.all([
         input.db
-          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+          .select({ contextSnapshot: heartbeatRuns.contextSnapshot, callerConfig: agents.adapterConfig })
           .from(heartbeatRuns)
+          .leftJoin(agents, and(
+            eq(agents.companyId, heartbeatRuns.companyId),
+            eq(agents.id, input.execution.binding.agentId),
+          ))
           .where(
             and(
               eq(heartbeatRuns.id, input.execution.binding.runId),
@@ -20056,6 +20060,8 @@ async function executePaperclipNativeSessionAttempt(
           ? createRemoteWorkspaceBindings(remoteTarget.remoteCwd, activeRemoteCommandRunner)
           : warmState.remoteWorkspaceBindings;
       const authority = new PaperclipRunnerToolAuthority(input.db, {
+        // As on startup, the caller's saved provider wins over any pool override.
+        hireProvider: nativeRunnerHireProvider(reviewRun?.callerConfig),
         apiUrl: resolveLocalRuntimeApiUrl(),
         runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
         responsibilitiesEnabled: input.responsibilitiesEnabled === true,
