@@ -1,4 +1,5 @@
 [
+  "server/src/__tests__/limited-agent.fork.integration.test.ts",
   "server/src/services/native-runtime/cut-off-turn-in-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
   "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
