@@ -12,6 +12,7 @@ import { notifyDeferredExecutionEligibility } from "./deferred-execution-notific
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { rememberAgentMessage, type MessageIntent, type MessageTarget } from "./agent-messages.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
@@ -16269,7 +16270,8 @@ export function issueService(db: Db) {
         /** A repeated run/body write cannot attest to the original wake decision. */
         onRunCommentReused?: () => void;
         /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
-        headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
+        headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean; task?: boolean };
+        message?: MessageIntent;
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
       },
@@ -16327,13 +16329,16 @@ export function issueService(db: Db) {
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
           conversationAgentId: issues.conversationAgentId,
+          status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+          executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+          executionState: issues.executionState, completedAt: issues.completedAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt,
         })
         .from(issues)
         .where(eq(issues.id, issueId));
       // Caller-owned transactions (including chat and review comments) must
       // serialize with question creation before inserting the human comment.
-      const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
-        .then((rows: Array<{
+      const issue = await (actor.userId || actor.agentId || actor.runId ? issueQuery.for("update") : issueQuery)
+        .then((rows: Array<MessageTarget & {
           companyId: string;
           projectId: string | null;
           executionPolicy: unknown;
@@ -16376,7 +16381,9 @@ export function issueService(db: Db) {
         throw forbidden("Chat message provenance is server-owned");
       }
       const peerChatMessage = Boolean(issue.conversationAgentId && actor.agentId && issue.conversationAgentId !== actor.agentId);
-      if (options?.headlessPeerComment && !peerChatMessage) throw conflict("The conversation target changed");
+      if (options?.headlessPeerComment && (options.headlessPeerComment.task ? issue.conversationAgentId : !peerChatMessage)) {
+        throw conflict("The conversation target changed");
+      }
       // Plugin tool calls carrying a run remain run-authored output and must
       // pass cancellation/session fences. Only run-less ingress is input.
       const conversationAgentInput = options?.allowConversationAgentInput === true
@@ -16690,6 +16697,10 @@ export function issueService(db: Db) {
         }));
       }
       if (!comment) throw new Error("Failed to create issue comment");
+      if (insertedNewComment && actor.agentId && !options?.proactiveChatMessage &&
+          (options?.message || issue.assigneeAgentId !== actor.agentId)) {
+        await rememberAgentMessage(dbOrTx, issue, comment, actor.agentId, options?.message);
+      }
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
         await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
       } else if (insertedNewComment && !issue.conversationAgentId && authorType === "user"

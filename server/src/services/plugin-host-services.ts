@@ -91,6 +91,7 @@ import {
   type GuardedRemoteHttpFetchOptions,
 } from "./remote-http-fetch.js";
 import { logger } from "../middleware/logger.js";
+import { agentMessage, canStartMessage } from "./agent-messages.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
 import {
@@ -2724,6 +2725,7 @@ export function buildHostServices(
           params.body,
           { agentId: params.actorUserId ? undefined : params.authorAgentId, userId: params.actorUserId },
           {
+            message: { commentOnly: !isConversationInputPlugin(pluginId) },
             // Installation identity comes from the authenticated host context,
             // never from plugin-supplied comment attribution. Default deny.
             allowConversationAgentInput: !params.actorUserId && Boolean(params.authorAgentId)
@@ -2762,7 +2764,8 @@ export function buildHostServices(
         // write and invite a retry that inserts a duplicate comment.
         // addComment may replace supplied attribution with the authenticated
         // tool-call origin. Only persisted identity can authorize/attribute wake.
-        if (comment.authorUserId || (comment.authorAgentId && isConversationInputPlugin(pluginId))) {
+        const message = comment.authorAgentId ? await agentMessage(db, comment.id) : undefined;
+        if (comment.authorUserId || (comment.authorAgentId && isConversationInputPlugin(pluginId) && canStartMessage(message))) {
           const postCommentIssue = (await issues.getById(issue.id).catch((err) => {
             logger.warn(
               { err, issueId: issue.id, commentId: comment.id },
