@@ -133,6 +133,52 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
     await Promise.all([start, ...writers]);
   }, 40_000);
 
+  it("leaves a turn alone that began after a Resume during its last look", async () => {
+    const { companyId } = await company("SCG");
+    const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const runId = randomUUID(), cancelled: string[] = [];
+    let finishWrite!: () => void, wrote!: () => void, looks = 0;
+    const finish = new Promise<void>(resolve => { finishWrite = resolve; }), written = new Promise<void>(resolve => { wrote = resolve; });
+    // A write that refers to the company and outlasts the STOP's wait, so that it looks without a lock.
+    const writer = db.transaction(async tx => {
+      await tx.insert(activityLog).values({ companyId, actorType: "system", actorId: "writer", action: "test.write", entityType: "company", entityId: companyId });
+      wrote();
+      await finish;
+    });
+    await written;
+    const resumeAndWrite = async () => {
+      finishWrite();
+      await writer;
+      await emergencyResumeCompany(db, companyId, { actor });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent!.id, status: "queued", contextSnapshot: {} });
+    };
+    // Outside a transaction only the last look asks whether the STOP still stands, or for the turns at work by their id alone.
+    // Whichever it asks first is answered, and then somebody resumes and writes.
+    const slowed = new Proxy(db, { get(target, key) {
+      if (key !== "select") return Reflect.get(target, key, target);
+      return (fields: Record<string, unknown>) => {
+        const builder = target.select(fields as { id: typeof heartbeatRuns.id });
+        const names = Object.keys(fields ?? {}).join();
+        const last = (names === "pauseReason,stoppedAt" || names === "id" && fields.id === heartbeatRuns.id) && finishable();
+        return !last ? builder : { from: (table: typeof heartbeatRuns) => ({ where: async (condition: ReturnType<typeof eq>) => {
+          const rows = await builder.from(table).where(condition);
+          if (++looks === 1) await resumeAndWrite();
+          return rows;
+        } }) };
+      };
+    } });
+    const pressed = Date.now(), finishable = () => Date.now() - pressed > 4_500;
+    await emergencyStopCompany(slowed as typeof db, companyId, { reason: null, actor }, { cancelRun: async id => {
+      cancelled.push(id);
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
+    } });
+    finishWrite();
+    expect(looks).toBeGreaterThan(0);
+    expect(cancelled).toEqual([]);
+    const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run?.status).toBe("queued");
+  }, 40_000);
+
   it("leaves an agent alone whose company was resumed before he could be marked", async () => {
     const { companyId } = await company("SCF");
     const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));

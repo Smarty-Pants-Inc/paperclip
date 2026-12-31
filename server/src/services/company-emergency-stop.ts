@@ -268,20 +268,20 @@ async function stopStands(db: Pick<Db, "select">, companyId: string, stoppedAt: 
  */
 async function lateStarts(db: Db, companyId: string, stoppedAt: Date, known: { id: string }[]) {
   const seen = new Set(known.map(({ id }) => id));
-  const look = async (tx: Pick<Db, "select">, waitForWriters: boolean) => {
-    // Somebody has resumed already: what runs now is meant to.
-    if (!await stopStands(tx, companyId, stoppedAt, waitForWriters)) return [];
-    return (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+  const read = async (tx: Pick<Db, "select">) =>
+    (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]))))
       .filter(({ id }) => !seen.has(id));
-  };
   return db.transaction(async (tx) => {
     // Not lock_timeout: that begins anew with each writer it waits for, and writers without a gap between them never let it end.
     await tx.execute(sql`set local statement_timeout = '5s'`);
-    return look(tx, true);
-  }).catch((err: unknown) => {
+    // If somebody has resumed already, what runs now is meant to.
+    return await stopStands(tx, companyId, stoppedAt, true) ? read(tx) : [];
+  }).catch(async (err: unknown) => {
     logger.warn({ err, companyId }, "Emergency STOP could not wait for every write; it looks at what is written");
-    return look(db, false);
+    // Nothing holds the company here. Whoever resumes after the first question may have started something new, so whether the STOP still stands is asked last.
+    const late = await read(db);
+    return await stopStands(db, companyId, stoppedAt) ? late : [];
   });
 }
 
