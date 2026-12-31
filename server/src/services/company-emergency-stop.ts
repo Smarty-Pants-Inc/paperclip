@@ -15,6 +15,7 @@ import {
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { cancelPrograms } from "./sandbox-program-stop.fork.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { logActivity } from "./activity-log.js";
 import type { CompanyActivityActor } from "./companies.js";
@@ -373,6 +374,8 @@ export async function emergencyStopCompany(
     // Decide under the same lock as Resume, even when another server got the first press.
     // Don't restart the holder's deadline or sweep messages handed back by that stop.
     if (existing.status === "paused" && existing.pauseReason === "emergency_stop") {
+      // A server without program support may have handled the first press.
+      await cancelPrograms(tx as unknown as Db, companyId, { pause: true });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);

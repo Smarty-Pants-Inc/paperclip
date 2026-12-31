@@ -5,6 +5,8 @@ import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, he
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { OrphanedSandboxProgram } from "./sandbox-program-stop.fork.js";
+import { prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
@@ -213,7 +215,10 @@ export async function reusableSandboxReplacementPlan(input: {
       input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
   }
   if (backup === "unavailable") {
-    if (input.providerCannotStart === true) return "keep";
+    // Like a computer that cannot start, a computer with an unaccounted
+    // process tree is unusable. Keep the disk. The idle-owner, committed
+    // folder and unsaved-writer fences above apply without exception.
+    if (input.providerCannotStart === true || input.cause instanceof OrphanedSandboxProgram) return "keep";
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
     // result is committed and no Pi checkpoint needs this box, the sandbox is KEPT (never destroyed, so its Runner state stays for
@@ -355,6 +360,7 @@ export async function keepReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId: string;
+  stopAfterWake?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -362,5 +368,14 @@ export async function keepReplacedReusableSandboxLease(input: {
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(),
   } };
-  return markOnly(db, lease, input.companyId, marker);
+  const marked = await markOnly(db, lease, input.companyId, marker);
+  if (marked && input.stopAfterWake && lease.heartbeatRunId) {
+    // Unlike a failed provider wake, the interrupt actually ran on this
+    // machine. Its earlier stop receipt is stale. Hand the old allocation
+    // back to stop-only cleanup in the replacement transaction, never erase it.
+    const [old] = await db.select().from(environmentLeases).where(and(predecessor(lease, input.companyId),
+      eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId), inArray(environmentLeases.status, ["released", "retained"])));
+    if (old) await prepareUnconfirmedSourceSandboxStop(db, old, undefined, { sandboxProgramCancelled: true });
+  }
+  return marked;
 }

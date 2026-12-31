@@ -97,6 +97,7 @@ import { isDeepStrictEqual } from "node:util";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
+import { programCleanupNeeded, stopRunPrograms } from "../services/sandbox-program-stop.fork.js";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues as issuesTable, nativeRunFinalizations, personStopReceipts, projects as projectsTable } from "@paperclipai/db";
 import { stopContinuationOf } from "../services/native-runtime/cap-start.fork.js";
@@ -8356,6 +8357,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
     if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
+    const programTask = existing.nativeIssueId ?? existing.issueId;
+    if (programTask && await programCleanupNeeded(db)) {
+      const cancelled = await stopRunPrograms(db, existing, programTask, req.actor.userId ?? null);
+      if (cancelled) await logActivity(db, { companyId: existing.companyId, actorType: "user", actorId: getActorInfo(req).actorId,
+        action: "issue.sandbox_programs_cancelled", entityType: "issue", entityId: programTask, details: { cancelled } });
+    }
     const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
     // A person's Stop on a live Pi turn ends that turn only (seam 0233). The run then
     // finishes through the ordinary door and keeps its session, runner and machine.

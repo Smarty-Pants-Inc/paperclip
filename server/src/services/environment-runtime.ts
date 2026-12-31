@@ -1,10 +1,12 @@
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
+import { programLimits } from "./sandbox-program.fork.js";
+import { endProgramsAtBoundary, OrphanedSandboxProgram, type StopTiming } from "./sandbox-program-stop.fork.js";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
-import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
+import { nativeRunHasNoProviderWork, NATIVE_PROVIDER_PROCESS_CRASHED } from "./native-runtime/native-session-resume.js";
 import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
 import { obsoleteBoxHoldsWarmSession, ownBoxStillNew } from "./native-runtime/obsolete-box-owner.fork.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -1716,8 +1718,18 @@ function createSandboxEnvironmentDriver(
   );
   const environmentsSvc = environmentService(db);
 
-  async function recordSnapshotRestoredResume(lease: EnvironmentLease, resumed: PluginEnvironmentResumeLeaseResult) {
+  // Only the verified provider of this allocation, using the same resolved
+  // config as the stop/resume. Never open a session to end a leftover test.
+  function endPrograms(lease: EnvironmentLease, config: Record<string, unknown>, resume: boolean) {
+    return endProgramsAtBoundary(db, lease, command => pluginWorkerManager!.call(String(lease.metadata!.pluginId), "environmentExecute", {
+      driverKey: lease.provider!, companyId: lease.companyId, environmentId: lease.environmentId!, issueId: lease.issueId, config,
+      lease: { providerLeaseId: lease.providerLeaseId!, metadata: lease.metadata ?? undefined }, ...command,
+    }, command.timeoutMs), resume);
+  }
+
+  async function recordSnapshotRestoredResume(lease: EnvironmentLease, resumed: PluginEnvironmentResumeLeaseResult, config: Record<string, unknown>) {
     if (!resumed.providerLeaseId || resumed.providerLeaseId !== lease.providerLeaseId) throw new Error("sandbox_resume_provider_lease_mismatch");
+    await endPrograms(lease, config, true);
     const metadata = sandboxRestartMetadata(lease, resumed);
     if (Object.keys(metadata).length === 0) return resumed;
     // Persist only process-loss provenance. Preserve the disk, session files,
@@ -2516,6 +2528,7 @@ function createSandboxEnvironmentDriver(
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
+        let stopAfterWake = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         let replacementReason:
           | "not_found"
@@ -2595,7 +2608,8 @@ function createSandboxEnvironmentDriver(
                       runId: input.heartbeatRunId ?? undefined,
                       config: workerConfig,
                       providerLeaseId: reusableLeaseProviderId,
-                      leaseMetadata: reusableLease.metadata ?? undefined,
+                      leaseMetadata: reusableLease.metadata?.sandboxProgramUntil && !programLimits()
+                        ? { ...reusableLease.metadata, sandboxProgramUntil: undefined } : reusableLease.metadata ?? undefined,
                       leaseStatus: reusableLease.status,
                       lastRun,
                     },
@@ -2633,7 +2647,7 @@ function createSandboxEnvironmentDriver(
             });
             providerLease =
               typeof resumed.providerLeaseId === "string" && resumed.providerLeaseId.length > 0
-                ? await recordSnapshotRestoredResume(reusableLease, resumed)
+                ? await recordSnapshotRestoredResume(reusableLease, resumed, workerConfig)
                 : null;
             if (!providerLease) {
               confirmedAbsent = resumeReplyConfirmsAbsence(resumed);
@@ -2669,6 +2683,7 @@ function createSandboxEnvironmentDriver(
                 cause: error,
               });
             }
+            stopAfterWake = error instanceof OrphanedSandboxProgram;
             replacingUnretiredOwner = !!unretiredOwner;
             replacementReason = "resume_failed";
           }
@@ -2828,6 +2843,8 @@ function createSandboxEnvironmentDriver(
                 nativeWorkspaceSync: reusableLease.metadata.nativeWorkspaceSync,
               }
             : {}),
+          ...(providerLease && reusableLease?.metadata?.sandboxProgramUntil && programLimits()
+            ? { sandboxProgramUntil: reusableLease.metadata.sandboxProgramUntil } : {}),
           ...(providerLease && reusableLease?.metadata?.hindsightPages ? { hindsightPages: reusableLease.metadata.hindsightPages } : {}),
           ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
           ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
@@ -2851,6 +2868,7 @@ function createSandboxEnvironmentDriver(
           markReplacedSandbox: replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId
             ? (tx, replacementLeaseId) => (replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
                 db: tx, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
+                stopAfterWake,
               })
             : undefined,
           reusesReusableLeaseId:
@@ -3221,7 +3239,12 @@ function createSandboxEnvironmentDriver(
             throw new Error("Workspace export recovery requires verified stop-only cleanup.");
           }
           await assertExportResumeOwnership();
+          await endPrograms(input.lease, workerConfig, false);
           const dispatchMs = stopOnlyDispatchMs(input.dispatch);
+          const timing = (input.lease.metadata?.sandboxStopAndRetain as { programStopTiming?: StopTiming })?.programStopTiming;
+          if (timing) logger.info({ companyId: input.lease.companyId, leaseId: input.lease.id, programId: timing.programId,
+            press: timing.press, claimed: timing.claimed, guestCall: timing.guestCall, exitProved: timing.exitProved,
+            sleepSent: Date.now() }, "sandbox program Stop timeline (UTC ms)");
           const receipt = await runLeaseReleaseWithRunParent(input.lease.id, () => pluginWorkerManager.call(pluginId, "environmentStopLease", {
             driverKey: recordedProvider, companyId: input.lease.companyId,
             environmentId: input.lease.environmentId ?? "", issueId: input.lease.issueId,
@@ -3487,7 +3510,7 @@ function createSandboxEnvironmentDriver(
         if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();
         throw new Error("The provider did not confirm the exact retained sandbox. No replacement was acquired.");
       }
-      return await recordSnapshotRestoredResume(input.lease, resumed);
+      return await recordSnapshotRestoredResume(input.lease, resumed, config);
     },
 
     async execute(input) {
@@ -5325,14 +5348,15 @@ export function environmentRuntimeService(
 
     /** One targeted stop-only attempt on a finished predecessor's newest pending stop (#22515). The caller
      * claims inside its short fence and commits before `confirmClaimedStopOnly` makes the provider call. */
-    async claimPredecessorStopOnly(input: { companyId: string; leaseId: string; heartbeatRunId: string }) {
+    async claimPredecessorStopOnly(input: { companyId: string; leaseId: string; heartbeatRunId: string; initialRequestId?: string }) {
       const [leaseRow] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, input.leaseId),
         eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
         eq(environmentLeases.status, "pending_cleanup")));
       if (!leaseRow || !hasStopOnlyCleanup(leaseRow) || leaseRow.metadata?.pendingCleanupInFlight === true) return null;
       // The run-end release's shutdown fence, without the owner's active-work stop.
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, leaseRow, new Date()))) return null;
-      return claimStopOnlyCleanup(leaseRow, toEnvironmentLeaseSnapshot(leaseRow), input.heartbeatRunId);
+      return claimStopOnlyCleanup(leaseRow, toEnvironmentLeaseSnapshot(leaseRow), input.heartbeatRunId,
+        input.initialRequestId ? sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${input.initialRequestId}` : undefined);
     },
 
     /** Makes the claimed attempt before `dispatch.deadlineAt`; true only when it settled with a stop receipt.
@@ -5393,7 +5417,7 @@ export function environmentRuntimeService(
             !hasStopOnlyCleanup(leaseRow) && isRecord(leaseRow.metadata?.sandboxLeaseAcquisition) &&
             leaseRow.metadata.sandboxLeaseAcquisition.outcome === "resumed" &&
             await isBorrowedReusableSandboxLease(db, leaseRow);
-          const providerResourceDisposition = borrowed || failedPreparationBorrow
+          let providerResourceDisposition = borrowed || failedPreparationBorrow
             ? "stop_and_retain" : requestedDisposition;
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
@@ -5517,6 +5541,17 @@ export function environmentRuntimeService(
                 logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
                   "stopping and keeping the sandbox before its warm native session closed");
               }
+              // A failed message opening must close its own session as usual,
+              // but cannot end an earlier program just by borrowing the box.
+              // Never override an explicit Stop, a crash or uncertain ownership.
+              if (programLimits() && status === "failed" && !cancelActiveWork && !warmSessions.busy && !closeFailed &&
+                  leaseRow.status === "active" && leaseRow.issueId && leaseRow.metadata?.reusableLeasePredecessor &&
+                  (leaseRow.metadata.sandboxLeaseAcquisition as { outcome?: string } | undefined)?.outcome === "resumed" &&
+                  await isBorrowedReusableSandboxLease(db, leaseRow)) {
+                const { savedProgramBorrow } = await import("./sandbox-program-monitor.fork.js");
+                const job = await savedProgramBorrow(db, leaseRow, NATIVE_PROVIDER_PROCESS_CRASHED);
+                if (job && await nativeRunHasNoProviderWork(db, job, heartbeatRunId)) providerResourceDisposition = "keep_running";
+              }
               if (warmSessions.closed > 0 || owed) {
                 // A close's save can stamp this lease (a successor's lease after a hand-off).
                 // Stop from the stamped row, only while its status, run, allocation and
@@ -5531,11 +5566,13 @@ export function environmentRuntimeService(
                 }
               }
             }
-            const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot)
-              ?? await prepareHoldersEmergencyStop(db, leaseSnapshot.id);
-            if (!prepared) continue;
-            leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
-            preparedStopAttemptId = prepared.metadata?.pendingCleanupAttemptId;
+            if (providerResourceDisposition === "stop_and_retain") {
+              const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot)
+                ?? await prepareHoldersEmergencyStop(db, leaseSnapshot.id);
+              if (!prepared) continue;
+              leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
+              preparedStopAttemptId = prepared.metadata?.pendingCleanupAttemptId;
+            }
           }
           if (hasStopOnlyCleanup(leaseSnapshot)) {
             const claim = await claimStopOnlyCleanup(leaseRow, leaseSnapshot, heartbeatRunId,

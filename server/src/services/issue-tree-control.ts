@@ -12,6 +12,7 @@ import { notifyChatResponseAvailability } from "./chat-response-availability.js"
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { cancelPrograms } from "./sandbox-program-stop.fork.js";
 import {
   agentWakeupRequests,
   heartbeatRuns,
@@ -983,6 +984,7 @@ export function issueTreeControlService(db: Db) {
         ? await tx.insert(issueTreeHoldMembers).values(memberRows).returning()
         : [];
 
+      await cancelPrograms(tx as unknown as Db, companyId, { issueIds: memberRows.map(member => member.issueId), pause: input.mode === "pause" });
       return { hold: createdHold, members: createdMembers };
     });
 

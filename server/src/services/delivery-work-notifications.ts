@@ -41,6 +41,7 @@ export const DELIVERY_QUEUES = {
   nativeWarmOwnerHandover: "native-warm-owner-handover",
   /** A company's Emergency STOP or its Resume. The hint names the company. */
   emergencyStop: "emergency-stop",
+  sandboxProgramStops: "sandbox-program-stops",
   reattachPhase: "reattach-phase",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",

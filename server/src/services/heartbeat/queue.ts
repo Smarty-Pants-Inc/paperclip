@@ -15,6 +15,7 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
+import { monitorProgramId, programDelivery } from "../sandbox-program-monitor.fork.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
@@ -6128,6 +6129,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "deferred" as const };
           }
           const issueStateGuard = opts.issueStateGuard;
+          // Recheck the obligation under the ordinary queue's issue lock.
+          // A Stop or a committed wake wins even if the monitor claim is stale.
+          const programId = issueStateGuard?.monitorNextCheckAt ? monitorProgramId(payload?.serviceName) : undefined;
+          if (programId && await programDelivery(tx, issue.companyId, issue.id, agentId, programId,
+            opts.idempotencyKey ?? "", payload?.monitorNotes) !== "ready") return skippedWake("sandbox_program_not_ready");
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
             return skippedWake("workspace_wait_no_longer_needed");

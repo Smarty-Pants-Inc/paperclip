@@ -1,5 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { ENVIRONMENT_CLEANUP_RETRY_MS, nextEnvironmentCleanupAt, STOP_CHECK_DELAYS_MS } from "./environment-cleanup-state.js";
+import { programStopDue } from "./sandbox-program-stop.fork.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import {
@@ -45,6 +46,9 @@ export function registerEnvironmentCleanupWork(
       const due = await deadline(earliest);
       if (due === null) return null;
       if (due < earliest && queue === DELIVERY_QUEUES.environmentCleanup) {
+        // A press while idle gets its first pass now. In-flight passes,
+        // retries and ownership contention keep their normal short gap.
+        if (sweepComplete && await programStopDue(db)) return due;
         const now = Date.now();
         return due > now ? due : Math.min(earliest, (passStarted ?? now) + STOP_CHECK_DELAYS_MS[0]);
       }
