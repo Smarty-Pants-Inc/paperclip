@@ -95,6 +95,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { columnPlaceholder, preparedStatement, preparedStatements } from "../prepared-statements.js";
 import type { Db } from "@paperclipai/db";
@@ -7629,6 +7630,7 @@ export function recoveryService(
   async function terminalizeOrphanedRunningRun(
     run: StaleLockRun,
     options?: {
+      admission?: SQL;
       // The terminal run status implied by a referencing issue. The caller
       // passes it when it already knows the issue that holds the run in a lock
       // column. It maps issue "done" to "succeeded" and issue "cancelled" to
@@ -7780,6 +7782,7 @@ export function recoveryService(
     const now = new Date();
     const updated = await db.transaction(async tx => {
       const eligible = and(
+        options?.admission,
         eq(heartbeatRuns.id, run.id),
         eq(heartbeatRuns.status, "running"),
         eq(heartbeatRuns.runtimeMode, run.runtimeMode),
@@ -7937,7 +7940,7 @@ export function recoveryService(
   // still claims to be live but can no longer reach a terminal status on its
   // own, so a stuck "running" run can no longer block the sweep. Idempotent and
   // safe: clears at most one row's worth of lock columns per candidate.
-  async function sweepStaleIssueLocks(opts?: { companyId?: string; issueId?: string; onDeferredDeadline?: (at: number) => void }) {
+  async function sweepStaleIssueLocks(opts?: { companyId?: string; issueId?: string; admission?: SQL; onDeferredDeadline?: (at: number) => void }) {
     const result = {
       cleared: 0,
       issueIds: [] as string[],
@@ -7945,7 +7948,7 @@ export function recoveryService(
     };
 
     const prepared = supportsPreparedStatements(db);
-    const candidates = prepared
+    const candidates = prepared && !opts?.admission
       ? await staleLockCandidatesStatements(
           db,
           `${opts?.companyId ? 1 : 0}:${opts?.issueId ? 1 : 0}`,
@@ -7963,7 +7966,7 @@ export function recoveryService(
           })
           .from(issues)
           .where(
-            and(sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
+            and(opts?.admission, sql`(${issues.checkoutRunId} is not null or ${issues.executionRunId} is not null)`,
               opts?.companyId ? eq(issues.companyId, opts.companyId) : undefined,
               opts?.issueId ? eq(issues.id, opts.issueId) : undefined),
           );
@@ -8050,6 +8053,8 @@ export function recoveryService(
     // terminal status by another route.
     for (const row of runRows) {
       const outcome = await terminalizeOrphanedRunningRun(row, {
+        admission: opts?.admission && opts.issueId ? sql`exists (select from issues
+          where ${issues.id} = ${opts.issueId} and ${opts.admission})` : undefined,
         referencingIssueTerminalStatus:
           issueTerminalStatusByRunId.get(row.id) ?? null,
         runReferencedByActiveIssue: runIdsReferencedByActiveIssue.has(row.id),
@@ -8154,6 +8159,7 @@ export function recoveryService(
         .where(
           and(
             eq(issues.id, issue.id),
+            opts?.admission,
             issue.checkoutRunId
               ? eq(issues.checkoutRunId, issue.checkoutRunId)
               : isNull(issues.checkoutRunId),

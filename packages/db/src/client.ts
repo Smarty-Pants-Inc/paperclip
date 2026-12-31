@@ -327,6 +327,9 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   }
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
   const connection: Record<string, string> = {};
+  // The writer's AFTER triggers are inert unless this fleet opts in. Use
+  // startup parameters, never a SET per transaction or a pooled session toggle.
+  if (process.env.PAPERCLIP_ASSIGNED_RECOVERY_AGENTS?.trim()) connection["paperclip.assignment_recovery"] = "on";
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
   if (Object.keys(connection).length) driverOptions.connection = connection;

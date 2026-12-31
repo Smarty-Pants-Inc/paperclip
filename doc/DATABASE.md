@@ -520,6 +520,40 @@ admit by different tables, so while both builds run, a shared scan can run on
 one controller of each; its writes stay row-guarded. Stop the controllers of
 one build before starting the other's to avoid the duplicate passes.
 
+### Opting agents into durable assignment recovery
+
+`PAPERCLIP_ASSIGNED_RECOVERY_AGENTS` is a comma-separated list of agent UUIDs.
+Unset or blank keeps the two existing recovery queues, with no owner timer,
+inbox writes, or extra statements. This switch covers only assigned-work
+invariant checks and stale task locks. It does not select a run launcher,
+alter settlement, or replace stranded assignment recovery.
+
+Change the list at an idle boundary. Apply the migration first, drain and stop
+the old processes, then start **all** writers and controllers with the same
+list, on direct PostgreSQL connections. Do not roll out different lists or
+use a pooler that strips startup parameters. With a nonempty list, the DB
+client sends `paperclip.assignment_recovery=on` at connection startup. A
+separate SQL writer must use that same connection setting. Without it, that
+writer's changes produce no inbox rows. Unset the list across the fleet at
+the same boundary to return to the old searches. A partial pass never
+advances their saved full-pass watermark.
+
+The inbox stores identifiers only. Its owner resolves affected assignments
+after commit and discards other agents' changes. Each selected agent belongs
+to one of at most twelve lanes, assigned round-robin in sorted UUID order.
+Controllers prefer different lanes so one process's automatic follow-up
+limit does not throttle the entire group. Only the first lane folds inbox
+entries; each lane owns its checks under a renewable 12-second lease. A new
+grant after expiry increments the stored generation even for the same boot.
+The owner checks for changes and deadlines every two seconds; waiters try
+every six seconds. A failed check leaves a retry, a failed batch remains
+due, and a held task gets a five-minute backstop for time-only changes.
+Lease expiry and clock deadlines use PostgreSQL for admission. Check
+`assignment_owner`, `assignment_changes` and `assignment_recovery` to
+inspect the grant, unread changes and deferred work.
+
+### Cross-process notification delivery
+
 Durable delivery queues cross the connection. Any process can publish a queue
 write even if it has no worker for that queue. By default only controllers
 receive it, and it reaches every local worker or observer of that queue. An

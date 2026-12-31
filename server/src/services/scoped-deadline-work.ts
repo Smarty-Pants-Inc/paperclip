@@ -258,7 +258,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     resetScan?(): void;
     localHints?(): Promise<string[]>;
     backstop?(scope: Scope | undefined): number | null;
-    beforePass?(): Promise<void>;
+    beforePass?(hints: readonly string[]): Promise<void>;
     beforeChecks?(entries: readonly Entry[]): void;
     decodeScope(hint: string): Scope | undefined;
     matches(entry: Entry, scope?: Scope): boolean;
@@ -444,7 +444,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
         const ready = [...dirty].filter(hint => Math.max(gate(hint), scopeFailures.get(hint)?.retryAt ?? 0) <= Date.now());
         if (ready.length === 0 && (firstEntry()?.at ?? Infinity) > Date.now()) return;
         earliest = Date.now() + (options.minimumPassIntervalMs ?? 1000);
-        try { await options.beforePass?.(); } catch (error) {
+        try { await options.beforePass?.(ready); } catch (error) {
           for (const hint of ready) failed(scopeFailures, hint);
           first = undefined;
           for (const entry of entries.values()) if (entry.dueAt <= Date.now()) failed(failures, entry.id);

@@ -957,7 +957,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   }
 
   /** Evaluate one task, and repair it when it violates the invariant. */
-  async function checkIssue(scope: { companyId: string; issueId: string;
+  async function checkIssue(scope: { companyId: string; issueId: string; admission?: SQL;
     preloaded?: PrefetchedAssignedWork | null;
     onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
     let issue: IssueRow | undefined;
@@ -977,7 +977,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
-    const check = await act(issue, facts, verdict, at, goneOwners);
+    if (scope.admission && verdict.kind === "violation") {
+      // A prefetched verdict can predate a transfer, even if this worker
+      // never observed a peer. Revalidate before any repair side effects.
+      const [allowed] = await db.select({ id: issues.id }).from(issues).where(and(
+        eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), scope.admission,
+      ));
+      if (!allowed) return null;
+    }
+    const check = await act(issue, facts, verdict, at, goneOwners, scope.admission);
     // Its last relay can have lost its reader since. While nobody has heard, don't wait out the refusal's own back-off.
     const unheard = ["enqueue_refused", "waiting_unchanged", "deferred_cap", "deferred_rate_limit"].includes(check.outcome)
       && await followRefusalRelay(db, issue, deps.withdrawRun);
@@ -993,7 +1001,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     && personInputAwaitsContinuation(db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId! });
 
   async function act(issue: IssueRow, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict, at: Date,
-    goneOwners: Map<string, string>): Promise<AssignedWorkCheck> {
+    goneOwners: Map<string, string>, admission?: SQL): Promise<AssignedWorkCheck> {
     // A queued saved-work recovery is pending only for its bound: look again
     // when the bound ends, so an overdue recovery is started even if nothing
     // else wakes this task.
@@ -1005,7 +1013,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (verdict.reason === "saved_work_recovery_overdue") return startSavedWorkRecovery(issue, facts, verdict, at);
     if (isReattachPhaseActive()) return { verdict, outcome: "deferred_reattach_phase", retryAt: reattachPhaseRecheckAt(at.getTime()) };
     if (verdict.reason === "blocked_with_live_run") {
-      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at, goneOwners) ? "repaired" : "changed", retryAt: null };
+      return { verdict, outcome: await liftBlockBehindLiveRun(issue, at, goneOwners, admission) ? "repaired" : "changed", retryAt: null };
     }
     // A task blocked under an active recovery hold is re-continued by the
     // hold's owner (the fresh-continuation fallback, same per-task cap). The
@@ -1063,7 +1071,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const heldUntil = facts.latestRun
         ? await automaticRunCreationHeldUntil(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
       if (heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: heldUntil };
-      claimed = await claimContinuation(issue, at, facts.latestRun);
+      claimed = await claimContinuation(issue, at, facts.latestRun, admission);
     } finally {
       if (claimed?.kind !== "claimed") pace?.release();
     }
@@ -1339,12 +1347,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    * same time waits on the lock and then sees the claim, so one violation
    * produces one continuation.
    */
-  async function claimContinuation(issue: IssueRow, at: Date, observed: AssignedWorkFacts["latestRun"]):
+  async function claimContinuation(issue: IssueRow, at: Date, observed: AssignedWorkFacts["latestRun"], admission?: SQL):
     Promise<Claimed | { kind: "capped" | "spaced"; retryAt: Date } | { kind: "changed" }> {
     const publications: ActivityPublication[] = [];
     return db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
-        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
+        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id), admission)).for("update");
       if (!current || current.status !== issue.status || current.statusVersion !== issue.statusVersion
         || current.assigneeAgentId !== issue.assigneeAgentId || current.assigneeUserId || current.hiddenAt) return { kind: "changed" as const };
       const fences = rowsOf<{ id: string; version: string; attachedWakes: number }>(await tx.execute(sql`
@@ -1429,11 +1437,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     });
   }
 
-  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date, goneOwners: Map<string, string>): Promise<boolean> {
+  async function liftBlockBehindLiveRun(issue: IssueRow, at: Date, goneOwners: Map<string, string>, admission?: SQL): Promise<boolean> {
     const publications: ActivityPublication[] = [];
     const lifted = await db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
-        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
+        .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id), admission)).for("update");
       if (!current || current.status !== "blocked" || current.statusVersion !== issue.statusVersion) return false;
       const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false, goneOwners })).get(current.id)!;
       const verdict = evaluateAssignedWork(fresh, at);
