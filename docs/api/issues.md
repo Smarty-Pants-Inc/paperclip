@@ -340,6 +340,22 @@ An agent can call this endpoint only when a board user granted it `tasks:retry` 
 
 The Retry then runs as the user who granted it, with that user's access and Retry checks. Chat tasks give `403`. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
 
+## Let a sandbox program finish between turns
+
+This is an opt-in use of the native `set_task_monitor` tool, not a command endpoint. It requires a standard task on a reusable **warm** Pi sandbox, its saved remote workspace and a provider worker supporting the detached program deadline. Per-turn, local, review-only and low-trust sessions cannot use it. Leave `PAPERCLIP_STILL_RUNNING` unset for ordinary monitors only. With the additive migration and worker installed, set it on every server to `on` (three outstanding programs per agent, 1 MiB per result) or `COUNT:BYTES` (1–3 and 1–1048576). Apply migration `0626_sandbox_programs` and replace **all** servers before enabling. An older server can still stop a box at its usual warm expiry. A disabled server checks at startup for outstanding work. At the next check it asks the provider to restore ordinary expiry, interrupts the wrapper and queues one “interrupted, switched off” notice through the monitor. It does not start or extend programs. Drain before downgrading, or before disabling if results are wanted. Do not mix settings across the fleet.
+
+Put `smoke.sh` in the task folder, then call `set_task_monitor` with a fresh `idempotencyKey` and `monitor: { serviceName: "still-running", notes: "smoke", nextCheckAt: "<future UTC timestamp>" }`. Names start with an ASCII letter and contain up to 48 letters, digits, `_` or `-`. Use a distinct name for each test. Check `programStarted` and `programDeadline`. The computer's program window ends at most three hours from the first declaration in a turn. Across turns and assignees, each task may use 12 program-hours in any rolling 24 hours. Concurrent programs count separately. The server reserves through the deadline and returns unused time after observing an exit; an unconfirmed exit does not buy more time. A refusal gives the earliest time to try that duration again. A false or missing start confirmation is not permission to start a second copy. The schedule shown by the ordinary monitor is a fallback, not the program deadline. Report `yielded` with `continuation.kind` set to `monitor`.
+
+The provider runs the script with `/bin/sh` outside the Runner. It starts in scratch. **Run on a copy there; never write into the task folder.** For example, this `smoke.sh` uses an existing `node_modules` read-only (the link itself does not enforce read-only access):
+
+```sh
+mkdir work && find "$TASK_FOLDER" -mindepth 1 -maxdepth 1 ! -name node_modules ! -name .git -exec cp -a -t work -- {} + && ln -s "$TASK_FOLDER/node_modules" work/node_modules && cd work && node --test test/smoke.test.js
+```
+
+Print the result: only the bounded tail of combined output is published to `smoke.log` in the task folder before the wrapper records exit. If it exists, the wrapper uses `smoke.<program-id>.log` instead. Scratch is not part of the task save. The Linux wrapper reaps descendants, including double-forked daemons, on script exit, deadline, termination signal or a request to yield. If changing files would exhaust the turn's normal capture retries, the server asks all live programs on that folder to end, then captures once more. The notice explains why. The capture cannot identify the offending program.
+
+The ordinary cleanup worker checks at most once a minute for each outstanding program. After the turn's save it saves the folder again without advancing the conversation, then queues the result as `issue_monitor_due`. A failed opening that puts the task in `blocked` or `todo` does not cancel the program: the result waits for an eligible task, not on a running computer. A borrowed clean computer may stay up only when the failed opening provably did no provider work. A crash or uncertain stop still takes precedence. A replacement checks the extra save against the recorded turn's save; it does not rewrite the sealed turn. Loss and timeout also produce a notice. Stop, pause, reassignment, closure or archive revoke the outstanding request.
+
 ## Check Now
 
 ```

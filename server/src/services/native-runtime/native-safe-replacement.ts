@@ -34,6 +34,7 @@ import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js"
 import { NATIVE_PROVIDER_DURABLE_EVENT_TYPES } from "./native-retired-backup-source.js";
 import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-receipt.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
+import { verifiedProgramSuccessor } from "../sandbox-program-save.fork.js";
 import { verifiedWorkspaceSnapshotReuse } from "../remote-workspace-snapshot-reuse-receipt.js";
 import { RECOVERY_CONTINUATION_MAX_HOLD_MS } from "../recovery-continuation-pacing.js";
 
@@ -210,7 +211,7 @@ export async function remoteWorkspaceReplacementEvidence(
   const executionWorkspace = record(record(run.runnerProfileJson?.nativeExecutionInput).workspace);
   if (workspace.id !== reference.workspaceId || executionWorkspace.cwd !== reference.remoteCwd
     || authority.dirty || authority.writerRunId || authority.epoch !== reference.epoch
-    || authority.snapshotId !== reference.snapshotId) return denied;
+    || !authority.snapshotId) return denied;
   const lease = leases.find(row => row.id === reference.leaseId && row.providerLeaseId === reference.providerLeaseId
     && (!row.executionWorkspaceId || row.executionWorkspaceId === workspace.id)
     && row.metadata?.remoteWorkspaceId === workspace.id && row.metadata?.remoteCwd === reference.remoteCwd);
@@ -218,9 +219,13 @@ export async function remoteWorkspaceReplacementEvidence(
   if (authority.location ? authority.location.leaseId !== lease.id || authority.location.environmentId !== lease.environmentId
     || authority.location.providerLeaseId !== reference.providerLeaseId || authority.location.remoteCwd !== reference.remoteCwd
     : record(lease.metadata?.remoteExecutionTermination).state !== "destroyed") return denied;
+  // Still require the original final save (or its exact reuse proof) below.
+  const advanced = authority.snapshotId !== reference.snapshotId;
+  if (advanced && !await verifiedProgramSuccessor(db, { companyId: run.companyId, issueId, runId: run.id,
+    reference, head: authority.snapshotId })) return denied;
   const snapshotQuery = db.select().from(executionWorkspaceSnapshots).where(and(
     eq(executionWorkspaceSnapshots.companyId, run.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
-    eq(executionWorkspaceSnapshots.id, reference.snapshotId!), eq(executionWorkspaceSnapshots.status, "committed"),
+    eq(executionWorkspaceSnapshots.id, reference.snapshotId!), eq(executionWorkspaceSnapshots.status, advanced ? "superseded" : "committed"),
   ));
   const [snapshot] = await (lock ? snapshotQuery.for("update") : snapshotQuery);
   if (!snapshot?.sha256 || !snapshot.objectKey || !snapshot.key || !snapshot.manifestDigest || !snapshot.byteSize) return denied;

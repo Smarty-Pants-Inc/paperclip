@@ -46,6 +46,7 @@ import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace
 import { preserveCancelledNativeWorkspaces, preserveOrphanedNativeWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
 import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizationCondition } from "../native-runtime/native-workspace-finalization-state.js";
 import { expireAbandonedWorkspaceFileHoldsWhenDue, parkAbandonedWorkspaceFilesLease, recordAbandonedWorkspaceFilesRemoved } from "../remote-workspace-abandoned-files-hold.js";
+import { programCleanupNeeded } from "../sandbox-program-stop.fork.js";
 import { peerWarmCloseHoldEnds, stopWarmSandboxesPastWindowWhenDue } from "../warm-sandbox-expiry.js";
 import { registerEmergencySandboxStops } from "../own-sandbox-stop.fork.js";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
@@ -2109,6 +2110,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (!manualRetry) await expireAbandonedWorkspaceFileHoldsWhenDue(db).catch(() => {
       logger.warn({ errorKind: "abandoned_workspace_files_expiry_failed" }, "abandoned workspace file expiry failed; a later sweep retries");
     });
+    // A probe or folder upload can take minutes. First turn cancellations
+    // into stop requests, then send owed stops before any program I/O.
+    const programs = async (stopsOnly: boolean) => {
+      if (!await programCleanupNeeded(db)) return;
+      const { checkSandboxPrograms, programAccess } = await import("../sandbox-program-checks.fork.js");
+      await checkSandboxPrograms(db, programAccess(db, environmentRuntime), new Date(), stopsOnly);
+    };
+    const failedCheck = () => logger.warn({ errorKind: "sandbox_program_check_failed" }, "A later cleanup sweep checks sandbox programs");
+    if (!manualRetry) await programs(true).catch(failedCheck);
     // A warm sandbox whose warm window ended is handed to the stop-only cleanup
     // here, so the rows read below already include its first stop.
     if (!manualRetry) await stopWarmSandboxesPastWindowWhenDue(db).catch(() => {
@@ -2376,6 +2386,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (rows.length < (opts?.environmentRetry ? ENVIRONMENT_CLEANUP_RETRY_LIMIT : PENDING_CLEANUP_SWEEP_PAGE_SIZE) || !claimedAny) break;
     }
 
+    if (!manualRetry) await programs(false).catch(failedCheck);
     if (deferredFlushFailed) throw new Error("Deferred orphan cleanup flush failed");
     return { swept, destroyed, capped };
   }

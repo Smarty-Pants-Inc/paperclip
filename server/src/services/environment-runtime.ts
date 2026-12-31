@@ -1,10 +1,11 @@
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
+import { programLimits } from "./sandbox-program.fork.js";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
-import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
+import { nativeRunHasNoProviderWork, NATIVE_PROVIDER_PROCESS_CRASHED } from "./native-runtime/native-session-resume.js";
 import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
 import { obsoleteBoxHoldsWarmSession, ownBoxStillNew } from "./native-runtime/obsolete-box-owner.fork.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -2595,7 +2596,8 @@ function createSandboxEnvironmentDriver(
                       runId: input.heartbeatRunId ?? undefined,
                       config: workerConfig,
                       providerLeaseId: reusableLeaseProviderId,
-                      leaseMetadata: reusableLease.metadata ?? undefined,
+                      leaseMetadata: reusableLease.metadata?.sandboxProgramUntil && !programLimits()
+                        ? { ...reusableLease.metadata, sandboxProgramUntil: undefined } : reusableLease.metadata ?? undefined,
                       leaseStatus: reusableLease.status,
                       lastRun,
                     },
@@ -2828,6 +2830,8 @@ function createSandboxEnvironmentDriver(
                 nativeWorkspaceSync: reusableLease.metadata.nativeWorkspaceSync,
               }
             : {}),
+          ...(providerLease && reusableLease?.metadata?.sandboxProgramUntil && programLimits()
+            ? { sandboxProgramUntil: reusableLease.metadata.sandboxProgramUntil } : {}),
           ...(providerLease && reusableLease?.metadata?.hindsightPages ? { hindsightPages: reusableLease.metadata.hindsightPages } : {}),
           ...(reusableScope ? { reusableSandboxLease: reusableScope } : {}),
           ...warmSandboxWindowMetadata(input.warmRunnerIdleTimeoutMs),
@@ -5393,7 +5397,7 @@ export function environmentRuntimeService(
             !hasStopOnlyCleanup(leaseRow) && isRecord(leaseRow.metadata?.sandboxLeaseAcquisition) &&
             leaseRow.metadata.sandboxLeaseAcquisition.outcome === "resumed" &&
             await isBorrowedReusableSandboxLease(db, leaseRow);
-          const providerResourceDisposition = borrowed || failedPreparationBorrow
+          let providerResourceDisposition = borrowed || failedPreparationBorrow
             ? "stop_and_retain" : requestedDisposition;
           if (providerResourceDisposition !== "stop_and_retain" && providerResourceDisposition !== "keep_running"
             && !hasStopOnlyCleanup(leaseRow) && await nativeWorkspaceExportPendingForLease(db, leaseRow)) continue;
@@ -5517,6 +5521,17 @@ export function environmentRuntimeService(
                 logger.warn({ leaseId: leaseRow.id, runId: heartbeatRunId, ...counts },
                   "stopping and keeping the sandbox before its warm native session closed");
               }
+              // A failed message opening must close its own session as usual,
+              // but cannot end an earlier program just by borrowing the box.
+              // Never override an explicit Stop, a crash or uncertain ownership.
+              if (programLimits() && status === "failed" && !cancelActiveWork && !warmSessions.busy && !closeFailed &&
+                  leaseRow.status === "active" && leaseRow.issueId && leaseRow.metadata?.reusableLeasePredecessor &&
+                  (leaseRow.metadata.sandboxLeaseAcquisition as { outcome?: string } | undefined)?.outcome === "resumed" &&
+                  await isBorrowedReusableSandboxLease(db, leaseRow)) {
+                const { savedProgramBorrow } = await import("./sandbox-program-monitor.fork.js");
+                const job = await savedProgramBorrow(db, leaseRow, NATIVE_PROVIDER_PROCESS_CRASHED);
+                if (job && await nativeRunHasNoProviderWork(db, job, heartbeatRunId)) providerResourceDisposition = "keep_running";
+              }
               if (warmSessions.closed > 0 || owed) {
                 // A close's save can stamp this lease (a successor's lease after a hand-off).
                 // Stop from the stamped row, only while its status, run, allocation and
@@ -5531,11 +5546,13 @@ export function environmentRuntimeService(
                 }
               }
             }
-            const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot)
-              ?? await prepareHoldersEmergencyStop(db, leaseSnapshot.id);
-            if (!prepared) continue;
-            leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
-            preparedStopAttemptId = prepared.metadata?.pendingCleanupAttemptId;
+            if (providerResourceDisposition === "stop_and_retain") {
+              const prepared = await prepareSandboxStopAndRetain(db, leaseSnapshot)
+                ?? await prepareHoldersEmergencyStop(db, leaseSnapshot.id);
+              if (!prepared) continue;
+              leaseSnapshot = toEnvironmentLeaseSnapshot(prepared);
+              preparedStopAttemptId = prepared.metadata?.pendingCleanupAttemptId;
+            }
           }
           if (hasStopOnlyCleanup(leaseSnapshot)) {
             const claim = await claimStopOnlyCleanup(leaseRow, leaseSnapshot, heartbeatRunId,
