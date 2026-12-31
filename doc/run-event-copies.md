@@ -141,5 +141,57 @@ node_modules/.bin/tsx scripts/run-event-copy.ts put-back "$company" "$run"
 
 This locks the run, checks both digests, restores missing events and full
 payloads, and clears the mark only if the resulting sum is the original.
-A changed run, wrong store, changed columns or unreadable file fails closed.
+A changed retained row, wrong store, changed columns or unreadable file
+fails closed. Later receipts at or above the saved sequence stay in the
+database, appear after the file's events and survive restoration. Such a
+run is held out of copying as `shortened_run_changed` until put back.
 No command removes an object.
+
+## Shortening (manual, off by default)
+
+Do not apply until independent review and the applicable data retention
+and store access approvals are complete. Use the same direct PostgreSQL
+session and store settings as for put-back. Never schedule this as part of
+the server, and do not enable content deletion on another process.
+
+```sh
+node_modules/.bin/tsx scripts/run-event-copy.ts shorten "$company" "$run" "$another"
+node_modules/.bin/tsx scripts/run-event-copy.ts shorten "$company" --limit 10
+node_modules/.bin/tsx scripts/run-event-copy.ts shorten "$company" --limit 1 --archive-check "$manifest" --apply
+```
+
+One company UUID and either a list of run UUIDs or a positive limit up to
+10,000 are mandatory. Selection is oldest finish first. Without `--apply`
+the command reads and compares, returning proposed counts and whether
+the external check was supplied. It never writes persistent event data.
+With `--apply`, the command also requires a local JSON array from a trusted
+independent comparison against a second, protected archive. Each entry
+has `companyId`, `runId` and `contentSha256`: the lowercase SHA-256 of the
+header and all row lines, including line feeds, in the format above.
+The comparator must confirm **every column of every row** against that
+archive before issuing the entry. The manifest is an operator-supplied
+attestation, not a signature or another backup. Do not export checks from
+the copy table. No archive credentials are needed by the server. A limit
+with `--apply` selects only runs in that manifest.
+
+Only settled runs at least 14 days old with a verified copy and a closed
+task qualify. A pending question, approval, wake, recovery, monitor,
+dependent task or active execution can hold them back. The latest two
+runs of a conversation wait until the task has been quiet for 14 days
+for that agent. Do not change dates to bypass this hold.
+
+Each run has its own transaction. After a private download, the command
+locks the run and its events, checks eligibility and both sums again,
+and computes the reduced form. It omits reasoning drafts, successful
+performance spans and progress between a matching start and completion.
+It clips strings in tool inputs, results, subjects, outputs and session
+base instructions to 300 characters. Encoded NULs, submitted prompts,
+answers, final reasoning and the run's sequence counter stay intact.
+An empty result is never applied. A change to the compact work list
+rolls the transaction back. The shortening mark and both checksums
+commit with the changes. After an interrupted batch, inspect the marks;
+already shortened runs will not be selected again.
+
+Full pages still use the file. Searching only the event table no longer
+finds text present solely in omitted rows or clipped suffixes. For an
+unavailable file the reduced page is labeled `archiveUnavailable`.
