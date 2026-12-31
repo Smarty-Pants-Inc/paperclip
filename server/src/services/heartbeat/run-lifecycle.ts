@@ -18,7 +18,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
-import { personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
+import { keepCancellationPressSql, personStopHoldsRunEndRecovery, preservePersonStopResultSql } from "../person-stop-result.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -1261,6 +1261,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               status,
               ...patch,
               ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson) } : {}),
+              ...(status === "cancelled" && previousStatus?.runtimeMode === "native" && patch?.resultJson
+                ? { resultJson: keepCancellationPressSql(sql`${JSON.stringify(patch.resultJson)}::jsonb`) } : {}),
               executionStatusDeliveryId: randomUUID(),
               updatedAt: new Date(),
             })
@@ -1444,6 +1446,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               status,
               ...patch,
               ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson, options?.setupFailure) } : {}),
+              // The cancellation may have read its result before a second Stop
+              // handed back input. Keep the receipts at the actual UPDATE.
+              ...(status === "cancelled" && previousStatus?.runtimeMode === "native" && patch?.resultJson
+                ? { resultJson: keepCancellationPressSql(sql`${JSON.stringify(patch.resultJson)}::jsonb`) } : {}),
               ...(patch?.usageJson ? { usageJson: preserveAcceptedRunUsageProjectionSql(patch.usageJson) } : {}),
               executionStatusDeliveryId: randomUUID(),
               updatedAt: new Date(),

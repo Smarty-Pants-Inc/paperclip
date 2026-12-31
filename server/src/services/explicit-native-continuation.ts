@@ -1,3 +1,4 @@
+import { authorStopPress, stopPress } from "./person-stop-clock.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { nativeEffectiveRunTerminalStateSql, nativeEffectiveRunTerminalStateSqlText } from "./native-runtime/native-accepted-outcome.js";
 import { isAgentDirectoryPreparationWait, isWorkspacePreparationWait } from "./pre-dispatch-execution-evidence.js";
@@ -511,7 +512,17 @@ export async function admitExplicitNativeContinuation(input: {
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
     const authorizedAt = pauseSaved && isRunCutByPause(run) ? new Date() : requestedAt;
-    if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
+    // Drizzle's Date loses microseconds. Let the database break ties on the actual comment.
+    const own = !queuedInterrupt && comment?.authorUserId && comment.authorUserId === actorId &&
+      recordedUserStop(run)?.source === "operator" ? authorStopPress(run.resultJson, actorId) : undefined;
+    const press = own ?? stopPress(run.resultJson, false);
+    const cutoff = own ? new Date(own) : stoppedAt;
+    const afterBoundary = own === null || (press && comment && authorizedAt.getTime() === cutoff.getTime()
+      && Date.parse(press) === cutoff.getTime() && comment.createdAt.getTime() === authorizedAt.getTime()
+      ? (await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, issueId), eq(issueComments.id, comment.id), sql`${issueComments.createdAt} > ${press}::timestamptz`))).length > 0
+      : authorizedAt > cutoff);
+    if (!queuedInterrupt && !queuedRequest && !afterBoundary &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
       // Fork: a Retry of this failed opening may precede the same run's
       // final recovery write. It can never predate a person's Stop.
@@ -662,7 +673,7 @@ export async function admitExplicitNativeContinuation(input: {
     if (partiallyDeliveredQueue && run.runtimeMode !== "native" && !unusedAdmission && !cancelledStartup && !failedPreparation) return null;
     if ((queuedInterrupt || queuedRequest) && !legacyUserTurn && !unusedAdmission &&
         !(queuedRequest && run.runtimeMode === "native" &&
-          (run.status !== "cancelled" || authorizedAt > stoppedAt)) &&
+          (run.status !== "cancelled" || afterBoundary)) &&
         !(queuedRequest && cancelledStartup && authorizedAt > run.finishedAt!) &&
         !(nativeQueuedSend && (run.runtimeMode === "native" || cancelledStartup) &&
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
@@ -670,7 +681,7 @@ export async function admitExplicitNativeContinuation(input: {
     // A saved native message sent after Stop is a new user direction. Older
     // input cannot restart a cancelled run merely because it is still queued.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
-        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
+        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && afterBoundary) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     const committedCancelledNativeRun = run.runtimeMode === "native" && run.status === "cancelled"
       && coordinator?.phase === "committed" && Boolean(coordinator.resultId)

@@ -1,3 +1,4 @@
+import { advancePress, readPressTime } from "../services/person-stop-clock.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
@@ -8326,6 +8327,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
     assertBoard(req);
+    const pressedAt = await readPressTime(db);
     const runId = readHeartbeatRunId(req);
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
@@ -8334,7 +8336,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
     if (personStopHolds.has(runId)) { res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId)); return; }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
-    const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS, pressedAt = new Date().toISOString();
+    const PERSON_STOP_TURN_WAIT_MS = 60_000, stopDeadline = Date.now() + PERSON_STOP_TURN_WAIT_MS;
     // A person's Stop on a live Pi turn ends that turn only (seam 0233). The run then
     // finishes through the ordinary door and keeps its session, runner and machine.
     const provider = asRecord(asRecord(asRecord(existing.runnerProfileJson)?.nativeExecutionInput)?.provider);
@@ -8370,10 +8372,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const claimId = randomUUID(), stopIssueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
       const pendingOf = sql`coalesce(${heartbeatRuns.resultJson}#>'{personStop,pending}', '[]'::jsonb)`;
       const claim = () => db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('personStop',
-            ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
+            ${JSON.stringify({ requestedAt: pressedAt, userId: req.actor.userId ?? null, requestId })}::jsonb || coalesce(${heartbeatRuns.resultJson}->'personStop', '{}'::jsonb)
             || jsonb_build_object('pending', ${pendingOf} || ${JSON.stringify([claimId])}::jsonb))` })
         .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"),
-          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`));
+          requestId ? sql`${heartbeatRuns.resultJson}#>>'{personStop,requestId}' is distinct from ${requestId}` : undefined,
+          sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}#>'{personStop,pending}' is not null)`)).returning({ id: heartbeatRuns.id });
       const settle = async (settlement: "confirmed" | "accepted_result" | "missed" | "release", receipt = false) => { const left = sql`(${pendingOf} - ${claimId}::text)`;
         const confirmed = settlement === "confirmed" || settlement === "accepted_result";
         let replay: typeof heartbeatRuns.$inferSelect | undefined;
@@ -8383,9 +8386,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
           // Lock the run row itself (the run end's deferral writes it), then read whether that decision was deferred.
           const [owed] = settlement === "missed" ? await tx.select({ deferred: sql<boolean | null>`${heartbeatRuns.resultJson}#>'{personStop,deferred}' = 'true'::jsonb` })
             .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("no key update") : [];
-          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred')`
+          const [released] = await tx.update(heartbeatRuns).set({ resultJson: confirmed ? sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', ((${heartbeatRuns.resultJson}->'personStop') - 'pending' - 'deferred') || ${settlement === "accepted_result" ? sql`'{}'::jsonb` : advancePress(pressedAt, req.actor.userId ?? null)})`
             : sql`case when jsonb_array_length(${left}) = 0 and ${heartbeatRuns.resultJson}#>'{personStop,returned}' is null and ${heartbeatRuns.resultJson}->'startupCancellation' is null
-              then ${heartbeatRuns.resultJson} - 'personStop' else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
+              then ${heartbeatRuns.resultJson} - 'personStop'
+              when ${settlement === "release"} and ${heartbeatRuns.status} = 'cancelled'
+                and ${heartbeatRuns.resultJson}#>>'{cancellation,recordedAt}' = ${pressedAt}
+              then jsonb_set(${heartbeatRuns.resultJson}, '{personStop}', (${heartbeatRuns.resultJson}->'personStop') ||
+                jsonb_build_object('pending', ${left}) || ${advancePress(pressedAt, req.actor.userId ?? null)})
+              else jsonb_set(${heartbeatRuns.resultJson}, '{personStop,pending}', ${left}) end` })
             .where(and(eq(heartbeatRuns.id, runId), sql`${pendingOf} ? ${claimId}`)).returning();
           if (owed?.deferred && released) replay = released;
           // Fork: the turn's end was saved while this press waited for the run, and the run carries no mark of it. The receipt says that a person pressed.
@@ -8414,7 +8422,17 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(answer === "pending" ? 202 : 200).json(await runRedactions.redactForRun(current.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(current)), getActorInfo(req).actorId));
         return;
       }
-      await claim(); try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
+      const claimed = await claim();
+      if (requestId && !claimed.length) {
+        const latest = await heartbeat.getRun(runId);
+        const first = asRecord(latest?.resultJson?.personStop);
+        if (first?.requestId === requestId) {
+          if (first.userId !== (req.actor.userId ?? null)) throw conflict("Cancellation request belongs to another actor");
+          res.status(202).json(await runRedactions.redactForRun(existing.companyId, runId, await withStoredContinuationProjection(db, withoutRunLogBookkeeping(existing)), getActorInfo(req).actorId));
+          return;
+        }
+      }
+      try { // To this block's end; then the finally releases the claim if still pending, whatever the client's connection did.
       const outcome = preparing ? "no_turn" : await interruptNativeTurn({ runId, reason: "person_stop" }).catch(() => null);
       const [finishing] = outcome === "no_turn" ? await db.select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).limit(1) : [];
@@ -8489,7 +8507,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (hold) throw conflict("Stop did not interrupt a reply. The workspace save is on hold. An owner or administrator can choose “Confirm the previous server stopped” on this task after verifying that the previous server and its file copy stopped.");
     }
     async function settleStartupStop() {
-      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null }, undefined, !requestId);
+      return settlePersonStartupStop(db, existing!, { pressedAt, userId: req.actor.userId ?? null, requestId }, undefined, !requestId);
     }
     function recordedRetirementRetryStop(run: typeof heartbeatRuns.$inferSelect) {
       return asRecord(run.resultJson?.retirementRetryStop)?.requestedAt === pressedAt;
@@ -8523,6 +8541,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Recovery reads this to stand down instead of classifying the cancelled
     // run as agent stranding and re-waking the agent the operator just stopped.
     let run = await heartbeat.cancelRun(runId, "Cancelled by a user", {
+      ...(existing.status === "running" ? { personStopPressedAt: pressedAt } : {}),
       ...(requestId ? { cancellationRequestId: requestId, cancellationRequestedByUserId: req.actor.userId ?? null } : {}),
       resultJson: {
         cancelledByActorType: "user",

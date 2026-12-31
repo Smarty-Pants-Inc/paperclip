@@ -1,4 +1,6 @@
 import { issueTreeControlService } from "../issue-tree-control.js";
+import { authorStopPress, stopPress } from "../person-stop-clock.js";
+import { keepCancellationPressSql } from "../person-stop-result.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -803,6 +805,8 @@ export type CancelRunOptions = {
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;
     cancellationRequestedByUserId?: string | null;
+    /** Board time, before waiting for the turn to acknowledge the interrupt. */
+    personStopPressedAt?: string;
     errorCode?: string;
     resultJson?: Record<string, unknown>;
     eventMessage?: string;
@@ -1393,13 +1397,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (legacyContinuation || stoppedNativeContinuation) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
+        const own = stoppedNativeContinuation ? authorStopPress(run.resultJson, requestedByActorId) : undefined;
         const [comment] = await db.select().from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"),
           eq(issueComments.authorUserId, requestedByActorId), isNull(issueComments.deletedAt),
           isNull(issueComments.createdByRunId),
-          sql`${issueComments.createdAt} > coalesce(${typeof parseObject(run.resultJson?.personStop).requestedAt === "string"
-            ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
+          own === null ? undefined : sql`${issueComments.createdAt} > ${own ?? stopPress(run.resultJson) ?? userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz`,
         ));
         if (!comment?.body.trim()) continue;
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
@@ -2222,6 +2226,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       : [];
     let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? issueCancelRunActor(savedIssueCancelActor), reason);
+    // Recovery compares a saved comment with cancellation.recordedAt. A press can precede
+    // the fallback cancellation by the entire interrupt wait. Never move a retry's fence.
+    if (options.personStopPressedAt && run.status === "running" && run.runtimeMode === "native"
+        && cancellation.source === "operator" && !options.expectedStatus && !committedBudgetCancellation
+        && Number.isFinite(Date.parse(options.personStopPressedAt))) {
+      cancellation = { ...cancellation, recordedAt: options.personStopPressedAt };
+    }
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(
       run.id,
@@ -2374,12 +2385,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 // Stop may have read the row before adapter settlement saved
                 // a required-copyback receipt. Merge into current database JSON
                 // and leave those server-owned fields to the restore recorder.
-                resultJson: preserveWorkspaceRestoreRecoveryMetadataSql({
+                resultJson: keepCancellationPressSql(preserveWorkspaceRestoreRecoveryMetadataSql({
                   ...resultJson,
                   ...(!running ? { executionCancellation: {
                     state: "requested", requestedAt: new Date().toISOString(),
                   } } : {}),
-                }, true),
+                }, true)),
                 updatedAt: new Date(),
               })
               .where(
