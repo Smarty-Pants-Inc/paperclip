@@ -1214,6 +1214,9 @@ function TaskRetryInlineControl({ control, onPlacement }: {
     {control.pending ? "Retrying…" : "Retry"}</Button>;
 }
 
+/** Under a message of one's own that the server has and the agent has not. */
+const WAITING_WORDS = <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span>;
+
 export function TaskChatThread(props: TaskChatThreadProps) {
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus, recoveredAt } = useConnectivity();
@@ -7403,7 +7406,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // The server marks this message as held.
           : entry.automaticHold === "next_run" && !entry.steeringPending && !firstTurnIds.has(item.id) &&
             targetRunId && targetRunId === replyingRunId
-            ? <span className="px-1 text-(length:--text-micro) text-muted-foreground">Waiting</span> : undefined,
+            ? WAITING_WORDS : undefined,
         onHover: entry.source ? undefined : <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
@@ -7414,6 +7417,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, waitingAnswerIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
     nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId, replyingRunId]);
+  // Fork: a card answer whose row is gone says that it waits, while it has no action and no sentence above the box says so.
+  const answerActions = useMemo(() => {
+    if (!conversationMode || (answerSentenceShown && !composerPause) || !waitingAnswerCommentIds.size) return ownMessageActions;
+    return (bubble: TaskChatMessageItem) => {
+      const own = ownMessageActions?.(bubble) ?? null;
+      return own?.always || !waitingAnswerCommentIds.has(bubble.id) ? own : { ...own, always: WAITING_WORDS };
+    };
+  }, [conversationMode, answerSentenceShown, composerPause, waitingAnswerCommentIds, ownMessageActions]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&
@@ -7439,7 +7450,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatInterruptedRuns.Provider value={interruptedRuns}><TaskChatOpenAnswer.Provider value={openAnswer}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <TaskChatNewestMessage.Provider value={commentItems.findLast(item => item.kind === "message" && !item.optimistic)?.id}>
-    <TaskChatQueuedLabel.Provider value={queuedLabelFor}><TaskChatOwnMessageActions.Provider value={ownMessageActions}>
+    <TaskChatQueuedLabel.Provider value={queuedLabelFor}><TaskChatOwnMessageActions.Provider value={answerActions}>
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <TaskChatSeenCardsContext.Provider value={seenCards}>

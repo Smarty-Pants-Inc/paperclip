@@ -443,6 +443,9 @@ for (const [size, viewport] of [["desktop", { width: 1280, height: 852 }], ["pho
       await expect(sendNow).toHaveCount(0);
       await page.screenshot({ path: info.outputPath("waiting.png") });
       await stopReply();
+      // Without a reload, too, the answer says where it stands: it waits, or it offers to send itself.
+      await expect(history.getByText("Waiting", { exact: true }).or(sendNow)).toBeVisible({ timeout: 20_000 });
+      await page.screenshot({ path: info.outputPath("stopped-no-reload.png") });
       await page.reload();
       await expect(history.getByText("Answered questions")).toHaveCount(1, { timeout: 30_000 });
       await expect(sendNow).toBeVisible({ timeout: 20_000 });
