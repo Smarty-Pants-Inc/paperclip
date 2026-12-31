@@ -111,3 +111,72 @@ it("looks up each GitHub request by issue without walking the assigned agent's u
     await postgres.cleanup();
   }
 }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+it("pins just the three first-page GitHub terminal response searches", async () => {
+  const postgres = await startEmbeddedPostgresTestDatabase("github-response-pins-");
+  const db = createDb(postgres.connectionString, { prepare: true, maxConnections: 1 });
+  try {
+    const { companyId, endpointId, conversationId, issueId } = await seedGitHubReviewWait(db);
+    const issue = { companyId, issueId };
+    const pull = { companyId, endpointId, repositoryId: "42", number: 7 };
+    const pages: { query: string; params: unknown[] }[] = [];
+    db.$client.options.debug = (_, query, params) => {
+      if (query.startsWith("select ") && query.includes("latest_issue_run")) pages.push({ query, params: [...params] });
+    };
+    async function scan(scopes: object[]) {
+      const errors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
+      try {
+        const worker = registerGitHubTerminalResponseWork(db, coordinator, async () => {}, () => true);
+        for (const scope of scopes) worker.invalidate(JSON.stringify(scope));
+        await worker.ready;
+      } finally {
+        await coordinator.stop();
+      }
+      expect(errors).toEqual([]);
+    }
+
+    // Exercise every subset of the six filters before there is anything to acknowledge.
+    // Each pass also loads the unscoped page and accepts at most 24 more hints.
+    let scopes: object[] = [{ companyId }];
+    for (const filter of [{ issueId }, { conversationId }, { deliveryId: randomUUID() },
+      { endpointId }, { repositoryId: "42" }, { number: 7 }]) {
+      scopes = scopes.concat(scopes.map(scope => ({ ...scope, ...filter })));
+    }
+    for (let i = 0; i < scopes.length; i += 24) await scan(scopes.slice(i, i + 24));
+    const shapes = new Set(pages.map(page => page.query));
+    expect(shapes.size).toBe(65);
+
+    // A full page forces both targeted searches through their cursor form, and
+    // the due requests through the worker's single-action recheck.
+    pages.length = 0;
+    await db.execute(sql`update issues set status = 'blocked' where id = ${issueId}`);
+    const deliveries = Array.from({ length: 100 }, () => randomUUID());
+    await db.insert(chatDeliveries).values(deliveries.map(id => ({ id, companyId, endpointId, conversationId,
+      providerEventId: id, deduplicationKey: id, eventKind: "message" as const, normalizedEvent: {} })));
+    const actions = await db.insert(chatActions).values(deliveries.map(deliveryId => ({ companyId, endpointId,
+      conversationId, deliveryId, providerActionId: deliveryId, kind: "github_response_comment", status: "processed" })))
+      .returning({ id: chatActions.id });
+    await scan([issue, pull]);
+    const expected = new Set<string>();
+    let cursors = 0;
+    for (const { query, params } of pages) {
+      shapes.add(query);
+      if (query.includes('"chat_actions"."id" >')) cursors++;
+      else if (params.includes(companyId) || actions.some(a => params.includes(a.id))) expected.add(query);
+    }
+    expect(cursors).toBe(3); // unscoped, issue, pull
+    expect(expected.size).toBe(3); // issue, pull, action
+    const marked = [...shapes].filter(query => query.includes("paperclip:prepare-pin:"));
+    expect(marked).toHaveLength(3);
+    for (const query of marked) {
+      expect(expected.has(query)).toBe(true);
+      expect(query.startsWith("select /* paperclip:prepare-pin:github.terminal-response-page */ ")).toBe(true);
+    }
+    const held = await db.$client.unsafe("select statement from pg_prepared_statements");
+    expect(held.filter(row => expected.has(row.statement))).toHaveLength(3);
+  } finally {
+    await db.$client.end();
+    await postgres.cleanup();
+  }
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
