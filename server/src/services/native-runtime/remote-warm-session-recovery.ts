@@ -15,6 +15,7 @@ import {
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
+import { isCurrentWarmTurnBackup } from "./native-harness-backup-storage.js";
 import { logger } from "../../middleware/logger.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
@@ -25,7 +26,8 @@ export async function waitForLiveWarmSessionOwner(input: {
   db: Db;
   execution: NativeExecutionInput;
   priorRunId: string;
-  checkpointedAt: () => Promise<Date | null>;
+  /** The verified suspended copy. A local-only checkpoint has no publication to compare. */
+  checkpointedAt: () => Promise<Date | { completedAt: Date; scopeDigest: string; manifestSha256: string; runnerInstanceId: string } | null>;
   now?: Date;
 }): Promise<void> {
   const { binding } = input.execution;
@@ -44,11 +46,19 @@ export async function waitForLiveWarmSessionOwner(input: {
   if (!priorWarm) return;
   const finishedAt = prior?.finishedAt ?? null;
   const live = await liveWarmConversationOwner(input.db, { owner, finishedAt,
-    idleTimeoutMs: priorWarm.idleTimeoutMs, waitingRunId: binding.runId, now: input.now });
+    idleTimeoutMs: priorWarm.idleTimeoutMs, waitingRunId: binding.runId, now: input.now,
+    hasSavedSuspension: async () => {
+      if (!finishedAt || !owner.controllerBootId || owner.leaseOwner) return false;
+      // A projection can change while it is read. Missing proof leaves the live owner in charge.
+      const saved = await input.checkpointedAt().catch(() => null);
+      if (saved instanceof Date) return saved >= finishedAt;
+      const normalizedSessionId = input.execution.session.normalizedSessionId;
+      if (!saved || !normalizedSessionId) return false;
+      return isCurrentWarmTurnBackup(input.db, { ...saved, companyId: binding.companyId, issueId: binding.issueId,
+        agentId: binding.agentId, normalizedSessionId, runId: input.priorRunId, controllerBootId: owner.controllerBootId,
+        controllerGeneration: owner.controllerGeneration }).catch(() => false);
+    } });
   if (!live?.controllerBootId) return;
-  // The save that ends this wait is the named run's own; it says nothing of a later run's session.
-  const checkpointedAt = live.runId === input.priorRunId ? await input.checkpointedAt() : null;
-  if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
   throw new NativeControllerRecoveryWaitingError(live.retryAt, { runId: live.runId, controllerBootId: live.controllerBootId });
 }
 

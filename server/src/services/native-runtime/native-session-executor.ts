@@ -2778,7 +2778,7 @@ function warmCloseFailureEvidence(entry: WarmNativeSession, error: unknown, insp
   };
 }
 
-function suspendedRunnerHasExited(entry: WarmNativeSession, inspection: SandboxSessionRunnerInspection | null): boolean {
+function suspendedRunnerHasExited(entry: Pick<WarmNativeSession, "runId" | "normalizedSessionId">, inspection: SandboxSessionRunnerInspection | null): boolean {
   return inspection !== null && inspection.procfs && inspection.unreadableProcesses === 0 && inspection.state?.lifecycle === "suspended" && inspection.state.settled
     && inspection.state.runId === entry.runId && inspection.state.normalizedSessionId === entry.normalizedSessionId
     && inspection.markerRunnerIdMatchesState && !inspection.processes.some(process => process.carriesRunnerId);
@@ -16105,7 +16105,30 @@ async function executePaperclipNativeSessionAttempt(
       await waitForLiveWarmSessionOwner({ db: input.db, execution: input.execution, priorRunId: identity.runId,
         checkpointedAt: async () => {
           const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: identity.runnerInstanceId });
-          return backup && runnerdAuthorityLifecycle(backup.root, identity) === "suspended" ? new Date(backup.manifest.completedAt) : null;
+          if (!backup || runnerdAuthorityLifecycle(backup.root, identity) !== "suspended") return null;
+          const completedAt = new Date(backup.manifest.completedAt);
+          if (!durableNativeHarnessStorage()) return completedAt;
+          // stageWarmCustodyBackup labels the copy suspended even while the Runner is ready. Only the
+          // matching controller journal can tell us that the Runner actually finished its suspension.
+          const control = readSafeRunnerdControlPlaneState(root);
+          const commands = Array.isArray(control?.commands) ? control.commands.map(record) : [];
+          const last = commands.at(-1);
+          if (last?.type !== "runner.suspend" || last.status !== "completed" || unsettledControllerCommands(commands).length
+            || REMOTE_RUNNER_IDENTITY_FIELDS.some(key => record(control?.identity)[key] !== identity[key])) return null;
+          // A suspension reply can beat process exit. On the same box look for that exact Runner;
+          // on a different one require the source's own stop receipt, not just a released lease.
+          const source = backup.manifest.sourceProviderLeaseId;
+          const sandbox = warmSandboxRunner(taskTarget);
+          if (sandbox && sandboxProviderLeaseId(taskTarget) === source) {
+            const inspection = await inspectSandboxSessionRunner({ runner: sandbox.runner,
+              stateDirectory: remoteRunnerStateDirectory(sandbox.remoteCwd, identity.normalizedSessionId) });
+            if (inspection?.state?.runnerInstanceId !== identity.runnerInstanceId || !suspendedRunnerHasExited(identity, inspection)) return null;
+          } else if (!await warmSandboxTerminated(input.db, { companyId: input.execution.binding.companyId, runId: identity.runId,
+            normalizedSessionId: identity.normalizedSessionId, environmentId: taskTarget.environmentId ?? null, providerLeaseId: source })) return null;
+          const manifest = await readFile(resolve(backup.root, "manifest.json"));
+          if (canonicalJson(JSON.parse(manifest.toString("utf8"))) !== canonicalJson(backup.manifest)) return null;
+          return { completedAt, runnerInstanceId: identity.runnerInstanceId, manifestSha256: nativeHarnessBackupManifestSha256(manifest),
+            scopeDigest: createHash("sha256").update(nativeSessionScopeKey(input.execution)).digest("hex") };
         } });
       await logPostTerminalEvents(root, input.onLog);
     }

@@ -15,6 +15,7 @@ import { deploymentNotifications } from "../deployment-notifications.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
 const WORDS = "Can you look at April as well?";
 type Status = "todo" | "in_progress" | "in_review" | "blocked";
@@ -121,6 +122,38 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
   }, 200_000);
+
+  boxIt.each(["nothing", "item.completed", "tool.execution.completed", "turn.submitted"] as const)(
+    "between the saved turn and the end of its run: %s", async eventType => {
+      const other = await t.otherServer();
+      const [first] = await t.wake();
+      expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+      // A sweep leaves no mark. The other server has the saved session and the journal of the suspension.
+      expect(await closeWarmNativeSessionsForEnvironment({ environmentId: t.environmentId, reason: "idle expiry" }))
+        .toMatchObject({ closed: 1, failed: 0 });
+      const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first!.id));
+      expect(owner!.failureDetail?.warmSessionClosed).toBeUndefined();
+      const [lease] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first!.id));
+      const savedAt = new Date((lease!.metadata!.nativeHarnessBackup as { completedAt: string }).completedAt);
+      const finishedAt = new Date();
+      expect(savedAt.getTime()).toBeLessThan(finishedAt.getTime());
+      await t.db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, first!.id));
+      if (eventType !== "nothing") await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId: first!.id, agentId: t.agentId,
+        seq: 1_000_000, eventType, createdAt: eventType === "turn.submitted" ? savedAt : finishedAt,
+        sourceInstanceId: first!.runnerInstanceId, sourceEventId: randomUUID(), sourceSeq: 1_000_000,
+        payload: eventType === "item.completed" ? { prpEvent: { payload: { kind: "steering_acknowledgement" } } } : {} });
+      await t.say(WORDS, {}, other.wakeup);
+      const [, second] = await t.runs();
+      if (eventType !== "nothing") {
+        const [claim] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second!.id));
+        expect(claim!.failureDetail).toMatchObject({ waitingForOwner: { runId: first!.id } });
+        expect(await t.heard(WORDS)).toBe(0);
+        return;
+      }
+      expect(second).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+      expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+      expect(await t.heard(WORDS)).toBe(1);
+    }, 200_000);
 
   boxIt.each([["in progress", "in_progress", false, false], ["blocked by another task", "blocked", true, false],
     ["in progress and waits for another task", "in_progress", true, false], ["in progress and waits, an agent wrote", "in_progress", true, true],
