@@ -133,6 +133,37 @@ describe.skipIf(!support.supported)("Emergency STOP while agents write", () => {
     await Promise.all([start, ...writers]);
   }, 40_000);
 
+  it("leaves an agent alone whose company was resumed before he could be marked", async () => {
+    const { companyId } = await company("SCF");
+    const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
+    const running = (id: string) => db.insert(heartbeatRuns).values({ id, companyId, agentId: agent!.id, status: "running", contextSnapshot: {} });
+    const before = randomUUID(), after = randomUUID();
+    await db.update(agents).set({ lifecycleState: "ready" }).where(eq(agents.id, agent!.id));
+    await running(before);
+    // Somebody else holds the agent while the STOP goes through and is taken back.
+    let letGo!: () => void, holding!: () => void;
+    const release = new Promise<void>(resolve => { letGo = resolve; }), held = new Promise<void>(resolve => { holding = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select().from(agents).where(eq(agents.id, agent!.id)).for("no key update");
+      holding();
+      await release;
+    });
+    await held;
+    const stop = emergencyStopCompany(db, companyId, { reason: null, actor }, { cancelRun: async id => {
+      await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, id));
+    } });
+    await expect.poll(async () => (await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId)))[0]?.status,
+      { timeout: 10_000, interval: 10 }).toBe("paused");
+    await emergencyResumeCompany(db, companyId, { actor });
+    await running(after);
+    letGo();
+    await Promise.all([holder, stop]);
+    const [marked] = await db.select({ state: agents.lifecycleState, holds: agents.lifecycleHolds }).from(agents).where(eq(agents.id, agent!.id));
+    expect(marked).toEqual({ state: "ready", holds: [] });
+    const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    expect(Object.fromEntries(runs.map(({ id, status }) => [id, status]))).toEqual({ [before]: "cancelled", [after]: "running" });
+  }, 40_000);
+
   it("stops the company at once while starts pour in that hold their request and then ask for the company", async () => {
     const { companyId } = await company("SCE");
     const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId));
