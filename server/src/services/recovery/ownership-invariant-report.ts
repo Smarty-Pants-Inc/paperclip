@@ -18,7 +18,8 @@ import { persistActivity } from "../activity-log.js";
 import { QUEUED_RUN_NOT_DISPATCHED, QUEUED_RUN_REDRIVE_AFTER_MS, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
-import { readReservedRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
+import { runSlotShare } from "../heartbeat/run-slot-settings.js";
+import { readModelWaits, readReservedRunIds, readServerRunSlots } from "../heartbeat/run-slot-admission.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
 import {
   OWNABLE_KINDS,
@@ -699,18 +700,21 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   }
   if (state.queuedRunDueAt && state.queuedRunDueAt <= now) { state.queuedRunCursor = null; state.queuedRunDueAt = null; }
   const { runs, next } = await readUndispatchedQueuedRuns(db, { pageSize: limit, createdAfter: window.createdAfter,
-    after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND });
+    after: state.queuedRunCursor, maxRuns: MAX_RECORDS_PER_KIND, checkModels: runSlotShare() !== null });
   const cutoff = now.getTime() - QUEUED_RUN_DISPATCH_GRACE_MS;
   const aged = runs.filter(run => run.createdAt.getTime() < cutoff);
   // Under the server limit an ordinary waiter is lost only when the server had room
   // for the whole re-drive interval: it was never full in it, whatever the turnover.
   // A finish is stamped shortly before it commits; the margin keeps such a run in the window.
   const settleMs = QUEUED_RUN_REDRIVE_AFTER_MS + 5_000;
-  const slots = aged.length > 0 ? await readServerRunSlots(db, new Date(now.getTime() - settleMs)) : null;
+  const since = new Date(now.getTime() - settleMs);
+  const slots = aged.length > 0 ? await readServerRunSlots(db, since) : null;
   const waiting = slots !== null && (slots.atCapacity || slots.contended);
   const reservedRunIds = waiting ? await readReservedRunIds(db, aged.map(run => run.runId)) : null;
+  // Only reserved runs can be lost under server contention; those never wait for a model.
+  const models = !waiting && aged.some(run => run.checkModels) ? await readModelWaits(db, aged.map(run => run.runId), since) : null;
   // With room now, read again once dispatch has had the interval to use it.
-  let settleDueAt = slots && !slots.atCapacity && slots.contended && aged.some(run => !reservedRunIds?.has(run.runId))
+  let settleDueAt = models?.settling || (slots && !slots.atCapacity && slots.contended && aged.some(run => !reservedRunIds?.has(run.runId)))
     ? new Date(now.getTime() + settleMs) : null;
   if (state.queuedRunSettleDueAt && (!settleDueAt || state.queuedRunSettleDueAt < settleDueAt)) settleDueAt = state.queuedRunSettleDueAt;
   state.queuedRunSettleDueAt = next ? settleDueAt : null;
@@ -720,7 +724,7 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   let nextDueAt: Date | null = null;
   for (const run of runs) {
     if (run.createdAt.getTime() < cutoff) {
-      if (waiting && !reservedRunIds?.has(run.runId)) continue;
+      if ((waiting && !reservedRunIds?.has(run.runId)) || models?.waiting.has(run.runId)) continue;
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {
