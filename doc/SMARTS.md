@@ -55,7 +55,10 @@ the draft. The process makes one of the draft
 - after 5 minutes in which nobody has typed;
 - after 30 minutes of steady typing, at the next pause of 3 seconds, or 5 minutes
   later without one;
-- right before the document is locked, and when Smarts are switched off.
+- right before the document is locked, and when Smarts are switched off. If that can't
+  be done just then, because the process is starting for example, the document isn't
+  locked, and whoever wanted to is told to try again (`503`). A page that can't be made
+  into a text at all is locked with the text it has.
 
 The times come from the saved edits, so a restart in between changes nothing. A
 restart by itself finishes nothing.

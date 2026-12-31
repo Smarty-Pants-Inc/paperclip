@@ -58,7 +58,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
   let again: NodeJS.Timeout | null = null;
   let turn: Promise<void> = Promise.resolve();
   let saveVersions: () => Promise<void> = async () => undefined;
-  const asked = new Map<number, () => void>();
+  const asked = new Map<number, (never: boolean) => void>();
   let lastAsked = 0;
 
   function launch() {
@@ -97,7 +97,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       if (child !== started) return;
       if (msg.t === "listening") address = { port: msg.port, secret };
       if (msg.t === "version" || msg.t === "ready") void saveVersions();
-      if (msg.t === "finished") asked.get(msg.id)?.();
+      if (msg.t === "finished") asked.get(msg.id)?.(msg.never);
       if (msg.t === "failed") log.error({ why: msg.why }, "Smarts could not start");
       if (msg.t !== "ready") return;
       ready = true;
@@ -112,7 +112,7 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
       if (child === started) {
         child = null;
         address = null;
-        for (const go of asked.values()) go();
+        for (const go of asked.values()) go(false);
       }
       if (ended || !wanted) return;
       failures = ready ? 0 : failures + 1;
@@ -171,18 +171,23 @@ export function createSmartsSupervisor(input: { databaseUrl: string; paperclipUr
     saveVersionsBy(save: () => Promise<void>) {
       saveVersions = save;
     },
-    /** What is in this document's draft now is its last finished version when this returns: at most FINISH_MS later, or without it if the process doesn't answer. */
-    async finish(documentId: string) {
+    /**
+     * Has a finished version made of what is in this document's draft now, and saves it. At most FINISH_MS later it returns also
+     * without that, and at once if the process isn't there: whether it was done is read from the database (versions.ts).
+     * True if it can't ever be done.
+     */
+    async finish(documentId: string): Promise<boolean> {
       const running = child;
-      if (!running?.connected || state !== "ready") return;
+      if (!running?.connected || state !== "ready") return false;
       const id = ++lastAsked;
-      await new Promise<void>((resolve) => {
-        const patience = setTimeout(resolve, FINISH_MS);
-        asked.set(id, () => (clearTimeout(patience), resolve()));
+      const never = await new Promise<boolean>((resolve) => {
+        const patience = setTimeout(() => resolve(false), FINISH_MS);
+        asked.set(id, (never) => (clearTimeout(patience), resolve(never)));
         running.send({ t: "finish", id, documentId } satisfies ToService, () => undefined);
       });
       asked.delete(id);
       await saveVersions();
+      return never;
     },
     /** Everything that has arrived is saved; then the process ends, after at most 5 seconds. What it has finished is saved too, with all that follows. */
     async stop() {

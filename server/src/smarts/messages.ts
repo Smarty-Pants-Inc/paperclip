@@ -18,6 +18,6 @@ export type FromService =
   | { t: "ready" }
   /** There is a finished version to save (smart_versions). */
   | { t: "version" }
-  /** The answer to "finish". */
-  | { t: "finished"; id: number }
+  /** The answer to "finish". `never`: this page can't be made into a text, however often it is tried. */
+  | { t: "finished"; id: number; never: boolean }
   | { t: "failed"; why: string };

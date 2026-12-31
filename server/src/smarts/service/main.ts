@@ -21,7 +21,7 @@ import { WebSocketServer } from "ws";
 import { type FromService, SECRET_HEADER, type ToService } from "../messages.ts";
 import { Access } from "./access.ts";
 import { Door, type SignIn } from "./door.ts";
-import { Finisher } from "./finish.ts";
+import { Finisher, type Outcome } from "./finish.ts";
 import { History } from "./history.ts";
 import { kindOf } from "./kind-of.ts";
 import * as memory from "./memory.ts";
@@ -65,14 +65,14 @@ const LEFT = (code: number, reason: string) => code === 1000 || code === 1001 ||
 process.on("uncaughtException", (err) => fail(`ended by an error: ${kindOf(err)}`));
 
 let stop: ((close: { code: number; say: string }) => Promise<void>) | null = null;
-let finish: ((documentId: string) => Promise<unknown>) | null = null;
+let finish: ((documentId: string) => Promise<Outcome>) | null = null;
 process.on("message", (msg: ToService) => {
   if (msg.t === "start") void start(msg).catch((err) => {
     const why = kindOf(err);
     tell({ t: "failed", why });
     fail(`could not start: ${why}`);
   });
-  if (msg.t === "finish") void Promise.resolve(finish?.(msg.documentId)).finally(() => tell({ t: "finished", id: msg.id }));
+  if (msg.t === "finish") void Promise.resolve(finish?.(msg.documentId)).catch(() => undefined).then((outcome) => tell({ t: "finished", id: msg.id, never: outcome === "never" }));
   if (msg.t === "stop") void stop?.(CLOSE.restarting);
   if (msg.t === "switched-off") void stop?.(CLOSE.switchedOff);
 });
@@ -239,7 +239,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
       finisher.came(documentId, you.id);
       ws.on("close", (code, reason) => {
         room.leave(conn);
-        if (!stopping) void finisher.went(documentId, you.id, { left: LEFT(code, reason.toString()), typed: conn.editedAt > 0, empty: () => !rooms.get(documentId)?.conns.size });
+        if (!stopping) void finisher.went(documentId, you.id, { left: LEFT(code, reason.toString()), typed: () => conn.editedAt > 0, empty: () => !rooms.get(documentId)?.conns.size });
       });
       ws.on("error", () => ws.terminate());
     });
