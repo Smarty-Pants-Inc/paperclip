@@ -14,6 +14,7 @@ import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
 import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
+import { cn } from "@/lib/utils";
 import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
@@ -96,7 +97,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   companyId: string; agents: Agent[]; visibleAgents: Agent[]; renderAgent: (agent: Agent) => ReactNode;
   renderChat?: (agent: Agent) => ReactNode;
   renderStatus?: (agent: Agent) => ReactNode;
-  /** The list and each agent's status only: no tick boxes, no other columns and no column menu. */
+  /** The list and each agent's status only: no tick boxes, no other columns and no column menu.
+   * Below `lg` it has no status column either: there `renderAgent` draws the status below the name. */
   plain?: boolean;
 }) {
   const client = useQueryClient();
@@ -186,23 +188,23 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
       />
     )}
     {notice && <p role="status" className="flex items-center gap-2 text-sm"><Check className="size-4" aria-hidden />{notice}</p>}
-    <div className="overflow-x-auto"><table aria-label="Agent roster" className="agent-roster w-full text-left text-sm">
+    <div className="overflow-x-auto"><table aria-label="Agent roster" className={cn("agent-roster w-full text-left text-sm", plain && "max-sm:[&_td]:px-2 max-sm:[&_th]:px-2")}>
       <thead className="text-xs text-muted-foreground [&_th]:px-3 [&_th]:py-3 [&_th]:font-normal"><tr>
         {!plain && <th className="w-10"><Checkbox aria-label="Select all visible editable agents" checked={all ? true : some ? "indeterminate" : false} disabled={!selectable.length} onCheckedChange={toggleAll} /></th>}
         <th scope="col">{visible.length} {visible.length === 1 ? "agent" : "agents"}</th>
         {renderChat && <th scope="col"><span className="sr-only">Chat</span></th>}
-        {visibleColumnSet.has("status") && <th scope="col">Status</th>}
+        {visibleColumnSet.has("status") && <th scope="col" className={plain ? "max-lg:hidden" : undefined}>Status</th>}
         {visibleColumnSet.has("harness") && <th scope="col">Harness</th>}
         {visibleColumnSet.has("model") && <th scope="col">Default model</th>}
         {visibleColumnSet.has("connection") && <th scope="col">Connection</th>}
         {showCreatedBy && <th scope="col">Created by</th>}
-        <th scope="col" className="w-10 text-right">
-          {!plain && <AgentRosterColumnSettings
+        {!plain && <th scope="col" className="w-10 text-right">
+          <AgentRosterColumnSettings
             visibleColumnSet={visibleColumnSet}
             onToggleColumn={toggleColumn}
             onResetDefaults={resetColumns}
-          />}
-        </th>
+          />
+        </th>}
       </tr></thead>
       <tbody>{visible.map(agent => {
         const metadata = rosterIndex.byAgentId.get(agent.id)!;
@@ -215,7 +217,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         {!plain && <td title={bulkAgentDisabledReason(agent, cloud, harnessPolicy)}><Checkbox aria-label={`Select ${agent.name}`} checked={selectedAgents.some(a => a.id === agent.id)} disabled={!!bulkAgentDisabledReason(agent, cloud, harnessPolicy)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} /></td>}
         <td className={plain ? "w-full max-w-0 p-0" : "min-w-64 p-0"}>{renderAgent(agent)}</td>
         {renderChat && <td>{renderChat(agent)}</td>}
-        {visibleColumnSet.has("status") && <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agentDisplayStatus(agent)} />}</td>}
+        {visibleColumnSet.has("status") && <td className={plain ? "max-lg:hidden" : undefined}>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agentDisplayStatus(agent)} />}</td>}
         {visibleColumnSet.has("harness") && <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>}
         {visibleColumnSet.has("model") && <td className="text-xs" title={answer && savedNameNote(answer)}>{answer?.shown ?? metadata.model.label}</td>}
         {visibleColumnSet.has("connection") && <td className="text-xs">{metadata.connection.label}</td>}
@@ -235,7 +237,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
             )}
           </td>
         )}
-        <td aria-hidden="true" />
+        {!plain && <td aria-hidden="true" />}
       </tr>;
       })}</tbody>
     </table></div>

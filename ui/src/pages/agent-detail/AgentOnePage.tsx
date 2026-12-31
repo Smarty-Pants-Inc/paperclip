@@ -4,7 +4,7 @@
  */
 import { ChevronRight } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
-import { useLayoutEffect, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { Agent } from "@paperclipai/shared";
 import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
 import { authApi } from "@/api/auth";
@@ -66,10 +66,12 @@ export function useAgentViewer(
 }
 
 /** "Edit": the name, the picture and, on one's own main agent, "Show in SMARTIES". Each saves as it is changed. */
-export function AgentEditSheet({ agent, open, onOpenChange, mayChange, nameFixed, onRename, onSaveLook, error }: {
+export function AgentEditSheet({ agent, open, onOpenChange, returnFocusTo, mayChange, nameFixed, onRename, onSaveLook, error }: {
   agent: Agent;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The button that opens the sheet: the keyboard is there again after closing. */
+  returnFocusTo: RefObject<HTMLButtonElement | null>;
   mayChange: boolean;
   nameFixed: boolean;
   onRename: (name: string) => Promise<unknown>;
@@ -78,19 +80,37 @@ export function AgentEditSheet({ agent, open, onOpenChange, mayChange, nameFixed
 }) {
   const [draft, setDraft] = useState(agent.name);
   const [saving, setSaving] = useState(false);
+  const lastSent = useRef("");
 
-  // Start each edit with the saved name before the field is shown. Don't reset on
-  // close (blur may still save) or when a rejected rename settles while open.
+  // Start each edit with the saved name before the field is shown. Don't reset
+  // when a rejected rename settles while open.
   useLayoutEffect(() => {
     if (open) setDraft(agent.name);
   }, [open, agent.id, agent.name]);
 
-  async function saveName() {
+  // The browser's Back closes the sheet first and gives a half-typed name up, as Escape does. The Navigation API
+  // tells before anything moves; React Router has already left the page when popstate gets here. A browser
+  // without it leaves the page.
+  useEffect(() => {
+    if (!open) return;
+    const closeFirst = (event: NavigateEvent) => {
+      if (event.navigationType !== "traverse" || !event.cancelable) return;
+      event.preventDefault();
+      onOpenChange(false);
+    };
+    window.navigation?.addEventListener("navigate", closeFirst);
+    return () => window.navigation?.removeEventListener("navigate", closeFirst);
+  }, [open, onOpenChange]);
+
+  async function saveName({ leaving = false } = {}) {
     const name = draft.trim();
+    // Enter tries a refused name again. Leaving the field doesn't: its reason is there already.
+    if (saving || (leaving && error && name === lastSent.current)) return;
     if (!name || name === agent.name) {
       setDraft(agent.name);
       return;
     }
+    lastSent.current = name;
     setSaving(true);
     try {
       await onRename(name);
@@ -101,7 +121,15 @@ export function AgentEditSheet({ agent, open, onOpenChange, mayChange, nameFixed
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full gap-0 overflow-y-auto sm:max-w-md">
+      <SheetContent
+        className="w-full gap-0 overflow-y-auto sm:max-w-md"
+        // A click beside the sheet saves the name. It closes the sheet before the field loses the focus.
+        onPointerDownOutside={() => void saveName({ leaving: true })}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          returnFocusTo.current?.focus();
+        }}
+      >
         <SheetHeader>
           <SheetTitle>Edit</SheetTitle>
           <SheetDescription className="sr-only">Name and picture of {agent.name}</SheetDescription>
@@ -113,13 +141,15 @@ export function AgentEditSheet({ agent, open, onOpenChange, mayChange, nameFixed
                 <span className="text-sm text-muted-foreground">Name</span>
                 <Input
                   value={draft}
-                  disabled={saving}
+                  // Not `disabled`: that would take the focus out of the field.
+                  readOnly={saving}
                   onChange={event => setDraft(event.target.value)}
-                  onBlur={saveName}
+                  // Leaving the field saves, but not on the way out: Escape and the browser's Back give the name up.
+                  onBlur={() => { if (open) void saveName({ leaving: true }); }}
                   onKeyDown={event => {
                     if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
                     event.preventDefault();
-                    event.currentTarget.blur();
+                    void saveName();
                   }}
                 />
               </label>

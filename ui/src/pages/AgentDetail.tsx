@@ -704,12 +704,22 @@ export function AgentDetail() {
   const onePage = shortMenus && activeView === "overview";
   const viewer = useAgentViewer(agent, { enabled: onePage });
   const [editOpen, setEditOpen] = useState(false);
+  const editButtonRef = useRef<HTMLButtonElement>(null);
+  // A refused name's reason belongs to the open sheet. One that comes after closing still stands on the page.
+  const showEdit = useCallback((open: boolean) => { setActionError(null); setEditOpen(open); }, []);
   const headerUpdate = useMutation({
     mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
       agentsApi.update(target.id, patch, resolvedCompanyId ?? undefined),
     onSuccess: (updated, { target }) => {
       if (resolvedCompanyId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(target.id) });
+      if (onePage) {
+        // Take the loaded agent along to its new address, so the page and the open "Edit" stay while it is read again.
+        const at = (agent: Agent) => agentDetailQueryKey(agentRouteRef(agent), lookupCompanyId);
+        const loaded = queryClient.getQueryData<AgentDetailRecord>(at(target)) ?? target;
+        queryClient.setQueryData<AgentDetailRecord>(at(updated), { ...loaded, name: updated.name, urlKey: updated.urlKey });
+        queryClient.invalidateQueries({ queryKey: at(updated), refetchType: "none" });
+      }
       if (!syncAgentRouteAfterRename(queryClient, navigate, target, updated, urlTab ?? "overview")) {
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
         queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentRouteRef(target)) });
@@ -1113,7 +1123,7 @@ export function AgentDetail() {
         </div>
       ) : null}
       {/* Header */}
-      <header className="agent-character-header flex items-center gap-2">
+      <header className={cn("agent-character-header flex items-center gap-2", onePage && "md:max-lg:flex-wrap")}>
         <div role="img" aria-label={`${agent.name} avatar`} className="relative shrink-0">
           <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor />
           {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
@@ -1208,8 +1218,8 @@ export function AgentDetail() {
           onTerminateSuccess={() => navigate("/agents/all", { replace: true })}
           hideTerminate={onePage || Boolean(builtInState)}
           // The one page keeps Pause, Resume and Clear error here. Run now, Duplicate, Terminate and Agent history
-          // are on the pages behind "Advanced".
-          {...(onePage ? { showRun: false, showDuplicate: false, menuItems: [], chatLabel: "Message", className: "flex items-center justify-end gap-2 max-md:w-full md:shrink-0" } : {})}
+          // are on the pages behind "Advanced". Below `lg` the buttons go under the name, which has no room beside them.
+          {...(onePage ? { showRun: false, showDuplicate: false, menuItems: [], chatLabel: "Message", className: "flex items-center justify-end gap-2 max-lg:w-full lg:shrink-0" } : {})}
           pauseConfirm={
             builtInState
               ? {
@@ -1226,7 +1236,7 @@ export function AgentDetail() {
           }
         >
           {onePage && (viewer.mayChange || viewer.isOwnSmarty) && (
-            <Button variant="ghost" className="mr-auto md:mr-0" onClick={() => setEditOpen(true)}>
+            <Button ref={editButtonRef} variant="ghost" className="mr-auto lg:mr-0" onClick={() => showEdit(true)}>
               <Pencil className="size-4" />
               {/* A phone has room for the pencil alone beside the other three. */}
               <span className="max-sm:sr-only">Edit</span>
@@ -1249,7 +1259,8 @@ export function AgentDetail() {
       {onePage && <AgentEditSheet
         agent={agent}
         open={editOpen}
-        onOpenChange={setEditOpen}
+        onOpenChange={showEdit}
+        returnFocusTo={editButtonRef}
         mayChange={viewer.mayChange}
         nameFixed={nameFixed}
         onRename={(name) => saveHeaderField({ name })}
