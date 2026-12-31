@@ -4,7 +4,7 @@ import { chatActions, chatConversations, chatDeliveries, chatEndpointLeases, cha
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { registerScopedDeadlineWork } from "../../scoped-deadline-work.js";
-import { githubResponseExecution } from "./response-execution.js";
+import { githubResponseExecution, takesUpSettledRequest } from "./response-execution.js";
 import { readGitHubResponseRuns, runRevisitsRequest, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubResponseReconstructionIntervalMs, type GitHubResponseSweepScope as Scope } from "./response-sweep-scope.js";
 import { HttpError } from "../../../errors.js";
@@ -40,11 +40,16 @@ export function registerGitHubTerminalResponseWork(
         and r.agent_id = ${chatEndpoints.assignedAgentId}
       order by r.created_at desc, r.id desc limit 1)
     union all
-    (select r.status, r.created_at, r.id, r.updated_at from ${heartbeatRuns} r
-      where r.company_id = ${chatActions.companyId} and r.native_issue_id is null
-        and r.context_snapshot->>'issueId' = ${chatConversations.issueId}::text
-        and r.agent_id = ${chatEndpoints.assignedAgentId}
-      order by r.created_at desc, r.id desc limit 1)) latest`)
+    (with issue_runs as materialized (
+       -- Keep the ordered agent index out of this lookup: a miss would unpack
+       -- every context in the agent's history for each request in the sweep.
+       select r.status, r.created_at, r.id, r.updated_at, r.agent_id from ${heartbeatRuns} r
+       where r.company_id = ${chatActions.companyId} and r.native_issue_id is null
+         and r.context_snapshot->>'issueId' = ${chatConversations.issueId}::text
+     )
+     select status, created_at, id, updated_at from issue_runs
+     where agent_id = ${chatEndpoints.assignedAgentId}
+     order by created_at desc, id desc limit 1)) latest`)
     .orderBy(sql`latest.created_at desc, latest.id desc`).limit(1).as("latest_issue_run");
   // A request whose latest run does not own it (or whose pause is already
   // shown) can progress only once the task's latest run, the task's status or
@@ -58,6 +63,33 @@ export function registerGitHubTerminalResponseWork(
   const waitKey = sql<string>`${GITHUB_TERMINAL_RESPONSE_DECISION_VERSION} || '|' || coalesce(${latestIssueRun.version}, 'none')
     || '|' || ${issues.status} || '|' || ${actionVersion} || '|' || ${latestPublication}`;
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
+    let issueConversationIds: string[] | undefined;
+    if (scope?.issueId && !actionId) {
+      // Short-circuit run-milestone wakes for issues with no GitHub
+      // conversations before scanning open github_response_comment actions
+      // and joining chat_deliveries/chat_message_links/heartbeat_runs.
+      const conversations = await db
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .innerJoin(
+          chatEndpoints,
+          and(
+            eq(chatEndpoints.id, chatConversations.endpointId),
+            eq(chatEndpoints.companyId, chatConversations.companyId),
+          ),
+        )
+        .where(
+          and(
+            eq(chatConversations.companyId, scope.companyId),
+            eq(chatConversations.issueId, scope.issueId),
+            sql`${chatEndpoints.provider} = 'github'`,
+            scope.endpointId ? eq(chatConversations.endpointId, scope.endpointId) : undefined,
+            scope.conversationId ? eq(chatConversations.id, scope.conversationId) : undefined,
+          ),
+        );
+      if (conversations.length === 0) return [];
+      issueConversationIds = conversations.map((c) => c.id);
+    }
     return db.select({
       id: chatActions.id, companyId: chatActions.companyId, endpointId: chatActions.endpointId,
       deliveryId: chatActions.deliveryId, conversationId: chatConversations.id, issueId: issues.id,
@@ -77,8 +109,12 @@ export function registerGitHubTerminalResponseWork(
       .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
       .leftJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId), eq(chatEndpointResources.companyId, chatActions.companyId)))
       .leftJoinLateral(latestIssueRun, sql`true`)
-      .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+      .where(and(sql`${chatActions.kind} = 'github_response_comment'`, sql`${chatActions.status} = 'processed'`,
         isNotNull(chatActions.deliveryId), isNotNull(chatEndpoints.assignedAgentId),
+        // Implied by the condition below. It is the predicate of
+        // chat_actions_github_response_open_idx, so finished requests are not read.
+        sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true'
+          or (coalesce(${chatActions.result}->>'statusNotice', 'true') <> 'false' and ${chatActions.result}->>'versionAt' is not null))`,
         sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true' or (
           -- A status notice settled the request before its latest run of it started,
           -- and no failed revisit asked to wait.
@@ -93,6 +129,7 @@ export function registerGitHubTerminalResponseWork(
         broad(scope) && !actionId ? sql`${chatActions.result}->>'terminalWaitKey' is distinct from ${waitKey}` : undefined,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(issues.id, scope.issueId) : undefined,
+        issueConversationIds ? sql`${chatActions.conversationId} = any(${sql.param(issueConversationIds)}::uuid[])` : undefined,
         scope?.conversationId ? eq(chatActions.conversationId, scope.conversationId) : undefined,
         scope?.deliveryId ? eq(chatActions.deliveryId, scope.deliveryId) : undefined,
         scope?.endpointId ? eq(chatActions.endpointId, scope.endpointId) : undefined,
@@ -109,6 +146,9 @@ export function registerGitHubTerminalResponseWork(
   async function entry(row: Row, read: GitHubResponseRunRead): Promise<Entry | { parkable: boolean }> {
     try {
       const execution = await githubResponseExecution(db, { ...row, agentId: row.agentId!, deliveryId: row.deliveryId! }, read);
+      // The acknowledgement leaves a settled request alone unless a finished run
+      // takes it up, so without one (a queued run, say) it would stay due for ever.
+      if (row.result?.final === true && !takesUpSettledRequest(row.result, execution.runCreatedAt)) return { parkable: false };
       if (execution.continuationDeadline !== undefined) {
         const entry = pending(row);
         return { ...entry, dueAt: Math.max(entry.dueAt, execution.continuationDeadline) };

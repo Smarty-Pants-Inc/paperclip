@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
 export async function taskRetryRunAncestry(input: {
@@ -35,9 +35,44 @@ export async function taskRetryRunAncestry(input: {
   return rows.filter(row => row.id === input.sourceRunId || row.status !== "succeeded").map(row => row.id!);
 }
 
+/** Retention follows the same predecessor receipts as archive recovery. A
+ * closed task cannot start a new Retry, but closing it does not consume a
+ * persisted recovery source, admission, scheduled retry or continuation. */
+export async function retainedRecoveryAncestor(db: Pick<Db, "execute">, companyId: string, issueId: string, runId: string) {
+  const roots = await db.execute<{ id: string }>(sql`
+    with task_runs as (
+      select r.id, r.status, r.created_at from ${heartbeatRuns} r
+      where r.company_id = ${companyId}
+        and coalesce(r.native_issue_id::text, r.issue_id::text, r.context_snapshot->>'issueId') = ${issueId}
+    )
+    select r.id from task_runs r
+    where r.status in ('queued', 'running', 'scheduled_retry')
+      or (r.id = (select id from task_runs order by created_at desc, id desc limit 1)
+        and exists (select 1 from ${issues} i where i.company_id = ${companyId} and i.id::text = ${issueId}
+          and i.status not in ('done', 'cancelled', 'canceled')))
+      or exists (select 1 from ${executionWorkspaces} w where w.company_id = ${companyId}
+        and w.metadata->'remoteWorkspaceRecoverySourceRunIds' @> jsonb_build_array(r.id::text))
+      or exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${companyId}
+        and ((w.reason = 'task_retry' and w.payload->>'issueId' = ${issueId}
+          and w.payload#>>'{taskRetry,schema}' = 'paperclip.task-retry.v1'
+          and w.payload#>>'{taskRetry,sourceRunId}' = r.id::text)
+          or w.idempotency_key in ('tree-hold-resume:' || r.id::text, 'agent-pause-resume:' || r.id::text))
+        and (w.status in ('deferred_issue_execution', 'queued', 'claimed')
+          or (w.status = 'coalesced' and w.run_id in (
+            select id from task_runs where status in ('queued', 'running', 'scheduled_retry')))))
+      or exists (select 1 from ${issueRecoveryActions} a
+        where a.company_id = ${companyId} and a.source_issue_id::text = ${issueId}
+          and (a.status in ('active', 'escalated') or a.evidence->>'continuationDelivery' in ('pending', 'delegated'))
+          and r.id::text in (a.evidence->>'runId', a.evidence#>>'{explicitUserContinuation,runId}'))
+  `);
+  if (!roots.length) return false;
+  const ancestry = await recoveryRunAncestry({ db, companyId, issueId, sourceRunIds: roots.map(root => root.id) });
+  return ancestry.some(source => source.id === runId);
+}
+
 /** Only committed predecessor edges can carry preserved work into a retry. */
 export async function recoveryRunAncestry(input: {
-  db: Db; companyId: string; issueId: string; sourceRunIds: string[];
+  db: Pick<Db, "execute">; companyId: string; issueId: string; sourceRunIds: string[];
 }) {
   // Follow committed predecessor receipts, not transcript paths. UNION makes
   // cycles and duplicate receipts finite; every edge retains company/task scope.

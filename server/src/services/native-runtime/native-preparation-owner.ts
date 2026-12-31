@@ -22,12 +22,16 @@ export function selectUnreleasedNativePreparation(
     ));
 }
 
-export function nativePreparationClaimBootId(run: Run): string | null {
+export function nativePreparationClaimBootId(run: Pick<Run, "runtimeMode" | "status" | "controllerProcess">): string | null {
   if (run.runtimeMode !== "native" || run.status !== "running") return null;
   return readControllerProcess(run.controllerProcess)?.bootId ?? null;
 }
 
-export async function nativePreparationRetryAt(db: Db, run: Run, bootId = nativePreparationClaimBootId(run)): Promise<Date | null> {
+export async function nativePreparationRetryAt(
+  db: Db,
+  run: Pick<Run, "id" | "companyId" | "runtimeMode" | "status" | "controllerProcess" | "nativePhaseUpdatedAt" | "updatedAt">,
+  bootId = nativePreparationClaimBootId(run),
+): Promise<Date | null> {
   if (!bootId) return null;
   const [preparation] = await selectUnreleasedNativePreparation(db, run, bootId);
   if (!preparation) return null;

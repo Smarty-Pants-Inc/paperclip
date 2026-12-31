@@ -7,7 +7,7 @@ import base from "./playwright.config";
 // PAPERCLIP_E2E_PORT picks the server port.
 export default defineConfig({
   ...base,
-  testMatch: "admin-sets-primary.fork.spec.ts",
+  testMatch: "admin-sets-primary.fork.journey.ts",
   workers: 1,
   fullyParallel: false,
   outputDir: "../../test-results/admin-sets-primary",

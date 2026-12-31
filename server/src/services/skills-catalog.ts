@@ -156,9 +156,13 @@ function getCatalogManifest() {
   return manifest;
 }
 
+// Fork: skills that only tell an agent how to write are not offered: not listed, and not installable by name.
+const WRITING_STYLE_SKILLS = new Set(["paperclipai/optional/content/simplified-english"]);
+
 function getCatalogSkills() {
   const catalogManifest = getCatalogManifest();
-  return catalogManifest.skills.map((skill) => ({
+  // Fork: leave the writing-style skills out of every catalog read.
+  return catalogManifest.skills.filter((skill) => !WRITING_STYLE_SKILLS.has(skill.key)).map((skill) => ({
     ...skill,
     packageName: catalogManifest.packageName,
     packageVersion: catalogManifest.packageVersion,

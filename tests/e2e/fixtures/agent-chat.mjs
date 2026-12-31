@@ -1,5 +1,7 @@
 // Deterministic provider: all effects use the real run-authenticated APIs/MCP transport.
 // No DB writes, mocked Paperclip responses, provider calls, or outside workspaces.
+import { existsSync } from "node:fs";
+
 const base = process.env.PAPERCLIP_API_URL;
 const headers = {
   Authorization: `Bearer ${process.env.PAPERCLIP_API_KEY}`,
@@ -108,7 +110,9 @@ if (command.action === "hold") {
   setInterval(() => console.log("Streaming discussion"), 250);
 } else if (command.action === "delayed") {
   await comment("Turn started before feature disable.");
-  await new Promise((resolve) => setTimeout(resolve, 3000));
+  // Fork: with `until`, the test says when this turn ends: by a file it writes. A look it makes meanwhile can take as long as it needs.
+  if (command.until) while (!existsSync(command.until)) await new Promise((resolve) => setTimeout(resolve, 50));
+  else await new Promise((resolve) => setTimeout(resolve, 3000));
   await comment("Active turn settled after feature disable.");
 } else if (command.action === "project" || command.action === "handoff") {
   try {

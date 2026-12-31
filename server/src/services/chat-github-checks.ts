@@ -14,7 +14,10 @@ import {
   chatGitHubReviews,
   type Db,
 } from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import {
+  resolveGitHubReviewCheckName,
+  type GitHubReviewEventContext,
+} from "@paperclipai/shared";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import {
   githubBotRepositoryClient,
@@ -50,9 +53,15 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    // The label rules say which pull requests this bot reviews at all. One
+    // outside them gets no check, which GitHub would show as not passing,
+    // whichever reason refused it: an earlier rule can give the reason.
+    if (!admitted && (policy.requiredLabels.some(label => !event.labels.includes(label)) ||
+      policy.excludedLabels.some(label => event.labels.includes(label)))) return;
     // GitHub does not merge a draft, and marking it ready sends a new event
     // that is admitted on its own. A refused draft gets no check.
     if (event.draft && !admitted) return;
+    const checkName = resolveGitHubReviewCheckName(policy.checkName);
     await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
@@ -68,6 +77,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             event,
             admitted,
             reason,
+            checkName,
             runtimeGeneration:
               (endpoint.setup as { runtimeGeneration?: number })
                 .runtimeGeneration ?? 0,
@@ -125,12 +135,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
-          const { source, review, run, terminal, state, status } = currentState;
+          const { source, review, run, terminal, state, status, refused } = currentState;
           const policy = review?.policySnapshot ?? {
             ...source.configuration.defaults,
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
+          // Keep the check name pinned from admission/first publication so a
+          // mid-review config rename never strands an in_progress check run.
+          const checkName = resolveGitHubReviewCheckName(
+            (typeof fresh.result?.checkName === "string" ? fresh.result.checkName : undefined) ??
+              (typeof fresh.payload.checkName === "string" ? fresh.payload.checkName : undefined) ??
+              policy.checkName,
+          );
           // A fork head starts no work, so no mention can bring a review for it.
           const forkHead = state === "manual_required" && fresh.payload.reason === "fork_head";
           const title = forkHead
@@ -140,10 +157,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               : state === "incomplete"
                 ? "Agent finished without a complete assessment"
                 : state === "error"
-                  ? "Review execution did not complete"
+                  ? refused ? "The model refused this review" : "Review execution did not complete" // Fork: the refusal in plain words.
                   : state === "running"
                     ? "Agent is reviewing this commit"
-                    : "Waiting for the assigned agent";
+                    : "Queued for agent";
           const github = await githubBotRepositoryClient(
             db,
             action.companyId,
@@ -160,7 +177,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           // A failed lookup must not prevent settling a stale or closed pull.
           const checks = fresh.result?.state !== state
             ? await request<{ check_runs: GitHubReviewCheckRun[] }>(
-                `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+                `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
               ).then(({ check_runs }) => ({ runs: check_runs })).catch((error: unknown) => {
                 if (error instanceof GitHubPublicationLeaseLost) throw error;
                 return { error };
@@ -206,6 +223,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
+          let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
           if (checks) {
             if ("error" in checks) throw checks.error;
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
@@ -237,7 +255,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               {
                 method: updateCheck ? "PATCH" : "POST",
                 body: {
-                  name: "Paperclip Review",
+                  name: checkName,
                   head_sha: event.headSha,
                   external_id: externalId,
                   ...(detailsUrl ? { details_url: detailsUrl } : {}),
@@ -247,11 +265,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     : {}),
                   output: {
                     title,
-                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : refused ? "The model's provider refused the text of this review, so nothing was said about the pull request. The task in Paperclip names the model and the next step." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
                   },
                 },
               },
             );
+            postedCheckId = String(posted.id);
             if (review)
               await lease.commit(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
@@ -274,9 +293,23 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     ),
                   );
               });
+          } else if (review && !review.checkId && postedCheckId) {
+            await lease.commit(async (tx) => {
+              await tx
+                .update(chatGitHubReviews)
+                .set({ checkId: postedCheckId, updatedAt: new Date() })
+                .where(
+                  and(
+                    eq(chatGitHubReviews.id, review.id),
+                    isNull(chatGitHubReviews.checkId),
+                    isNull(chatGitHubReviews.assessment),
+                  ),
+                );
+            });
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
-          const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
+          // Fork: a missing successor must not inherit the five-minute head backoff.
+          const unchangedPolls = !currentState.retryDecisionPending && fresh.status === "received" && fresh.result?.state === state
             ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
             : 0;
           await lease.commit(async (tx) => {
@@ -286,9 +319,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: status === "completed" ? "processed" : "received",
                 result: {
                   state,
+                  checkName,
+                  ...(postedCheckId ? { checkId: postedCheckId } : {}),
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
+                  ...(currentState.retryDecisionPending ? { retryDecisionPending: true } : {}),
                   retryAt: new Date(Date.now() + Math.min(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS, GITHUB_REVIEW_CHECK_HEAD_POLL_MS * 2 ** unchangedPolls)).toISOString(),
                 },
                 updatedAt: new Date(),

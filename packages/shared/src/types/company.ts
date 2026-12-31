@@ -1,4 +1,5 @@
 import type {
+  AiBillingPolicy,
   CompanyStatus,
   IssueThreadInteractionKind,
   IssueThreadInteractionResolverPolicy,
@@ -21,6 +22,9 @@ export interface Company {
   status: CompanyStatus;
   pauseReason: PauseReason | null;
   pausedAt: Date | null;
+  stopReason?: string | null;
+  stoppedAt?: Date | null;
+  aiBillingPolicy?: AiBillingPolicy;
   issuePrefix: string;
   issueCounter: number;
   budgetMonthlyCents: number;
@@ -42,6 +46,14 @@ export interface Company {
    * Placement only, like {@link defaultDecisionOwnerUserId}.
    */
   budgetOwnerUserId: string | null;
+  /**
+   * Member user accounts that are not people, such as the account an automation
+   * files tasks through. Card routing never sends a card to one of these through
+   * the creator, responsible-member or decision-owner steps. Explicit addressees
+   * are unchanged. Empty by default. Present when one company is read (detail,
+   * create, update); the directory list leaves it out.
+   */
+  serviceAccountUserIds?: string[];
   requireBoardApprovalForNewAgents: boolean;
   /**
    * Board-owned text that Paperclip puts first in each new agent's entry
@@ -56,8 +68,46 @@ export interface Company {
   feedbackDataSharingConsentAt: Date | null;
   feedbackDataSharingConsentByUserId: string | null;
   feedbackDataSharingTermsVersion: string | null;
+  /**
+   * Whether each person's primary agent in this company may message that
+   * person's primary agents in their other companies. On by default for every
+   * company. Only a signed-in owner of the company or a signed-in instance
+   * admin changes it, through its own route; the general update never does.
+   * The server always sends it; a copy saved before it existed reads as on.
+   */
+  primaryAgentsCrossCompanyEnabled?: boolean;
   logoAssetId: string | null;
   logoUrl: string | null;
   createdAt: Date;
   updatedAt: Date;
+}
+
+export interface CompanyStopUnconfirmedLease {
+  leaseId: string;
+  provider: string | null;
+  providerLeaseId: string | null;
+  status: string;
+  cleanupStatus: string | null;
+  failureReason: string | null;
+}
+
+export interface CompanyStopStatus {
+  companyId: string;
+  companyStatus: CompanyStatus;
+  emergencyStopped: boolean;
+  pauseReason: PauseReason | null;
+  stopReason: string | null;
+  stoppedAt: Date | null;
+  admissionBlocked: boolean;
+  queuedRuns: number;
+  scheduledRetryRuns: number;
+  activeRuns: number;
+  activeBrowserSessions: number;
+  activeControllerLeases: number;
+  liveProviderSandboxes: number;
+  terminationReceipts: number;
+  unconfirmedLeaseCount?: number;
+  unconfirmedLeases: CompanyStopUnconfirmedLease[];
+  verifiedStopped: boolean;
+  checkedAt: Date;
 }

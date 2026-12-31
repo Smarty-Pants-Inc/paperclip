@@ -1,4 +1,5 @@
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
+import { cleanupLastUsedAt } from "../reusable-sandbox-kept-marker.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
@@ -112,7 +113,7 @@ export async function settleNativeWorkspaceExportResume(db: Db, lease: Lease, op
     if (stopped) await notifyRetainedNativeSessionCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId! });
     return tx.update(environmentLeases).set({
       status: stopped ? options.status ?? "released" : "pending_cleanup", cleanupStatus: stopped ? "success" : "failed",
-      releasedAt: now, lastUsedAt: now, updatedAt: now,
+      releasedAt: now, lastUsedAt: cleanupLastUsedAt(now), updatedAt: now,
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination'
         ${stopped ? sql`- 'nativeWorkspaceExportResume'` : sql``}) || ${JSON.stringify({
           ...(stopped ? { remoteExecutionTermination: receipt } : {}),

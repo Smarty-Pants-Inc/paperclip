@@ -32,6 +32,10 @@ export function registerPreparationAbortController(
   };
 }
 
+export function runPreparationSignal(runId: string): AbortSignal | undefined {
+  return preparationAbortControllers.get(runId)?.signal;
+}
+
 export function abortRunPreparation(runId: string, reason: string): boolean {
   const controller = preparationAbortControllers.get(runId);
   if (!controller || controller.signal.aborted) return false;

@@ -1,5 +1,6 @@
 import { isUuidLike } from "@paperclipai/shared";
 import {
+  CRASH_START_WAIT,
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
@@ -24,8 +25,11 @@ type QueuedRunSeed = {
   contextSnapshot: Record<string, unknown>;
   sessionIdBefore: string | null;
   continuationAttempt: number;
+  runnerProfileJson?: Record<string, unknown>;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: "transient_failure";
+  /** The server-owned held-input marker; see heldInputAuthorId. */
+  resultJson?: { quotaInputHeld: true };
 };
 
 type SaveWakeReceipt =
@@ -38,11 +42,13 @@ type DeferredCommentCandidate = {
   reason: string | null;
   idempotencyKey: string | null;
   payload: Record<string, unknown> | null;
+  requestedByActorType?: string | null;
 };
 
 export type AnswerContinuation = { userId: string; commentId?: string; retryId?: string };
 
 export type FreshIssueRunStore<Run> = {
+  refuseAutomaticSuccessor(issueId: string, runId: string, reconciliationActionId?: string | null): Promise<boolean>;
   saveReceipt(input: SaveWakeReceipt): Promise<{ id: string } | undefined>;
   readCommentCandidates(input: {
     issueId: string;
@@ -70,6 +76,8 @@ type FreshIssueRunInput = {
   issue: { id: string; assigneeAgentId: string | null; isConversation: boolean };
   durableReceipt?: DurableWakeAdmissionReceipt;
   durableChatReceiptId?: string;
+  /** Keep the person's original request as the run's only primary receipt. */
+  savedPersonId?: string;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -77,6 +85,16 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** The run carries this person's input from a run stopped before provider work. It takes no other person's saved
+   * comment (that comment keeps its own turn) and is marked as holding input, so later admission keeps it to one person. */
+  heldInputAuthorId?: string;
+  /** The agent keeps each run's input to one person (a Google Antigravity agent with the quota fallback set). The run
+   * adopts only saved comments by its own person: the held-input author, else the requesting person, else the author of
+   * the first saved comment. Another person's saved comment stays saved for its own turn. */
+  oneAuthorInput?: boolean;
+  /** Fork: the server's own start after a crash. It leaves the persons' messages that wait where they are: they are saved until
+   * a turn takes them, so none is lost when this start falls too. */
+  leavesWaitingMessages?: boolean;
   /** The new comment that won admission over an interrupted, ordered batch. */
   interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
@@ -90,8 +108,17 @@ type FreshIssueRunInput = {
   explicitContinuationRunId: string | null;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
+  reconciledActionId?: string | null;
+  // Fork: only admission under the issue lock supplies this decision.
+  recordedDecision?: { status: string; statusVersion: number; lastStatusDecisionId: string | null };
+  /** Only the exact failed-run or failed-chat Retry validated by admission. */
+  authorizedRetryRunId?: string | null;
   reconciledRestoreRetryCount: number | null;
+  initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
+  authorizeAdoption?(adopted: readonly DeferredCommentCandidate[]): Promise<boolean>;
+  /** Fork: this run takes the saved reports of children that are done with it, because nothing else delivers them. Asked only when one is saved. */
+  takesChildReports?(): Promise<boolean>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
@@ -121,11 +148,38 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
+/** Fork: the context of a saved wake that carries the report of a child that is done, alone or together with a message. */
+function childReportOf(wake: DeferredCommentCandidate): Record<string, unknown> | null {
+  const context = parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
+  return !wake.idempotencyKey?.startsWith("chat-inbound:") && readNonEmptyString(context.nativeChildCompletionDecisionId) ? context : null;
+}
+
+/** Fork: the run's context with these reports, each child once, as its last report has it. */
+function withChildReports(context: Record<string, unknown>, reports: readonly Record<string, unknown>[]): Record<string, unknown> {
+  if (!reports.length) return context;
+  const all = [context, ...reports], list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+  const last = reports[reports.length - 1]!;
+  return { ...context, completedChildIssueId: last.completedChildIssueId, nativeChildCompletionDecisionId: last.nativeChildCompletionDecisionId,
+    childIssueIds: [...new Set(all.flatMap(one => list(one.childIssueIds)))],
+    childIssueSummaries: [...new Map(all.flatMap(one => list(one.childIssueSummaries)).map(summary => [parseObject(summary).id ?? summary, summary])).values()],
+    childIssueSummaryTruncated: all.some(one => one.childIssueSummaryTruncated === true) };
+}
+
 /** Admit one new run and its saved inputs under the issue admission lock. */
 export function createFreshIssueRunAdmission<Run extends { id: string }>(store: FreshIssueRunStore<Run>) {
   return async function admitFreshIssueRun(input: FreshIssueRunInput): Promise<Run | undefined> {
     const { receipt, durableReceipt, durableChatReceiptId, executionWaitRequestId, issue, contextSnapshot } = input;
     const { agentId, source, triggerDetail, reason, payload } = receipt;
+    // The assigned-work sweep names its source without inserting a retry
+    // link. Check it under the admission lock before saving or adopting
+    // receipts. A person's input can name a previous run independently.
+    const retryOfRunId = input.reconciledSourceRunId || input.retryOfRunId;
+    const automaticSource = source === "automation" && triggerDetail === "system" && receipt.requestedByActorType === "system"
+      ? readNonEmptyString(contextSnapshot.replacesStalledRunId) ?? readNonEmptyString(contextSnapshot.previousRunId) : null;
+    const predecessor = retryOfRunId ?? (isUuidLike(automaticSource) ? automaticSource : null);
+    const explicitRetry = !input.reconciledSourceRunId && input.authorizedRetryRunId === predecessor;
+    if (predecessor && !explicitRetry &&
+        await store.refuseAutomaticSuccessor(issue.id, predecessor, input.reconciledActionId)) return undefined;
 
     // Only a verified reassignment can bring a previous executor's saved comments.
     const interruptedRunId = readNonEmptyString(contextSnapshot.interruptedRunId);
@@ -167,25 +221,77 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const { handoffAgentId, candidates } = await readCandidates();
     const continuation = answerContinuation(receipt, contextSnapshot, input.boardRetryReceiptId ?? input.failedChatRetryReceiptId);
     const awaitingAdoption = usersWithStopHeldAnswers(candidates);
-    const adopted = candidates.filter(wake => {
-      if (isPersonStopHeldAnswer(wake.payload)) return false;
-      if (wake.id === executionWaitRequestId || wake.id === input.queuedCommentInterruptId ||
-          wake.id === input.queuedCommentRequestId || wake.id === input.boardRetryReceiptId) return true;
-      if (wake.requestedByActorId && awaitingAdoption.has(wake.requestedByActorId) &&
-          (wake.requestedByActorId !== continuation?.userId || continuation.retryId)) return false;
-      return !input.retryOnlySource && commentScope !== null && isOrdinaryBoardComment(wake);
-    });
-    const adoptedWakeIds = adopted.map(wake => wake.id);
-    if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
+    const savedId = input.savedPersonId;
+    if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
+    if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId && !isPersonStopHeldAnswer(wake.payload))) return undefined;
+    // One person's input per run: the held-input author, else the person whose saved message this run was asked to send
+    // (the required receipt), else the requesting person, else the author of the first saved comment.
+    const userOf = (wake: DeferredCommentCandidate | undefined) =>
+      wake?.requestedByActorType === "user" ? readNonEmptyString(wake.requestedByActorId) : null;
+    // Fork: also while somebody waits for the start the server owes after a crash, or came back from it (services/native-runtime/crash-start-*.fork.ts).
+    const afterCrash = !input.leavesWaitingMessages && candidates.some(wake => wake.requestedByActorType === "user" &&
+      (parseObject(parseObject(wake.payload).executionWait).reason === CRASH_START_WAIT || parseObject(wake.payload).crashStartReturned != null));
+    const onlyAuthorId = input.heldInputAuthorId ?? (input.oneAuthorInput || afterCrash
+      ? userOf(candidates.find(wake => wake.id === requiredReceiptId))
+        ?? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
+        ?? userOf(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) && wake.requestedByActorType === "user"))
+      : null);
+    // A Stop-held answer is never adopted as a comment: its custody is separate. A message whose author has one waits for that
+    // author's own Send or Continue, which brings the answer too.
+    const bringsNoHeldAnswer = (wake: DeferredCommentCandidate) => !wake.requestedByActorId || !awaitingAdoption.has(wake.requestedByActorId) ||
+      (wake.requestedByActorId === continuation?.userId && !continuation.retryId);
+    const adopted = candidates.filter((wake) => wake.id !== savedId && !isPersonStopHeldAnswer(wake.payload) && (wake.id === executionWaitRequestId ||
+      wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) && bringsNoHeldAnswer(wake) &&
+        !(input.leavesWaitingMessages && wake.requestedByActorType === "user") &&
+        (!onlyAuthorId || afterCrash && wake.requestedByActorType !== "user" || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
+      // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
+      // own turn. System and agent wakes are unchanged.
+      .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
+    // Validate precisely the receipts that will be consumed, under the same
+    // issue lock and before saving the new run's primary receipt.
+    if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;
+    const adoptedWakeIds = adopted.map((wake) => wake.id);
+    // Fork: a report that waited alone. One that waited together with an adopted message goes with it.
+    const waitingReports = canCoalesceComments && !input.retryOnlySource ? candidates.filter(wake => !adopted.includes(wake) && wake.id !== savedId && childReportOf(wake)
+      && parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).wakeReason === "issue_children_completed") : [];
+    const takenReports = waitingReports.length && await input.takesChildReports?.() ? waitingReports : [];
+    const childReports = candidates.filter(wake => adopted.includes(wake) || takenReports.includes(wake)).map(childReportOf).filter(report => report !== null);
+    // What waits for its own turn is no history of this one yet (execution-continuation.ts).
+    if (afterCrash) Object.assign(contextSnapshot, { leavesWaitingMessages: true });
 
-    const primary = promotedPrimary ?? await store.saveReceipt({
-      kind: "insert",
-      seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
-    });
+    const needsLegacyCommentFilter = Boolean(input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId);
+    const canOverlapMilestoneNotify = !promotedPrimary && !savedId && !durableReceipt && !needsLegacyCommentFilter;
+    const [primaryRes, milestoneRes, responsibleUserRes, sessionBeforeRes] = await Promise.allSettled([
+      promotedPrimary ? Promise.resolve(promotedPrimary) : store.saveReceipt(savedId
+        ? { kind: "promote", wakeId: savedId, agentId, payload }
+        : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt }),
+      canOverlapMilestoneNotify ? store.notifyRunMilestones(issue.id) : Promise.resolve(),
+      input.resolveResponsibleUserId(),
+      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+    ]);
+    if (primaryRes.status === "rejected") throw primaryRes.reason;
+    const primary = primaryRes.value;
     if (!primary) return undefined;
-    const adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    if (milestoneRes.status === "rejected") throw milestoneRes.reason;
+    if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
+    if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
+    let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
+    // not become A, A, B: the last instruction selects the active user. Leave other
+    // receipts in their dispatch slots, including a person's reordered chat queue.
+    if (!issue.isConversation && adopted.length > 1 && store.orderCommentIds) {
+      const handbacks = adopted.filter(wake => wake.idempotencyKey?.startsWith("continuous-unanswered:") &&
+        parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true);
+      if (handbacks.length > 1) {
+        const ids = new Set(handbacks.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+        const ordered = await store.orderCommentIds(issue.id, [...ids]);
+        let index = 0;
+        adoptedCommentIds = [...new Set(adoptedCommentIds)].map(id => ids.has(id) ? ordered[index++]! : id);
+      }
+    }
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
-    if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
+    if (needsLegacyCommentFilter) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
@@ -205,9 +311,15 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       Object.assign(contextSnapshot, adopted.length ? {} : withQueuedCommentIdsInRunContext(contextSnapshot, commentIds), { carriedQuestionCommentIds: carried });
     }
 
-    await store.notifyRunMilestones(issue.id);
-    const responsibleUserId = await input.resolveResponsibleUserId();
+    if (!canOverlapMilestoneNotify) await store.notifyRunMilestones(issue.id);
+    const responsibleUserId = responsibleUserRes.value;
+    const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
+    // Fork: bind to the actual receipt. A later wake copying context has no such authority.
+    if (input.recordedDecision) contextSnapshot.recordedContinuationDecision = {
+      ...input.recordedDecision, wakeId: primary.id, sourceRunId: input.reconciledSourceRunId, kind: "recorded",
+      wait: { reason: "execution_recovery", recoveryActionId: input.reconciledActionId, message: "Your message is saved." },
+    };
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
       agentId,
@@ -217,23 +329,25 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       triggerDetail,
       responsibleUserId,
       wakeupRequestId: primary.id,
-      retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
-      contextSnapshot: adoptedWakeIds.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
-      sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
+      retryOfRunId,
+      contextSnapshot: withChildReports(adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot, childReports),
+      sessionIdBefore,
       continuationAttempt: input.continuationAttempt,
+      ...(input.initialRunnerProfileJson ? { runnerProfileJson: input.initialRunnerProfileJson } : {}),
       ...(input.reconciledRestoreRetryCount !== null ? {
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",
       } : {}),
+      ...(input.heldInputAuthorId ? { resultJson: { quotaInputHeld: true } as const } : {}),
     }, continuation);
     await input.recordContinuationDelivery(run.id);
     await store.bindReceipts({
       wakeId: primary.id,
       runId: run.id,
       failedChatRetryReceiptId: input.failedChatRetryReceiptId,
-      adopted: adoptedWakeIds.length ? {
-        wakeIds: adoptedWakeIds,
-        payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
+      adopted: adoptedWakeIds.length || takenReports.length ? {
+        wakeIds: [...adoptedWakeIds, ...takenReports.map(wake => wake.id)],
+        payload: adoptedWakeIds.length ? withQueuedCommentIdsInWakePayload(payload, commentIds) : parseObject(payload),
       } : undefined,
     });
     await store.bindCarriedReceipt?.(primary.id, run.id);
