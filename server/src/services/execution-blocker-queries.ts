@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql, type SQLWrapper } from "drizzle-orm";
 import {
   agentWakeupRequests,
   chatConversations,
@@ -26,15 +26,19 @@ const blockerProfileKeys = [
   "adapterDispatch", "nativeExecutionInput", "nativeWorkspaceSync",
   "remoteWorkspace", "legacyWorkspaceRecoveryMigration", "finalizedWorkspaceRecoveryMigration",
 ] as const;
-const blockerContextKeysSql = sqlStringList(blockerContextKeys);
-const blockerProfileKeysSql = sqlStringList(blockerProfileKeys);
+// Fork: jsonb_each spools even discarded fields to disk. Open the document once and
+// walk the short list of wanted keys instead. SQL null means missing; JSON null stays.
+function pickedFields(document: SQLWrapper, keys: readonly string[]) {
+  return sql`(select wanted.key, opened.doc -> wanted.key as value
+    from (select ${document} #> '{}' as doc offset 0) opened
+    cross join unnest(array[${sqlStringList(keys)}]) wanted(key) offset 0)`;
+}
 
 const blockerContextColumn = sql<Record<string, unknown> | null>`case
   when ${heartbeatRuns.contextSnapshot} is null then null else (
     select coalesce(jsonb_object_agg(field.key, field.value), '{}'::jsonb)
-    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-      then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) as field(key, value)
-    where field.key in (${blockerContextKeysSql})
+    from ${pickedFields(heartbeatRuns.contextSnapshot, blockerContextKeys)} field
+    where field.value is not null
   ) end`;
 
 const blockerProfileColumn = sql<Record<string, unknown> | null>`case
@@ -43,13 +47,12 @@ const blockerProfileColumn = sql<Record<string, unknown> | null>`case
       when 'adapterDispatch' then jsonb_build_object('adapterType', field.value->'adapterType')
       when 'nativeExecutionInput' then case when jsonb_typeof(field.value) = 'object' then (
         select coalesce(jsonb_object_agg(input_field.key, input_field.value), '{}'::jsonb)
-        from jsonb_each(field.value) as input_field(key, value)
-        where input_field.key in ('schema', 'binding', 'provider', 'workspace')
+        from ${pickedFields(sql`field.value`, ["schema", "binding", "provider", "workspace"])} input_field
+        where input_field.value is not null
       ) else field.value end
       else field.value end), '{}'::jsonb)
-    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
-      then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) as field(key, value)
-    where field.key in (${blockerProfileKeysSql})
+    from ${pickedFields(heartbeatRuns.runnerProfileJson, blockerProfileKeys)} field
+    where field.value is not null
   ) end`;
 
 export const blockerRunFields = {
