@@ -8,7 +8,8 @@ import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, notExists, notInArray, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
@@ -270,13 +271,16 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }, () => tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`));
       const [pending] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups", operation: "backup_publication",
-      }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      }, () => tx.select({ status: nativeHarnessBackups.status, createdAt: nativeHarnessBackups.createdAt }).from(nativeHarnessBackups)
         .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
       if (pending?.status !== "pending") fail("publication_retired");
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
-          eq(nativeHarnessBackups.status, "current"), sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
-          sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${input.owner.runId}::uuid)`)).limit(1);
+          eq(nativeHarnessBackups.status, "current"), or(
+            and(sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
+              sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${input.owner.runId}::uuid)`),
+            // An upload that began earlier in the same run must not end up in front of a later one that finished first.
+            and(sql`${nativeHarnessBackups.runId} = ${input.owner.runId}::uuid`, gt(nativeHarnessBackups.createdAt, pending.createdAt))))).limit(1);
       if (successor) fail("owner_superseded");
       await fence(tx, input.owner, inactiveSource, input.signal);
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {
@@ -347,8 +351,13 @@ export function currentWarmTurnBackup(db: Pick<Db, "select">, input: WarmTurnPub
         and(isNotNull(heartbeatRunEvents.sourceEventId), notInArray(heartbeatRunEvents.eventType,
           ["runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped", "runner.disconnected"])))))
     .limit(1);
-  const pending = db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
-    .where(and(scope(input), eq(nativeHarnessBackups.status, "pending")));
+  // A failed upload leaves its row pending for good. One that began before this copy can't replace it any more,
+  // and none can still finish after its deadline.
+  const waiting = alias(nativeHarnessBackups, "waiting_backup");
+  const pending = db.select({ id: waiting.id }).from(waiting)
+    .where(and(eq(waiting.companyId, companyId), eq(waiting.scopeDigest, input.scopeDigest), eq(waiting.status, "pending"),
+      gte(waiting.createdAt, nativeHarnessBackups.createdAt),
+      sql`${waiting.createdAt} > now() - ${`${NATIVE_HARNESS_PERSIST_MAX_MS + 5 * 60_000} milliseconds`}::interval`));
   // One snapshot, also usable as an EXISTS guard on the owner's close record.
   return db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
     .innerJoin(last, and(eq(last.source, input.runnerInstanceId), lt(last.at, completedAt),
