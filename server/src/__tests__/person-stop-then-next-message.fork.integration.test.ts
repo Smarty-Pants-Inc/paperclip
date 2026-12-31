@@ -1,6 +1,6 @@
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, like, sql } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
-import { createDb, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
+import { activityLog, createDb, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 import { appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput } from "../services/heartbeat-run-events.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "./helpers/sandbox-conversation.fork.js";
@@ -82,6 +82,11 @@ describeEmbeddedPostgres("a person's Stop on a live turn, then the next message"
     expect(personStop).toMatchObject({ userId: owner });
     expect(personStop).not.toHaveProperty("pending");
     expect(afterStop.map(run => ({ id: run.id, status: run.status }))).toEqual([{ id: runId, status: "succeeded" }]);
+
+    // The press has an entry of its own, under the name of whoever pressed. Only the turn ended, so nothing says that the run was cancelled.
+    const said = await db.select({ action: activityLog.action, actorId: activityLog.actorId, details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, runId), like(activityLog.action, "heartbeat.%")));
+    expect(said).toEqual([{ action: "heartbeat.stop_requested", actorId: owner, details: { agentId } }]);
 
     const next = await post(`/issues/${issueId}/comments`, { body: "Check April too." });
     expect(next.status, JSON.stringify(next.body).slice(0, 300)).toBe(201);

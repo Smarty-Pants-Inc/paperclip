@@ -285,7 +285,7 @@ export abstract class CodexSessionState {
     stalePendingRuntimeRequests?: HarnessRuntimeRequest[];
     lineage?: HarnessThreadLineageEntry[];
     descendantOwnerTurns?: Record<string, string>;
-    goal?: HarnessThreadGoal | null;
+    goal: HarnessThreadGoal | null | undefined;
     sourceSequence: number;
     now: () => Date;
     runnerInstanceId: string;
@@ -759,6 +759,13 @@ export abstract class CodexSessionState {
     });
   }
 
+  emitOpeningGoal(goal: HarnessThreadGoal | null | undefined): void {
+    this.emitGoalEvent("session.goal.snapshot", goal ?? null, {
+      workingNow: this.activeTurnId !== null,
+      ...(goal === undefined ? { error: "codex_goal_probe_failed" } : {}),
+    });
+  }
+
   emitGoalEvent(
     eventType:
       | "session.goal.snapshot"
@@ -849,9 +856,8 @@ export function initializeCodexSessionEvents(
       context: input.opened.context,
     });
     state.emitGoalCapabilities();
-    state.emitGoalEvent("session.goal.snapshot", state.currentGoal, {
-      workingNow: state.activeTurnId !== null,
-    });
+    // currentGoal alone cannot distinguish a failed lookup from no goal.
+    state.emitOpeningGoal(input.goal);
     // Recovery adopted a turn the runner accepted for the previous controller,
     // which died before emitting turn.accepted. Emit it before any of that
     // turn's notifications so its later terminal keeps the normal order.

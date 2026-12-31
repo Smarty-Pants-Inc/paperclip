@@ -7,6 +7,7 @@ import {
   type DeploymentMode,
 } from "@paperclipai/shared";
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
+import { messageCredentialOf } from "../services/message-credential.js";
 import { badRequest, forbidden, notFound, unauthorized } from "../errors.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
@@ -547,6 +548,7 @@ export function headlessQueuesEventsRoutes(
       "interactions.resolve",
     );
     const result = await approveOnIssue(db, issue.id, actor, req.body, {
+      credential: messageCredentialOf(req.actor),
       onWakeAssignee: buildWakeHandler(),
     });
     res.json(result);
@@ -561,6 +563,7 @@ export function headlessQueuesEventsRoutes(
       "interactions.resolve",
     );
     const result = await rejectOnIssue(db, issue.id, actor, req.body, {
+      credential: messageCredentialOf(req.actor),
       onWakeAssignee: buildWakeHandler(),
     });
     res.json(result);

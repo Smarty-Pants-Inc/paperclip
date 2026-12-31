@@ -1,12 +1,12 @@
 import { Router } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
-import { updatePrimaryAgentListingSchema } from "@paperclipai/shared";
+import { updatePrimaryAgentAnswersSchema, updatePrimaryAgentListingSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { primaryAgentService } from "../services/primary-agent.js";
-import { hasCompanyAccess } from "./authz.js";
+import { hasCompanyAccess, signedInPerson } from "./authz.js";
 
 /**
  * The person themself, signed in through the browser: a session, or a Cloud workspace session that is not Paperclip
@@ -35,6 +35,22 @@ export function primaryAgentListingRoutes(db: Db) {
     }
     if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
     res.json(await svc.setListed(companyId, req.actor.userId!, req.body.listed as boolean));
+  });
+  /**
+   * The person's own switch: their primary agent may answer the cards and approvals that are theirs. Only the person,
+   * signed in (a browser session, a Cloud workspace session that is not a support login, or the implicit local board's
+   * own person), for their own row in a company where they are an active member. Off by default.
+   */
+  router.put("/companies/:companyId/primary-agent/me/answers", validate(updatePrimaryAgentAnswersSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    if (!signedInPerson(req.actor)) throw forbidden("Only you, signed in, can let your primary agent answer your cards and approvals.");
+    if (!hasCompanyAccess(req, companyId)
+      || (req.actor.source !== "local_implicit"
+        && !req.actor.memberships?.some(membership => membership.companyId === companyId && membership.status === "active"))) {
+      throw forbidden("User does not have active company access");
+    }
+    if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
+    res.json(await svc.setAnswersEnabled(companyId, req.actor.userId!, req.body.enabled as boolean));
   });
   return router;
 }

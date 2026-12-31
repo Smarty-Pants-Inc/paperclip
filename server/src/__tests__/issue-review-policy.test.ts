@@ -236,7 +236,8 @@ describeEmbeddedPostgres("issue review verdict policy", () => {
         allowedActor: "authenticated_user_with_issue_write_access",
         remediation: "Ask a person with access to this task to approve or reject it in Paperclip.",
       }),
-      message: "Only a signed-in person can approve or reject this review; an agent cannot submit the verdict.",
+      message: "Only a signed-in person can approve or reject this review; an agent cannot submit the verdict. "
+        + "If a person asked you for this, tell them in this chat that the review waits for them, because it is set so that only a person may accept it.",
     });
     await expect(assertIssueReviewVerdictActorAllowed(db, {
       issue: seeded.issue,

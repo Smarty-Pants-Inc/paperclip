@@ -8,6 +8,7 @@ import {
   type IssueQueuedCommentQueue,
 } from "@paperclipai/shared";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { withoutSenderCredential } from "./message-credential.js";
 
 export {
   queuedCommentIdsFromRunContext,
@@ -142,7 +143,7 @@ export function buildQueuedCommentQueueSnapshot<TComment extends QueuedCommentQu
     steeringDisposition: facts.steeringDisposition,
     ...(facts.executionWait ? { executionWait: facts.executionWait } : {}),
     entries: facts.comments.map((comment, position) => ({
-      comment: comment as unknown as IssueComment,
+      comment: withoutSenderCredential(comment) as unknown as IssueComment,
       position,
       canEdit: facts.actorType === "user" && comment.authorUserId === facts.actorId,
       canDiscard: facts.actorType === "user" &&

@@ -107,6 +107,7 @@ import {
   tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { messageCredentialOf } from "../services/message-credential.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
@@ -851,6 +852,7 @@ export function headlessChannelsSchemasRoutes(
             schemaBlocks: validatedBlocks,
             noSync: Boolean(b.internal),
             clientRequestId,
+            senderCredential: targetIssue.conversationAgentId ? messageCredentialOf(req.actor) : null,
             createdAt: now,
             updatedAt: now,
           })
@@ -1278,6 +1280,9 @@ export function headlessChannelsSchemasRoutes(
               identifier: locked.identifier,
               status: saved!.status,
               previousStatus: locked.status,
+              // Name the words that changed, as the ordinary update does (person-decided-since.ts reads them).
+              ...(updates.title !== undefined ? { title: updates.title } : {}),
+              ...(updates.description !== undefined ? { description: updates.description } : {}),
             },
           },
           publications,

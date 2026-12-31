@@ -1,5 +1,5 @@
 import type { AskUserQuestionsResult } from "@paperclipai/shared";
-import { trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
+import { titleOnOneLine, trimMessageBody } from "@paperclipai/adapter-utils/server-utils";
 import { REQUIRED_QUALITY_REVIEW_GUIDANCE, requiredQualityReview } from "../required-quality-review.js";
 import { AGENT_CHAT_DIRECTIVE, CONFERENCE_ROOM_CHAT_DIRECTIVE, COORDINATOR_CHAT_HANDOFF_DIRECTIVE, RESPONSIBILITIES_CHAT_DIRECTIVE, RESPONSIBILITIES_OFF_CHAT_DIRECTIVE, STATUS_CARDS_CHAT_DIRECTIVE } from "../agent-conversations.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
@@ -472,7 +472,7 @@ export function buildPaperclipTaskMarkdown(input: {
       const label = ancestor.identifier || ancestor.id;
       const status = ancestor.status ? ` (${ancestor.status})` : "";
       const priority = ancestor.priority ? ` [${ancestor.priority}]` : "";
-      const title = ancestor.title ? ` ${ancestor.title}` : "";
+      const title = ancestor.title ? ` ${titleOnOneLine(ancestor.title)}` : "";
       lines.push(
         `- ${index === 0 ? "Parent" : `Ancestor ${index + 1}`}: ${label}${title}${status}${priority}`,
       );

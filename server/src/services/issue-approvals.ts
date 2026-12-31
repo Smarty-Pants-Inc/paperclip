@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { approvals, issueApprovals, issues } from "@paperclipai/db";
 import { notFound, unprocessable } from "../errors.js";
 import { redactEventPayload } from "../redaction.js";
+import { endApprovalRecord } from "./owner-answer-record.js";
 
 interface LinkActor {
   agentId?: string | null;
@@ -55,6 +56,16 @@ export function issueApprovalService(db: Db) {
     }
 
     return { issue, approval };
+  }
+
+  /**
+   * One link added to or taken from an approval that exists, under the approval's row lock. If a link really changed, the
+   * record of whose approval it is ends with it, also when the change is taken back later (owner-answer-record.ts).
+   */
+  async function changeLinks(tx: Db, companyId: string, approvalId: string, change: () => Promise<Array<{ issueId: string }>>) {
+    const approval = and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId));
+    await tx.select({ id: approvals.id }).from(approvals).where(approval).for("update");
+    if ((await change()).length > 0) await endApprovalRecord(tx, companyId, approvalId);
   }
 
   return {
@@ -143,7 +154,7 @@ export function issueApprovalService(db: Db) {
     link: async (issueId: string, approvalId: string, actor?: LinkActor) => {
       const { issue } = await assertIssueAndApprovalSameCompany(issueId, approvalId);
 
-      await writeApprovalChange(db, issue.companyId, tx => tx
+      await writeApprovalChange(db, issue.companyId, tx => changeLinks(tx, issue.companyId, approvalId, () => tx
         .insert(issueApprovals)
         .values({
           companyId: issue.companyId,
@@ -152,7 +163,8 @@ export function issueApprovalService(db: Db) {
           linkedByAgentId: actor?.agentId ?? null,
           linkedByUserId: actor?.userId ?? null,
         })
-        .onConflictDoNothing(), { issueIds: [issueId] });
+        .onConflictDoNothing()
+        .returning({ issueId: issueApprovals.issueId })), { issueIds: [issueId] });
 
       return db
         .select()
@@ -163,9 +175,10 @@ export function issueApprovalService(db: Db) {
 
     unlink: async (issueId: string, approvalId: string) => {
       const { issue } = await assertIssueAndApprovalSameCompany(issueId, approvalId);
-      await writeApprovalChange(db, issue.companyId, tx => tx
+      await writeApprovalChange(db, issue.companyId, tx => changeLinks(tx, issue.companyId, approvalId, () => tx
         .delete(issueApprovals)
-        .where(and(eq(issueApprovals.issueId, issueId), eq(issueApprovals.approvalId, approvalId))), { issueIds: [issueId] });
+        .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issueId), eq(issueApprovals.approvalId, approvalId)))
+        .returning({ issueId: issueApprovals.issueId })), { issueIds: [issueId] });
     },
 
     linkManyForApproval: async (approvalId: string, issueIds: string[], actor?: LinkActor) => {

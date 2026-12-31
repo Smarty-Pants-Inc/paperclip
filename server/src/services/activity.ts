@@ -563,6 +563,15 @@ export function activityService(db: Db) {
       // task; like case rows, they are not company activity.
       ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`] : []),
     ];
+    // Fork: one press of Stop is one line. What became of the press says more than the press.
+    if (!filters.entityType || ["heartbeat_run", "chat_action"].includes(filters.entityType)) {
+      conditions.push(sql<boolean>`case when ${activityLog.action} in ('heartbeat.stop_requested', 'chat.stop_requested') then not exists (
+        select 1 from activity_log outcome where outcome.company_id = ${activityLog.companyId}
+          and outcome.entity_type = ${activityLog.entityType} and outcome.entity_id = ${activityLog.entityId}
+          and outcome.action in ('heartbeat.cancelled', 'chat.slack_session_stopped', 'chat.slack_session_stop_filtered')
+          and outcome.actor_type = ${activityLog.actorType} and outcome.actor_id = ${activityLog.actorId}
+          and outcome.created_at >= ${activityLog.createdAt}) else true end`);
+    }
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
     if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));

@@ -200,7 +200,7 @@ export function responsibilityAutomationRoutes(
         action: "issue.created",
         entityType: "issue",
         entityId: issue.id,
-        details: { title: issue.title, identifier: issue.identifier, sourceIssueId: source.id },
+        details: { title: issue.title, identifier: issue.identifier, status: issue.status, sourceIssueId: source.id },
       });
       await log(req, {
         companyId: source.companyId,

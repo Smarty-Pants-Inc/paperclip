@@ -13,7 +13,9 @@ export function CoordinatorDecisionReceipt({ item, onOpen, userLabelMap, showTim
   /** Names the person a different person answered for ("for @dotta"; PAP-749 plan §6). */
   userLabelMap?: ReadonlyMap<string, string> | null;
 }) {
-  const handledFor = item.handledForUserId ? userLabelMap?.get(item.handledForUserId) ?? "someone else" : null;
+  // The headline already names the person an agent answered for ("Answered by <agent>, for <person>").
+  const handledFor = item.handledForUserId && !(item.resolvedForUserId && item.resolvedByAgentId)
+    ? userLabelMap?.get(item.handledForUserId) ?? "someone else" : null;
   return <NeedsYouAnchor href={item.href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(item.href); } : undefined} data-decision-history-item={item.id} className="coordinator-decision-receipt flex w-full items-center gap-3 rounded-xl border border-border bg-card p-4 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
     <Check className="size-4 shrink-0 text-muted-foreground" aria-hidden />
     <span className={cn("min-w-0 flex-1 space-y-1", ANALYTICS_MASK_CLASS)}>

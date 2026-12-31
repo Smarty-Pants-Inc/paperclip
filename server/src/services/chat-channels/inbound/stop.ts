@@ -8,6 +8,7 @@ import {
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
+import { logActivityAfterCommit } from "../../activity-log.js";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
@@ -247,6 +248,26 @@ export async function stopActiveConversationWork(
         cutoff,
       ),
     );
+
+    // Fork: one entry under the person's name for all that this Stop takes, saved before any run ends (person-acted-on-item.ts).
+    if (activeRuns.length + cancelledWakeups.length + cancelledInbound.length > 0) {
+      await logActivityAfterCommit(tx, {
+        companyId: input.endpoint.companyId,
+        actorType: "user",
+        actorId: authorization.userId,
+        action: "chat.stop_requested",
+        entityType: "chat_conversation",
+        entityId: input.conversationId,
+        issueId: input.issueId,
+        details: {
+          endpointId: input.endpoint.id,
+          provider: input.endpoint.provider,
+          agentId: input.endpoint.assignedAgentId,
+          issueId: input.issueId,
+          runIds: activeRuns.map((run) => run.id),
+        },
+      });
+    }
 
     return {
       authorized: true as const,

@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
-import { issueThreadInteractions } from "@paperclipai/db";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { RequestConfirmationPayload, RequestConfirmationResult } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 
@@ -40,6 +40,20 @@ export function skillImportChangeTargetKey(source: string) {
 
 export function skillsScanProjectsChangeTargetKey() {
   return "skills:scan-projects";
+}
+
+/** Whether `key` names a change this gate guards: every key above, and every old name (legacyTargetKeysFor). */
+function isChangeConsentTargetKey(key: string) {
+  return agentConfigurationChangeTargetId(key) !== null
+    || key === skillsScanProjectsChangeTargetKey()
+    || ["skill:", "skill-slug:", "skill-import:", "reflection-coach:"].some((prefix) => key.startsWith(prefix));
+}
+
+/** A card that asks a person to consent to such a change: the kind and the target that `assertConsented` reads. */
+export function isChangeConsentCard(card: { kind: string; payload?: unknown }) {
+  if (card.kind !== "request_confirmation") return false;
+  const target = (card.payload as { target?: { type?: unknown; key?: unknown } | null } | null | undefined)?.target;
+  return target?.type === "custom" && typeof target.key === "string" && isChangeConsentTargetKey(target.key);
 }
 
 export function touchesAgentProfileChangeConsentFields(patchData: Record<string, unknown>) {
@@ -119,6 +133,53 @@ function expandTargetKeysForLegacyCompatibility(targetKeys: string[]) {
   return [...expanded];
 }
 
+/**
+ * The cards among `rows` that the verified relay answered. For every row, marked or older, the comment that the card's
+ * `result.commentId` names is read again and must pass the relay's own test (confirmation-comment-resolution.ts): a
+ * user's message by the bound person (the card's addressee, else the chat's person) on the same task, written after the
+ * card, not deleted, not quarantined, and written by no agent and no run. A card a person or an agent for a person
+ * resolved is not a relay.
+ */
+async function verifiedRelayInteractionIds(
+  db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
+  companyId: string,
+  rows: Array<{ id: string; issueId: string; createdAt: Date; addresseeUserId: string | null; result: unknown;
+    resolvedByUserId: string | null; resolvedForUserId: string | null }>,
+) {
+  const candidates = rows.flatMap((row) => {
+    const commentId = (row.result as { commentId?: unknown } | null)?.commentId;
+    return typeof commentId === "string" && commentId.length > 0 && !row.resolvedByUserId && !row.resolvedForUserId
+      ? [{ ...row, commentId }] : [];
+  });
+  if (candidates.length === 0) return new Set<string>();
+  const [comments, chats] = await Promise.all([
+    db.select({
+      id: issueComments.id, issueId: issueComments.issueId, authorType: issueComments.authorType,
+      authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId,
+      createdByRunId: issueComments.createdByRunId, deletedAt: issueComments.deletedAt,
+      sourceTrust: issueComments.sourceTrust, createdAt: issueComments.createdAt,
+    }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+      inArray(issueComments.id, candidates.map((row) => row.commentId)))),
+    db.select({ id: issues.id, conversationUserId: issues.conversationUserId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, candidates.map((row) => row.issueId)))),
+  ]);
+  const commentById = new Map(comments.map((comment) => [comment.id, comment]));
+  const chatPerson = new Map(chats.map((chat) => [chat.id, chat.conversationUserId]));
+  const ids = new Set<string>();
+  for (const card of candidates) {
+    const comment = commentById.get(card.commentId);
+    const boundUserId = card.addresseeUserId ?? chatPerson.get(card.issueId) ?? null;
+    if (!comment || !boundUserId) continue;
+    const quarantined = (comment.sourceTrust as { disposition?: unknown } | null)?.disposition === "quarantined";
+    if (comment.issueId === card.issueId && comment.authorType === "user" && comment.authorUserId === boundUserId
+      && !comment.authorAgentId && !comment.createdByRunId && !comment.deletedAt && !quarantined
+      && comment.createdAt >= card.createdAt) {
+      ids.add(card.id);
+    }
+  }
+  return ids;
+}
+
 export function changeConsentGateService(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0]) {
   return {
     assertConsented: async (input: {
@@ -157,6 +218,12 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
           sourceRunId: issueThreadInteractions.sourceRunId,
           payload: issueThreadInteractions.payload,
           result: issueThreadInteractions.result,
+          resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+          resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+          resolvedForUserId: issueThreadInteractions.resolvedForUserId,
+          issueId: issueThreadInteractions.issueId,
+          createdAt: issueThreadInteractions.createdAt,
+          addresseeUserId: issueThreadInteractions.addresseeUserId,
         })
         .from(issueThreadInteractions)
         .where(and(
@@ -169,9 +236,15 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
         .orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.createdAt))
         .limit(10);
 
+      // Consent is a person's own answer, or the verified relay of their own reply. An acceptance by any agent, under
+      // any policy (including a person's own primary agent answering for them), is not consent. This holds for
+      // every row, old rows too.
+      const relayedIds = await verifiedRelayInteractionIds(db, input.companyId, rows);
       const accepted = rows.find((row) => {
         const payload = row.payload as RequestConfirmationPayload;
         const result = row.result as RequestConfirmationResult | null;
+        const personAnswered = Boolean(row.resolvedByUserId) && !row.resolvedByAgentId && !row.resolvedForUserId;
+        if (!personAnswered && !relayedIds.has(row.id)) return false;
         return payload.target?.type === "custom"
           && queryTargetKeys.includes(payload.target.key)
           && result?.outcome === "accepted"

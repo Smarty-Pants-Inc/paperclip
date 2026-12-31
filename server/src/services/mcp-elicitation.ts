@@ -42,9 +42,18 @@ function text(value: unknown): string | undefined {
  * Provider text is shown as plain words. Links in a form are not clickable
  * (spec: Safe URL Handling), and secrets that slipped in are redacted.
  */
+/**
+ * The keys of the cards an app's question becomes. Each names the gateway row that keeps the form: a question round
+ * (`tool_mcp_elicitations`), an MCP Task's record (`tool_mcp_tasks`), or a recorded tool call (`tool_invocations`).
+ */
+export const MCP_ELICITATION_ROUND_CARD_KEY_PREFIX = "mcp-elicit:";
+export const MCP_TASK_INPUT_CARD_KEY_PREFIX = "mcp-task-input:";
+export const MCP_RECORDED_CALL_CARD_KEY_PREFIX = "mcp-elicitation:";
+
 /** True for a card made from an app's question (direct or MCP Task), by its idempotency key. */
 export function isAppQuestionCardKey(key: string | null | undefined): boolean {
-  return typeof key === "string" && (key.startsWith("mcp-elicit:") || key.startsWith("mcp-task-input:") || key.startsWith("mcp-elicitation:"));
+  return typeof key === "string" && (key.startsWith(MCP_ELICITATION_ROUND_CARD_KEY_PREFIX)
+    || key.startsWith(MCP_TASK_INPUT_CARD_KEY_PREFIX) || key.startsWith(MCP_RECORDED_CALL_CARD_KEY_PREFIX));
 }
 
 export function elicitationPlainText(value: string, max: number): string {

@@ -66,7 +66,9 @@ export type AttentionHandledSourceKind = Extract<
 /** The card a person is about to act on, and who it is for right now. */
 export type AttentionHandledFor = {
   userId: string;
-  actorUserId: string;
+  /** The person who acted; null when the person's own primary agent answered for them (actorAgentId). */
+  actorUserId: string | null;
+  actorAgentId?: string | null;
   sourceKind: AttentionHandledSourceKind;
   sourceId: string;
   issueId: string | null;
@@ -89,6 +91,8 @@ export async function resolveAttentionCardAudience(
   companyId: string,
   source: { sourceKind: AttentionHandledSourceKind; sourceId: string },
   now = Date.now(),
+  /** `fresh` reads the audience before any stale or unowned escalation (who the card is for, not who it reached). */
+  options: { fresh?: boolean } = {},
 ): Promise<{ audience: AttentionAudience; issueId: string | null; title: string | null } | null> {
   let input: AttentionAudienceInput;
   let title: string | null;
@@ -186,6 +190,7 @@ export async function resolveAttentionCardAudience(
     budgetOwnerUserId: config.budgetOwnerUserId,
   };
   const ctx = input.issueId ? contexts.get(input.issueId) ?? null : null;
+  if (options.fresh) return { audience: resolveAttentionAudience(input, ctx, companyConfig), issueId: input.issueId, title };
   const audience = escalateStaleAudience({
     audience: resolveAttentionAudience(input, ctx, companyConfig),
     since,
@@ -229,6 +234,37 @@ export async function attentionHandledFor(
   }
 }
 
+export const OWNER_RECEIPT_LOOKUP_FAILED = "owner_agent_receipt_lookup_failed";
+
+/**
+ * The receipt of an answer that a person's own primary agent gave for them (their switch on). The card was already
+ * checked to be theirs; the receipt names the agent, and the For you feed lists it as "Answered by <agent>, for you".
+ */
+export async function ownerPrimaryAgentHandledFor(
+  db: Db,
+  companyId: string,
+  source: { sourceKind: AttentionHandledSourceKind; sourceId: string },
+  answer: { agentId: string; forUserId: string },
+): Promise<AttentionHandledFor> {
+  let card: Awaited<ReturnType<typeof resolveAttentionCardAudience>> = null;
+  try {
+    card = await resolveAttentionCardAudience(db, companyId, source, Date.now(), { fresh: true });
+  } catch {
+    // A fixed message and code only: an error's message or stack (a failed query's text and its values) never
+    // reaches the log from this path.
+    logger.warn({ code: OWNER_RECEIPT_LOOKUP_FAILED, companyId, ...source }, "owner agent receipt lookup failed");
+  }
+  return {
+    userId: answer.forUserId,
+    actorUserId: null,
+    actorAgentId: answer.agentId,
+    sourceKind: source.sourceKind,
+    sourceId: source.sourceId,
+    issueId: card?.issueId ?? null,
+    title: card?.title ?? null,
+  };
+}
+
 /** Spread into the action's activity `details`. Empty when there is no other person. */
 export function attentionHandledDetails(
   handledFor: AttentionHandledFor | null | undefined,
@@ -245,6 +281,7 @@ export function attentionHandledDetails(
       issueId: handledFor.issueId,
       title: handledFor.title,
       actorUserId: handledFor.actorUserId,
+      ...(handledFor.actorAgentId ? { actorAgentId: handledFor.actorAgentId } : {}),
       ...(extra.reason?.trim() ? { reason: extra.reason.trim() } : {}),
       ...(extra.transferredToUserId ? { transferredToUserId: extra.transferredToUserId } : {}),
     },
@@ -269,9 +306,11 @@ export function readAttentionHandledDetails(details: unknown): AttentionHandledD
   const sourceKind = readString(record.sourceKind);
   const sourceId = readString(record.sourceId);
   const actorUserId = readString(record.actorUserId);
+  const actorAgentId = readString(record.actorAgentId);
   if (!outcome || !(ATTENTION_RECEIPT_OUTCOMES as readonly string[]).includes(outcome)) return null;
   if (!sourceKind || !(ATTENTION_SOURCE_KINDS as readonly string[]).includes(sourceKind)) return null;
-  if (!sourceId || !actorUserId) return null;
+  // A person acted, or the person's own primary agent answered for them; never neither.
+  if (!sourceId || (!actorUserId && !actorAgentId)) return null;
   return {
     outcome: outcome as AttentionReceiptOutcome,
     sourceKind: sourceKind as AttentionSourceKind,
@@ -279,6 +318,7 @@ export function readAttentionHandledDetails(details: unknown): AttentionHandledD
     issueId: readString(record.issueId),
     title: readString(record.title),
     actorUserId,
+    ...(actorAgentId ? { actorAgentId } : {}),
     reason: readString(record.reason),
     transferredToUserId: readString(record.transferredToUserId),
   };
@@ -334,6 +374,12 @@ export function attentionReceiptService(db: Db) {
         issueIds.length > 0 ? issueReadSqlCondition(db, options.actor) : Promise.resolve(null),
         approvalIds.length > 0 ? approvalReadSqlCondition(db, options.actor) : Promise.resolve(null),
       ]);
+      const actorAgentIds = [...new Set(candidates.map((candidate) => candidate.receipt.actorAgentId)
+        .filter((id): id is string => Boolean(id)))];
+      const agentNames = new Map((actorAgentIds.length > 0
+        ? await db.select({ id: agents.id, name: agents.name }).from(agents)
+          .where(and(eq(agents.companyId, companyId), inArray(agents.id, actorAgentIds)))
+        : []).map((row) => [row.id, row.name]));
       const [dismissedRows, issueRows, company, approvalRows] = await Promise.all([
         db
           .select({ itemKey: inboxDismissals.itemKey })
@@ -377,6 +423,8 @@ export function attentionReceiptService(db: Db) {
           title: receipt.title,
           reason: receipt.reason ?? null,
           actorUserId: receipt.actorUserId,
+          actorAgentId: receipt.actorAgentId ?? null,
+          actorAgentName: receipt.actorAgentId ? agentNames.get(receipt.actorAgentId) ?? null : null,
           transferredToUserId: receipt.transferredToUserId ?? null,
           issue: issueRow && issueHref
             ? { id: issueRow.id, identifier: issueRow.identifier, title: issueRow.title, href: issueHref }

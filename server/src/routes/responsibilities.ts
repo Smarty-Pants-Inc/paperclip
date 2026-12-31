@@ -744,7 +744,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
       action: "issue.created",
       entityType: "issue",
       entityId: issue.id,
-      details: { title: issue.title, identifier: issue.identifier },
+      details: { title: issue.title, identifier: issue.identifier, status: issue.status },
     });
     await logMutation(req, row.companyId, "responsibility.delegated", row.id, {
       issueId: issue.id,

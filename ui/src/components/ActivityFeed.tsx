@@ -58,6 +58,7 @@ const ACTION_TIER: Record<string, EventTier> = {
   "issue.comment_added": 2,
   "issue.commented": 2,
   "heartbeat.invoked": 2,
+  "heartbeat.stop_requested": 2,
   "heartbeat.cancelled": 2,
   "agent.paused": 2,
   "agent.resumed": 2,

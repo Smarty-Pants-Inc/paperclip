@@ -42,6 +42,7 @@ import { logger } from "../../../middleware/logger.js";
 
 import {
   logActivity,
+  logActivityAfterCommit,
 } from "../../activity-log.js";
 
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
@@ -401,6 +402,7 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
         code: string,
         actorUserId: string | null,
         targetKind: "run" | "wakeup" | "none",
+        stoppedRunId = payload.target?.kind === "run" ? payload.target.id : null,
       ): Promise<StopClaim> => {
         await notifyChatActionWork(tx, "slack_session_stop");
         await tx
@@ -429,6 +431,9 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
             conversationId: current.conversationId,
             eventTimestamp: payload.eventTimestamp,
             targetKind,
+            // Fork: what the person stopped (person-acted-on-item.ts).
+            issueId: payload.issueId,
+            runId: stoppedRunId,
             resultCode: code,
           },
         });
@@ -694,6 +699,7 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
           "slack_session_stop_target_superseded",
           authorization.userId,
           payload.target.kind,
+          runId,
         );
       }
       if (run.status === "cancelled") {
@@ -701,6 +707,7 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
           "slack_session_stop_cancelled",
           authorization.userId,
           "run",
+          run.id,
         );
       }
       if (
@@ -711,6 +718,7 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
           "slack_session_stop_target_superseded",
           authorization.userId,
           "run",
+          run.id,
         );
       }
       await notifyChatActionWork(tx, "slack_session_stop");
@@ -726,6 +734,19 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
           updatedAt: now,
         })
         .where(eq(chatActions.id, current.id));
+      // Fork: the press itself, once, before the run is reached: a cancellation can take long, wait for another try, or fail for good.
+      if (previousAttempts === 0) {
+        await logActivityAfterCommit(tx, {
+          companyId: current.companyId,
+          actorType: "user",
+          actorId: authorization.userId,
+          action: "chat.stop_requested",
+          entityType: "chat_action",
+          entityId: current.id,
+          issueId: issue.id,
+          details: { endpointId: current.endpointId, conversationId: current.conversationId, issueId: issue.id, runId: run.id },
+        });
+      }
       return {
         kind: "cancel_run",
         runId: run.id,
@@ -801,6 +822,8 @@ export function createSlackSessionStop(db: Db, options: SlackSessionStopOptions)
             conversationId: action.conversationId,
             eventTimestamp: payload.eventTimestamp,
             targetKind: "run",
+            issueId: payload.issueId,
+            runId: claim.runId,
             resultCode: cancellationWon
               ? "slack_session_stop_cancelled"
               : "slack_session_stop_target_superseded",

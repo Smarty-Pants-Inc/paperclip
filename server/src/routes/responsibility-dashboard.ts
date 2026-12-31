@@ -172,7 +172,7 @@ export function responsibilityDashboardRoutes(db: Db, opts: { heartbeat?: IssueA
         action: "issue.created",
         entityType: "issue",
         entityId: issue.id,
-        details: { title: issue.title, identifier: issue.identifier, ownerUserId },
+        details: { title: issue.title, identifier: issue.identifier, status: issue.status, ownerUserId },
       });
       await log(req, {
         companyId,
