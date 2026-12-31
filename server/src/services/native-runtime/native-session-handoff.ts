@@ -11,7 +11,7 @@ import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { takenBackByStop } from "../person-stop-result.js";
 import { describeForgottenTurns } from "./forgotten-turns.fork.js";
-import { earlierConversationNotice, type ConversationRecipient } from "./earlier-conversation.fork.js";
+import { earlierConversationNotice, noEarlierConversation, type ConversationRecipient } from "./earlier-conversation.fork.js";
 import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_HANDOFF } from "./unsaved-last-turn.fork.js";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -97,14 +97,14 @@ export async function buildNativeSessionHandoff(input: {
     executionPolicy: issues.executionPolicy, conversationAgentId: issues.conversationAgentId, originKind: issues.originKind,
     generation: issues.conversationSessionGeneration, boundaryId: issues.conversationBoundaryCommentId,
   }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId))).limit(1);
-  if (!issue || (issue.conversationAgentId && issue.conversationAgentId !== agentId)) return null;
+  if (!issue || (issue.conversationAgentId && issue.conversationAgentId !== agentId)) return noEarlierConversation(recipient, "ineligible");
   const [boundary] = issue.boundaryId ? await db.select({ id: issueComments.id, createdAt: issueComments.createdAt })
     .from(issueComments).where(and(eq(issueComments.id, issue.boundaryId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId))).limit(1) : [];
   // An invalid reset boundary must never expose the earlier conversation.
-  if (issue.boundaryId && !boundary) return null;
+  if (issue.boundaryId && !boundary) return noEarlierConversation(recipient, "reset");
   const [cutoff] = input.throughCommentId ? await db.select({ id: issueComments.id, createdAt: issueComments.createdAt })
     .from(issueComments).where(and(eq(issueComments.id, input.throughCommentId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId))).limit(1) : [];
-  if (input.throughCommentId && !cutoff) return null;
+  if (input.throughCommentId && !cutoff) return noEarlierConversation(recipient, "unreadable");
   const afterBoundary = (date: typeof issueComments.createdAt | typeof issueThreadInteractions.createdAt | typeof heartbeatRuns.createdAt | typeof issueDocuments.createdAt) =>
     boundary ? sql`${date} > ${boundary.createdAt.toISOString()}::timestamptz` : undefined;
   const commentFields = {

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, workspaceOperations } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { getStorageService } from "../storage/index.js";
 import { persistNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
@@ -21,6 +22,7 @@ import { recoverRetainedWorkspace } from "./workspace-recovery.js";
 
 const targets = new Map<string, AdapterSandboxExecutionTarget>();
 const notice = "The earlier conversation in ";
+const fileEvent = "earlier conversation file";
 const token = 'old-"quoted"-secret', env = "environment-value-known-only-to-the-old-turn";
 const hash = (id: string) => createHash("sha256").update(id).digest("hex");
 
@@ -177,8 +179,12 @@ describe("a fresh conversation after retained workspace recovery", () => {
       status: "running", runtimeMode: "native", driverKind: "pi_rpc", nativeSessionId: randomUUID(), startedAt: new Date(), contextSnapshot: context }).returning();
     const load = createNativeSessionHandoffLoader({ db, companyId, agentId, issueId, responsibleUserId, before: next!.createdAt, excludeCommentIds: [comment!.id] });
     let cleanup = async () => {};
-    const prompt = await load({ runId, context, target, onCleanup: (remove: () => Promise<void>) => { cleanup = remove; } });
-    return { prompt: prompt ?? "", file: join(tmp, "paperclip-earlier", `${f.runId}.jsonl`), remoteCwd, target, runId, cleanup };
+    const info = vi.spyOn(logger, "info");
+    try {
+      const prompt = await load({ runId, context, target, onCleanup: (remove: () => Promise<void>) => { cleanup = remove; } });
+      const logs = info.mock.calls.filter(([, message]) => message === fileEvent);
+      return { prompt: prompt ?? "", file: join(tmp, "paperclip-earlier", `${f.runId}.jsonl`), remoteCwd, target, runId, cleanup, logs };
+    } finally { info.mockRestore(); }
   }
 
   it("keeps the letter out of an unfiltered archive restored for someone else after a second stop", async () => {
@@ -202,9 +208,17 @@ describe("a fresh conversation after retained workspace recovery", () => {
     expect(archive.includes("sent receipt violet")).toBe(false);
   });
 
+  it("counts a helper once without logging the reader or the file name", async () => {
+    const f = await answered();
+    const next = await fresh({ ...f, target: { ...f.target, runnerTask: async () => null } });
+    expect(next.prompt).not.toContain(notice);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "helper" }, fileEvent]]);
+  });
+
   it("offers no file when the sandbox temporary directory is inside the workspace", async () => {
     const next = await fresh(await answered(), { tmpInWorkspace: true });
     expect(next.prompt).not.toContain(notice);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "unreadable" }, fileEvent]]);
     await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -267,6 +281,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     expect(next.prompt).not.toMatch(/mid-turn|indigo|part.*missing/i);
     expect((await stat(dirname(next.file))).mode & 0o777).toBe(0o700);
     expect((await stat(next.file)).mode & 0o777).toBe(0o600);
+    expect(next.logs).toEqual([[{ runId: next.runId, bytes: (await stat(next.file)).size, ms: expect.any(Number) }, fileEvent]]);
     const text = await readFile(next.file, "utf8");
     expect(text).toContain("sent receipt indigo");
     expect(text).toContain("I sent the receipt.");
@@ -282,6 +297,9 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const f = await answered(fault), next = await fresh(f, { person: fault === "person" ? "other" : undefined,
       author: fault === "author" ? "other" : undefined, restricted: fault === "restricted" });
     expect(next.prompt).not.toContain(notice);
+    const reasons: Record<string, string> = { person: "other_person", author: "other_person", reset: "reset", generation: "reset",
+      superseded: "no_save", digest: "unreadable" };
+    if (reasons[fault]) expect(next.logs).toEqual([[{ runId: next.runId, reason: reasons[fault] }, fileEvent]]);
     await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -296,6 +314,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     try {
       const next = await fresh(f);
       expect(next.prompt).not.toContain(notice);
+      expect(next.logs).toEqual([[{ runId: next.runId, reason: "too_slow" }, fileEvent]]);
       await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
     } finally { timer.mockRestore(); }
   });
@@ -446,6 +465,8 @@ describe("a fresh conversation after retained workspace recovery", () => {
       expect(f.outcome).toBe(outcome);
       const next = await fresh(f);
       expect(next.prompt).not.toContain(notice);
+      const reason = outcome === "large" ? "too_big" : outcome === "missing" ? "no_save" : "unreadable";
+      expect(next.logs).toEqual([[{ runId: next.runId, reason }, fileEvent]]);
       await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
     });
 });
