@@ -23,7 +23,7 @@ import {
   principalPermissionGrants,
   projects as projectsTable,
 } from "@paperclipai/db";
-import { eq, and, like, desc, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
+import { eq, and, like, desc, getTableColumns, inArray, sql, isNull, isNotNull, gt, lte } from "drizzle-orm";
 import type {
   HostServices,
   Company,
@@ -84,6 +84,7 @@ import {
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { logActivity } from "./activity-log.js";
+import { activityColumns } from "./activity-issue-queries.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -3616,13 +3617,15 @@ export function buildHostServices(
           params.entityId ? eq(activityLog.entityId, params.entityId) : undefined,
           decisionFilter ? authorizationAuditDecisionCondition(decisionFilter) : undefined,
         ].filter((condition): condition is NonNullable<typeof condition> => Boolean(condition));
-        const rows = await db
-          .select()
+        const page = db
+          .select(getTableColumns(activityLog))
           .from(activityLog)
           .where(and(...conditions))
           .orderBy(desc(activityLog.createdAt))
           .limit(limit)
-          .offset(offset);
+          .offset(offset)
+          .as("activity_log");
+        const rows = await db.select(activityColumns).from(page).orderBy(desc(page.createdAt));
         return rows.map((row) => ({
           ...row,
           details: row.details && typeof row.details === "object"
