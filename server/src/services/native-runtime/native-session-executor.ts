@@ -18,8 +18,7 @@ import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
-import { createNativeRunnerLossObservation, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
-import { agentProgramEndedMessage, createAgentProgramEndObservation } from "./agent-program-ended.fork.js";
+import { createNativeRunnerLossObservation, nativePiTurnFailureMessage, nativeRunnerLostTurnMessage, storeNativeTurnLoss } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -17085,7 +17084,6 @@ async function executePaperclipNativeSessionAttempt(
   const ownRunDiagnosticLease = ownDiagnosticLease;
   // Fork: a Runner lost in the middle of the turn is named, with its open tool call, in the failed turn and its continuation.
   const runnerLoss = createNativeRunnerLossObservation();
-  const programEnd = createAgentProgramEndObservation();
   ownDiagnosticLease = lease => {
     attemptDiagnosticLeases.push(lease);
     lease.onRunnerReplaced(runnerLoss.runnerReplaced);
@@ -18746,7 +18744,6 @@ async function executePaperclipNativeSessionAttempt(
           });
         }
         runnerLoss.observe(event);
-        programEnd.observe(event);
         await observeAccountingEvent(event);
         await toolTrace.observe(event);
         if (event.eventType === "item.completed" &&
@@ -19025,7 +19022,6 @@ async function executePaperclipNativeSessionAttempt(
         await input.onPersistedNativeLog?.(cursor, formatNativeRunLogEvent(event));
         if (!firstTokenRecorded) observeDeliverableText(event);
         runnerLoss.observe(event);
-        programEnd.observe(event);
         await observeAccountingEvent(event);
         await liveQuestions.observe(event);
         await projectSessionGoalEvent(event);
@@ -20488,7 +20484,8 @@ async function executePaperclipNativeSessionAttempt(
             },
             describeTurnLoss: () => {
               const lost = runnerLoss.evidence();
-              return lost ? nativeRunnerLostTurnMessage(lost) : null;
+              if (lost) return nativeRunnerLostTurnMessage(lost);
+              return input.execution.provider.kind === "pi_rpc" ? nativePiTurnFailureMessage(runnerLoss.piDriverLoss()) : null;
             },
             // As a send gives them: masked.
             getUnreadSteeredMessages: async () => {
@@ -21509,11 +21506,10 @@ async function executePaperclipNativeSessionAttempt(
       const now = new Date();
       const sandboxDiskFullObserved = attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
       const runnerLost = sandboxDiskFullObserved ? null : runnerLoss.evidence(error);
-      if (runnerLost) await input.db.update(heartbeatRuns).set({
-        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ nativeRunnerLost: runnerLost })}::jsonb`,
-      }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-        eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`))
-        .catch(() => undefined);
+      const driverLost = !sandboxDiskFullObserved && !runnerLost && input.execution.provider.kind === "pi_rpc"
+        && error instanceof NativeProviderTerminalFailure && error.providerCode === "provider_turn_lost_on_restore"
+        ? runnerLoss.piDriverLoss() : null;
+      await storeNativeTurnLoss(input.db, input.execution.binding, { runnerLost, piTurnFailure: driverLost });
       // Ours: the Runner can die on a full disk after the run's result was accepted (its process exit names ENOSPC and
       // its restored turn fails with no provider cause). Such a failure is finalized from the accepted result, not from
       // this error, so mark the run for that finalizer to name the full disk (native-run-finalizer.ts).
@@ -22830,15 +22826,19 @@ async function executePaperclipNativeSessionAttempt(
     && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
   const runnerLost = !sandboxDiskFull && terminalFailureOutcome.errorMessage !== null && !terminalFailureOutcome.errorCode
     ? runnerLoss.evidence() : null;
-  // Fork: the turn failed and names no cause, but the agent's program had ended in it. Any cause that is known keeps the word.
-  const programEnded = !runnerLost && !sandboxDiskFull && terminal.runTerminalState === "failed" && !terminalFailureOutcome.errorCode
-    && !providerExplanation && !explainNativeTurnFailure(unclassifiedTurnFailure) ? programEnd.evidence() : null;
+  // Fork: only a failed Pi turn, not Stop or another terminal, and never instead of a classified failure.
+  const piTurnFailure = input.execution.provider.kind === "pi_rpc" && terminal.runTerminalState === "failed"
+    && terminal.turnTerminalState === "failed" && !sandboxDiskFull && !runnerLost && !providerExplanation
+    && !unclassifiedTurnFailure && !terminalFailureOutcome.errorCode ? runnerLoss.piTurnFailure(native.turnId) : null;
+  // Fork: the save of the work folder comes next. When it fails, the run is settled later from its record, without this result.
+  await storeNativeTurnLoss(input.db, input.execution.binding, { runnerLost, piTurnFailure });
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
     timedOut: false,
     errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE
-      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost) : programEnded ? agentProgramEndedMessage(programEnded) : terminalFailureOutcome.errorMessage,
+      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost)
+      : nativePiTurnFailureMessage(piTurnFailure) ?? terminalFailureOutcome.errorMessage,
     ...(terminalFailureOutcome.errorCode ? { errorCode: terminalFailureOutcome.errorCode } : {}),
     // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
     // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
@@ -22849,7 +22849,7 @@ async function executePaperclipNativeSessionAttempt(
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
       ...(runnerLost ? { nativeRunnerLost: runnerLost } : {}),
-      ...(programEnded ? { agentProgramEnded: programEnded } : {}),
+      ...(piTurnFailure ? { nativePiTurnFailure: piTurnFailure } : {}),
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
       ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
       ...(acceptedOutcome ? { providerFailureAfterAcceptedResult: {

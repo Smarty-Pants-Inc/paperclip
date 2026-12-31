@@ -2,6 +2,7 @@ import type {
   RunPresentationDecision,
   RunPresentationSource,
 } from "@paperclipai/shared";
+import { withoutPiRetryNote } from "./native-runtime/native-pi-turn-failure.js";
 import { redactNativeReplyText } from "../redaction.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
@@ -10,7 +11,7 @@ export const HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES = 64 * 1024;
 
 /** Operator diagnostics are untrusted provider data, not model handoff prose. */
 export function summarizeRunErrorForModel(error: string | null, terminalFailureCategory?: unknown): string | null {
-  if (terminalFailureCategory == null) return error;
+  if (terminalFailureCategory == null) return withoutPiRetryNote(error);
   const category = typeof terminalFailureCategory === "string"
     && ["connection", "access", "limit", "service", "request", "unknown"].includes(terminalFailureCategory)
     ? terminalFailureCategory

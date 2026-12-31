@@ -9,6 +9,7 @@ import { writeModelAfterRefusal } from "./model-after-refusal.fork.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { recoveredExecutionFailureMetadata } from "./native-run-projection.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
+import { withoutPiRetryNote } from "./native-pi-turn-failure.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
@@ -1065,7 +1066,7 @@ async function materializeDecisionEffect(input: {
           .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
         // Project one diagnostic line, not a stored stderr/stack tail. Reapply
         // redaction because not every writer of run.error is PRP ingestion.
-        const reason = currentRunFailureText(run)?.trim() || failure?.message?.trim();
+        const reason = withoutPiRetryNote(currentRunFailureText(run))?.trim() || failure?.message?.trim();
         retrySummary = reason ? Array.from(redactSensitiveText(reason).split(/\r?\n/)[0]!.trim()).slice(0, 1_500).join("")
           || "The failure reason was not recorded." : "The failure reason was not recorded.";
       } else retrySummary = "The failure reason was not recorded.";

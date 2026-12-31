@@ -18,7 +18,7 @@ import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continua
  * provider refuses the text, and the program goes on. */
 type Cut = "worked" | "nothing" | "killed" | "named" | "refused" | "rejected";
 
-const ENDED = (how: string) => `The agent's program ended in the middle of the turn${how} and wrote no error message. The turn did not finish, so its work may be incomplete.`;
+const ENDED = (how: string) => expect.stringContaining(`Pi, the program that runs the agent, ended in the middle of the turn (${how})`);
 
 describeEmbeddedPostgres("a person's Retry after the server's own second try failed", () => {
   const open = piConversationFixture();
@@ -116,7 +116,7 @@ child.on('exit', code => { if (!leaving) process.exit(code ?? 0); });
     const [first, second] = await t.cutTries(() => t.wake(), ["worked", "worked"]);
     // The case as it was recorded: the second try is the server's own, in the same conversation. Its error was empty, and now names the end.
     expect(second!.contextSnapshot).toMatchObject({ nativeStatusRetry: { cause: "native_run_failed", sourceRunId: first!.id } });
-    expect(second).toMatchObject({ errorCode: "adapter_failed", error: ENDED(" with exit code 1"), nativeSessionId: t.first.nativeSessionId });
+    expect(second).toMatchObject({ errorCode: "adapter_failed", error: ENDED("exit code 1"), nativeSessionId: t.first.nativeSessionId });
     const seen = await t.events(second!.id, ["harness.diagnostic", "turn.failed"]);
     expect(seen.map(event => (event.payload as any)?.prpEvent?.payload).filter(Boolean)).toEqual(expect.arrayContaining([
       expect.objectContaining({ code: "provider_process_exited", exitCode: 1, signal: null }),
@@ -132,10 +132,10 @@ child.on('exit', code => { if (!leaving) process.exit(code ?? 0); });
   realProcessIt("the run says that the agent's program ended, on which signal, and gives way to a cause that is known", async () => {
     const t = await task();
     const [killed, named] = await t.cutTries(() => t.wake(), ["killed", "named"]);
-    expect(killed).toMatchObject({ errorCode: "adapter_failed", error: ENDED(" on signal 9"), resultJson: { agentProgramEnded: { exitCode: null, signal: 9 } } });
+    expect(killed).toMatchObject({ errorCode: "adapter_failed", error: ENDED("SIGKILL"), resultJson: { nativePiTurnFailure: { kind: "ended", reason: "SIGKILL" } } });
     expect(named).toMatchObject({ errorCode: "adapter_failed", resultJson: { providerFailure: { category: "overloaded" } } });
     expect(named!.error).not.toContain("ended in the middle of the turn");
-    expect(named!.resultJson).not.toHaveProperty("agentProgramEnded");
+    expect(named!.resultJson).not.toHaveProperty("nativePiTurnFailure");
   }, 240_000);
 
   realProcessIt("one try that got nothing done doesn't end the conversation, two in a row do", async () => {
