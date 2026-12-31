@@ -1,13 +1,8 @@
 // The log of what agents did, as a list and as a file (services/activity-task-text.ts): an entry about a task that its reader may
 // not open says who did what and when, with the task's number, and none of its words. A written list of cases, through the
 // assembled server with its production sign-in and key checks and PostgreSQL. People, agents, tasks and texts are made up.
-import { once } from "node:events";
-import type { AddressInfo } from "node:net";
-import express from "express";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { errorHandler } from "../middleware/index.js";
-import { activityRoutes } from "../routes/activity.js";
-import { MARK, startClosedTaskLog, wordsIn, type ClosedTaskLog, type Reader } from "./helpers/closed-task-log.js";
+import { asAdministrator, MARK, startClosedTaskLog, wordsIn, type ClosedTaskLog, type Reader } from "./helpers/closed-task-log.js";
 
 type Item = { id: string; action: string; entityType: string; entityId: string; actorId: string | null; createdAt: string; details: Record<string, unknown> | null; entity: { issue: { id: string; identifier: string | null; title: string | null } | null; comment: unknown; document: unknown } };
 const itemsOf = (text: string) => (JSON.parse(text) as { items: Item[] }).items;
@@ -97,16 +92,9 @@ describe("the log of what agents did, for a reader who may open one task and not
   });
 
   it("a server administrator's connected assistant reads as that person, not as the administrator", async () => {
-    let source = "session";
-    const app = express();
-    app.use((req, _res, next) => { req.actor = { type: "board", userId: operator.id, isInstanceAdmin: true, source, companyIds: [w.f.companyId], memberships: [{ companyId: w.f.companyId, membershipRole: "operator", status: "active" }] } as never; next(); });
-    app.use("/api", activityRoutes(w.db));
-    app.use(errorHandler);
-    const http = app.listen(0, "127.0.0.1");
-    await once(http, "listening");
-    try {
-      const read = async (as: string) => { source = as; const answer = await fetch(`http://127.0.0.1:${(http.address() as AddressInfo).port}/api${list}?actorScope=all&limit=200`); return [answer.status, wordsIn(await answer.text(), "closed").length > 0]; };
+    await asAdministrator(w, async get => {
+      const read = async (as: "session" | "mcp_oauth") => { const { status, text } = await get(as, `${list}?actorScope=all&limit=200`); return [status, wordsIn(text, "closed").length > 0]; };
       expect([await read("session"), await read("mcp_oauth")]).toEqual([[200, true], [200, false]]);
-    } finally { http.close(); }
+    });
   });
 });

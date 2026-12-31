@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { eq } from "drizzle-orm";
+import express from "express";
 import { expect, vi } from "vitest";
 import { activityLog, agents, approvals, authUsers, executionWorkspaces, heartbeatRuns, issueApprovals, issueComments, issueDocuments, issues } from "@paperclipai/db";
+import { errorHandler } from "../../middleware/index.js";
+import { activityRoutes } from "../../routes/activity.js";
+import { agentRoutes } from "../../routes/agents.js";
 import { accessService } from "../../services/access.js";
 import { agentService } from "../../services/agents.js";
 import { initializeRunIdentity } from "../../services/run-identity.js";
@@ -95,3 +101,20 @@ export async function startClosedTaskLog() {
   return { db, log, f, task, number, gone, owner, operator, viewer, agent, worker, naming, request, done, close: async () => { await server.close(); vi.unstubAllEnvs(); } };
 }
 export type ClosedTaskLog = Awaited<ReturnType<typeof startClosedTaskLog>>;
+
+/**
+ * A server administrator who may open only the open task as a person: `operator`. Signed in (`session`) he reads as the administrator, through his
+ * connected assistant (`mcp_oauth`) as that person. An assistant has no sign-in over HTTP here, so these routes get the actor that the server gives them.
+ */
+export async function asAdministrator(w: ClosedTaskLog, read: (get: (as: "session" | "mcp_oauth", path: string) => Promise<{ status: number; text: string }>) => Promise<void>) {
+  let source = "session";
+  const app = express();
+  app.use((req, _res, next) => { req.actor = { type: "board", userId: w.operator.id, isInstanceAdmin: true, source, companyIds: [w.f.companyId], memberships: [{ companyId: w.f.companyId, membershipRole: "operator", status: "active" }] } as never; next(); });
+  app.use("/api", activityRoutes(w.db), agentRoutes(w.db));
+  app.use(errorHandler);
+  const http = app.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  try {
+    await read(async (as, path) => { source = as; const answer = await fetch(`http://127.0.0.1:${(http.address() as AddressInfo).port}/api${path}`); return { status: answer.status, text: await answer.text() }; });
+  } finally { http.close(); }
+}

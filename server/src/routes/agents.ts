@@ -186,7 +186,7 @@ import { withStoredContinuationProjection } from "../services/withheld-answers.j
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
-import { unreadableTaskIds, withoutUnreadableGoals } from "./task-reader-gate.fork.js";
+import { readableTasks, unreadableTaskIds, withoutUnreadableGoals } from "./task-reader-gate.fork.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -4954,7 +4954,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         action: "company_scope:read",
         resource: { type: "company", companyId: agent.companyId },
       }),
-      parsedQuery.success ? issueReadSqlCondition(db, req.actor) : Promise.resolve(undefined),
+      parsedQuery.success ? readableTasks(db, req) : Promise.resolve(undefined), // Ours: as the company feed asks.
       parsedQuery.success ? skillAccessService(db).activityCondition(agent.companyId) : Promise.resolve(undefined),
     ]);
     if (!readDecision.allowed) {

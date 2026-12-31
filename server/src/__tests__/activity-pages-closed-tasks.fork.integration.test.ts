@@ -5,7 +5,7 @@
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { projects } from "@paperclipai/db";
-import { startClosedTaskLog, word, wordsIn, type ClosedTaskLog } from "./helpers/closed-task-log.js";
+import { asAdministrator, startClosedTaskLog, word, wordsIn, type ClosedTaskLog } from "./helpers/closed-task-log.js";
 
 type Entry = { action: string; entityType: string; entityId: string; details: Record<string, unknown> | null };
 type Profile = { recentIssues: Array<{ id: string; identifier: string | null; title: string }>; recentActivity: Entry[]; stats: unknown; daily: unknown; topAgents: unknown; topProviders: unknown };
@@ -112,6 +112,19 @@ describe("the pages that show what happened, for a reader who may open one task 
       expect(linked(JSON.stringify(page.recentActivity)).every(task => (task as { title?: string }).title === word("closed", "title"))).toBe(true);
       const counts = ({ stats, daily, topAgents, topProviders }: Profile) => ({ stats, daily, topAgents, topProviders });
       for (const who of READERS) expect(counts((await profile(who)).page), who).toEqual(counts(page));
+    });
+  });
+
+  it("a server administrator's connected assistant gets a full page of the feed: an entry he may not read takes no place in it, and none in the count", async () => {
+    for (const which of ["open", "open", "closed"] as const) await w.log("issue", w.task[which], {}, "place.kept");
+    await asAdministrator(w, async get => {
+      const feed = async (as: "session" | "mcp_oauth", query: string) => (JSON.parse((await get(as, `/companies/${w.f.companyId}/activity?${query}`)).text) as Array<{ entityId: string }>).map(entry => entry.entityId);
+      expect({ administrator: await feed("session", "entityType=issue&limit=2"), assistant: await feed("mcp_oauth", "entityType=issue&limit=2") })
+        .toEqual({ administrator: [w.task.closed, w.task.open], assistant: [w.task.open, w.task.open] });
+      for (const as of ["session", "mcp_oauth"] as const) {
+        const { status, text } = await get(as, `/agents/${w.worker}/activity-summary?since=2020-01-01T00:00:00.000Z&cap=500`);
+        expect({ status, count: (JSON.parse(text) as { count: number }).count }, as).toEqual({ status: 200, count: (await feed(as, `agentId=${w.worker}&limit=500`)).length });
+      }
     });
   });
 });

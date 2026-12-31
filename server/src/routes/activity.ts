@@ -7,7 +7,7 @@ import { activityService, normalizeActivityLimit } from "../services/activity.js
 import { MAX_ISSUE_ACTIVITY_ROWS } from "../services/activity-issue-queries.js";
 import { ISSUE_RUN_PREVIEW_LIMIT } from "../services/heartbeat/run-work-preview.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { taskReader } from "./task-reader-gate.fork.js";
+import { readableTasks, taskReader } from "./task-reader-gate.fork.js";
 import {
   accessService,
   heartbeatService,
@@ -280,7 +280,7 @@ export function activityRoutes(db: Db) {
 
     const entityType = req.query.entityType as string | undefined;
     const [readCondition, skillCondition] = await Promise.all([
-      issueReadSqlCondition(db, req.actor),
+      readableTasks(db, req), // Ours: the same reader chooses the entries and gets their words below, so none is counted and then blanked.
       skillAccessService(db).activityCondition(companyId, entityType),
     ]);
     const filters = {
