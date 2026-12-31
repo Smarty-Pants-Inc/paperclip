@@ -11787,7 +11787,10 @@ export function remoteHarnessBackupExcludeEntries(
       ...CODEX_HOME_REMOTE_BACKUP_EXCLUDED_ENTRIES,
     ];
   }
-  return directory.excludeEntries;
+  // Fork: a sandbox provider's own command keeps its sign-in here, also when an agent runs it as root. Then nobody else can read the
+  // file, and it failed every later save of the conversation. It is never part of one. Not in the profile itself: receipts are bound to that.
+  const piHome = directory.name === "runner" ? /^(.+\/pi-home\/)data\/pnpm$/u.exec(directory.excludeEntries[0] ?? "")?.[1] : undefined;
+  return piHome ? [...directory.excludeEntries, `${piHome}.config/ascii`] : directory.excludeEntries;
 }
 
 function canonicalJson(value: unknown): string {
@@ -27165,7 +27168,7 @@ async function createRunnerdBackendWithinSessionClaim(
       // Every other saved file, byte for byte, and nothing else: provider state, Pi history and Runner files.
       for (const directory of persistenceProfile.directories) {
         const remoteDirectory = remotePersistencePath(directory);
-        if (!remoteDirectory || !await retiredAttachDirectoryMatches({ directory, backupRoot: receipt.backupRoot,
+        if (!remoteDirectory || !await retiredAttachDirectoryMatches({ directory: { ...directory, excludeEntries: remoteHarnessBackupExcludeEntries(directory) }, backupRoot: receipt.backupRoot,
           remoteDirectory, runner: remoteCommandRunner, cut })) return null;
       }
       // At launch: one transaction holds the claim's coordinator row, then the scope's publication lock, recomputes the
@@ -27888,7 +27891,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (handover?.staging && handover.ownerToken === owner?.ownerToken && handover.epoch === currentAuthority) {
                     if (settlement === "settled" && currentHandoverCapture(sessionScopeId) === handover
                       && verified.runnerState.runId === handover.runId && verified.runnerBytes && await tryWarmHandoverCapture({
-                        runner: activeRemoteRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(directory.excludeEntries),
+                        runner: activeRemoteRunner, remote: sourcePath, excludeArgs: archiveExcludeArgs(remoteHarnessBackupExcludeEntries(directory)),
                         staging: handover.staging.root, publishMode: handover.staging.publishMode,
                         target: targetPath, suspendedJournal: verified.runnerBytes,
                         current: () => currentHandoverCapture(sessionScopeId) === handover,

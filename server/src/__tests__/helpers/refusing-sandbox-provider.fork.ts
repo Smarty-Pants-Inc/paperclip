@@ -377,6 +377,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     needs?: (command: string, timeoutMs: number) => number | Promise<number>;
     retryAfterMs?: number;
     reopenRecordedFolder?: boolean;
+    /** Commands run as an ordinary user: a file that its owner closed can't be read. */
+    ordinaryUser?: boolean;
     /** A stop keeps the programs in the box, asleep, and a wake lets them go on. */
     freezes?: boolean;
     /** Hears of each call, from every server, and can hold it. */
@@ -427,7 +429,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
-      `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
+      `--wdns=${cwd ?? HOME}`, "--",
+      ...(provider.ordinaryUser ? ["setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
