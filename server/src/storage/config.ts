@@ -57,6 +57,8 @@ export interface WorkspaceDeltaSaveConfig {
    */
   maxSaves: number;
   maxAgeMs: number;
+  /** With `beside`: whether this server reads each pair back and compares it. */
+  compares: boolean;
 }
 
 export function loadWorkspaceDeltaSaves(env: NodeJS.ProcessEnv = process.env): WorkspaceDeltaSaveConfig {
@@ -71,7 +73,9 @@ export function loadWorkspaceDeltaSaves(env: NodeJS.ProcessEnv = process.env): W
   const companyIds = list("COMPANIES"), repositories = list("REPOSITORIES");
   if (companyIds.some(id => !z.guid().safeParse(id).success)) throw new Error(`${name}_COMPANIES must be comma-separated company UUIDs`);
   if (repositories.some(item => item !== "*" && !/^[^/\s]+\/[^/\s]+$/.test(item))) throw new Error(`${name}_REPOSITORIES must be comma-separated owner/name, or *`);
-  return { mode, companyIds, repositories, maxSaves: whole("MAX_SAVES", 10, 100), maxAgeMs: whole("MAX_HOURS", 24, 47) * 3_600_000 };
+  const compares = env[`${name}_COMPARE`]?.trim() ?? "on";
+  if (compares !== "on" && compares !== "off") throw new Error(`${name}_COMPARE must be on or off`);
+  return { mode, companyIds, repositories, compares: compares === "on", maxSaves: whole("MAX_SAVES", 10, 100), maxAgeMs: whole("MAX_HOURS", 24, 47) * 3_600_000 };
 }
 
 export interface StorageConfig {
