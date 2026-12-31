@@ -158,6 +158,30 @@ describe.skipIf(!support.supported)("a sign-in from a new place", () => {
     expect(await server.db.select().from(signInNotices).where(eq(signInNotices.userId, ida.id))).toEqual([]);
   }, 60_000);
 
+  it("lets a sign-in and an open page go on when its own tables are locked", async () => {
+    const lea = await person("member", "Lea");
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let locked!: () => void;
+    const ready = new Promise<void>(resolve => { locked = resolve; });
+    const lock = server.db.transaction(async tx => {
+      await tx.execute(sql`lock table sign_in_places, sign_in_notices in access exclusive mode`);
+      locked();
+      await held;
+    });
+    await ready;
+    const began = Date.now();
+    try {
+      const from = await signIn(lea, browser(), "203.0.113.80");
+      for (const name of from.cookies.keys()) if (name.endsWith("known_browser")) from.cookies.delete(name);
+      expect((await send(from, "GET", "/api/auth/get-session", { address: "203.0.113.80" })).status).toBe(200);
+      expect(Date.now() - began).toBeLessThan(10_000);
+    } finally {
+      release();
+      await lock;
+    }
+  }, 60_000);
+
   it("goes by the browser alone, and says so, when the server can't see the visitor's address", async () => {
     const company = (await blind.fixture()).companyId;
     const kim = await person("owner", "Kim", blind, company);

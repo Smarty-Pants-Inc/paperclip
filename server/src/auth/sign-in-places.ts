@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import type { Request, Response } from "express";
-import { and, eq, lt, min } from "drizzle-orm";
+import { and, eq, lt, min, sql } from "drizzle-orm";
 import { authSessions, signInNotices, signInPlaces, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 
@@ -101,6 +101,8 @@ export async function noteSignIn(db: Db, session: { userId: string; userAgent?: 
     const browser = markHash(mark);
     const userAgent = createHash("md5").update(session.userAgent ?? "").digest("hex");
     await db.transaction(async tx => {
+      // The sign-in waits for this, so a locked table may hold it up for a moment only.
+      await tx.execute(sql`set local statement_timeout = 1500`);
       const known = await tx.select({ kind: signInPlaces.kind, value: signInPlaces.value }).from(signInPlaces).where(eq(signInPlaces.userId, session.userId));
       const knows = known.some(row => row.kind === "browser" ? row.value === browser
         : row.kind === "user_agent" ? Boolean(session.userAgent) && row.value === userAgent
@@ -126,14 +128,18 @@ export async function rememberOlderSession(db: Db, req: Request, res: Response, 
     const cookies = req.headers.cookie ?? "";
     const prefix = /(?:^|;\s*)([^;=\s]+\.)session_token=/.exec(cookies)?.[1];
     if (!prefix || cookies.includes(`${prefix}${BROWSER_COOKIE}=`)) return;
-    const [older] = await db.select({ id: authSessions.id }).from(authSessions).where(and(
-      eq(authSessions.id, session.id), eq(authSessions.userId, session.userId),
-      lt(authSessions.createdAt, db.select({ first: min(signInPlaces.createdAt) }).from(signInPlaces)),
-    ));
-    if (!older) return;
     const mark = randomBytes(32).toString("base64url");
     const address = visitorAddress(req);
-    await remember(db, session.userId, markHash(mark), address && addressPlace(address));
+    const learned = await db.transaction(async tx => {
+      await tx.execute(sql`set local statement_timeout = 1500`);
+      const [older] = await tx.select({ id: authSessions.id }).from(authSessions).where(and(
+        eq(authSessions.id, session.id), eq(authSessions.userId, session.userId),
+        lt(authSessions.createdAt, tx.select({ first: min(signInPlaces.createdAt) }).from(signInPlaces)),
+      ));
+      if (older) await remember(tx, session.userId, markHash(mark), address && addressPlace(address));
+      return Boolean(older);
+    });
+    if (!learned) return;
     res.cookie(`${prefix}${BROWSER_COOKIE}`, mark, { httpOnly: true, sameSite: "lax", path: "/", secure: prefix.startsWith("__Secure-"), maxAge: BROWSER_COOKIE_MAX_AGE * 1_000 });
   } catch (err) {
     logger.warn({ err, userId: session.userId }, "could not remember where an open session is used");
