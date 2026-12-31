@@ -3,7 +3,7 @@ import { and, eq, gte, or, sql, type SQLWrapper } from "drizzle-orm";
 import { RESTART_CLASS_FAILURE_CODES } from "../continuation-cause.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { NATIVE_PROVIDER_PROCESS_CRASHED } from "../native-runtime/native-session-resume.js";
-import { codingProviderChoice, movableCodingRunSql, type CodingRefusals } from "./coding-provider-choice.js";
+import { codingProviderChoice, movableCodingRunSql, smallCodingTaskSql, type CodingRefusals } from "./coding-provider-choice.js";
 import { askedByPersonSql } from "./queued-run-line.js";
 import { fallenStartsSql, type NextRun } from "./fallen-starts.js";
 import { runModelMakerSql } from "./run-model.js";
@@ -99,7 +99,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
   // What each agent has at work, counted once an agent, not anew for every run of it that waits.
   const work = db.select({ agentId: r.agentId, runs: sql<number>`count(*)`.as("runs") }).from(r).where(sql`${r.status} = 'running'`).groupBy(r.agentId).as("work");
   const rows = await db.select({
-    ...(codingProviderChoice() ? { codingGroup: movableCodingRunSql() } : {}),
+    ...(codingProviderChoice() ? { codingGroup: movableCodingRunSql(), codingSmall: smallCodingTaskSql() } : {}),
     ...(runSlotShare() === null ? {} : {
       maker: sql<ModelMaker | null>`case when ${modelLimitsSql()} is not null then ${runModelMakerSql()} end`,
       coder: coderSql,
@@ -122,7 +122,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     .orderBy(waitsSinceSql(r, i.id), r.id);
   // Remove full makers before even looking for holds, budgets or the oldest wait. They keep their age and rank.
   return rows.filter(run => run.reserved || run.person || !run.maker || hasModelRoom(run.room, run.maker, run.coder)
-    || (run.codingGroup && hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true)));
+    || (run.codingGroup && (run.codingSmall || hasModelRoom(run.room, run.maker === "gpt" ? "claude" : "gpt", true))));
 }
 type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[number];
 
@@ -162,7 +162,7 @@ export function usedModelSlot(line: SlotLine, started: ModelSlots, run: RunWaiti
   for (let i = line.length - 1; i >= 0; i--) {
     const other = line[i]!;
     if (other.maker !== run.maker || other.person) continue;
-    if (other.codingGroup && hasModelRoom(other.room, run.maker === "gpt" ? "claude" : "gpt", true, started)) continue;
+    if (other.codingGroup && (other.codingSmall || hasModelRoom(other.room, run.maker === "gpt" ? "claude" : "gpt", true, started))) continue;
     if (!hasModelRoom(run.room, run.maker, other.coder, started)) line.splice(i, 1);
   }
 }
