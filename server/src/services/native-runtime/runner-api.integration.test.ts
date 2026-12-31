@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentWakeupRequests, activityLog, assets, authUsers, issueAttachments, companyLogos, toolRuntimeMetricCounters, documents, heartbeatRuns, issues, projects, routineDocuments, routineRevisions, routines, runnerApiResponseReservations, companySkills, companySkillVersions, companySkillTestRuns, companyMemberships, principalPermissionGrants, budgetPolicies, companies } from "@paperclipai/db";
 import { issueComments, issueWorkProducts } from "@paperclipai/db";
 import { initializeRunIdentity } from "../run-identity.js";
@@ -605,6 +605,10 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
   it.each(["comment_on_task", "write_task_document", "hire_agent"])("recovers completed %s receipts without repeating the write", async tool => {
     const fixture = await server.fixture({ disableWakeOnDemand: true, conversation: true });
     if (tool === "hire_agent") {
+      // The hire inherits the caller's stored choices; this route does not apply defaults.
+      await server.db.update(agents).set({
+        adapterConfig: sql`${agents.adapterConfig} || '{"model":"gpt-5.4","modelReasoningEffort":"medium"}'::jsonb`,
+      }).where(eq(agents.id, fixture.agentId));
       await server.db.insert(companyMemberships).values({ companyId: fixture.companyId, principalType: "agent", principalId: fixture.agentId, status: "active", membershipRole: "member" });
       await server.db.insert(principalPermissionGrants).values([
         { companyId: fixture.companyId, principalType: "agent", principalId: fixture.agentId, permissionKey: "agents:create" },
