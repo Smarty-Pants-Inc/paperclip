@@ -2294,8 +2294,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (issueRow?.assigneeAgentId === run.agentId && !issueRow.assigneeUserId && !issueRow.hiddenAt &&
             issueRow.originKind !== "chat_channel" && !["done", "cancelled"].includes(issueRow.status) &&
             ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) {
-          const returned = await returnUnheardAnswers(tx, { companyId: input.companyId, agentId: run.agentId, issueId: issueRow.id, runId: run.id });
-          if (returned) runSnapshot.automaticRecoveryRefused = true;
+          // Leave the answer bound for the one scheduled opening (or a new
+          // message/Retry that wins first). Neither the immediate answer drain
+          // nor the release tail should start or block it before teardown.
+          const setup = run.errorCode === "setup_failed" && await (await import("../../../services/recovery/setup-retry.fork.js"))
+            .conversationSetup(tx, input.companyId, issueRow.id, run.id);
+          if (setup || await returnUnheardAnswers(tx, { companyId: input.companyId, agentId: run.agentId, issueId: issueRow.id, runId: run.id }))
+            runSnapshot.automaticRecoveryRefused = true;
         }
 
         // A stale-lock sweep or another server may have moved the issue on to a different run.

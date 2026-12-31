@@ -37,6 +37,7 @@ import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
+import { conversationSetup, setupRetryDecision } from "./setup-retry.fork.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
@@ -1408,6 +1409,8 @@ export function recoveryService(
       outcome?: StrandedRecoveryOutcome,
       workspaceWait?: StrandedWorkspaceRetry,
     ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
+    scheduleSetupRetry?: (run: typeof heartbeatRuns.$inferSelect, stillNeeded: (tx: Db) => Promise<boolean>) =>
+      Promise<{ outcome: string; errorCode?: string }>;
     /** Settle retained explicit retry claims through the queue-first release policy. */
     settleExplicitContinuationRetry?: (run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) => Promise<void>;
     /**
@@ -4835,6 +4838,10 @@ export function recoveryService(
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
       if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
+      // A manual Retry may have committed its receipt but not yet bound a run.
+      if (input.latestRun?.errorCode === "setup_failed" && await conversationSetup(tx as unknown as Db, current.companyId, current.id, input.latestRun.id)
+          && await hasActiveExecutionPath(current.companyId, current.id, null,
+            pendingParkedInputCondition(current, { companyId: current.companyId, agentId: input.latestRun.agentId }), tx as unknown as Db)) return null;
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
         current.companyId, current.id, input.latestRun)) return null;
@@ -5865,14 +5872,17 @@ export function recoveryService(
         result.issueIds.push(issue.id);
         continue;
       }
+      const setup = latestRun?.errorCode === "setup_failed" && latestRun.agentId === agentId && issue.status !== "in_review"
+        ? await conversationSetup(db, issue.companyId, issue.id, latestRun.id) : null;
       if (
         await hasActiveExecutionPath(
           issue.companyId,
           issue.id,
           issue.status === "in_review" ? agentId : null,
+          // A failed opening's parked messages need a run; they aren't a live path.
           // Assigned work takes parked input after its grace period, except
           // for reviews and monitored tasks that its scan does not visit.
-          stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review")
+          setup || (stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review"))
             ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId }) : undefined,
         )
       ) {
@@ -6198,6 +6208,58 @@ export function recoveryService(
           }
           continue;
         }
+      }
+
+      // One owner before the answer, assignment and generic continuation
+      // branches split. A second failure must reach the board even when the
+      // original wake was itself automatic.
+      if (setup && latestRun) {
+        const decision = await setupRetryDecision(db, setup);
+        if (decision === "stop" || (decision === "settling" && Date.now() - setup.finishedAt!.getTime() < SETTLING_MAX_MS)) {
+          if (decision === "settling") opts?.onDeferredDeadline?.(Date.now() + 30_000);
+          result.skipped += 1;
+          continue;
+        }
+        if (decision === "retry" && (!deps.scheduleSetupRetry || activeRecoveryAction)) {
+          result.skipped += 1;
+          continue;
+        }
+        if (decision === "retry" && deps.scheduleSetupRetry) {
+          const version = latestRun.rowVersion;
+          const retry = await deps.scheduleSetupRetry(setup, async tx => {
+            // The scheduler holds issue -> predecessor. A click, a Stop, or
+            // even a newer run already finished on another server wins.
+            const [current] = await tx.select(recoveryIssueFields).from(issues).where(and(
+              eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+            if (!current || !sameStrandedIssue(current, issue) || (current.executionRunId && current.executionRunId !== setup.id) ||
+                (current.checkoutRunId && current.checkoutRunId !== setup.id)) return false;
+            const [last] = await tx.select({ id: heartbeatRuns.id, version: recoveryRunVersionColumn }).from(heartbeatRuns)
+              .where(and(eq(heartbeatRuns.companyId, issue.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`))
+              .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+            return last?.id === setup.id && last.version === version &&
+              !await hasActiveExecutionPath(issue.companyId, issue.id, null, pendingParkedInputCondition(current, setup), tx) &&
+              !await hasPendingWakeInteraction(tx, issue.companyId, issue.id) &&
+              !await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id, tx) &&
+              !await isAutomaticRecoverySuppressedByPauseHold(tx, issue.companyId, issue.id) &&
+              !await budgetServiceInTransaction(tx).getInvocationBlock(issue.companyId, agentId, { issueId: issue.id, projectId: current.projectId }) &&
+              await setupRetryDecision(tx, setup) === "retry";
+          });
+          if (retry.outcome === "scheduled") {
+            result.continuationRequeued += 1;
+            result.issueIds.push(issue.id);
+            continue;
+          }
+          if (retry.errorCode === "issue_execution_lock_changed" || retry.errorCode === "person_stopped" || retry.errorCode === "issue_paused") {
+            result.skipped += 1;
+            continue;
+          }
+        }
+        if (await escalateStrandedAssignedIssue({ issue, previousStatus: issue.status as StrandedPreviousStatus,
+          latestRun, notice: nonRetryableContinuationNotice() })) {
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+        } else result.skipped += 1;
+        continue;
       }
 
       const acceptedContinuationInteraction =

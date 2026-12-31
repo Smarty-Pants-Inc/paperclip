@@ -8,7 +8,7 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { advanceStoredTimeBesideWork } from "../../__tests__/helpers/advance-stored-time-beside-work.fork.js";
@@ -23,6 +23,8 @@ import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { retiredOpeningReset } from "../fresh-workspace-continuation.js";
+import { heartbeatService } from "../heartbeat.js";
+import { questionResponseDeliveryService } from "../question-response-delivery.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { isAbandonedPreparedRemoteWorkspace } from "../remote-workspace-abandoned-preparation.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
@@ -96,7 +98,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
   }
   const LOST = expect.stringContaining("Your last turn couldn't be saved");
 
-  async function click(userId: string, failed: Run) {
+  function board(userId: string) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -106,7 +108,11 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
-    const response = await request(app).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
+    return request(app);
+  }
+
+  async function click(userId: string, failed: Run) {
+    const response = await board(userId).post(`/api/issues/${t.issueId}/retry`).send({ observedRunId: failed.id, idempotencyKey: randomUUID() });
     expect(response.status, response.body.error).toBeLessThan(300);
     return response.body;
   }
@@ -205,6 +211,161 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(turns[1]!.thread === turns[0]!.thread).toBe(!lost);
     expect(await t.heard(WORDS)).toBe(1);
     expect(await t.answerCount()).toBe(2);
+  }, 120_000);
+
+  const scope = () => ({ companyId: t.companyId, issueId: t.issueId });
+  const cards = async () => (await t.holds()).filter(row => row.kind === "stranded_assigned_issue");
+  const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+
+  async function fallen(opening: "message" | "answer" | "automatic" = "message") {
+    t.provider.reopenRecordedFolder = true;
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    const working = refuse(writesInSetup, () => new JsonRpcCallError({ code: -32000,
+      message: "Boat command result_unconfirmed, evidence=unknown (possibly ran)." }));
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    if (opening === "answer") {
+      const [question] = await t.db.insert(issueThreadInteractions).values({ ...scope(), kind: "ask_user_questions", status: "pending",
+        sourceRunId: first!.id, createdByAgentId: t.agentId, continuationPolicy: "wake_assignee", payload: { version: 1,
+          questions: [{ id: "ledger", prompt: "Which ledger?", selectionMode: "single", required: true,
+            options: [{ id: "plum", label: "Plum ledger" }, { id: "teal", label: "Teal ledger" }] }] } }).returning();
+      await board(t.owner).post(`/api/issues/${t.issueId}/interactions/${question!.id}/respond`)
+        .send({ answers: [{ questionId: "ledger", optionIds: ["plum"] }] }).expect(200);
+      await questionResponseDeliveryService(t.db, { heartbeat: t.heartbeat }).sweepPending();
+    } else if (opening === "automatic") {
+      await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+        payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId, taskId: t.issueId,
+          wakeReason: "issue_continuation_needed", retryReason: "issue_continuation_needed" } });
+    } else await t.say(WORDS);
+    await expect.poll(async () => (await t.drain())[1]?.status, { timeout: 30_000 }).toBe("failed");
+    const failed = (await t.runs())[1]!;
+    expect(failed).toMatchObject({ errorCode: "setup_failed", runtimeMode: "legacy",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    expect(await t.turns()).toHaveLength(1);
+    return { first: first!, failed, working };
+  }
+
+  async function book(failed: Run, race = false) {
+    const other = race ? createDb(fixture.current.temporary.connectionString) : null;
+    try {
+      await Promise.all([t.heartbeat.reconcileStrandedAssignedIssues(scope()),
+        other && heartbeatService(other, { pluginWorkerManager: t.pluginWorkerManager }).reconcileStrandedAssignedIssues(scope())]);
+    } finally { await other?.$client.end(); }
+    const runs = await t.runs();
+    expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "scheduled_retry"]);
+    const next = runs[2]!;
+    expect(next).toMatchObject({ retryOfRunId: failed.id, responsibleUserId: failed.responsibleUserId });
+    expect(Math.abs(next.scheduledRetryAt!.getTime() - failed.finishedAt!.getTime() - 120_000)).toBeLessThan(5_000);
+    expect((await task()).status).toBe("in_progress");
+    expect(await cards()).toEqual([]);
+    return next;
+  }
+
+  boxIt.each(["message", "answer", "automatic"] as const)("tries setup once in the saved conversation: %s", async opening => {
+    const { first, failed, working } = await fallen(opening);
+    working();
+    const next = await book(failed, opening === "message");
+    if (opening === "message") {
+      const reply = await board(t.owner).post(`/api/issues/${t.issueId}/comments`).send({ body: MORE }).expect(201);
+      await expect.poll(async () => (await t.runs())[2]?.contextSnapshot?.wakeCommentIds, { timeout: 15_000 }).toContain(reply.body.id);
+    }
+    await oneMinuteLater();
+    expect(await t.turns()).toHaveLength(1);
+    await oneMinuteLater();
+    const runs = await oneMinuteLater();
+    expect(runs).toHaveLength(3);
+    expect(runs[2], runs[2]?.error ?? "second start").toMatchObject({ id: next.id, status: "succeeded", nativeSessionId: first.nativeSessionId,
+      contextSnapshot: { preTurnRetrySession: { receivingRunId: next.id, lastRunId: first.id } } });
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    if (opening === "message") for (const words of [WORDS, MORE]) expect(await t.heard(words)).toBe(1);
+    if (opening === "answer") {
+      expect(runs[2]!.contextSnapshot?.interactionId).toBe(failed.contextSnapshot?.interactionId);
+      expect(await t.heard("Plum ledger")).toBe(1);
+    }
+    expect(await cards()).toEqual([]);
+  }, 120_000);
+
+  boxIt("waits for the computer's stop receipt before booking setup", async () => {
+    const { failed, working } = await fallen();
+    working();
+    const lease = eq(environmentLeases.heartbeatRunId, failed.id);
+    const [old] = await t.db.select().from(environmentLeases).where(lease);
+    expect(old!.metadata?.remoteExecutionTermination).toBeTruthy();
+    await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` }).where(lease);
+    const due: number[] = [];
+    await t.heartbeat.reconcileStrandedAssignedIssues({ ...scope(), onDeferredDeadline: at => due.push(at) });
+    expect(due.length).toBeGreaterThan(0);
+    expect(await t.runs()).toHaveLength(2);
+    expect(await cards()).toEqual([]);
+    await t.db.update(environmentLeases).set({ metadata: old!.metadata }).where(eq(environmentLeases.id, old!.id));
+    await book(failed);
+  }, 120_000);
+
+  boxIt("leaves the second setup failure on the board across both sweeps", async () => {
+    const { failed } = await fallen();
+    const next = await book(failed);
+    await oneMinuteLater();
+    await oneMinuteLater();
+    expect((await t.runs())[2]).toMatchObject({ id: next.id, status: "failed", errorCode: "setup_failed" });
+    await advanceStoredTimeBesideWork(t.db, 6 * 60_000);
+    for (let i = 0; i < 2; i++) await oneMinuteLater();
+    expect(await t.runs()).toHaveLength(3);
+    expect((await task()).status).toBe("blocked");
+    expect(await cards()).toMatchObject([{ evidence: { latestRunId: next.id } }]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 120_000);
+
+  boxIt.each(["Stop", "Retry", "reset"])("honours a person's %s while setup is booked", async action => {
+    const { first, failed, working } = await fallen();
+    working();
+    const next = await book(failed);
+    if (action === "Stop") await t.heartbeat.cancelRun(next.id, "Stopped by the board", { expectedStatus: "scheduled_retry",
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+    if (action === "reset") await t.db.delete(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+    if (action === "Retry") {
+      expect((await click(t.owner, failed)).accepted).toBe(true);
+      await expect.poll(async () => (await t.drain())[2], { timeout: 30_000 }).toMatchObject({ id: next.id, status: "succeeded" });
+    }
+    await advanceStoredTimeBesideWork(t.db, 6 * 60_000);
+    const runs = await oneMinuteLater();
+    expect(runs).toHaveLength(3);
+    expect(runs[2]).toMatchObject({ id: next.id, status: action === "Stop" ? "cancelled" : "succeeded" });
+    expect(await t.heard(WORDS)).toBe(action === "Stop" ? 0 : 1);
+    if (action === "reset") expect(runs[2]!.nativeSessionId).not.toBe(first.nativeSessionId);
+  }, 120_000);
+
+  boxIt.each(["turn.accepted", "provider.event", "command", "login", "budget", "pause"] as const)("does not retry setup against contrary evidence: %s", async reason => {
+    const { failed, working } = await fallen();
+    working();
+    if (reason === "turn.accepted" || reason === "provider.event") {
+      await t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, agentId: t.agentId, runId: failed.id, seq: 90001, eventType: reason });
+    } else {
+      const evidence = {
+        command: { setupCommandFailure: { step: "workspace_seed", command: "make seed", exitCode: 1 } },
+        login: { providerFailure: { schema: "paperclip.provider-failure.v1", provider: "sandbox", phase: "startup", category: "authentication",
+          message: "Sign in again", retryability: "requires_action" } },
+        budget: { budgetAdmissionStop: true }, pause: { pauseTurnStop: true },
+      };
+      await t.db.update(heartbeatRuns).set({ resultJson: { ...failed.resultJson, ...evidence[reason] } }).where(eq(heartbeatRuns.id, failed.id));
+    }
+    await advanceStoredTimeBesideWork(t.db, 6 * 60_000);
+    await oneMinuteLater();
+    expect(await t.runs()).toHaveLength(2);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 120_000);
+
+  boxIt("keeps the ordinary assignment retry without an earlier turn", async () => {
+    await t.db.update(issues).set({ status: "todo" }).where(eq(issues.id, t.issueId));
+    const [failed] = await t.db.insert(heartbeatRuns).values({ ...scope(), scopeKind: "issue", agentId: t.agentId, responsibleUserId: t.owner,
+      status: "failed", errorCode: "setup_failed", finishedAt: new Date(), executionStage: "preparing",
+      runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } }, contextSnapshot: { issueId: t.issueId, wakeReason: "issue_assigned" },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).returning();
+    await t.heartbeat.reconcileStrandedAssignedIssues(scope());
+    const [, next] = await t.runs();
+    expect(next).toMatchObject({ status: "scheduled_retry", retryOfRunId: failed!.id, scheduledRetryReason: "transient_failure" });
+    expect(next!.contextSnapshot).not.toHaveProperty("setupRetryOfRunId");
+    expect((await oneMinuteLater()).at(-1)).toMatchObject({ id: next!.id, status: "succeeded" });
   }, 120_000);
 
   boxIt("the server's own next run keeps the conversation when the same box and folder come back", async () => {

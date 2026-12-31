@@ -1231,6 +1231,12 @@ export function heartbeatService(
     startSavedWorkRecovery: source => startOverdueWorkspaceRecovery(db, environmentRuntime, resumeRemoteStopComments, source),
     cancelStalledQueuedRun: createStalledQueuedRunCancel({ setRunStatusFromLive, setWakeupStatus, appendRunEvent, releaseIssueExecutionAndPromote }),
     settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
+    scheduleSetupRetry: async (run, stillNeeded) => {
+      const agent = await getAgent(run.agentId);
+      if (!agent || agent.companyId !== run.companyId || agent.adapterType !== "paperclip_runner") return { outcome: "not_scheduled" };
+      return scheduleBoundedRetryForRun(run, agent, { setupRetry: stillNeeded,
+        delayMs: Math.max(0, run.finishedAt!.getTime() + 120_000 - Date.now()) });
+    },
     scheduleRecoveryRetry: async (runId, outcome, workspaceWait) => {
       const [run] = await db
         .select()

@@ -55,7 +55,7 @@ import { PersistedExecutionWaitRefusal, unnamedExecutionWait, upsertParkedAgentM
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyDeferredWakesForIssue, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
-import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch, notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -2528,10 +2528,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? await preTurnRetrySession(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.retryOfRunId }, true,
             claimedRun.scheduledRetryReason != null)
           : null;
-        if (saved || inherited != null) {
+        const setup = claimedRun.retryOfRunId && claimedRun.contextSnapshot?.setupRetryOfRunId === claimedRun.retryOfRunId;
+        if (saved || inherited != null || setup) {
           const context = { ...claimedRun.contextSnapshot };
           delete context.preTurnRetrySession;
           if (saved) context.preTurnRetrySession = { ...saved, receivingRunId: claimedRun.id };
+          else if (setup) context.forceFreshSession = true;
           claimedRun.contextSnapshot = context;
           await tx.update(heartbeatRuns).set({ contextSnapshot: context })
             .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, claimedRun.id)));
@@ -7329,10 +7331,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Return that very successor without merging the click's implicit reset.
             const exactResume = activeExecutionRun.contextSnapshot?.requireSameSession === true ||
               parseObject(activeExecutionRun.contextSnapshot?.preTurnRetrySession).receivingRunId === activeExecutionRun.id;
-            if (exactResume && opts.failedRunId && activeExecutionRun.retryOfRunId === opts.failedRunId
-                && ["queued", "running"].includes(activeExecutionRun.status) && issue.assigneeAgentId === agentId
-                && activeExecutionRun.agentId === agentId && activeExecutionRun.contextSnapshot?.issueId === issue.id
+            const bookedSetup = opts.failedRunId && activeExecutionRun.contextSnapshot?.setupRetryOfRunId === opts.failedRunId;
+            if ((exactResume || bookedSetup) && opts.failedRunId && activeExecutionRun.retryOfRunId === opts.failedRunId
+                && (["queued", "running"].includes(activeExecutionRun.status) || (bookedSetup && activeExecutionRun.status === "scheduled_retry"))
+                && issue.assigneeAgentId === agentId && activeExecutionRun.agentId === agentId && activeExecutionRun.contextSnapshot?.issueId === issue.id
                 && opts.contextSnapshot?.forceFreshSession !== true) {
+              // Run-detail Retry adopts the same booking as task Retry. Only
+              // move the deadline; promotion still has to pass dispatch.
+              if (activeExecutionRun.status === "scheduled_retry") {
+                const now = new Date();
+                await notifyScheduledRetryDispatch(tx, { companyId: issue.companyId, runId: activeExecutionRun.id });
+                await tx.update(heartbeatRuns).set({ scheduledRetryAt: now, updatedAt: now,
+                  contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot}, '{scheduledRetryAt}', to_jsonb(${now.toISOString()}::text))` })
+                  .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, activeExecutionRun.id),
+                    eq(heartbeatRuns.status, "scheduled_retry"), sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`));
+              }
               await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail, reason,
                 requestedByActorType: "user", requestedByActorId: opts.requestedByActorId, status: "coalesced", coalescedCount: 1,
                 payload: { issueId: issue.id, runDetailRetryOfRunId: opts.failedRunId }, runId: activeExecutionRun.id,

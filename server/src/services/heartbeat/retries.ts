@@ -112,7 +112,6 @@ import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } fro
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
-import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -550,6 +549,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
       workspaceWait?: StrandedWorkspaceRetry;
+      setupRetry?: (tx: Db) => Promise<boolean>;
     },
   ) {
     if (await refuseCapRetry(db, run)) {
@@ -814,7 +814,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         : baseSchedule;
 
     const requiresIssueGate =
-      interruptedPreparation || retryReason === "interrupted_preparation" ||
+      opts?.setupRetry || interruptedPreparation || retryReason === "interrupted_preparation" ||
       (run.status === "interrupted" && run.errorCode === "server_shutdown_interrupted") ||
       isTransientWorkspacePreparationCode(run.errorCode) ||
       hasConversationContinuationPolicy(run.resultJson) ||
@@ -851,7 +851,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
     const taskKey = deriveTaskKeyWithHeartbeatFallback(contextSnapshot, null);
     const sessionBefore = opts?.forceFreshSession ? null : await resolveSessionBeforeForWakeup(agent, taskKey);
-    const interactionRunnerWait = isPreparationWaitRetryReason(retryReason)
+    const interactionRunnerWait = (opts?.setupRetry || isPreparationWaitRetryReason(retryReason))
       && isResolvedInteractionContinuationWakeContext(run.contextSnapshot);
     const interactionContinuationPayload =
       retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || interactionRunnerWait
@@ -890,6 +890,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           : { wakeReason, retryReason }),
         ...(opts?.forceFreshSession ? { forceFreshSession: true } : {}),
         ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
+        // Keep the one-shot receipt through resource waits and the original
+        // answer framing through the ordinary transient retry lane.
+        ...(opts?.setupRetry ? { setupRetryOfRunId: run.id, ...(interactionRunnerWait ? { wakeReason: "issue_commented" } : {}) } : {}),
         ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now) }
           : {}),
@@ -1026,6 +1029,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (opts?.setupRetry && !await opts.setupRetry(tx as unknown as Db)) {
+            return { outcome: "not_scheduled", errorCode: "issue_execution_lock_changed", issueId, details: {},
+              reason: "The task or its failed setup changed before the retry was scheduled." };
+          }
           // Fork: a later message's start in this chat can come before this plan, and takes this run's message along.
           if (issueId && await (await import("../native-runtime/unheard-chat-messages.fork.js")).laterStartHasMessage(tx as unknown as Db, run, issueId))
             return { outcome: "not_scheduled", errorCode: "issue_execution_lock_changed", issueId, details: { issueId },
@@ -1369,6 +1376,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
+        const answers = opts?.setupRetry && issueId && contextSnapshot.interactionId
+          ? await (await import("../question-response-delivery.js")).takeHeldAnswers(tx as unknown as Db,
+            { companyId: run.companyId, wakeId: wakeupRequest.id, context: retryContextSnapshot }) : null;
         const scheduledRun = await tx
           .insert(heartbeatRuns)
           .values({
@@ -1381,7 +1391,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             triggerDetail: "system",
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
-            contextSnapshot: retryContextSnapshot,
+            contextSnapshot: answers?.context ?? retryContextSnapshot,
             // Keep the receipt through a reply, even after a first reply has
             // made it due. Incoming wake context cannot mint this marker.
             ...(quotaWait?.episodeRunId
@@ -1410,6 +1420,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           })
           .where(eq(agentWakeupRequests.id, wakeupRequest.id));
 
+        await answers?.bind(scheduledRun.id);
         let detachWorkspaceFromIssue = false;
         if (issueId && shouldQuarantineWorkspaceForRetry) {
           const issueWorkspace = await tx
@@ -1527,7 +1538,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               and(
                 eq(issues.id, issueId),
                 eq(issues.companyId, run.companyId),
-                eq(issues.executionRunId, run.id),
+                opts?.setupRetry ? or(eq(issues.executionRunId, run.id), sql`${issues.executionRunId} is null`) : eq(issues.executionRunId, run.id),
               ),
             );
         }
@@ -1953,6 +1964,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!run.wakeupRequestId) return null;
     if (!isResolvedInteractionContinuationWakeContext(run.contextSnapshot))
       return null;
+    if (run.errorCode === "setup_failed" && run.issueId && await (await import("../recovery/setup-retry.fork.js"))
+      .conversationSetup(db, run.companyId, run.issueId, run.id)) return null;
     if (!isRetryableInteractionContinuationInfrastructureFailure(run)) {
       const context = parseObject(run.contextSnapshot);
       const issueId = readNonEmptyString(context.issueId);
@@ -2083,8 +2096,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    const contextSnapshot = {
-      ...parseObject(scheduled.run.contextSnapshot),
+    // A reply may have joined since the lookup. Change only the clock and
+    // attribution, never replace that opening with the pre-click snapshot.
+    const retryNow = {
       scheduledRetryAt: now.toISOString(),
       retryNowRequestedAt: now.toISOString(),
       retryNowRequestedByActorType: input.actor?.actorType ?? null,
@@ -2097,7 +2111,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
+          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(retryNow)}::jsonb`,
           updatedAt: now,
         })
         .where(

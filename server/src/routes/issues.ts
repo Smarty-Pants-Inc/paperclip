@@ -4963,6 +4963,13 @@ export function issueRoutes(
     const scheduledRetryRunId = readNonEmptyString(input.scheduledRetryRunId);
     if (!scheduledRetryRunId) return null;
 
+    // The waiting setup owns an undelivered opening. Let normal comment
+    // admission join it (or wait behind it for a different person).
+    const [opening] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.issue.companyId), eq(heartbeatRuns.issueId, input.issue.id), eq(heartbeatRuns.id, scheduledRetryRunId),
+      sql`${heartbeatRuns.contextSnapshot}->>'setupRetryOfRunId' = ${heartbeatRuns.retryOfRunId}::text`));
+    if (opening) return null;
+
     try {
       const cancelled = await heartbeat.cancelRun(
         scheduledRetryRunId,

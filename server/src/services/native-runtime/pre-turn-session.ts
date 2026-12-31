@@ -22,7 +22,7 @@ type Reader = Pick<Db, "select">;
 // The startup proof also reads distinct execution events on the caller's transaction.
 type AttemptReader = Pick<Db, "select" | "selectDistinct">;
 type Source = { companyId: string; runId: string; issueId?: string; agentId?: string };
-type Purpose = "resume" | "legacy" | "publish";
+type Purpose = "resume" | "legacy" | "publish" | "setup";
 type Opening = Required<Source> & { retry?: "task" | "detail" };
 
 function providerWork(input: Source) {
@@ -77,7 +77,7 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
   // Setup can fail before clearing the previous pointer. Retry cannot undo
   // the source wake's reset, whether explicit or required by wake policy.
   const { shouldResetTaskSessionForWake } = await import("../heartbeat/run-state.js");
-  if (shouldResetTaskSessionForWake(row.contextSnapshot)) return null;
+  if (shouldResetTaskSessionForWake(row.contextSnapshot) && !(purpose === "setup" && row.mode === "legacy")) return null;
   // An inconclusive remote check cannot prove this run's outcome, even on a first attempt.
   if (row.errorCode === "runner_remote_provider_verification_unavailable"
     || row.detail?.originalFailureCode === "runner_remote_provider_verification_unavailable") return null;
@@ -94,6 +94,9 @@ async function inspectPreTurnFailure(db: Reader, input: Source & { personRetry?:
   if (row.mode === "legacy") {
     if (row.adapter !== "paperclip_runner" || row.sessionId || row.journal || row.checkpoint || !row.issueId
       || bootstrap.kind !== "bootstrap" || bootstrap.providerWorkStarted !== false) return null;
+    // A reset or missing pointer can forbid reuse without undoing the proof
+    // that setup did no work. Only the ordinary resume reader can name a save.
+    if (purpose === "setup") return row;
     const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
     if (!saved || saved.createdAt >= row.createdAt || (row.sessionIdBefore && saved.displayId !== row.sessionIdBefore)) return null;
     return { ...row, sessionId: saved.sessionId };

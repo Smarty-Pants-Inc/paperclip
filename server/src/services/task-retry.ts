@@ -452,8 +452,12 @@ function admitTaskRetry(input: TaskRetryRequest) {
     const startupFence = latest?.resultJson?.startupCancellation;
     const stoppingScheduled = latest?.status === "scheduled_retry" &&
       typeof startupFence === "object" && startupFence !== null && !Array.isArray(startupFence);
+    // The booking can commit between rendering Retry and taking the task
+    // lock. A click on that exact predecessor brings its one retry forward.
+    const bookedSetup = latest?.status === "scheduled_retry" && latest.retryOfRunId && latest.retryOfRunId === input.observedRunId
+      && latest.contextSnapshot?.setupRetryOfRunId === latest.retryOfRunId && !input.initiatedBy && !input.modelCorrection;
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
-        latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
+        latest.agentId !== issue.assigneeAgentId || (input.observedRunId !== latest.id && !bookedSetup)) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
     // A Retry is not a new message from the owner. A hand-back keeps the

@@ -53,6 +53,7 @@ import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
+import { conversationSetup } from "./setup-retry.fork.js";
 import { readRunCancellation, runStopPresentationJson } from "../run-cancellation.js";
 import { hasRequestedStopMark } from "../explicit-native-continuation.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
@@ -986,6 +987,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (verdict.kind === "not_applicable" || verdict.kind === "ok") return { verdict, outcome: "ok", retryAt: null };
     if (verdict.kind === "settling") return { verdict, outcome: "settling", retryAt: verdict.recheckAt };
     if (verdict.stale) return { verdict, outcome: "stale_reported", retryAt: null };
+    // A fallback wake would lose the opening or reopen the second failure's card.
+    if (facts.latestRun?.errorCode === "setup_failed" && await conversationSetup(db, issue.companyId, issue.id, facts.latestRun.id))
+      return { verdict, outcome: "left_to_hold_owner", retryAt: null };
     if (verdict.reason === "saved_work_recovery_overdue") return startSavedWorkRecovery(issue, facts, verdict, at);
     if (isReattachPhaseActive()) return { verdict, outcome: "deferred_reattach_phase", retryAt: reattachPhaseRecheckAt(at.getTime()) };
     if (verdict.reason === "blocked_with_live_run") {
@@ -1336,6 +1340,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from heartbeat_runs r where r.company_id = ${issue.companyId} and r.status = 'queued'
           and (r.context_snapshot->>'issueId') = ${issue.id}`));
       const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
+      if (fresh.latestRun?.errorCode === "setup_failed" && await conversationSetup(tx as unknown as Db, issue.companyId, issue.id, fresh.latestRun.id))
+        return { kind: "changed" as const };
       if ((observed?.workspaceWait || fresh.latestRun?.workspaceWait) &&
         (observed?.id !== fresh.latestRun?.id || observed?.workspaceWait !== fresh.latestRun?.workspaceWait)) return { kind: "changed" as const };
       const verdict = evaluateAssignedWork(fresh, at);
