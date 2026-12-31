@@ -18718,11 +18718,13 @@ export function issueRoutes(
           ? { expectedPersonalProjectResponsibleUserId }
           : {}),
       };
-      const shouldCollectCompletionPublication =
+      // Fork: a text saved with an id commits in the route's own transaction, so what follows the commit
+      // (as waking a task that waited for this title) is collected here, too.
+      const shouldCollectCompletionPublication = Boolean(textSave) || (
         actor.actorType === "user" &&
         existing.status !== "done" &&
-        updateFields.status === "done";
-      const shouldCollectTerminalIssueActions =
+        updateFields.status === "done");
+      const shouldCollectTerminalIssueActions = Boolean(textSave) ||
         updateFields.status === "done" || updateFields.status === "cancelled";
       const minimalIssueUpdateResponse = prefersMinimalIssueUpdateResponse(req);
       const updateIssue = (tx?: Parameters<typeof svc.update>[2]) => {
@@ -19021,7 +19023,11 @@ export function issueRoutes(
           // Fork: the page gets the task as it stands now, which can hold somebody else's later text.
           const current = await svc.getById(id);
           if (!current) throw notFound("Issue not found");
-          res.json({ ...stripIssueClaimTokenHash(current), changes: {}, comment: null, textSaveRepeated: true });
+          const repeated = { changes: {}, comment: null, textSaveRepeated: true };
+          if (minimalIssueUpdateResponse) res.setHeader("Preference-Applied", "return=minimal");
+          res.json(minimalIssueUpdateResponse
+            ? { id: current.id, identifier: current.identifier, updatedAt: current.updatedAt, ...repeated }
+            : { ...stripIssueClaimTokenHash(current), channelPath: await resolveVisibleChannelPathForIssue(req, current), ...repeated });
           return;
         }
         if (err instanceof HttpError && err.status === 422) {
