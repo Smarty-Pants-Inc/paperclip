@@ -1,5 +1,6 @@
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
+import { pendingSteeredWakeReleases } from "../pending-steered-wake-release.js";
 import { and, asc, eq, gt, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, companies, issueComments, issues, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -10,7 +11,7 @@ import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
-type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean; gateCleared?: boolean };
+type Entry = { id: string; companyId: string; steeredRunId?: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean; gateCleared?: boolean };
 type NativeIntentOptions = DeferredExecutionScope & {
   onDeferredDeadline(at: number): void;
   onError(error: unknown): void;
@@ -111,7 +112,8 @@ export function registerDeferredReceiptWork(
         if (kind === "native") dispatchNative = owner.createNativeBatch();
       },
       decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint),
-      matches: (entry, scope) => !scope || entry.companyId === scope.companyId && (!scope.requestId || entry.id === scope.requestId),
+      matches: (entry, scope) => !scope || entry.companyId === scope.companyId && (!scope.requestId || entry.id === scope.requestId)
+        && (!scope.steeredRunId || entry.steeredRunId === scope.steeredRunId),
       // A busy company can invalidate a paginated scan before the pending
       // batch drains. Keep unread ready receipts ahead of freshly reloaded
       // receipts already checked; actual wait/claim deadlines still replace
@@ -123,6 +125,9 @@ export function registerDeferredReceiptWork(
       priority: entry => entry.operatorRetry ? 2 : entry.gateCleared ? 1 : 0,
       onStop: releaseRefresh,
       load: async scope => {
+        // A note has its own key. Recheck just that row, not every receipt of the company.
+        if (kind === "deferred" && scope?.steeredRunId) return enabled ? [{ id: `release:${scope.steeredRunId}`,
+          companyId: scope.companyId, steeredRunId: scope.steeredRunId, dueAt: Date.now(), immediate: true }] : [];
         const key = scope ? JSON.stringify({ companyId: scope.companyId, requestId: scope.requestId }) : "*";
         if (!enabled) { cursors.delete(key); return []; }
         const cursor = cursors.get(key);
@@ -185,8 +190,10 @@ export function registerDeferredReceiptWork(
           .orderBy(asc(agentWakeupRequests.id)).limit(100);
         const complete = rows.length < 100;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
+        // Reconstruct on startup and company hints even when all the turn's wakes are cancelled.
+        const releases = kind === "deferred" && !scope?.requestId && !cursor ? await pendingSteeredWakeReleases(db, scope) : [];
         const now = Date.now();
-        return { rows: [...prioritized, ...rows].map(row => {
+        const receipts: Entry[] = [...prioritized, ...rows].map(row => {
           const forced = kind === "deferred" && scope?.requestId === row.id;
           const gateCleared = forced && scope?.immediate === true;
           // Something named this start: it is tried at once, whatever came of the last tries.
@@ -202,12 +209,14 @@ export function registerDeferredReceiptWork(
           const immediate = deadline === null || deadline <= now;
           return { id: row.id, companyId: row.companyId, dueAt: immediate ? now : deadline, immediate,
             operatorRetry: kind === "deferred" && row.operatorRetry, forced, gateCleared };
-        }), complete };
+        });
+        for (const run of releases) receipts.push({ id: `release:${run.id}`, companyId: run.companyId, steeredRunId: run.id, immediate: true, dueAt: now });
+        return { rows: receipts, complete };
       },
       check: async entry => {
         if (!enabled) return null;
         let state: string | null = null;
-        if (kind !== "task_chat") {
+        if (kind !== "task_chat" && !entry.steeredRunId) {
           const [current] = await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
             updatedAt: agentWakeupRequests.updatedAt, claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
             interruptedLegacy: kind === "deferred"
@@ -251,7 +260,8 @@ export function registerDeferredReceiptWork(
         else if (kind === "task_chat") await owner.settleTaskChat(scope);
         else {
           const failed = (error: unknown) => { if (!(error instanceof PersistedExecutionWaitRefusal)) errors.push(error); };
-          try { await owner.resume({ ...scope, onError: failed,
+          const target = entry.steeredRunId ? { companyId: entry.companyId, steeredRunId: entry.steeredRunId } : scope;
+          try { await owner.resume({ ...target, onError: failed,
             onDeferredDeadline: at => { next = next === null ? at : Math.min(next, at); } }); }
           catch (error) { failed(error); }
         }
