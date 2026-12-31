@@ -191,6 +191,7 @@ import { NATIVE_WORKSPACE_OWNER_UNVERIFIED } from "../services/native-runtime/na
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
+import { withStoredSubscriptionMark } from "../services/work-costing.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, assertMaySetReservedRuns, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer, maySetReservedRuns } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -4015,7 +4016,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           code: "ai_connection_validation_failed",
           checks: result.checks.filter(check => check.level === "error" || check.code === ADAPTER_AUTH_MISSING_CHECK_CODE).map(check => ({ code: check.code, level: check.level })),
         });
-        if (selection.connection.config.aiLegacyAdoption === true) await db.update(toolConnections).set({ healthStatus: "ok", config: { ...selection.connection.config, aiLegacyAdoption: false }, updatedAt: new Date() }).where(eq(toolConnections.id, selection.connection.id));
+        if (selection.connection.config.aiLegacyAdoption === true) await db.update(toolConnections).set({ healthStatus: "ok", config: withStoredSubscriptionMark({ ...selection.connection.config, aiLegacyAdoption: false }), updatedAt: new Date() }).where(eq(toolConnections.id, selection.connection.id));
         });
       } finally { await target.release("released"); }
     }
@@ -6731,6 +6732,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
     delete patchData.runner;
     const expectedConfigurationRevision = patchData.expectedConfigurationRevision as string | undefined;
     delete patchData.expectedConfigurationRevision;
+    // Fork: it is said of one script, as the operator read it. So it names those settings, and changes nothing else.
+    const noPaidCalls = patchData.noPaidCalls as boolean | undefined;
+    delete patchData.noPaidCalls;
+    if (noPaidCalls !== undefined) {
+      if (existing.adapterType !== "process") throw unprocessable("Only a script agent can be marked as making no paid calls.");
+      if ((noPaidCalls && !expectedConfigurationRevision)
+        || Object.keys(req.body).some(key => key !== "noPaidCalls" && key !== "expectedConfigurationRevision")) {
+        throw unprocessable("Send noPaidCalls alone. To turn it on, add expectedConfigurationRevision: the configurationRevision from GET /api/agents/:id/configuration.");
+      }
+      assertNoAgentProcessAdapterMutation(req, existing.adapterType, true);
+      assertExternalInstructionsAdmin(req, existing);
+    }
     if (expectedConfigurationRevision && expectedConfigurationRevision !== agentConfigurationRevision(existing)) {
       throw conflict("Agent configuration changed while you were editing. Reload the saved configuration and apply your changes again.");
     }
@@ -7103,6 +7116,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       responsibleUserId: responsibleUserForAiRequest(req),
       maySetReservedRuns: maySetReservedRuns(req), // Fork
       expectedConfigurationRevision,
+      noPaidCalls,
       ...(runtimeSettings ? { expectedConfiguration: {
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
         runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,
@@ -7151,7 +7165,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       action: "agent.updated",
       entityType: "agent",
       entityId: agent.id,
-      details: summarizeAgentUpdateDetails(patchData),
+      details: { ...summarizeAgentUpdateDetails(patchData), ...(noPaidCalls === undefined ? {} : { noPaidCalls }) },
     });
 
     if (hasOwn(patchData, "defaultEnvironmentId") && agent.defaultEnvironmentId !== existing.defaultEnvironmentId) {

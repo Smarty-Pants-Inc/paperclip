@@ -80,6 +80,7 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   useHostGitHub: boolean;
   resolvedConfig: Record<string, unknown>;
   configuredTaskEnvironment: Record<string, string>;
+  environmentAddedToAgent?: boolean;
   secretKeys: string[];
   secretManifest: ExecutionSecretManifest;
   runtimeSkillEntries: CompanySkillRuntimeEntry[];

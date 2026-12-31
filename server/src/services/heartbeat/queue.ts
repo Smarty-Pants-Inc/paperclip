@@ -8,6 +8,7 @@ import { wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { freshAfterUnfinishedRun, freshAskedFor } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
+import { contextUnderWorkCosting } from "../work-costing.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { failedTurnStaysUnsaved } from "../native-runtime/ended-turn-unsaved.fork.js";
 import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
@@ -2987,6 +2988,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
+                    contextSnapshot: contextUnderWorkCosting(),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -3096,10 +3098,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
-                    contextSnapshot: withQueuedCommentIdsInRunContext(
+                    contextSnapshot: contextUnderWorkCosting(sql`${JSON.stringify(withQueuedCommentIdsInRunContext(
                       lockedRun.contextSnapshot,
                       liveIds,
-                    ),
+                    ))}::jsonb`),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -3191,6 +3193,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ...legacyControllerClaim(run.runtimeMode),
               responsibleUserId,
               startedAt: run.startedAt ?? claimedAt,
+              contextSnapshot: contextUnderWorkCosting(),
               updatedAt: claimedAt,
             };
             if (nativeReviewContext) {
@@ -8773,6 +8776,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                         status: "running",
                         runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${directProfilePatchJson}::jsonb`,
                         ...legacyControllerClaim(newRun.runtimeMode),
+                        contextSnapshot: contextUnderWorkCosting(),
                         startedAt: claimedAt,
                         updatedAt: claimedAt,
                       })

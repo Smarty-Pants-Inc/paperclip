@@ -84,6 +84,7 @@ describe("instance settings service", () => {
       enableInteractiveDecisionViews: false,
       enableDreamdataConnector: false,
       enableCodeMode: false,
+      enableWorkCosting: false,
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
     });

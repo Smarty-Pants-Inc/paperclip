@@ -2,6 +2,7 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
+import { NoPaidCallsPanel } from "../components/agent-detail/NoPaidCallsPanel";
 import { RunsAtOncePanel } from "../components/agent-detail/RunsAtOncePanel";
 import type { SavedRuns } from "../lib/agent-configuration/follow-saved-runs";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
@@ -1405,6 +1406,7 @@ export function AgentDetail() {
             hidePromptTemplate
             hideInstructionsFile
           />
+          {agent.adapterType === "process" && experimentalSettings?.enableWorkCosting === true && <NoPaidCallsPanel key={agent.id} agent={agent} busy={configDirty || configSaving} />}
         </div>
       )}
 

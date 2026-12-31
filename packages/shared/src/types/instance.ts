@@ -249,6 +249,14 @@ export interface InstanceExperimentalSettings {
    */
   enableCodeMode: boolean;
   /**
+   * Fork: work costing. Records marked gateways and script agents at a known $0,
+   * and keeps what a run is worth beside what it cost, for runs that start after
+   * an instance admin turns this on. Off: costs, budgets and screens are as without it.
+   */
+  enableWorkCosting: boolean;
+  /** Not a flag. Set by the server when `enableWorkCosting` is turned on; absent while it is off. */
+  workCostingEnabledAt?: string;
+  /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.
    */

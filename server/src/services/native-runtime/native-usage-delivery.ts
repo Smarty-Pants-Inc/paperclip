@@ -8,7 +8,7 @@ import { priceCodexReceipt } from "../codex-pricing.js";
 import { liveRunUsageCostCents } from "../budget-live-usage.js";
 import { receiptFingerprint } from "../receipt-fingerprint.js";
 import { persistUsageReceipt, type UsageReceiptEnvelope } from "../usage-receipts.js";
-import { createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, NATIVE_TURN_LOST_ON_RESTORE, nativeUsageCostUsd, normalizeNativeUsage } from "./native-usage-accounting.js";
+import { createNativeTurnAccounting, NATIVE_LOST_TURN_USAGE_EVIDENCE, NATIVE_TURN_LOST_ON_RESTORE, nativeUsageCostUsd, normalizeNativeUsage, unreportedUsageField } from "./native-usage-accounting.js";
 
 const terminal = new Set(["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]);
 const uuid = (identity: string) => {
@@ -102,7 +102,7 @@ async function captureLateUsageForOwner(db: Db, input: NativeUsageDeliveryInput,
   // left. Its own delta already excludes this usage, so it is never counted twice.
   const owner = exact ?? runs[0] ?? { id: input.runId };
   const receipt = priceAnthropicReceipt(priceCodexReceipt({ ...input.billing, model: input.provider.model ?? "unknown", usage, usageBasis: "per_run",
-    complete: true, costUsd: nativeUsageCostUsd(measured, input.provider) ?? null }));
+    complete: true, costUsd: nativeUsageCostUsd(measured, input.provider) ?? null, ...unreportedUsageField(measured) }));
   await persistUsageReceipt(db, { schema: "paperclip/accounting-receipt/v1", id: uuid(`${owner.id}:${input.runnerInstanceId}:${event.sourceEventId}`),
     companyId: input.companyId, runId: owner.id, adapterType: "paperclip_runner", sourceId: uuid(`late:${owner.id}:${input.runId}:${input.runnerInstanceId}`),
     sequence: event.sourceSeq, receivedAt: event.emittedAt, receipt,
@@ -199,6 +199,7 @@ function createNativeUsageReceiver(db: Db, input: NativeUsageDeliveryInput, sour
         model: input.provider.model ?? "unknown", usage, usageBasis: "per_run", complete: snapshot.complete && usage !== undefined,
         ...(typeof snapshot.usage?.providerRequestId === "string" ? { providerRequestId: snapshot.usage.providerRequestId } : {}),
         costUsd: usage ? nativeUsageCostUsd(snapshot.usage, input.provider) ?? null : null,
+        ...(usage ? unreportedUsageField(snapshot.usage) : {}),
         costUsdExact: typeof snapshot.usage?.accountingCostUsdExact === "string" ? snapshot.usage.accountingCostUsdExact : undefined,
         costStatus: usage === undefined || snapshot.usage?.accountingCostIncomplete === true ? "unpriced"
           : input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry" ? "estimated" : undefined,

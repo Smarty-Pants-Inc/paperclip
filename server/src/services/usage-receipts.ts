@@ -1,11 +1,13 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { priceAnthropicReceipt } from "./anthropic-pricing.js";
 import { priceCodexReceipt } from "./codex-pricing.js";
+import { FINAL_USAGE_MISSING, listPriceInRunOf, receiptGap, receiptListPrice, withoutRunListPrice, type RunListPriceResult, type RunListPriceTokens } from "./run-list-price.js";
+import { workCostingCoversRun, workCostingMarkedColumn, workCostingTurnColumn } from "./work-costing.js";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, runUsageReceipts, costEvents, costAdjustments, type Db } from "@paperclipai/db";
 import type { AdapterExecutionResult, AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { centsToUnits, compareCents, normalizeCents, pricingProvenanceSchema, usdToUnits, unitsToCents } from "@paperclipai/shared";
@@ -39,6 +41,8 @@ const checkpointSchema = z.object({
   pricingProvenance: pricingProvenanceSchema.optional(),
   costUsdExact: z.string().max(160).refine(value => { try { return !value.startsWith("-") && usdToUnits(value) >= 0n; } catch { return false; } }, "Invalid exact USD amount").nullable().optional(),
   providerRequestId: z.string().max(250).nullable().optional(), complete: z.boolean(),
+  // Fork: in memory and in the spool only (see WorkCostingNotes).
+  unreportedUsage: z.array(z.enum(["cache reads", "cache writes", "a turn"])).optional(),
 });
 const envelopeSchema = z.object({
   schema: z.literal("paperclip/accounting-receipt/v1"), id: z.string().uuid(), companyId: z.string().uuid(),
@@ -100,10 +104,12 @@ function acceptedReceiptSequence(usage: Record<string, unknown>, reconciled?: Us
 /** Caller transaction may already own the run row. No company mutex or
  * filesystem work belongs in journal acceptance. */
 export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceiptEnvelope) {
-  const envelope = envelopeSchema.parse(raw);
+  const parsed = envelopeSchema.parse(raw);
+  const { unreportedUsage: unreported, ...receiptFacts } = parsed.receipt;
+  const envelope: UsageReceiptEnvelope = { ...parsed, receipt: receiptFacts };
   const hash = receiptFingerprint(envelope);
   const [run] = await tx.select({
-    id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, workCostingTurn: workCostingTurnColumn, nativeSessionId: heartbeatRuns.nativeSessionId,
     usageJson: heartbeatRuns.usageJson, costAccountedAt: heartbeatRuns.costAccountedAt,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, envelope.runId), eq(heartbeatRuns.companyId, envelope.companyId))).for("no key update");
   if (!run) throw notFound("Accounting run not found");
@@ -113,9 +119,16 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
     id: envelope.id, companyId: envelope.companyId, runId: envelope.runId, sourceId: envelope.sourceId,
     sequence: envelope.sequence, receiptHash: hash, receiptJson: envelope, complete: envelope.receipt.complete, receivedAt: new Date(envelope.receivedAt),
   });
-  const previous = run.usageJson ?? {};
+  let previous = run.usageJson ?? {};
   if (run.costAccountedAt || envelope.lateDelta) {
     const activeSource = previous.accountingReceiptSourceId === envelope.sourceId;
+    // Fork: a report adds what it lacks to the run's notes, also when it changes nothing else.
+    if (!existing) {
+      const added = notes(previous, { unreported: unreportedNote(run, previous, envelope.id, unreported) });
+      previous = { ...previous, ...added };
+      if (Object.keys(added).length) await tx.update(heartbeatRuns).set({ usageJson: previous }).where(eq(heartbeatRuns.id, run.id));
+      if (activeSource && !envelope.lateDelta) await priceRunAtList(tx, run, previous);
+    }
     const closedSources = previous.accountingReceiptSourceFences as Record<string, number> | undefined;
     if (!activeSource && typeof closedSources?.[envelope.sourceId] === "number" && envelope.sequence <= closedSources[envelope.sourceId])
       return { reconciliationRequired: false };
@@ -125,7 +138,7 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
         sql`${runUsageReceipts.id}::text = ${previous.accountingReconciledReceiptId}`)) : [];
     const reconciledEnvelope = reconciled ? envelopeSchema.parse(reconciled.receiptJson) : undefined;
     const newer = envelope.sequence > acceptedReceiptSequence(previous, reconciledEnvelope);
-    const comparison = reconciledEnvelope ? { ...previous, ...reconciledEnvelope.receipt } : previous;
+    const comparison = { ...previous, ...reconciledEnvelope?.receipt, ...await withoutUsageOfOthers(tx, run, previous, reconciledEnvelope?.receipt) };
     const acceptedMoney = knownRunCostCents(comparison);
     const incomingMoney = liveRunUsageCostCents(envelope.receipt as AdapterUsageCheckpoint);
     const authoritative = envelope.receipt.pricingProvenance
@@ -144,7 +157,7 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
       || ["provider", "biller", "model", "billingType"].some(key => {
         const value = envelope.receipt[key as keyof typeof envelope.receipt];
         return value !== undefined && value !== null && value !== previous[key];
-      }) || Object.entries(envelope.receipt.usage ?? {}).some(([key, value]) => previous[key] !== value)
+      }) || Object.entries(envelope.receipt.usage ?? {}).some(([key, value]) => comparison[key as keyof typeof comparison] !== value)
       // A projection alone cannot be posted against a charge settled without
       // its receipt; only the receipt's own price (above) can correct it.
       || (!rateCardOnly && incomingMoney !== null && (previous.accountingReceiptUnavailable !== true || ownPrice != null)
@@ -155,15 +168,20 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
     const debts = lateReceiptDebts(previous);
     if ((!existing && changed && (!activeSource || newer)) || envelope.id in debts) {
       if (!existing) {
-        debts[envelope.id] = false;
+        // Fork: such usage waits for a person. It is saved as tried, so that no version of the server posts it by itself.
+        const ownerUnknown = await lateUsageOwnerIsUnknown(tx, run, envelope);
+        debts[envelope.id] = ownerUnknown;
+        const nextId = ownerUnknown ? Object.keys(debts).find(id => !debts[id]) ?? envelope.id : envelope.id;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, envelope.companyId);
         await queueBudgetEvaluation(tx, { companyId: envelope.companyId, agentId: run.agentId,
           projectId: typeof (previous.ledgerScope as Record<string, unknown> | undefined)?.projectId === "string"
             ? (previous.ledgerScope as Record<string, string>).projectId : null });
         await tx.update(heartbeatRuns).set({ costAccountingPending: true,
           accountingLastError: "late_usage_requires_reconciliation",
-          usageJson: { ...previous, accountingLateReceiptPending: true, accountingLateReceiptId: envelope.id,
-            accountingLateReceiptDebts: debts },
+          usageJson: { ...previous, accountingLateReceiptPending: true, accountingLateReceiptId: nextId,
+            ...(debts[nextId] ? { accountingLateReceiptAttemptedId: nextId } : {}),
+            accountingLateReceiptDebts: debts,
+            ...(ownerUnknown ? notes(previous, { ownerUnknown: { ...workCostingNotes(previous).ownerUnknown, [envelope.id]: true } }) : {}) },
         }).where(eq(heartbeatRuns.id, run.id));
       }
       return { reconciliationRequired: true };
@@ -222,6 +240,7 @@ export async function persistUsageReceiptInTransaction(tx: Db, raw: UsageReceipt
       accountingReceiptSequence: envelope.sequence, accountingReceiptReceivedAt: envelope.receivedAt,
       costStatus: receipt.costStatus ?? null,
       budgetExposure: { sourceId: envelope.sourceId, sequence: envelope.sequence, costCents: observedCost },
+      ...notes(previous, { unreported: unreportedNote(run, previous, envelope.id, unreported, previous.accountingReceiptId) }),
       pricingProvenance: receipt.pricingProvenance ?? { source: receipt.costUsd != null || receipt.costUsdExact != null ? "provider_reported" : "unknown", version: "accounting-receipt/v1" },
     },
   }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
@@ -291,10 +310,156 @@ function lateUsageGrowth(previous: Record<string, unknown>, late: UsageReceiptEn
   } };
 }
 
+/** Fork: what work costing keeps on a run beside its accounting. It is on the run and not in the receipt: the journal's
+ * receipt and its fingerprint stay as they were reported, so every version of the server replays the same one. */
+interface WorkCostingNotes {
+  /** By receipt: what its usage lacks. */
+  unreported?: Record<string, string[]>;
+  /** The late receipts that nobody can say the billing of. */
+  ownerUnknown?: Record<string, true>;
+}
+const WORK_COSTING_NOTES = "workCosting";
+const workCostingNotes = (usage: Record<string, unknown>) => (usage[WORK_COSTING_NOTES] ?? {}) as WorkCostingNotes;
+/** The run's notes with these added. A note without a value leaves the saved one as it is. */
+function notes(usage: Record<string, unknown>, added: WorkCostingNotes) {
+  const given = Object.entries(added).filter(([, note]) => note !== undefined);
+  return given.length ? { [WORK_COSTING_NOTES]: { ...workCostingNotes(usage), ...Object.fromEntries(given) } } : {};
+}
+/** What the usage of one of the run's receipts lacks, for its list price. */
+export const unreportedUsage = (usage: Record<string, unknown>, receiptId: unknown): string[] | undefined =>
+  workCostingNotes(usage).unreported?.[String(receiptId)];
+/** A run that work costing never covered has no such note. */
+function unreportedNote(run: { workCostingTurn: string | null }, usage: Record<string, unknown>, receiptId: string,
+  unreported: string[] | undefined, replacedReceiptId?: unknown) {
+  const { [String(replacedReceiptId)]: replaced, ...kept } = workCostingNotes(usage).unreported ?? {};
+  if (run.workCostingTurn === null || (!replaced && !unreported?.length)) return undefined;
+  return { ...kept, ...(unreported?.length ? { [receiptId]: unreported } : {}) };
+}
+
+type RunKeys = { id: string; companyId: string };
+/** Fork: a run's totals also hold the late usage that other runs reported for it: its tokens, its money, and "unpriced" if it
+ * had no price. A report of the run's own holds none of that. These are the totals without it, to compare such a report with.
+ * Otherwise a change of the run's own goes unnoticed if it looks the same. Only for runs that work costing covers: every
+ * other run is compared as before. */
+async function withoutUsageOfOthers(tx: Db, run: RunKeys & { workCostingTurn: string | null }, usage: Record<string, unknown>,
+  reconciled: UsageReceiptEnvelope["receipt"] | undefined) {
+  if (!usage.accountingLateDeltas || !await workCostingCoversRun(tx, run.workCostingTurn)) return {};
+  const others = lateDeltaTotals(usage);
+  const [settled] = reconciled ? [] : await tx.select({ receiptJson: runUsageReceipts.receiptJson }).from(runUsageReceipts).where(and(
+    eq(runUsageReceipts.companyId, run.companyId), eq(runUsageReceipts.runId, run.id), sql`${runUsageReceipts.id}::text = ${String(usage.accountingReceiptId)}`));
+  const own = reconciled ?? (settled && envelopeSchema.parse(settled.receiptJson).receipt);
+  const stated = own?.cacheAdjustedCostUsd ?? own?.costUsdExact ?? own?.costUsd, total = usage.cacheAdjustedCostUsd ?? usage.costUsdExact ?? usage.costUsd;
+  // A reconciled receipt states the run's own money already. Growth without a price of its own was priced when it was charged.
+  const units = reconciled && stated != null ? usdToUnits(stated) : typeof total === "string" || typeof total === "number" ? usdToUnits(total) - others.units : null;
+  return {
+    ...Object.fromEntries(receiptTokenKeys.filter(key => others.tokens[key] > 0).map(key => [key, Number(usage[key] ?? 0) - others.tokens[key]])),
+    cacheAdjustedCostUsd: null, costUsd: null, costUsdExact: units === null || (units === 0n && stated == null) ? null : formatUsdUnits(units),
+    ...(usage.costStatus === "unpriced" ? { costStatus: own?.costStatus ?? null } : {}),
+  };
+}
+
+/** Fork: saves the list price of each of a run's charges. It works them out anew from the run's journal whenever a report
+ * arrives or usage is charged late. So they depend on what was reported and charged, and not on the order or on older figures:
+ * - A report of the run's own source counts if it says at least what the charges up to it say. One that says less is a
+ *   conflict, which the ledger leaves to a person.
+ * - The newest of them that gives a figure decides for all charges up to it whether there is one and what kind it is. The
+ *   charges only divide its amount. So the figures are what that report would give in one charge.
+ * - What is charged for a still newer report has none, because that report gives none.
+ * - Usage that another run reported has the figure of its own report.
+ * - OpenAI's limit for long requests looks at all tokens of the run, whoever reported them.
+ * - A charge settled without its final receipt has a figure only once a complete report counts. */
+async function priceRunAtList(tx: Db, run: RunKeys & { workCostingTurn: string | null }, usage: Record<string, unknown>) {
+  if (!await workCostingCoversRun(tx, run.workCostingTurn)) return;
+  const first = `heartbeat:${run.id}:final`, late = `heartbeat:${run.id}:late:`;
+  const events = await tx.select().from(costEvents).where(and(eq(costEvents.companyId, run.companyId), eq(costEvents.heartbeatRunId, run.id),
+    sql`(${costEvents.idempotencyKey} = ${first} or left(${costEvents.idempotencyKey}, length(${late})) = ${late})`)).orderBy(costEvents.id).for("update");
+  const final = events.find(event => event.idempotencyKey === first);
+  if (!final) return;
+  const settled = Number(usage.accountingReceiptSequence ?? 0);
+  const journal = (await tx.select({ receiptJson: runUsageReceipts.receiptJson }).from(runUsageReceipts).where(and(
+    eq(runUsageReceipts.companyId, run.companyId), eq(runUsageReceipts.runId, run.id),
+    sql`(${runUsageReceipts.receiptJson} ? 'lateDelta' or ${runUsageReceipts.sourceId} = ${String(usage.accountingReceiptSourceId)} and ${runUsageReceipts.sequence} >= ${settled})`))
+    .orderBy(runUsageReceipts.sequence)).map(row => envelopeSchema.parse(row.receiptJson));
+  const priced = (report: UsageReceiptEnvelope, charge?: RunListPriceTokens) =>
+    receiptListPrice(report.receipt, report.receipt.usage ?? {}, unreportedUsage(usage, report.id), charge);
+  const reports = Array.isArray(usage.usageByModel) && usage.usageByModel.length ? [] : journal.filter(({ lateDelta, receipt }) =>
+    !lateDelta && receipt.usage && receipt.usageBasis !== "session_cumulative" && !receipt.usageByModel?.length && receipt.model === final.model);
+  const charges = events.map(event => {
+    const report = event === final ? undefined : journal.find(({ id }) => event.idempotencyKey === late + id);
+    return { event, report, byOther: report?.lateDelta !== undefined, sequence: report?.sequence ?? settled, cacheWrites: 0 };
+  }).sort((a, b) => a.sequence - b.sequence);
+  const own = charges.filter(charge => !charge.byOther);
+
+  const upTo = (report: UsageReceiptEnvelope) => own.filter(charge => charge.sequence <= report.sequence);
+  const uncharged = (report: UsageReceiptEnvelope, key: typeof receiptTokenKeys[number]) =>
+    (report.receipt.usage![key] ?? 0) - upTo(report).reduce((sum, { event }) => sum + event[key], 0);
+  const counting = reports.filter(report => receiptTokenKeys.every(key => uncharged(report, key) >= 0));
+  const giving = counting.filter(report => "listPrice" in priced(report)), deciding = giving.at(-1);
+  for (const report of giving) divideCacheWrites(upTo(report), report.receipt.usage!.cacheWriteTokens ?? 0, uncharged(report, "inputTokens"));
+  const complete = counting.filter(({ id, receipt }) => receipt.complete && receiptGap(receipt, unreportedUsage(usage, id)) === null).at(-1);
+
+  const prompt = (tokens: { inputTokens: number; cachedInputTokens?: number }) => tokens.inputTokens + (tokens.cachedInputTokens ?? 0);
+  const charged = (some: typeof charges) => some.reduce((sum, { event }) => sum + prompt(event), 0);
+  const promptTokens = charged(charges.filter(charge => charge.byOther)) + Math.max(charged(own), ...reports.map(report => prompt(report.receipt.usage!)));
+  for (const { event, report, byOther, sequence, cacheWrites } of charges) {
+    const waits = event === final && usage.accountingReceiptUnavailable === true && !complete;
+    const decided = !byOther && deciding !== undefined && deciding.sequence >= sequence;
+    const source = decided ? deciding : report ?? complete;
+    if (!waits && !source) continue;
+    const result: RunListPriceResult = waits ? { listPriceMissing: FINAL_USAGE_MISSING } : priced(source!, decided ? { inputTokens: event.inputTokens,
+      cachedInputTokens: event.cachedInputTokens, outputTokens: event.outputTokens, cacheWriteTokens: cacheWrites } : undefined);
+    const pricingProvenance = { ...withoutRunListPrice(event.pricingProvenance), ...("listPrice" in result ? { listPrice: listPriceInRunOf(promptTokens, result.listPrice) } : result) };
+    if (receiptFingerprint(pricingProvenance) !== receiptFingerprint(event.pricingProvenance))
+      await tx.update(costEvents).set({ pricingProvenance }).where(eq(costEvents.id, event.id));
+  }
+}
+
+/** Fork: divides the cache writes of a report between the charges it covers and `uncharged`, its input that has no charge yet.
+ * A cost event counts cache writes as input and does not say how many they were. Input without a charge takes what the
+ * report added, as far as it can hold that. The rest splits input that was charged before, and a provider revises its latest
+ * turn, so the latest charge takes it first. Every charge has the same rates, so the list prices add up either way. */
+function divideCacheWrites(charges: Array<{ event: { inputTokens: number }; cacheWrites: number }>, total: number, uncharged: number) {
+  let left = total - charges.reduce((sum, charge) => sum + charge.cacheWrites, 0);
+  left -= Math.max(0, Math.min(left, uncharged));
+  for (const charge of charges.toReversed()) {
+    const moved = left > 0 ? Math.min(left, charge.event.inputTokens - charge.cacheWrites) : Math.max(left, -charge.cacheWrites);
+    charge.cacheWrites += moved;
+    left -= moved;
+  }
+}
+
+/** Fork: a gateway's mark can change between two runs of one session, and between two preparations of one run. Where only a
+ * guess names the owner of late usage, and the runs it could be were not all marked alike from start to end, nobody knows
+ * how that usage was billed. This is decided when the usage is received and saved with it. Then the session's runs are the
+ * ones that have started, whatever their clocks said. */
+async function lateUsageOwnerIsUnknown(tx: Db, run: RunKeys & { nativeSessionId: string | null }, late: UsageReceiptEnvelope) {
+  if (late.lateDelta?.attribution !== "inferred") return false;
+  const runs = await tx.selectDistinct({ marked: workCostingMarkedColumn }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+    or(inArray(heartbeatRuns.id, [run.id, late.lateDelta.reportedByRunId]),
+      ...(run.nativeSessionId ? [and(eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), isNotNull(heartbeatRuns.startedAt))] : []))));
+  return runs.length > 1 || runs[0]?.marked === "partly";
+}
+
+/** Fork: each run keeps the billing it was charged with, so late usage of an owner that the Runner named is posted as that
+ * run was, or it would not fit the owner's charge. That is for runs that a mark had a part in: every other difference stays
+ * open as it is. Null leaves usage of an unknown owner open. */
+async function billedAsItsOwner(tx: Db, run: RunKeys, previous: Record<string, unknown>, late: UsageReceiptEnvelope) {
+  if (!late.lateDelta) return late;
+  if (late.lateDelta.attribution !== "exact") return workCostingNotes(previous).ownerUnknown?.[late.id] ? null : late;
+  const { receipt } = late;
+  if (typeof previous.billingType !== "string" || receipt.provider !== previous.provider || (receipt.biller ?? receipt.provider) !== previous.biller) return late;
+  const runs = await tx.selectDistinct({ marked: workCostingMarkedColumn }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+    inArray(heartbeatRuns.id, [run.id, late.lateDelta.reportedByRunId])));
+  if (runs.length < 2 && runs[0]?.marked !== "partly") return late;
+  // An estimate belongs to the billing it was made for. Growth prices the usage again.
+  const { costUsd: _usd, costUsdExact: _exact, costStatus: _status, pricingProvenance, ...unpriced } = receipt;
+  return { ...late, receipt: { ...(pricingProvenance?.source === "rate_card" ? unpriced : receipt), billingType: previous.billingType } };
+}
+
 /** Caller owns the run row. A money-only authoritative revision can correct one
  * existing final charge. Ambiguous usage/source/model evidence remains debt. */
 export async function reconcileLateRunUsageReceiptInTransaction(tx: Db,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "usageJson">, publications: ActivityPublication[]) {
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "usageJson"> & { workCostingTurn: string | null }, publications: ActivityPublication[]) {
   const previous = run.usageJson ?? {};
   if (previous.accountingLateReceiptPending !== true || typeof previous.accountingLateReceiptId !== "string") return false;
   // Unchanged attempted debt is excluded from background scans. An explicit
@@ -356,8 +521,9 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db,
       },
     }).where(eq(heartbeatRuns.id, run.id));
   }
-  const growth = late && events.length === 1 && !reviewedValuation
-    ? lateUsageGrowth(previous, late, events[0].event, late.sequence > acceptedSequence,
+  const billed = late && events.length === 1 && !reviewedValuation ? await billedAsItsOwner(tx, run, previous, late) : null;
+  const growth = billed && late
+    ? lateUsageGrowth(previous, billed, events[0].event, late.sequence > acceptedSequence,
       reconciled ? envelopeSchema.parse(reconciled.receiptJson).receipt : undefined) : null;
   if (growth && late) {
     const { event } = events[0];
@@ -372,6 +538,7 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db,
       occurredAt: new Date(late.receivedAt),
     }, publications, undefined, { deferBudgetEvaluation: true });
     Object.assign(previous, growth.usage);
+    await priceRunAtList(tx, run, previous);
     await logActivity(tx, { companyId: run.companyId, actorType: "system", actorId: "cost_accounting", action: "cost.late_usage_posted",
       entityType: "heartbeat_run", entityId: run.id, runId: run.id, agentId: run.agentId,
       details: { receiptId: late.id, attribution: late.lateDelta?.attribution ?? "exact", reportedByRunId: late.lateDelta?.reportedByRunId ?? run.id,
@@ -431,10 +598,11 @@ export async function reconcileLateRunUsageReceiptInTransaction(tx: Db,
     return true;
   }
   if (compareCents(events[0].exact, corrected) !== 0 || events[0].event.costStatus !== "reported"
-    || receiptFingerprint(events[0].event.pricingProvenance) !== receiptFingerprint(receipt.pricingProvenance)) {
+    // Fork: the saved list price is not part of the receipt's evidence.
+    || receiptFingerprint(withoutRunListPrice(events[0].event.pricingProvenance)) !== receiptFingerprint(receipt.pricingProvenance)) {
     await applyCostCorrectionInTransaction(tx, publications, { companyId: run.companyId, eventId: events[0].event.id,
       idempotencyKey: `heartbeat:${run.id}:late:${late.id}`, expectedCents: events[0].exact, correctedCents: corrected,
-      reason: "Authoritative late run usage receipt", pricing: receipt.pricingProvenance!, actorId: "cost_accounting" });
+      reason: "Authoritative late run usage receipt", pricing: receipt.pricingProvenance!, actorId: "cost_accounting", });
   }
   await queueBudgetEvaluation(tx, { companyId: run.companyId, agentId: run.agentId,
     projectId: typeof (previous.ledgerScope as Record<string, unknown> | undefined)?.projectId === "string"
@@ -590,7 +758,7 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
     if (typeof old.accountingReceiptSourceId === "string") fences[old.accountingReceiptSourceId] = Number(old.accountingReceiptSequence ?? 0);
     return tx.update(heartbeatRuns).set({ usageJson: { ...old, accountingReceiptSourceFences: fences,
       accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0, accountingReceiptReady: false } })
-      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), isNull(heartbeatRuns.costAccountedAt))).returning({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, usageJson: heartbeatRuns.usageJson });
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), isNull(heartbeatRuns.costAccountedAt))).returning({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, usageJson: heartbeatRuns.usageJson, workCostingTurn: workCostingTurnColumn });
   }, { isolationLevel: "read committed" });
   for (const item of pending) await fs.rm(item.file, { force: true });
   if (bound.length !== 1) throw conflict("Run cannot accept a new usage recorder");
@@ -608,7 +776,7 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
     ));
     if (previous) {
       const restored = envelopeSchema.parse(previous.receiptJson);
-      const receipt = restored.receipt as AdapterUsageCheckpoint;
+      const receipt = { ...restored.receipt, unreportedUsage: unreportedUsage(bound[0].usageJson ?? {}, priorReceiptId) } as AdapterUsageCheckpoint;
       attempts.set("default", receipt);
       initialLiveUsage = { receipt, costCents: restored.liveCostCents };
     }
@@ -672,6 +840,15 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
       ...(parts.some(item => item.usage?.cacheWriteTokens !== undefined) ? { cacheWriteTokens: parts.reduce((sum, item) => sum + (item.usage?.cacheWriteTokens ?? 0), 0) } : {}),
       outputTokens: parts.reduce((sum, item) => sum + (item.usage?.outputTokens ?? 0), 0),
     } };
+    // Fork: a sum counts a missing cache count as 0. Say so where it did.
+    const unreported = (["cache reads", "cache writes", "a turn"] as const).filter(name => {
+      if (name === "a turn") return parts.some(part => part.unreportedUsage?.includes(name));
+      const key = name === "cache reads" ? "cachedInputTokens" : "cacheWriteTokens";
+      return receipt.usage![key] !== undefined && parts.some(({ usage, unreportedUsage }) => unreportedUsage?.includes(name)
+        || (usage && usage.inputTokens + usage.outputTokens > 0 && usage[key] === undefined));
+    });
+    if (unreported.length && bound[0].workCostingTurn !== null) receipt.unreportedUsage = unreported;
+    else delete receipt.unreportedUsage;
     if (parts.length > 1) {
       let total = 0n, priced = true;
       for (const part of parts) {
@@ -763,7 +940,7 @@ const producerAccountingProjectionFields = [
   "accountingReconciledReceiptSourceId", "accountingReconciledReceiptSequence",
   "inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens",
   "provider", "biller", "model", "billingType", "usageSource", "providerRequestId", "usageByModel",
-  "costUsd", "costUsdExact", "cacheAdjustedCostUsd", "costStatus", "pricingProvenance", "budgetExposure",
+  "costUsd", "costUsdExact", "cacheAdjustedCostUsd", "costStatus", "pricingProvenance", "budgetExposure", WORK_COSTING_NOTES,
 ];
 
 /** Only a run's accounting fields and ledger scope: what a run whose content was deleted may still record. */
@@ -777,5 +954,6 @@ export function preserveAcceptedRunUsageProjectionSql(patch: Record<string, unkn
   return sql`case when ${heartbeatRuns.usageJson}->>'accountingReceiptOwner' = 'native_producer'
     then ${JSON.stringify(patch)}::jsonb || (select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
       from jsonb_each(coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb)) where key in (${fields}))
-    else ${JSON.stringify(patch)}::jsonb end`;
+    else ${JSON.stringify(patch)}::jsonb || case when ${heartbeatRuns.usageJson} ? ${WORK_COSTING_NOTES}
+      then jsonb_build_object(${WORK_COSTING_NOTES}::text, ${heartbeatRuns.usageJson}->${WORK_COSTING_NOTES}) else '{}'::jsonb end end`;
 }

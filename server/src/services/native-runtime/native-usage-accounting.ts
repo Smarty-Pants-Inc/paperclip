@@ -1,4 +1,5 @@
 import { usdToUnits } from "@paperclipai/shared";
+import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import type { NativeExecutionInput, PrpEvent } from "../../vendor/paperclip-runner/index.js";
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
@@ -75,6 +76,7 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
   const snapshot = () => {
     if (turns.size === 0) return { usage: null, turnId: undefined, complete: false };
     let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0;
+    const unreported = new Set<UnreportedCacheCount>();
     let cost = 0n, costKnown = false, costIncomplete = false, complete = true, usageLost = false;
     for (const [turnId, turn] of turns) {
       const normalized = normalizeNativeUsage(turn.usage);
@@ -87,6 +89,7 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
       outputTokens += normalized?.outputTokens ?? 0;
       cacheReadTokens += normalized?.cachedInputTokens ?? 0;
       cacheWriteTokens += normalized?.cacheWriteTokens ?? 0;
+      for (const name of unreportedCacheCounts(turn.usage)) unreported.add(name);
       const price = nativeUsageCostUsd(turn.usage, provider);
       if (price === undefined) costIncomplete = true;
       else { cost += usdToUnits(price); costKnown = true; }
@@ -99,6 +102,7 @@ export function createNativeTurnAccounting(provider: NativeExecutionInput["provi
       ...(retainCost ? { providerCostUsd: Number(cost) / 1_000_000_000 } : {}) };
     const current = currentTurn ? turns.get(currentTurn) : undefined;
     return { usage: { runDelta, accountingCostIncomplete: costIncomplete, ...(usageLost ? { accountingUsageLost: true } : {}),
+      ...(unreported.size ? { accountingUnreportedCacheCounts: [...unreported] } : {}),
       ...(retainCost ? { accountingCostUsdExact: `${cost / 1_000_000_000n}.${String(cost % 1_000_000_000n).padStart(9, "0")}` } : {}),
       ...(providerRequestId ? { providerRequestId } : {}) },
       // A turn closed as lost still names the terminal turn the executor must match.
@@ -185,6 +189,20 @@ export function nativeUsageCostUsd(
     typeof cost.currency === "string" ? cost.currency.toUpperCase() : "USD";
   if (currency !== "USD") return undefined;
   return numericUsageField(cost, ["amount", "total"]);
+}
+
+type UnreportedCacheCount = "cache reads" | "cache writes";
+/** Fork: the cache counts that the provider left out. The sums above and the ledger's columns count them as 0. */
+function unreportedCacheCounts(usage: Record<string, unknown> | null | undefined): UnreportedCacheCount[] {
+  if (Array.isArray(usage?.accountingUnreportedCacheCounts)) return usage.accountingUnreportedCacheCounts as UnreportedCacheCount[];
+  const counts = normalizeNativeUsage(usage ?? null);
+  if (!counts || counts.inputTokens + counts.outputTokens + (counts.cachedInputTokens ?? 0) <= 0) return [];
+  return [...(counts.cachedInputTokens === undefined ? ["cache reads" as const] : []), ...(counts.cacheWriteTokens === undefined ? ["cache writes" as const] : [])];
+}
+/** Fork: what this usage lacks, as the field of a receipt. */
+export function unreportedUsageField(usage: Record<string, unknown> | null | undefined): Pick<AdapterUsageCheckpoint, "unreportedUsage"> {
+  const names = [...unreportedCacheCounts(usage), ...(usage?.accountingUsageLost === true ? ["a turn" as const] : [])];
+  return names.length ? { unreportedUsage: names } : {};
 }
 
 export function normalizeNativeUsage(usage: Record<string, unknown> | null, options: { inputIncludesCacheReads?: boolean } = {}) {

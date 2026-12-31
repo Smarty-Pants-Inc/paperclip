@@ -178,6 +178,7 @@ import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js
 import { appWithPaperclipCloudConnectorAvailability, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
 import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { withStoredSubscriptionMark } from "./work-costing.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
 
 type ToolAccessServiceOptions = {
@@ -5938,8 +5939,8 @@ export function toolAccessService(
             status: input.status ?? existing.status,
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config,
-            transportConfig,
+            config: existing.connectionPurpose === "ai" ? withStoredSubscriptionMark(config) : config,
+            transportConfig: existing.connectionPurpose === "ai" ? withStoredSubscriptionMark(transportConfig) : transportConfig,
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,

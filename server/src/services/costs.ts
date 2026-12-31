@@ -6,6 +6,7 @@ import type { Db } from "@paperclipai/db";
 import { activityLog, agents, authUsers, companies, companyMemberships, costEvents, heartbeatRuns, issues, projects, goals, aiSubscriptions } from "@paperclipai/db";
 import { notFound, unprocessable, conflict } from "../errors.js";
 import type { BudgetServiceHooks } from "./budgets.js";
+import type { RunListPrice, RunListPriceResult } from "./run-list-price.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
@@ -63,7 +64,7 @@ export async function getMonthlySpendTotal(
 }
 
 export async function createCostEventInTransaction(db: Db, companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, publications: ActivityPublication[] = [], actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">,
-  options: { deferBudgetEvaluation?: boolean } = {}) {
+  options: { deferBudgetEvaluation?: boolean; listPrice?: RunListPriceResult } = {}) {
   const parsed = ((data.usageKind === "decision" || data.usageKind === "fast_response" || data.usageKind === "prompt_injection" || data.usageKind === "responsibility_summary") ? createServiceCostEventSchema : createCostEventSchema).safeParse({ ...data, occurredAt: data.occurredAt.toISOString() });
   if (!parsed.success) throw unprocessable("Invalid cost receipt", parsed.error.flatten());
   const values = {
@@ -117,7 +118,9 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
   }
   // Server-derived attribution stays outside the immutable receipt fingerprint;
   // replaying a receipt must not depend on later account metadata changes.
-  const [inserted] = await db.insert(costEvents).values({ ...values, subscriptionId, costCents: sql`${values.costCents}::numeric`, reportedCostCents: values.costCents, id: data.id, companyId, receiptHash })
+  // Fork: so does a run's list price. A caller's own pricingProvenance cannot carry one: the schema above drops it.
+  const [inserted] = await db.insert(costEvents).values({ ...values,
+    ...(options.listPrice ? { pricingProvenance: { ...values.pricingProvenance, ...options.listPrice } } : {}), subscriptionId, costCents: sql`${values.costCents}::numeric`, reportedCostCents: values.costCents, id: data.id, companyId, receiptHash })
     .onConflictDoNothing().returning();
   if (!inserted) {
     const [winner] = values.idempotencyKey ? await db.select().from(costEvents).where(and(
@@ -671,6 +674,48 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(and(...conditions))
         .groupBy(costEvents.provider, costEvents.biller, costEvents.billingType, costEvents.model)
         .orderBy(desc(sumAsNumber(costEvents.costCents)));
+    },
+
+    /** Fork: each run's value at list price beside its recorded cost, by UTC day, provider, model and agent.
+     * A group in which no event has a list price reads null, never 0. */
+    listPrice: async (companyId: string, range?: CostDateRange) => {
+      range = resolveCostDateRange(range);
+      const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
+      if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
+      if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
+      const day = sql<string>`to_char(${costEvents.occurredAt} at time zone 'UTC', 'YYYY-MM-DD')`;
+      const amount = sql`(${costEvents.pricingProvenance}->'listPrice'->>'amountCents')::numeric`;
+      // Not a charge that a person has corrected to a real cost.
+      const noPaidCall = sql`(coalesce(${costEvents.pricingProvenance} ? 'listPriceNotNeeded', false) and ${costEvents.costCents} = 0)`;
+      const part = (precision: RunListPrice["precision"]) => {
+        const kind = sql`filter (where ${costEvents.pricingProvenance}->'listPrice'->>'precision' = ${sql.raw(`'${precision}'`)})`;
+        return sql<{ eventCount: number; cents: number; centsExact: string }>`jsonb_build_object('eventCount', count(*) ${kind},
+          'cents', coalesce(sum(${amount}) ${kind}, 0)::double precision, 'centsExact', coalesce(sum(${amount}) ${kind}, 0)::numeric(20, 7)::text)`;
+      };
+      return db
+        .select({
+          day,
+          provider: costEvents.provider,
+          model: costEvents.model,
+          agentId: costEvents.agentId,
+          eventCount: sql<number>`count(*)::int`,
+          inputTokens: sumAsNumber(ordinaryInputTokens),
+          cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
+          outputTokens: sumAsNumber(costEvents.outputTokens),
+          costCents: sumAsNumber(costEvents.costCents),
+          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
+          unpricedEventCount: sql<number>`count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int`,
+          listPriceCents: sql<number | null>`sum(${amount})::double precision`,
+          listPriceCentsExact: sql<string | null>`sum(${amount})::text`,
+          // Apart, because a total with a lower figure can be too low and one with an upper figure too high.
+          listPriceParts: { exact: part("exact"), lower: part("lower"), upper: part("upper") },
+          withoutListPriceEventCount: sql<number>`count(*) filter (where ${amount} is null and not ${noPaidCall})::int`,
+          noPaidCallEventCount: sql<number>`count(*) filter (where ${noPaidCall})::int`,
+        })
+        .from(costEvents)
+        .where(and(...conditions))
+        .groupBy(sql`1`, costEvents.provider, costEvents.model, costEvents.agentId)
+        .orderBy(sql`1`, costEvents.provider, costEvents.model, costEvents.agentId);
     },
 
     byBiller: async (companyId: string, range?: CostDateRange) => {

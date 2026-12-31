@@ -6,6 +6,7 @@ import {
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
+import { workCostingTurn } from "../work-costing.js";
 import { logger } from "../../middleware/logger.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import {
@@ -71,6 +72,7 @@ export function startWarmPrepareSpeculation(params: {
   storedSkillVersions: Record<string, string | null> | null;
   savedShadowedSkills: ReadonlyArray<{ key: string; shadowedBy: string }>;
   runId: string;
+  workCostingTurn?: string | null;
   companyId: string;
   agentId: string;
   issueId: string;
@@ -125,6 +127,7 @@ export function startWarmPrepareSpeculation(params: {
         binding: aiBinding,
         pluginWorkerManager: params.pluginWorkerManager,
         config: { ...peeked.resolvedConfig },
+        workCostingTurn: params.workCostingTurn,
       }),
     );
     aiRuntimeSettledPromise = rawAiPromise.then(
@@ -458,6 +461,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     storedSkillVersions: warmState.normalizedStoredSkillVersions,
     savedShadowedSkills: warmState.savedShadowedSkills,
     runId: run.id,
+    workCostingTurn: workCostingTurn(run.contextSnapshot),
     companyId: agent.companyId,
     agentId: agent.id,
     issueId,

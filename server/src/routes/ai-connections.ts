@@ -20,6 +20,7 @@ import {
   createAiConnectionSchema,
   aiConnectionMetadataSchema,
   updateAiConnectionSettingsSchema,
+  updateAiConnectionSettingsWithWorkCostingSchema,
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
   localAiLoginStartSchema,
@@ -41,6 +42,7 @@ import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { workCostingEnabled } from "../services/work-costing.js";
 import { agyAccountStatus, assignedAgyAccount, listAgyAccounts, setAgyCreditsOff } from "../services/agy-login-accounts.js";
 import { agyAssignments } from "../services/agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
@@ -541,7 +543,10 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   router.patch(
     "/companies/:companyId/ai-connections/:connectionId/settings",
     managementGuard("connections:configure", "PATCH /companies/:companyId/ai-connections/:connectionId/settings", { personal: true }),
-    validate(updateAiConnectionSettingsSchema),
+    async (req, res, next) => {
+      const schema = await workCostingEnabled(db) ? updateAiConnectionSettingsWithWorkCostingSchema : updateAiConnectionSettingsSchema;
+      validate(schema)(req, res, next);
+    },
     async (req, res) => {
       const companyId = req.params.companyId as string;
       const connectionId = req.params.connectionId as string;
@@ -556,7 +561,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       ) {
         throw forbidden("Viewers cannot update connection settings");
       }
-      const input = updateAiConnectionSettingsSchema.parse(req.body);
+      const input = updateAiConnectionSettingsWithWorkCostingSchema.parse(req.body);
       const canManageShared = await canManageAiConnections(db, req, companyId);
       const updated = await service.updateSettings(companyId, userId, connectionId, input, { canManageShared });
       await logActivity(db, {
@@ -565,9 +570,9 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         action: "ai_connection.settings_updated",
         entityType: "tool_connection",
         entityId: connectionId,
-        details: { usePaidCredits: updated.usePaidCredits },
+        details: updated.settings,
       });
-      if (updated.usePaidCredits && updated.grantIds.length > 0) {
+      if ("usePaidCredits" in updated.settings && updated.settings.usePaidCredits && updated.grantIds.length > 0) {
         await releaseProviderLimitWaits(db, {
           companyId,
           reason: "ai_connection_changed",
@@ -575,7 +580,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
           actor: { actorType: "user", actorId: userId },
         }).catch((err: unknown) => logger.warn({ err, companyId, connectionId }, "failed to release usage waits after enabling paid credits"));
       }
-      res.json({ ok: true, usePaidCredits: updated.usePaidCredits });
+      res.json({ ok: true, ...updated.settings });
     },
   );
   router.get("/companies/:companyId/ai-connections/login/:sessionId/setup", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/login/:sessionId/setup", { personal: true }), async (req, res) => {

@@ -164,6 +164,10 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableWorktreeRunExecution: z.boolean().default(false),
   enableInteractiveDecisionViews: z.boolean().default(false),
   enableCodeMode: z.boolean().default(false),
+  // Fork: work costing. Only an instance admin may set it, by the settings API (no product UI yet).
+  // The server sets the time when an admin turns it on; it is absent while the switch is off.
+  enableWorkCosting: z.boolean().default(false),
+  workCostingEnabledAt: z.string().datetime().optional(),
   // Not a flag: the agents that are principals' agents, set by the instance operator (no product UI).
   // Unset (absent or null) keeps every member's main agent in the sidebar list.
   principalAgentIds: z.array(z.string().uuid()).max(100).nullable().optional(),
@@ -176,6 +180,7 @@ export const patchInstanceExperimentalSettingsSchema = z
     shapeWithoutDefaults(
       instanceExperimentalSettingsSchema
         .omit({
+          workCostingEnabledAt: true,
           worktreeRunExecutionActivatedAt: true,
           worktreeRunExecutionActivationInstanceId: true,
         })
@@ -221,7 +226,7 @@ export type InstanceExperimentalSettings = z.infer<typeof instanceExperimentalSe
 export type PatchInstanceExperimentalSettings = Partial<
   Omit<
     InstanceExperimentalSettings,
-    "worktreeRunExecutionActivatedAt" | "worktreeRunExecutionActivationInstanceId"
+    "workCostingEnabledAt" | "worktreeRunExecutionActivatedAt" | "worktreeRunExecutionActivationInstanceId"
   >
 >;
 export type PatchInstanceSettings = z.infer<typeof patchInstanceSettingsSchema>;

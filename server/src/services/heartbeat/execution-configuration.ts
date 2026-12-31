@@ -1,3 +1,4 @@
+import { contextAfterPreparation, workCostingTurn } from "../work-costing.js";
 import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
 import { agentHarnessType } from "@paperclipai/shared";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
@@ -583,6 +584,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
             runId: run.id,
             isRemoteTarget,
             config: { ...cached.resolvedConfig },
+            workCostingTurn: workCostingTurn(run.contextSnapshot),
           }));
           onManagedAiRuntimeAcquired(managedAiRuntime);
           if (prefetchedAi) speculation.transferAiRuntimeOwnership();
@@ -621,6 +623,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
             { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } },
           );
         }
+        // A resumed run never becomes subscription usage through a mark or a switch that came after its start.
+        if (persistedNativeExecutionInput && savedAiAccount.subscriptionBacked !== true) delete managedAiRuntime.subscriptionBacked;
         Object.assign(cached.resolvedConfig, managedAiRuntime.config);
         const preservedSkillSync = cached.runtimeConfig.paperclipSkillSync;
         cached.runtimeConfig = {
@@ -635,6 +639,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           accountName: managedAiRuntime.accountName,
           identity: managedAiRuntime.identity,
           sessionIdentity: managedAiRuntime.sessionIdentity,
+          ...(managedAiRuntime.subscriptionBacked ? { subscriptionBacked: true } : {}),
         };
         aiConnectionSnapshotPatch = {
           aiConnection: context.aiConnection,
@@ -698,7 +703,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       };
       if (Object.keys(mergedContextSnapshotPatch).length > 0) {
         await db.update(heartbeatRuns).set({
-          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
+          contextSnapshot: contextAfterPreparation(mergedContextSnapshotPatch, managedAiRuntime?.subscriptionBacked === true),
         }).where(eq(heartbeatRuns.id, run.id));
       }
       return {
@@ -710,6 +715,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         useHostGitHub: cached.useHostGitHub,
         resolvedConfig: cached.resolvedConfig,
         configuredTaskEnvironment: cached.configuredTaskEnvironment,
+        environmentAddedToAgent: cached.environmentAddedToAgent,
         secretKeys,
         secretManifest: cached.secretManifest,
         // A changed configuration also drops this cached preparation, so the next attempt resolves afresh.
@@ -810,7 +816,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   await publishHeldConfiguration();
   // Fingerprinting, resolution and the dispatch fence share the same content snapshot
   // (the environment and project env were replaced from configurationRows above).
-  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
+  const { resolvedConfig, configuredTaskEnvironment, environmentAddedToAgent, secretKeys, secretManifest } =
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
       db,
       managedAiCredentials: stripAiEnv,
@@ -961,6 +967,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           runId: run.id,
           isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
           config: { ...resolvedConfig },
+          workCostingTurn: workCostingTurn(run.contextSnapshot),
         })).then(runtime => {
           onManagedAiRuntimeAcquired(runtime);
           return { kind: "managed" as const, runtime };
@@ -1104,10 +1111,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
       })) {
         throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
       }
+      // As on the warm path above: the value of the run's start limits a resumed run.
+      if (persistedNativeExecutionInput && savedAiAccount.subscriptionBacked !== true) delete managedAiRuntime.subscriptionBacked;
       Object.assign(resolvedConfig, managedAiRuntime.config);
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
     identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
-    context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
+    context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity,
+      ...(managedAiRuntime.subscriptionBacked ? { subscriptionBacked: true } : {}) };
     aiConnectionSnapshotPatch = {
       aiConnection: context.aiConnection,
       ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}),
@@ -1138,7 +1148,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   if (!isSyntheticPrewarm && Object.keys(mergedContextSnapshotPatch).length > 0) {
     postWaveUpdates.push(
       db.update(heartbeatRuns).set({
-        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
+        contextSnapshot: contextAfterPreparation(mergedContextSnapshotPatch, managedAiRuntime?.subscriptionBacked === true),
       }).where(eq(heartbeatRuns.id, run.id)),
     );
   }
@@ -1347,6 +1357,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         useHostGitHub,
         resolvedConfig: preAiResolvedConfig,
         configuredTaskEnvironment,
+        environmentAddedToAgent,
         secretKeys: cachedSecretKeys,
         secretManifest,
         runtimeSkillEntries,
@@ -1399,7 +1410,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   return {
     prepared: true as const,
     mergedConfig, configSnapshot, runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
-    resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, assertConfigurationCurrent, assertReplacementLaunchCurrent,
+    resolvedConfig, configuredTaskEnvironment, environmentAddedToAgent, secretKeys, secretManifest, assertConfigurationCurrent, assertReplacementLaunchCurrent,
     runtimeSkillEntries, nativeRunnerPreparationSpans, runtimeConfig, agentIdentity, observability,
     connectionInstructionOmissions: preparedInstructions.value.unavailable,
   };

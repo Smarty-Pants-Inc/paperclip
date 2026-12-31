@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { personStoppedTurn } from "../person-stop-result.js";
 import { personStopPressedAt } from "../saved-receipt-authority.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
@@ -62,6 +63,8 @@ import {
   type NativeWorkspaceFinalizationOwnership,
 } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createRunUsageRecorder, readAcceptedRunUsageCheckpoint } from "../usage-receipts.js";
+import { operatorSaysNoPaidCalls } from "../../lib/no-paid-calls-mark.js";
+import { workCostingCoversRun, workCostingTurn } from "../work-costing.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isConversation } from "../agent-conversations.js";
@@ -206,6 +209,8 @@ export interface HeartbeatRuntimeExecutionInput {
   config: Pick<Selection["config"], "runtimeConfig" | "resolvedConfig" | "managedAiRuntime"> & {
     resolvedInstanceSettings: { experimental: Pick<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>, "enableWorkspaceBranchReconcileForward" | "enableWorkspaceDirtyQuarantineRepair"> };
     configuredTaskEnvironment: Parameters<typeof configuredEnvironmentProjection>[0];
+    /** Fork: the task overrides some of the agent's adapter settings for this run. */
+    agentSettingsChangedForRun?: boolean;
     /** Names of configured entries resolved from secrets; values never leave the projection. */
     secretKeys?: ReadonlySet<string>;
     adapterEnv: Parameters<typeof buildNativeProviderEnvironment>[0];
@@ -993,7 +998,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               // configured provider values and the server-selected
               // workspace boundary authoritative.
               managedGitHub: !useHostGitHub && githubSelection.configured,
-              billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
+              billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" || managedAiRuntime.subscriptionBacked ? "subscription_included" : "metered_api" } : undefined,
               ...(agent.runtimeConfig?.quotaFallbackAgentId != null ? { quotaFallbackEnabled: true } : {}),
               managedAiCredentialIdentity: managedAiRuntime?.identity,
               managedAiAccountIdentity: managedAiRuntime?.sessionIdentity,
@@ -1160,6 +1165,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      // Fork: said of the agent's own settings, so not of a run whose task, routine, project or environment changes them.
+      const noPaidCalls = agent.adapterType === "process" && !input.config.agentSettingsChangedForRun
+        && isDeepStrictEqual([runtimeConfig.command, runtimeConfig.args], [agent.adapterConfig.command, agent.adapterConfig.args])
+        && await workCostingCoversRun(db, workCostingTurn(run.contextSnapshot)) && await operatorSaysNoPaidCalls(db, agent.id, agent.adapterConfig);
+      // Fork: a command-line adapter names its route's billing itself and does not know the gateway's mark.
+      const asBilled = <T extends object>(usage: T): T => managedAiRuntime?.subscriptionBacked
+        ? { ...usage, billingType: "subscription_included" } : usage;
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted, answers) => {
@@ -1181,6 +1193,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 paperclipTaskMarkdownAssignmentCompact: `${compact}\n\n${answers}`,
               } : adapterContext,
               executionContinuation: executionContinuation ?? null,
+              ...(noPaidCalls ? { noPaidCalls } : {}),
               runtimeCommandSpec:
                 adapter.getRuntimeCommandSpec?.(runtimeConfig) ?? null,
               executionTarget,
@@ -1197,7 +1210,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onLog,
               onMeta: onAdapterMeta,
               onEvent: onAdapterEvent,
-              onUsage: legacyUsageRecorder ? async receipt => { await legacyUsageRecorder.capture(receipt); } : undefined,
+              onUsage: legacyUsageRecorder ? async receipt => { await legacyUsageRecorder.capture(asBilled(receipt)); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
               startupTraceContext: getStartupTraceContext(),
               onRuntimeProgress: async (progress) => {
@@ -1256,7 +1269,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
-      adapterResult = await guardedDispatch.resultPromise;
+      adapterResult = asBilled(await guardedDispatch.resultPromise);
     }
     await addRunToolSecrets();
     adapterResult = identityRedactor.redact(adapterResult);

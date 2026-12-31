@@ -57,6 +57,8 @@ export interface AdapterUsageCheckpoint {
   cacheAdjustedCostUsd?: number | null;
   providerRequestId?: string | null;
   complete: boolean;
+  /** What `usage` lacks: a cache count the provider left out (a 0 there then means "not said", not "none"), or a whole turn. */
+  unreportedUsage?: Array<"cache reads" | "cache writes" | "a turn">;
 }
 
 export type AdapterBillingType =
@@ -143,6 +145,8 @@ export interface AdapterExecutionResult {
   pricingProvenance?: { source: "provider_reported" | "provider_invoice" | "operator" | "rate_card" | "unknown"; version?: string; evidence?: string; inputCentsPerMillion?: string; cachedInputCentsPerMillion?: string; cacheWriteCentsPerMillion?: string; outputCentsPerMillion?: string; serviceTier?: string; contextTier?: "short" | "long" };
   providerRequestId?: string | null;
   usageComplete?: boolean;
+  /** What `usage` lacks, as on AdapterUsageCheckpoint. */
+  unreportedUsage?: AdapterUsageCheckpoint["unreportedUsage"];
   /**
    * Provider-billed cost after prompt-cache discounts. Adapters should set
    * this when they expose it separately; otherwise the server treats a
@@ -253,6 +257,9 @@ export interface AdapterExecutionContext {
   onProviderStopped?: () => Promise<void>;
   /** Server-owned, actor-attributed snapshot also rendered by legacy wake prompts. */
   executionContinuation?: ExecutionContinuationEnvelope | null;
+  /** An operator says of the script that this run starts that it makes no paid calls, and the instance's work costing covers the
+   * run. Absent means no. */
+  noPaidCalls?: boolean;
   runId: string;
   agent: AdapterAgent;
   runtime: AdapterRuntime;

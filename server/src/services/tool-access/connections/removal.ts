@@ -34,6 +34,7 @@ import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.j
 import { forgetMcpHttpSessions } from "../../mcp-http.js";
 import { secretService } from "../../secrets.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
+import { withStoredSubscriptionMark } from "../../work-costing.js";
 import { createToolRuntimeSupervisor } from "../../tool-runtime-supervisor.js";
 import { vercelConnectIntegrationStatus, vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
 
@@ -703,8 +704,13 @@ async function removeConnection(
       .set({
         credentialRefs: [],
         credentialSecretRefs: [],
-        config: withoutInlineOAuthTokens(connection.config),
-        transportConfig: withoutInlineOAuthTokens(connection.transportConfig),
+        ...(connection.connectionPurpose === "ai" ? {
+          config: withStoredSubscriptionMark(withoutInlineOAuthTokens(connection.config)),
+          transportConfig: withStoredSubscriptionMark(withoutInlineOAuthTokens(connection.transportConfig)),
+        } : {
+          config: withoutInlineOAuthTokens(connection.config),
+          transportConfig: withoutInlineOAuthTokens(connection.transportConfig),
+        }),
         updatedAt: now,
       })
       .where(eq(toolConnections.id, connection.id))

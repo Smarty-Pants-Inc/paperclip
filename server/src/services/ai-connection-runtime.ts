@@ -16,10 +16,12 @@ import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema,
   aiRoutingHarness,
+  isAiConnectionSubscriptionBacked,
   parseMicrosoftFoundryProjectEndpoint,
   supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
+import { workCostingCoversRun } from "./work-costing.js";
 import { managedProviderRouting } from "./ai-provider-routing.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { subscriptionService } from "./subscriptions.js";
@@ -288,6 +290,8 @@ export async function prepareManagedAiRuntime(
     isRemoteTarget?: boolean;
     runId?: string | null;
     config: Record<string, unknown>;
+    /** The turn of work costing that this account's run was claimed under. A connection test has no run, and no charge either. */
+    workCostingTurn?: string | null;
   },
 ) {
   const configuredEnv =
@@ -729,6 +733,9 @@ export async function prepareManagedAiRuntime(
       attribution.subscriptionId = await subscriptionService(db).register(subscription);
       void refreshSubscriptionConnection(db, subscription, attribution.subscriptionId);
     }
+    const readSubscriptionBacked = async () => isAiConnectionSubscriptionBacked(selection.connection.config)
+      && await workCostingCoversRun(db, input.workCostingTurn ?? null);
+    const subscriptionBacked = await readSubscriptionBacked();
     const generation = createHash("sha256")
       .update(agySignIn ? JSON.stringify(agySignIn) : originalCredential)
       .digest("hex")
@@ -927,6 +934,8 @@ export async function prepareManagedAiRuntime(
       async isCurrentForHandoff(turn: Parameters<typeof service.select>[0]): Promise<boolean> {
         const current = await service.select(turn);
         if (!isDeepStrictEqual(current, selection)) return false;
+        // The work costing switch can move without touching the connection.
+        if (await readSubscriptionBacked() !== subscriptionBacked) return false;
         // A rotation need not change the grant, reference or session epoch.
         if (!freshness) return true; // Plugin-managed or no stored credential.
         const live = await readFreshness();
@@ -953,6 +962,7 @@ export async function prepareManagedAiRuntime(
         managedAiConnection: { ...attribution, identity, sessionIdentity },
       },
       attribution,
+      ...(subscriptionBacked ? { subscriptionBacked: true as const } : {}),
       accountName: selection.connection.name,
       accountOwnerUserId: selection.grant.subjectUserId,
       // An organization grant: the company's own account. Its identity still names the responsible person, as on
