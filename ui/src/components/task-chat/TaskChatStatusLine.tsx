@@ -117,9 +117,10 @@ function StatusLineRunAvatar({ runId }: { runId: string }) {
   return <StatusLineAvatar agent={agent.data} name={agent.data.name} />;
 }
 
-/** Fixed 32px geometry outside the scroller; only the current label shimmers. */
-export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName }: {
+/** Only the current label shimmers. Allow a saved-input receipt to wrap on narrow screens. */
+export function TaskChatStatusLine({ state, clockKey, clockScope = "run", startedAtMs, finishedAtMs, agent, agentName, wrap }: {
   state: TaskChatLineState;
+  wrap?: boolean;
   clockKey: string;
   clockScope?: "run" | "turn";
   startedAtMs: number | null;
@@ -132,10 +133,10 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
   useSecondTick(startedAtMs != null && finishedAtMs == null);
   const duration = formatAnswerDuration(taskChatAnswerElapsed({ startedAtMs, finishedAtMs: finishedAtMs ?? null }));
   return <div className="task-chat-status-line" data-testid="task-chat-status-line" data-clock-key={clockKey}
-    data-state={state.working ? "working" : "waiting"}>
+    data-wrap={wrap || undefined} data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className="@container min-w-0 flex-1 truncate" title={state.label}>
+    <span role="status" aria-live="polite" aria-atomic="true" className={cn("@container min-w-0 flex-1", !wrap && "truncate")} title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}{state.working
         ? <span aria-hidden="true" className="task-chat-status-band"><span data-label={state.label} /></span> : null}</span>
     </span>

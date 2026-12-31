@@ -143,8 +143,13 @@ import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } 
 // misclassified as an external provider pack by a string-only comparison.
 const packageRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
-const MAX_NOTIFICATION_COUNT = 2_048;
-const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
+// A server that takes over a turn gets the turn's events again at once and holds them until it has saved the conversation.
+// A turn of some hours has several thousand.
+const MAX_NOTIFICATION_COUNT = 32_768;
+const MAX_NOTIFICATION_BYTES = 32 * 1024 * 1024;
+// Requests of the provider's own that wait for an answer: nobody replays these.
+const MAX_CONTROL_COUNT = 2_048;
+const MAX_CONTROL_BYTES = 4 * 1024 * 1024;
 // How often the event pump retries events that it is holding back itself.
 const PUMP_HELD_RETRY_MS = 5;
 export const ADOPTED_RUNNER_POLL_MS = (() => {
@@ -2487,6 +2492,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   }
   #waiters: Array<() => void> = [];
   #bytes = 0;
+  #controls = { count: 0, bytes: 0 };
   #closed = false;
   #error: Error | null = null;
 
@@ -2504,11 +2510,14 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
 
   #push(entry: NotificationQueueEntry): void {
     if (this.#closed) return;
-    if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES) {
+    const control = entry.kind === "control";
+    if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES
+      || (control && (this.#controls.count >= MAX_CONTROL_COUNT || this.#controls.bytes + entry.bytes > MAX_CONTROL_BYTES))) {
       throw new Error("PRP provider notification queue bound exceeded");
     }
     this.#values.push(entry);
     this.#bytes += entry.bytes;
+    if (control) this.#controls = { count: this.#controls.count + 1, bytes: this.#controls.bytes + entry.bytes };
     this.#waiters.shift()?.();
   }
 
@@ -2532,6 +2541,7 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
           if (queued !== undefined) {
             this.#bytes -= queued.bytes;
             if (queued.kind === "control") {
+              this.#controls = { count: this.#controls.count - 1, bytes: this.#controls.bytes - queued.bytes };
               // The consumer asks for next only after mapping the previous
               // notification. Start the request here without awaiting the
               // human response, so subsequent provider activity keeps flowing.
@@ -4842,6 +4852,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
   #closeSettledReported = false;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
+  #closeDrainCommandId: string | null = null;
   #shutdownSettled = false;
   #closeFinished = false;
   // Held from this transport's first skills staging until its close settles.
@@ -5454,7 +5465,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
     let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
     while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
-      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
+      && this.#deferredTurnStartEvents.length < 1_024) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
       const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
@@ -6429,6 +6440,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           || (this.options.recoveryPurpose === "stop_cleanup" && providerStopConfirmed),
         commands: () => core.store.state.commands,
         queueDrain: (commandId) => {
+          this.#closeDrainCommandId = commandId;
           core.queueCommand("runner.drain", {}, commandId, true);
         },
         pump: () => this.#pumpEventsSafely(),
@@ -6454,6 +6466,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
     );
     return false;
+  }
+
+  /** Fork: whether this close's own last request for the remaining events was answered with "all of them are confirmed". An answer
+   * to an earlier close, which a carried journal can still hold, says nothing about the events since. */
+  #drainConfirmedLate(): boolean {
+    const drain = this.#core?.store.state.commands.find(command => command.commandId === this.#closeDrainCommandId);
+    return drain?.status === "completed" && record(record(drain.result).result).retainedEventsDrained === true;
   }
 
   close(reason?: string, options?: { retainUnsettledRemoteRunner?: boolean }): Promise<void> {
@@ -6770,6 +6789,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let providerDrained = false;
     let cleanupProviderStopConfirmed = false;
     let suspensionRequired = false;
+    this.#closeDrainCommandId = null;
     // runnerd exited on its own, unsuspended, while the session was open: it
     // was lost (killed or crashed), not stopped or broken by this close.
     let runnerLost = false;
@@ -6918,6 +6938,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : suspensionProofRefutation === "identity" ? "wrong_identity"
             : suspensionProofRefutation === "lifecycle" ? "not_suspended_after_settle" : "unreadable_after_window";
       }
+      // Fork: a slow Runner confirms its last events after the time this close had for them. It answers its commands in order, so
+      // once it has suspended that answer is here: it counts as if it had come in time, and the conversation is saved.
+      if (runnerSuspended && !providerDrained) providerDrained = this.#drainConfirmedLate();
       runnerLost = !runnerSuspended && runnerAlreadyGone;
       if (!runnerSuspended) {
         const command = [...this.#core.store.state.commands].reverse().find(
@@ -8454,20 +8477,25 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // If attachment completed, replay only its latest identity event into the
     // transport's in-memory evidence; session events are consumed internally
     // and are not duplicated onto the provider notification stream.
-    this.#eventSourceSeq =
-      runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
-        ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
-          1
-        : core.store.state.ackedSourceSeq;
-    if (warmRecovery === null && exactAuthority && runAttachment === null &&
-      !sourceAttachmentTarget && this.options.applicationFrontier) {
-      this.#resumeFromApplicationFrontier(committedEvents, await this.options.applicationFrontier());
+    const attachedAfter = runAttachment !== null && runAttachment.providerIdentityEventIndex >= 0
+      ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq - 1 : null;
+    this.#eventSourceSeq = core.store.state.ackedSourceSeq;
+    // Fork: a server that takes over the second or a later turn of a kept Runner while it works asks the transcript,
+    // too. From the attachment on it would deliver the whole turn again. The live Runner keeps the provider session,
+    // so the identity event applied below is all it needs from before. Nothing recorded yet: from the attachment.
+    let resumesAttached = false;
+    if (warmRecovery === null && exactAuthority && !sourceAttachmentTarget && this.options.applicationFrontier &&
+      (runAttachment === null || (attachedAfter !== null && this.options.adoptExistingRunner !== undefined))) {
+      const frontier = await this.options.applicationFrontier();
+      resumesAttached = attachedAfter !== null && frontier !== null && frontier.sourceSeq > attachedAfter;
+      if (runAttachment === null || resumesAttached) this.#resumeFromApplicationFrontier(committedEvents, frontier);
     }
+    if (attachedAfter !== null && !resumesAttached) this.#eventSourceSeq = attachedAfter;
     // One decision: when the frontier does not deliver the acknowledged
     // events again, delivery resumes after the ACK, and only the reattached
     // turn's agent messages the transcript lacks are delivered again.
     this.#reattachedThroughSourceSeq =
-      warmRecovery === null && exactAuthority && runAttachment === null &&
+      warmRecovery === null && exactAuthority && (runAttachment === null || resumesAttached) &&
       !sourceAttachmentTarget && this.options.recordedTurnItemIds &&
       this.#redeliveredThroughSourceSeq === null
         ? this.#eventSourceSeq

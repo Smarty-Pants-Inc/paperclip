@@ -2,9 +2,10 @@ import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
-export type DeferredExecutionScope = { companyId: string; requestId?: string; immediate?: boolean };
+export type DeferredExecutionScope = { companyId: string; requestId?: string; steeredRunId?: string; immediate?: boolean };
 export type DeferredReceiptRecoveryOptions = {
   companyId?: string;
+  steeredRunId?: string;
   requestId?: string;
   onError?: (error: unknown) => void;
   onDeferredDeadline?: (at: number) => void;
@@ -46,6 +47,7 @@ function hint(scope: DeferredExecutionScope) {
   return JSON.stringify({
     companyId: scope.companyId,
     requestId: scope.requestId,
+    steeredRunId: scope.steeredRunId,
     ...(scope.immediate ? { immediate: true } : {}),
   });
 }

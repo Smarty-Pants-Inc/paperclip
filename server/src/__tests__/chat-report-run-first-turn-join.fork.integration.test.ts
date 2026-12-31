@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, assets, authUsers, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships,
+  heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
 import { acknowledgeChatCompletionReply } from "../services/chat-completion-delivery.js";
 import { findCommentaryBeforeOwnCard } from "../services/chat-prose-beside-card.js";
 import { issueService } from "../services/issues.js";
@@ -69,9 +69,9 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     return { companyId, agentId, issueId, reportRunId, deliveryId, taskId };
   }
 
-  const send = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body: string) => {
+  const send = async (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, body: string, attachmentIds?: string[]) => {
     const response = await request(h.app(f.companyId, OWNER)).post(`/api/issues/${f.issueId}/comments`)
-      .send({ body, clientRequestId: randomUUID() });
+      .send({ body, clientRequestId: randomUUID(), attachmentIds });
     expect(response.status, JSON.stringify(response.body)).toBe(201);
     return response.body.id as string;
   };
@@ -178,6 +178,29 @@ describe.skipIf(!support.supported)("a chat's report run and the person's messag
     .filter(run => run.id !== f.reportRunId && JSON.stringify(run.contextSnapshot ?? {}).includes(message));
   const delivered = (f: Awaited<ReturnType<typeof chatWithQueuedReport>>, ids: string[]) => deliveredQueuedCommentIds(db as never,
     { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: ids }).then(set => [...set].sort());
+
+  it("a picture waits even when it is the only message as the chat starts its report on a finished task", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const f = await chatWithQueuedReport();
+    const [asset] = await db.insert(assets).values({ companyId: f.companyId, provider: "local_disk", objectKey: randomUUID(),
+      originalFilename: "march.png", contentType: "image/png", byteSize: 3, sha256: "0".repeat(64) }).returning();
+    const [picture] = await db.insert(issueAttachments).values({ companyId: f.companyId, issueId: f.issueId, assetId: asset!.id }).returning();
+    const message = await send(f, "What is wrong here?", [picture!.id]);
+    const queue = await request(h.app(f.companyId, OWNER)).get(`/api/issues/${f.issueId}/queued-comments`).expect(200);
+    expect(queue.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual([message]);
+    expect(queue.body.firstTurnCommentIds ?? []).toEqual([]);
+    expect(await seal(f)).toBeNull();
+    expect(await sealed(f)).toEqual([]);
+    await accept(f);
+    await reply(f, "The task is done.");
+    await endReport(f, "succeeded");
+    expect(await delivered(f, [message])).toEqual([]);
+    expect((await conversationOwedInputs(db, f.companyId, [f.issueId])).get(f.issueId)?.commentId).toBe(message);
+    await releaseReportRun(f);
+    expect(await runsTaking(f, message)).toMatchObject([{ contextSnapshot: { wakeCommentIds: [message] } }]);
+    const [linked] = await db.select().from(issueAttachments).where(eq(issueAttachments.id, picture!.id));
+    expect(linked?.issueCommentId).toBe(message);
+  }, 120_000);
 
   it.each([["ON", "true"], ["OFF", "false"]] as const)("a joined message keeps its wake, undelivered, when the report run fails after its turn was accepted (cross-process work %s)", async (_arm, crossProcess) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", crossProcess);

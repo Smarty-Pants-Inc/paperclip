@@ -37,7 +37,7 @@ import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } fro
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
+import { lockNativeGovernanceSources, nativeInteractionResponsePath, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
@@ -685,6 +685,10 @@ function maskedEffect(effect: NativeStatusEffect): NativeStatusEffect {
 }
 
 
+function finalizationErrorFingerprint(runId: string, decisionId: string, cause: string) {
+  return nativeSha256({ runId, decisionId, cause });
+}
+
 async function materializeDecisionEffect(input: {
   tx: Db;
   companyId: string;
@@ -1096,11 +1100,7 @@ async function materializeDecisionEffect(input: {
       ownerType: "agent",
       ownerAgentId: effect.agentId,
       cause: effect.cause,
-      fingerprint: nativeSha256({
-        runId: input.runId,
-        decisionId: input.decisionId,
-        cause: effect.cause,
-      }),
+      fingerprint: finalizationErrorFingerprint(input.runId, input.decisionId, effect.cause),
       evidence: { runId: input.runId, decisionId: input.decisionId },
       nextAction: effect.nextAction,
       wakePolicy: null,
@@ -1888,6 +1888,7 @@ export async function commitNativeStatusDecision(input: {
   requireMonitorDelivery?: NativeMonitorDelivery;
   requirePreservedMonitorWait?: NativePreservedMonitorWait;
   requireSupersededMonitorWait?: NativeSupersededMonitorWait;
+  requireInteractionResponse?: { id: string; path: "queued" | "taken" | null };
   requirePendingCapQuestionId?: string;
   requireNoPendingChildCompletion?: NativeChildCompletionRecipient;
   requireReassessmentSource?: {
@@ -2106,6 +2107,17 @@ export async function commitNativeStatusDecision(input: {
       issue.lastStatusDecisionId !== input.priorDecisionId
     ) {
       throw new NativeStatusRaceError();
+    }
+    // The card can close, or its wake be promoted or cancelled, without a task status change.
+    if (input.requireInteractionResponse) {
+      const { id, path } = input.requireInteractionResponse;
+      try {
+        if (await nativeInteractionResponsePath(tx as unknown as Db, issue, input.runId, id, true) !== path)
+          throw new NativeStatusRaceError();
+      } catch (error) {
+        if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
+        throw error;
+      }
     }
     const unblockOwner = input.decision.unblockDescriptor?.owner;
     const assessedUserId = unblockOwner && typeof unblockOwner === "object" && "userId" in unblockOwner
@@ -3064,6 +3076,15 @@ export async function commitNativeStatusDecision(input: {
       })
       .where(eq(statusDecisions.id, decisionRow.id));
     await recordCoordinatorDecision(decisionRow.id);
+    if (input.requireInteractionResponse?.path && coordinator.decisionId) {
+      // A previous attempt saw the answer but not its wake. Retire only that decision's repair notice.
+      const cause = "completion_evidence_incomplete";
+      await issueRecoveryActionService(tx as unknown as Db).resolveActiveForIssue({
+        companyId: input.companyId, sourceIssueId: input.issueId, kind: "active_run_watchdog", cause,
+        fingerprint: finalizationErrorFingerprint(input.runId, coordinator.decisionId, cause),
+        status: "resolved", outcome: "restored", resolutionNote: "The card response continues this task.",
+      });
+    }
     if (externalChatReviewPresentation && input.reviewResponsePresentation) {
       await restoreNativeChatReviewPresentationInTransaction(
         tx as unknown as Db,

@@ -295,25 +295,27 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     await flushReact();
     expect(stopStatusMock).toHaveBeenCalledTimes(1);
 
-    const stopButton = Array.from(container.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("Emergency STOP"),
-    );
-    expect(stopButton).toBeTruthy();
-    await act(async () => {
-      stopButton!.click();
-    });
+    const pressStop = async () => {
+      for (const label of ["Emergency STOP", "Stop everything now"]) {
+        const button = Array.from(container.querySelectorAll("button")).find((btn) => btn.textContent?.includes(label));
+        expect(button).toBeTruthy();
+        await act(async () => {
+          button!.click();
+        });
+      }
+      await flushReact();
+    };
 
-    const confirmButton = Array.from(container.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("Stop everything now"),
-    );
-    expect(confirmButton).toBeTruthy();
-    await act(async () => {
-      confirmButton!.click();
-    });
-    await flushReact();
-
-    expect(emergencyStopMock).toHaveBeenCalledTimes(1);
+    // A press that failed says so and asks for another one.
+    emergencyStopMock.mockRejectedValueOnce(new Error("Internal server error"));
+    await pressStop();
+    expect(container.textContent).toContain("The STOP did not go through. Agents may still be working. Press Emergency STOP again.");
     expect(stopStatusMock).toHaveBeenCalledTimes(2);
+
+    await pressStop();
+    expect(container.textContent).not.toContain("The STOP did not go through.");
+    expect(emergencyStopMock).toHaveBeenCalledTimes(2);
+    expect(stopStatusMock).toHaveBeenCalledTimes(3);
 
     stopStatusMock.mockResolvedValue(
       makeStopStatus({

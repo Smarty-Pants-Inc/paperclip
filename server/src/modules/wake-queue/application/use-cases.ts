@@ -126,6 +126,8 @@ export type ReleaseIssueExecutionInput = {
   resumeStrandedQueue?: boolean;
   /** A stranded-queue release on behalf of this settled recovery hold of the run (see the adapter's lock). */
   settledRecoveryHoldId?: string;
+  /** This pass has already handed back what the run's turn left unanswered. */
+  steeredWakesReleased?: boolean;
 };
 
 type PauseHoldFacts = Awaited<ReturnType<WakeQueueTransaction["getPauseHoldFacts"]>>;
@@ -587,7 +589,9 @@ async function promoteDeferredWake(
   }
 
   const { contextSnapshot: promotedContextSnapshot, taskKey: promotedTaskKey } = enrichPromotedWakeContext({
-    contextSnapshot: promotedContextSeed,
+    // The start of an answered confirmation takes its task out of review, as it does when the turn had ended before the answer.
+    contextSnapshot: currentIssue.status === "in_review" && !currentIssue.conversationAgentId && promotedPayload.mutation === "interaction"
+      && promotedContextSeed.interactionKind === "request_confirmation" ? { ...promotedContextSeed, mutation: "interaction" } : promotedContextSeed,
     reason: promotedReason,
     source: promotedSource,
     triggerDetail: promotedTriggerDetail,
@@ -1166,7 +1170,8 @@ export function createReleaseIssueExecution(deps: {
     const result = await deps.issueLock.withIssueExecutionLock(
       { companyId: input.companyId, runId: input.runId, now: input.now,
         ...(input.resumeStrandedQueue ? { resumeStrandedQueue: true } : {}),
-        ...(input.resumeStrandedQueue && input.settledRecoveryHoldId ? { settledRecoveryHoldId: input.settledRecoveryHoldId } : {}) },
+        ...(input.resumeStrandedQueue && input.settledRecoveryHoldId ? { settledRecoveryHoldId: input.settledRecoveryHoldId } : {}),
+        ...(input.steeredWakesReleased ? { steeredWakesReleased: true } : {}) },
       (locked, ports) => runReleaseDrain(locked, ports, input),
     );
 
