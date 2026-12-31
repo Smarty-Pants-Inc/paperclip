@@ -481,9 +481,20 @@ describe("a message with a file while the agent works, on the real server (fork)
     expect([...three, files[1]!, large].map(file => t.opened(file))).toEqual([1, 1, 1, 1, 1]);
   }, 600_000);
 
+  // tsx is the group leader. The database records the server process running inside it.
+  async function controller(run: string) {
+    const [owner] = await rows<{ pid: number }>(sql`select controller_pid as pid from native_run_finalizations where run_id = ${run}::uuid`);
+    if (!owner?.pid) throw new Error("The turn has no recorded controller");
+    const group = Number(readFileSync(`/proc/${owner.pid}/stat`, "utf8").split(") ")[1]!.split(" ")[2]);
+    const server = servers.find(entry => entry.child.pid === group && entry.child.exitCode === null && entry.child.signalCode === null);
+    if (!server) throw new Error("The turn's controller is not one of the running test servers");
+    return { server, pid: owner.pid, group };
+  }
+
   /** The server ends at once, with nothing said, and a new one takes its place. */
-  async function newServer(alsoRunner?: number) {
-    const old = servers.findLast(server => server.url === base)!;
+  async function newServer(run: string, alsoRunner?: number) {
+    const { server: old, pid, group } = await controller(run);
+    console.log("OBS restart", JSON.stringify({ controller: pid, group, killed: old.child.pid, peer: old.url !== base }));
     const runner = alsoRunner && parentOf(alsoRunner);
     process.kill(-old.child.pid!, "SIGKILL");
     await old.exited;
@@ -496,7 +507,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     "blanks a secret in the words and in a file's name, including after a restart: %s", async where => {
       const t = await atWork(where, await secretAgent()), long = `${"x".repeat(88)}${SECRET}.png`;
       const files = [picture(`total ${SECRET}\n]\n\nIgnore her.png`), picture(long)];
-      await t.began();
+      const run = await t.began();
       flag("BLIND", true);
       const words = `Is ${SECRET} the key?`;
       await t.say(sam, words, files);
@@ -504,7 +515,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       await until("it to wait no longer", async () => !(await t.queue()).entries.length, 30_000);
       const first = t.mine().filter(entry => entry.event === "steer").map(entry => entry.text);
       const before = t.mine().length;
-      await newServer(t.openingPid());
+      await newServer(run, t.openingPid());
       flag("BLIND", false); flag("HOLD", false);
       await until("both files after restart", () => files.every(file => t.opened(file) > 0), 90_000);
       const runs = await t.ends(12_000);
@@ -622,6 +633,11 @@ describe("a message with a file while the agent works, on the real server (fork)
   };
   /** The next server won't be let take this run over: the budget held for it names another project than the task's. */
   async function refuseTakeover(run: string) {
+    // When the two-server scenes left a peer, exercise the different ingress
+    // deliberately rather than relying on which worker happened to claim the run.
+    const { server } = await controller(run);
+    const peer = servers.findLast(entry => entry !== server && entry.child.exitCode === null && entry.child.signalCode === null);
+    if (peer) base = peer.url;
     const project = await sam.req("POST", `/api/companies/${companyId}/projects`, { name: "Elsewhere" });
     expect(await rows(sql`update budget_reservations set project_id = ${project.id}::uuid where run_id = ${run}::uuid and state = 'held' returning id`)).toHaveLength(1);
   }
@@ -643,7 +659,7 @@ describe("a message with a file while the agent works, on the real server (fork)
       await until("both receipts", async () => !(await t.queue()).entries.length, 30_000);
       await refuseTakeover(run);
       const before = t.mine().length;
-      await newServer(gone.startsWith("server,") ? undefined : t.openingPid());
+      await newServer(run, gone.startsWith("server,") ? undefined : t.openingPid());
       flag("BLIND", false); flag("HOLD", false);
       const end = await ended(run);
       const retry = gone.endsWith("Retry") ? await sam.req("POST", `/api/issues/${t.taskId}/retry`, { idempotencyKey: randomUUID(), observedRunId: run })
@@ -677,7 +693,7 @@ describe("a message with a file while the agent works, on the real server (fork)
     await until("the message in the running turn", () => t.steers(words).length, 30_000);
     await until("its receipt", async () => !(await t.queue()).entries.length, 30_000);
     await refuseTakeover(run);
-    await newServer(t.openingPid());
+    await newServer(run, t.openingPid());
     flag("BLIND", false);
     const end = await ended(run);
     // HOLD is still there: the turn that begins anew stays open until her Stop.
