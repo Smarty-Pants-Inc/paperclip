@@ -88,6 +88,8 @@ export interface UpdateAgentOptions {
   allowPendingApprovalConfigUpdate?: boolean;
   /** Fork: an admin of the server saves this, so the runtimeConfig may bring another number of reserved places. */
   maySetReservedRuns?: boolean;
+  /** Fork: an operator says that the agent's script makes no paid calls, or takes it back. No other save changes that. */
+  noPaidCalls?: boolean;
   /** Instruction writer already classified bytes; managed-path adoption is not new input. */
   instructionEntryBindingOnly?: boolean;
   claudeLogin?: ClaudeLoginContext;

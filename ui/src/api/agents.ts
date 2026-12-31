@@ -175,12 +175,8 @@ export const agentsApi = {
     api.post<AgentHireResponse>(`/companies/${companyId}/agent-hires`, data),
   updateRuntimeSettings: (id: string, runtimeSettings: import("@paperclipai/shared").AgentRuntimeSettingsPatch, companyId: string) =>
     api.patch<Agent>(agentPath(id, companyId), { runtimeSettings }),
-  update: async (id: string, data: Record<string, unknown>, companyId?: string) => {
-    // Whoever says of a script that it makes no paid calls also names the settings it is said of.
-    const marksScript = (data.adapterConfig as Record<string, unknown> | undefined)?.callsNoModel === true && !data.expectedConfigurationRevision;
-    const named = marksScript ? { ...data, expectedConfigurationRevision: (await agentsApi.getConfiguration(id, companyId)).configurationRevision } : data;
-    return api.patch<Agent & import("@paperclipai/shared").AgentConfigurationResponse>(agentPath(id, companyId), named);
-  },
+  update: (id: string, data: Record<string, unknown>, companyId?: string) =>
+    api.patch<Agent & import("@paperclipai/shared").AgentConfigurationResponse>(agentPath(id, companyId), data),
   updatePermissions: (id: string, data: AgentPermissionUpdate, companyId?: string) =>
     api.patch<AgentDetail>(agentPath(id, companyId, "/permissions"), data),
   instructionsBundle: (id: string, companyId?: string, options?: RequestOptions) =>

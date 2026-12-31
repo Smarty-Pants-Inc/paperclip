@@ -5,7 +5,7 @@ import { and, eq, notInArray, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, type Db } from "@paperclipai/db";
 import { conflict, notFound } from "../../../errors.js";
 import { agentRecordQueries, isPlainRecord, withSavedReservedRuns, type CreateAgentOptions, type CreateAgentData } from "../../../lib/agent-records.js";
-import { withNoPaidCallsMark } from "../../../lib/no-paid-calls-mark.js";
+import { withStoredNoPaidCallsMark } from "../../../lib/no-paid-calls-mark.js";
 import { isAgentSetupDraft, canConfigureAgentConnection } from "../domain/policy.js";
 
 export function agentRecords(db: Db, effects: LifecycleEffects) {
@@ -58,8 +58,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const responsibleUserId = options?.responsibleUserId ?? options?.createdByUserId;
         const values: typeof agents.$inferInsert = {
           ...prepared,
-          ...(prepared.adapterConfig ? { adapterConfig: withNoPaidCallsMark(prepared.adapterType ?? setup?.adapterType ?? "process",
-            prepared.adapterConfig, setup?.adapterType === "process" ? setup.adapterConfig : null) } : {}),
+          ...(prepared.adapterConfig ? { adapterConfig: withStoredNoPaidCallsMark("", prepared.adapterConfig, null) } : {}),
           // Fork: finishing a setup draft that does not mention permissions keeps the draft's: an omission is
           // never read as "standard" (it would lift a trust restriction the draft was saved with).
           ...(setup ? { permissions: data.permissions === undefined ? setup.permissions
@@ -165,13 +164,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         if (!existing || existing.status !== "pending_approval") return null;
         if (expectedCompanyId && existing.companyId !== expectedCompanyId) return null;
         const patch = await effects.prepareHireApproval(txDb, existing, approvedPayload);
-        if (patch.adapterConfig) {
-          // Fork: an approved proposal can be a revised copy. It keeps the waiting agent's mark for the same script, and says none itself.
-          const [stored] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, id)).for("no key update");
-          const saved = stored?.adapterType === "process" ? stored.adapterConfig : null;
-          patch.adapterConfig = withNoPaidCallsMark(patch.adapterType ?? stored?.adapterType ?? "process",
-            patch.adapterConfig.callsNoModel === true ? { ...patch.adapterConfig, callsNoModel: saved?.callsNoModel } : patch.adapterConfig, saved);
-        }
+        if (patch.adapterConfig) patch.adapterConfig = withStoredNoPaidCallsMark(id, patch.adapterConfig, null);
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, existing.companyId));
         const holds = existing.lifecycleHolds.filter(hold => hold !== "company_paused" && hold !== "company_archived");
         if (company?.status === "paused") holds.push("company_paused");

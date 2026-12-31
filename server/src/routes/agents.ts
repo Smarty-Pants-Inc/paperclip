@@ -6732,6 +6732,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     delete patchData.runner;
     const expectedConfigurationRevision = patchData.expectedConfigurationRevision as string | undefined;
     delete patchData.expectedConfigurationRevision;
+    // Fork: it is said of one script, as the operator read it. So it names those settings, and changes nothing else.
+    const noPaidCalls = patchData.noPaidCalls as boolean | undefined;
+    delete patchData.noPaidCalls;
+    if (noPaidCalls !== undefined) {
+      if (existing.adapterType !== "process") throw unprocessable("Only a script agent can be marked as making no paid calls.");
+      if ((noPaidCalls && !expectedConfigurationRevision) || Object.keys(patchData).length > 0) {
+        throw unprocessable("Send noPaidCalls alone. To turn it on, add expectedConfigurationRevision: the configurationRevision from GET /api/agents/:id/configuration.");
+      }
+      assertNoAgentProcessAdapterMutation(req, existing.adapterType, true);
+    }
     if (expectedConfigurationRevision && expectedConfigurationRevision !== agentConfigurationRevision(existing)) {
       throw conflict("Agent configuration changed while you were editing. Reload the saved configuration and apply your changes again.");
     }
@@ -6891,11 +6901,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         )
       ) {
         await assertCanManageInstructionsPath(req, existing);
-      }
-      // Fork: "makes no paid calls" is said of one script. A request that arrives twice or late could meet another one, so it
-      // names the settings it was said of. The lock checks them again.
-      if (requestedAdapterType === "process" && requestedAdapterConfig?.callsNoModel === true && !expectedConfigurationRevision) {
-        throw unprocessable("To mark a script as making no paid calls, also send expectedConfigurationRevision: the configurationRevision from GET /api/agents/:id/configuration.");
       }
       let rawEffectiveAdapterConfig = requestedAdapterConfig
         ? restoreRedactedAgentEnv(requestedAdapterConfig, existingAdapterConfig)
@@ -7109,6 +7114,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       responsibleUserId: responsibleUserForAiRequest(req),
       maySetReservedRuns: maySetReservedRuns(req), // Fork
       expectedConfigurationRevision,
+      noPaidCalls,
       ...(runtimeSettings ? { expectedConfiguration: {
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
         runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,
@@ -7157,7 +7163,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       action: "agent.updated",
       entityType: "agent",
       entityId: agent.id,
-      details: summarizeAgentUpdateDetails(patchData),
+      details: { ...summarizeAgentUpdateDetails(patchData), ...(noPaidCalls === undefined ? {} : { noPaidCalls }) },
     });
 
     if (hasOwn(patchData, "defaultEnvironmentId") && agent.defaultEnvironmentId !== existing.defaultEnvironmentId) {

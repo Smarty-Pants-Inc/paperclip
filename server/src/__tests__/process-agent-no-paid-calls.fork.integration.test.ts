@@ -24,7 +24,7 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 
 /**
  * A script agent on a timer that calls no model used to leave one "unpriced, unknown billing" charge per run, and a
- * budget with the default policy stopped on it. `callsNoModel` in the process agent's own settings records a known zero,
+ * budget with the default policy stopped on it. The mark in the process agent's own settings records a known zero,
  * for runs that start while the instance's `enableWorkCosting` setting is on. Every case also runs with that setting off,
  * where each run, total and budget must be what they are without the feature.
  * Everything here goes through the board's and the agent's own HTTP routes; the scripts are real child processes.
@@ -120,9 +120,9 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
         await pg.db.insert(agents).values({ id, companyId, name: `Timer ${id}`, role: "engineer", status: "idle", adapterType, adapterConfig, runtimeConfig: {} });
         return id;
       },
-      /** Whoever turns the mark on names the settings that it is said of, as the settings screen does. */
-      mark: async (agentId: string, callsNoModel: unknown) => call("patch", `/agents/${agentId}`, { adapterConfig: { callsNoModel },
-        ...(callsNoModel === true ? { expectedConfigurationRevision: (await call("get", `/agents/${agentId}/configuration`)).configurationRevision } : {}) }),
+      /** Whoever turns the mark on names the settings that it is said of, as the agent's page does. */
+      mark: async (agentId: string, noPaidCalls: boolean) => call("patch", `/agents/${agentId}`, { noPaidCalls,
+        ...(noPaidCalls ? { expectedConfigurationRevision: (await call("get", `/agents/${agentId}/configuration`)).configurationRevision } : {}) }),
       start: (agentId: string) => call("post", `/agents/${agentId}/heartbeat/invoke`, {}),
       run: async function (agentId: string) { const { id } = await this.start(agentId); await settle(); return id as string; },
       budget: (agentId: string) => call("post", `/companies/${companyId}/budgets/policies`,
@@ -392,11 +392,13 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       }
     }, 60_000);
 
-    it.each([["no mark", undefined], ["the mark off", false], ["a value that is not true", "true"]])(
+    it.each([["no mark", undefined], ["the mark off", false], ["a mark in the settings themselves", true]])(
       "control: with %s a script's run stays unpriced and its budget stops the next run", async (_name, value) => {
         const b = await board();
         const agentId = await b.hire("process", node("console.log('checked')"));
-        if (value !== undefined) await b.mark(agentId, value);
+        if (value === false) await b.mark(agentId, false);
+        // A program that saves the settings can't bring it: neither true nor the name of a script.
+        if (value === true) for (const callsNoModel of [true, "0".repeat(64)]) await b.call("patch", `/agents/${agentId}`, { adapterConfig: { callsNoModel } });
         await b.budget(agentId);
         const runId = await b.run(agentId);
         expect(await runStatus(runId)).toBe("succeeded");
@@ -409,7 +411,8 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
     it("control: the mark on an agent that is not a script agent does nothing", async () => {
       const b = await board();
       const agentId = await b.hire("http", { url: hookUrl });
-      await b.mark(agentId, true);
+      const { configurationRevision } = await b.call("get", `/agents/${agentId}/configuration`);
+      expect((await b.send("patch", `/agents/${agentId}`, { noPaidCalls: true, expectedConfigurationRevision: configurationRevision })).status).toBe(422);
       const runId = await b.run(agentId);
       expect(await runStatus(runId)).toBe("succeeded");
       expect(await charges(runId)).toMatchObject([UNPRICED]);
@@ -421,102 +424,118 @@ describeEmbeddedPostgres("a script agent marked as making no paid calls", () => 
       ["environment", { env: { FEED_MODE: "paid" } }],
     ])("takes the mark off when somebody changes the script's %s, also when the save sends the mark along", async (_name, change) => {
       const b = await board();
-      const agentId = await b.hire("process", node("console.log('checked')"));
+      const agentId = await b.hire("process", node("console.log('checked')")), path = `/agents/${agentId}`;
       await b.mark(agentId, true);
-      const read = async () => (await b.call("get", `/agents/${agentId}`)).adapterConfig;
-      // As the settings form saves it: the whole configuration, with the mark as it was.
-      await b.call("patch", `/agents/${agentId}`, { adapterConfig: { ...await read(), ...change }, replaceAdapterConfig: true });
-      expect(await read()).not.toHaveProperty("callsNoModel");
+      const read = async () => (await b.call("get", path)).adapterConfig;
+      const before = await read();
+      expect(before.callsNoModel).toEqual(expect.any(String));
+      // As the settings form saves it: the whole configuration, with the mark as it was. Twice, as after a lost answer.
+      for (let i = 0; i < 2; i += 1) await b.call("patch", path, { adapterConfig: { ...before, ...change }, replaceAdapterConfig: true });
+      expect((await read()).callsNoModel).toEqual({ off: expect.any(String) });
       expect(await charges(await b.run(agentId))).toMatchObject([UNPRICED]);
       // The operator says it again, for the script as it is now.
       await b.mark(agentId, true);
       expect(await charges(await b.run(agentId))).toMatchObject([on ? KNOWN_ZERO : UNPRICED]);
       // A change of anything else keeps it.
-      await b.call("patch", `/agents/${agentId}`, { adapterConfig: { graceSec: 2 } });
-      expect(await read()).toMatchObject({ callsNoModel: expect.any(String) });
+      await b.call("patch", path, { adapterConfig: { graceSec: 2 } });
+      expect((await read()).callsNoModel).toEqual(expect.any(String));
+      // The first script comes back, but nobody has said it again.
+      await b.call("patch", path, { adapterConfig: before, replaceAdapterConfig: true });
+      expect((await read()).callsNoModel).toEqual({ off: expect.any(String) });
     }, 60_000);
 
-    it.each(["sent twice", "read before the mark was taken off", "still waiting when the mark is taken off"])("control: an old copy of the settings, %s, does not bring the mark back", async (how) => {
+    it.each(["read before", "still waiting"])("control: a save of settings that were %s does not bring back a mark that was taken off", async (when) => {
       const b = await board();
-      const agentId = await b.hire("process", node("console.log('checked')"));
+      const agentId = await b.hire("process", node("console.log('checked')")), path = `/agents/${agentId}`;
       await b.mark(agentId, true);
-      const path = `/agents/${agentId}`, read = async () => (await b.call("get", path)).adapterConfig;
-      // The settings form saves the whole configuration as it was read, with the one change.
-      const save = { adapterConfig: { ...await read(), ...(how === "sent twice" ? { args: ["-e", "console.log('another script')"] } : { graceSec: 2 }) }, replaceAdapterConfig: true };
-      expect(save.adapterConfig).toHaveProperty("callsNoModel");
-      if (how === "sent twice") await b.call("patch", path, save);
-      else if (how.startsWith("read")) await b.mark(agentId, false);
-      if (how.startsWith("still")) {
+      const save = { adapterConfig: { ...(await b.call("get", path)).adapterConfig, graceSec: 2 }, replaceAdapterConfig: true };
+      if (when === "read before") {
+        await b.mark(agentId, false);
+        await b.call("patch", path, save);
+      } else {
         let saving!: Promise<unknown>;
         await pg.db.transaction(async tx => {
           await tx.execute(sql`select 1 from agents where id = ${agentId} for update`);
           saving = b.call("patch", path, save);
           await waitsFor("agents");
-          await tx.execute(sql`update agents set adapter_config = adapter_config || '{"callsNoModel":false}' where id = ${agentId}`);
+          await tx.execute(sql`update agents set adapter_config = adapter_config || '{"callsNoModel":{"off":"meanwhile"}}' where id = ${agentId}`);
         });
         await saving;
-      } else await b.call("patch", path, save);
-      expect(await read()).toMatchObject(how === "sent twice" ? { args: save.adapterConfig.args } : { graceSec: 2 });
-      expect(await read()).not.toHaveProperty("callsNoModel");
+      }
+      expect((await b.call("get", path)).adapterConfig).toMatchObject({ graceSec: 2, callsNoModel: { off: expect.any(String) } });
       expect(await charges(await b.run(agentId))).toMatchObject([UNPRICED]);
     }, 60_000);
 
-    it("takes the mark only for the script it was said of, when the request comes twice or late", async () => {
+    it("takes the mark only for the settings it was said of, when the request comes twice, late, or after somebody took it back", async () => {
       const b = await board();
-      const agentId = await b.hire("process", node("console.log('checked')")), path = `/agents/${agentId}`;
+      const agentId = await b.hire("process", { ...node("console.log('checked')"), env: { FEED_MODE: { type: "plain", value: "local" } } }), path = `/agents/${agentId}`;
       const configuration = () => b.call("get", `${path}/configuration`);
-      const say = { adapterConfig: { callsNoModel: true } };
-      const unnamed = await b.send("patch", path, say);
-      expect([unnamed.status, unnamed.body.error]).toEqual([422, expect.stringContaining("expectedConfigurationRevision")]);
-      const named = { ...say, expectedConfigurationRevision: (await configuration()).configurationRevision };
-      await b.call("patch", path, { adapterConfig: { args: ["-e", "console.log('another script')"] } });
-      expect((await b.send("patch", path, named)).status, "late").toBe(409);
-      const again = { ...say, expectedConfigurationRevision: (await configuration()).configurationRevision };
-      await b.call("patch", path, again);
-      expect((await configuration()).adapterConfig).toMatchObject({ callsNoModel: expect.any(String) });
-      await b.call("patch", path, { adapterConfig: { args: ["-e", "console.log('a third script')"] } });
-      expect((await b.send("patch", path, again)).status, "twice").toBe(409);
-      expect((await configuration()).adapterConfig).not.toHaveProperty("callsNoModel");
+      const say = async () => ({ noPaidCalls: true, expectedConfigurationRevision: (await configuration()).configurationRevision });
+      const refused = async (body: object) => (await b.send("patch", path, body)).status;
+      expect(await refused({ noPaidCalls: true }), "without a revision").toBe(422);
+      expect(await refused({ ...await say(), adapterConfig: { args: [] } }), "together with other settings").toBe(422);
+      const late = await say();
+      // Both values look the same to whoever reads them.
+      await b.call("patch", path, { adapterConfig: { env: { FEED_MODE: { type: "plain", value: "paid" } } } });
+      expect((await configuration()).adapterConfig.env.FEED_MODE.value).not.toBe("paid");
+      expect(await refused(late), "late").toBe(409);
+      const first = await say();
+      await b.call("patch", path, first);
+      expect(await refused(first), "twice").toBe(409);
+      await b.mark(agentId, false);
+      expect(await refused(first), "after it was taken back").toBe(409);
+      const second = await say();
+      await b.call("patch", path, second);
+      await b.mark(agentId, false);
+      expect(await refused(second), "after it was taken back again").toBe(409);
       expect(await charges(await b.run(agentId))).toMatchObject([UNPRICED]);
+      // One that waits for the agent while another save changes the script.
+      let saying!: Promise<number>;
+      const third = await say();
+      await pg.db.transaction(async tx => {
+        await tx.execute(sql`select 1 from agents where id = ${agentId} for update`);
+        saying = refused(third);
+        await waitsFor("agents");
+        await tx.execute(sql`update agents set adapter_config = adapter_config || '{"args":["-e","console.log(2)"]}' where id = ${agentId}`);
+      });
+      expect(await saying, "waiting").toBe(409);
     }, 60_000);
 
-    it("takes the mark from a new agent's settings only if they say it themselves", async () => {
-      const b = await board();
-      const hired = async (callsNoModel: unknown) => {
-        const { id } = await b.call("post", `/companies/${b.companyId}/agents`, { name: `Timer ${randomUUID()}`, role: "engineer", adapterType: "process",
-          adapterConfig: { ...node("console.log('checked')"), callsNoModel } });
-        return (await b.call("get", `/agents/${id}`)).adapterConfig.callsNoModel;
-      };
-      const said = await hired(true);
-      expect(said).toEqual(expect.any(String));
-      // A copy of another agent's settings.
-      expect(await hired(said)).toBeUndefined();
-    }, 60_000);
-
-    const OTHER_SCRIPT = { args: ["-e", "console.log('another script')"] };
-    it.each<[string, { adapterType?: string; linked?: boolean }, Record<string, unknown>, boolean]>([
-      ["the same script", {}, {}, true], ["another script", {}, OTHER_SCRIPT, false],
-      ["another script, and says the mark itself", {}, { ...OTHER_SCRIPT, callsNoModel: true }, false],
-      ["an agent that was no script agent before", { adapterType: "http" }, {}, false],
-      ["a proposal without a waiting agent", { linked: false }, {}, false], ["another script in such a proposal", { linked: false }, OTHER_SCRIPT, false],
-    ])("after the approval of a hire that was revised, the mark counts only for a waiting agent's own script: %s", async (_name, { adapterType = "process", linked = true }, change, kept) => {
+    it.each<[string, { approval?: boolean; linked?: boolean; draft?: boolean }]>([
+      ["a hire", {}], ["a finished setup draft", { draft: true }], ["an approved hire", { approval: true }], ["an approved proposal", { approval: true, linked: false }],
+    ])("gives no mark to a new agent: %s", async (_name, { approval = false, linked = true, draft = false }) => {
       const b = await board(), name = `Timer ${randomUUID()}`;
-      await pg.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, b.companyId));
-      const hire = { name, role: "engineer", adapterType, adapterConfig: { ...node("console.log('checked')"), url: hookUrl, callsNoModel: true } };
-      const { id } = linked ? (await b.call("post", `/companies/${b.companyId}/agent-hires`, hire)).approval
-        : await b.call("post", `/companies/${b.companyId}/approvals`, { type: "hire_agent", payload: hire });
-      await b.call("post", `/approvals/${id}/request-revision`, {});
-      const { payload } = await b.call("get", `/approvals/${id}`);
-      await b.call("post", `/approvals/${id}/resubmit`, { payload: { ...payload, adapterType: "process", adapterConfig: { ...payload.adapterConfig, ...change } } });
-      await b.call("post", `/approvals/${id}/approve`, {});
-      const [agent] = await pg.db.select().from(agents).where(eq(agents.name, name));
-      expect(agent).toMatchObject({ adapterType: "process", lifecycleState: expect.not.stringMatching("pending_approval"), adapterConfig: { args: change.args ?? hire.adapterConfig.args } });
-      expect(agent!.adapterConfig.callsNoModel).toEqual(kept ? payload.adapterConfig.callsNoModel : undefined);
-      if (kept) expect(agent!.adapterConfig.callsNoModel).toEqual(expect.any(String));
+      const model = await b.hire("process", node("console.log('checked')"));
+      await b.mark(model, true);
+      const copied = (await b.call("get", `/agents/${model}`)).adapterConfig;
+      expect(copied.callsNoModel).toEqual(expect.any(String));
+      const find = async () => (await pg.db.select().from(agents).where(eq(agents.name, name)))[0]!;
+      const hire = (adapterConfig: object) => ({ name, role: "engineer", adapterType: "process", adapterConfig });
+      if (approval) {
+        await pg.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, b.companyId));
+        const { id } = linked ? (await b.call("post", `/companies/${b.companyId}/agent-hires`, hire({ ...copied, callsNoModel: true }))).approval
+          : await b.call("post", `/companies/${b.companyId}/approvals`, { type: "hire_agent", payload: hire({ ...copied, callsNoModel: true }) });
+        await b.call("post", `/approvals/${id}/request-revision`, {});
+        const { payload } = await b.call("get", `/approvals/${id}`);
+        await b.call("post", `/approvals/${id}/resubmit`, { payload: { ...payload, adapterConfig: { ...payload.adapterConfig, callsNoModel: true } } });
+        await b.call("post", `/approvals/${id}/approve`, {});
+      } else if (draft) {
+        const setupId = randomUUID();
+        await b.call("post", `/companies/${b.companyId}/agents`, { ...hire(copied), setupId });
+        await b.call("post", `/companies/${b.companyId}/agent-hires`, { ...hire({ ...copied, callsNoModel: true }), setupAgentId: setupId });
+      } else {
+        await b.call("post", `/companies/${b.companyId}/agents`, hire({ ...copied, callsNoModel: true }));
+      }
+      const agent = await find();
+      expect(agent).toMatchObject({ adapterType: "process", adapterConfig: { args: copied.args } });
+      expect(agent.adapterConfig).not.toHaveProperty("callsNoModel");
+      // The mark of one agent does not count for another one, even in its stored settings.
+      await pg.db.update(agents).set({ adapterConfig: copied, status: "idle", lifecycleState: "ready", lifecycleHolds: [] }).where(eq(agents.id, agent.id));
+      expect(await charges(await b.run(agent.id))).toMatchObject([UNPRICED]);
     }, 60_000);
 
     it.each([
-      ["cannot set the mark", false, { callsNoModel: true }],
+      ["cannot set the mark", false, { callsNoModel: true, noPaidCalls: true }],
       ["that runs another command does not get the mark", true, node("console.log('another script')")],
       ["that gives the script another environment does not get the mark", true, { env: { FEED_MODE: "paid" } }],
     ])("control: a task %s", async (_name, marked, adapterConfig) => {

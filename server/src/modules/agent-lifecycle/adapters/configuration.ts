@@ -7,7 +7,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
 import { agentHasActivePrimaryOwner, agentNameIsLive } from "../../../lib/primary-owner.js";
 import { agentRecordQueries, adapterConfigWithoutInstructions, AGENT_CONFIGURATION_FIELDS, jsonEqual, withSavedReservedRuns, type AgentConfigurationPatch, type UpdateAgentOptions } from "../../../lib/agent-records.js";
-import { withNoPaidCallsMark } from "../../../lib/no-paid-calls-mark.js";
+import { noPaidCallsMark, withStoredNoPaidCallsMark } from "../../../lib/no-paid-calls-mark.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
@@ -48,9 +48,10 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
   }
   // Fork: the caller read the number before this lock. An admin of the server may have set another one since.
   if (data.runtimeConfig && !options?.maySetReservedRuns) data = { ...data, runtimeConfig: withSavedReservedRuns(data.runtimeConfig, current.runtimeConfig) };
+  if (options?.noPaidCalls !== undefined) data = { ...data, adapterConfig: current.adapterConfig };
   const patch = await effects.prepareConfiguration(tx, current, data, options);
-  if (patch.adapterConfig) patch.adapterConfig = withNoPaidCallsMark(patch.adapterType ?? current.adapterType, patch.adapterConfig,
-    current.adapterType === "process" ? current.adapterConfig : null);
+  if (patch.adapterConfig) patch.adapterConfig = options?.noPaidCalls === undefined ? withStoredNoPaidCallsMark(id, patch.adapterConfig, current.adapterConfig)
+    : { ...patch.adapterConfig, callsNoModel: noPaidCallsMark(id, patch.adapterConfig, options.noPaidCalls) };
   assertConfigurationFields(patch);
   const patched = <K extends "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">(key: K) =>
     Object.prototype.hasOwnProperty.call(patch, key) && !jsonEqual(patch[key], current[key]);

@@ -35,7 +35,7 @@ const NO_PAID_CALL_RECEIPT = {
 function makesNoPaidCall({ agent, config, coveredByWorkCosting, agentSettingsChangedForRun }: AdapterExecutionContext): boolean {
   if (coveredByWorkCosting !== true || agentSettingsChangedForRun === true) return false;
   const own = parseObject(agent.adapterConfig);
-  return saysNoPaidCalls(own) && config.command === own.command
+  return saysNoPaidCalls(agent.id, own) && config.command === own.command
     && JSON.stringify(asStringArray(config.args)) === JSON.stringify(asStringArray(own.args));
 }
 
