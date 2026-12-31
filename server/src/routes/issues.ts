@@ -440,6 +440,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
+import { messageAnswer, startAgentMessage, type Delivery } from "../services/agent-message-delivery.js";
 import { agentMessage, canStartMessage, type MessageTarget } from "../services/agent-messages.js";
 import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { assertNoRefusedTextForAgent } from "../services/native-runtime/refused-conversation.fork.js";
@@ -19728,7 +19729,8 @@ export function issueRoutes(
       });
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
-      void (async () => {
+      let delivery: Delivery | undefined;
+      const updateWakes = (async () => {
         if (refusedResume) return;
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
@@ -20128,6 +20130,10 @@ export function issueRoutes(
         }
 
         for (const { agentId, wakeup } of wakeups.values()) {
+          if (message?.kind === "request" && wakeup.contextSnapshot?.wakeCommentId === message.commentId) {
+            delivery = await startAgentMessage(db, heartbeat.wakeup, message, wakeup);
+            continue;
+          }
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
@@ -20171,30 +20177,33 @@ export function issueRoutes(
               ),
             );
         }
-      })();
+      })().catch(err => {
+        logger.warn({ err, issueId: issue.id }, "task update wake not confirmed");
+      });
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
+      const answer = <T,>(response: T) => messageAnswer(db, response, message, updateWakes.then(() => delivery));
       if (prefersMinimalIssueUpdateResponse(req)) {
         res.setHeader("Preference-Applied", "return=minimal");
-        res.json({
+        res.json(await answer({
           id: issueResponse.id,
           identifier: issueResponse.identifier,
           updatedAt: issueResponse.updatedAt,
           changes,
           comment,
           ...(parentAdjusted ? { parentAdjusted } : {}),
-        });
+        }));
         return;
       }
       const updatedChannelPath = await resolveVisibleChannelPathForIssue(req, issue);
-      res.json({
+      res.json(await answer({
         ...stripIssueClaimTokenHash(issueResponse),
         channelPath: updatedChannelPath,
         changes,
         comment,
         ...(parentAdjusted ? { parentAdjusted } : {}),
-      });
+      }));
     },
   );
 
@@ -24403,7 +24412,9 @@ export function issueRoutes(
       const swarmWakeContext = swarmRequested ? { antigravitySwarmCommentId: comment.id } : {};
 
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
-      void (async () => {
+      let delivery: Delivery | undefined;
+      const commentWakes = (async () => {
+        if (refusedResume) return;
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -24754,6 +24765,10 @@ export function issueRoutes(
           if (wakeIssueId === currentIssue.id && hasExternalConversationState && currentIssue.identifier) {
             wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: currentIssue.identifier };
           }
+          if (message?.kind === "request" && wakeup.contextSnapshot?.wakeCommentId === message.commentId) {
+            delivery = await startAgentMessage(db, heartbeat.wakeup, message, wakeup);
+            continue;
+          }
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
@@ -24797,8 +24812,9 @@ export function issueRoutes(
               ),
             );
         }
-      })();
-
+      })().catch(err => {
+        logger.warn({ err, issueId: currentIssue.id }, "task comment wake not confirmed");
+      });
 
       const watchdogPromise = queueTaskWatchdogEvaluation(currentIssue, actor.runId);
       void watchdogPromise.catch(() => {});
@@ -24811,7 +24827,7 @@ export function issueRoutes(
       }
       // The swarm marker comes from the request record committed with the comment.
       const [response] = await swarmMarkersPromise;
-      res.status(201).json(response);
+      res.status(201).json(await messageAnswer(db, response, message, commentWakes.then(() => delivery)));
     },
   );
 

@@ -33,7 +33,7 @@ export interface PrimaryAgentMessageReceipt {
 export async function sendPrimaryAgentMessage(
   db: Db,
   actor: AuthorizationActor,
-  input: { companyId: string; userId: string; body: string; idempotencyKey: string },
+  input: { companyId: string; userId: string; body: string; idempotencyKey: string; note?: boolean },
 ): Promise<PrimaryAgentMessageReceipt> {
   const { companyId, userId, body } = input;
   const senderId = actor.type === "agent" ? actor.agentId : undefined;
@@ -110,7 +110,7 @@ export async function sendPrimaryAgentMessage(
       actor: { actorType: "agent", actorId: senderId, agentId: senderId, runId } });
     const comment = await issueService(tx).addComment(chatId, body,
       { agentId: senderId, runId, onBehalfOfUserId: actor.onBehalfOfUserId ?? null },
-      { clientRequestId: requestId, sourceTrust }, tx);
+      { clientRequestId: requestId, sourceTrust, message: { note: input.note } }, tx);
     // addComment keys its same-run dedupe on this request id (primary-agent-message-key.ts): anything else is
     // another message, and it must not be woken or answered as this one.
     if (comment.clientRequestId !== requestId) throw conflict("This message could not be saved as its own message. Send it again.");

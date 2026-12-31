@@ -187,6 +187,7 @@ import {
   afterTransactionCommit,
   agents,
   agentWakeupRequests,
+  agentMessages,
   activityLog,
   budgetIncidents,
   budgetPolicies,
@@ -1165,6 +1166,10 @@ async function stillHeldByRecovery(db: Db, wake: { companyId: string; payload: R
   issueId: string) {
   return Boolean(readNonEmptyString(parseObject(parseObject(wake.payload).executionWait).recoveryActionId)
     && await getExecutionBlocker(db, wake.companyId, issueId));
+}
+
+function skippedWake(reason: string) {
+  return { kind: "skipped" as const, reason };
 }
 
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
@@ -5181,7 +5186,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     );
     let issueId =
       readNonEmptyString(enrichedContextSnapshot.issueId) ?? issueIdFromPayload;
-    if (executionReconciliationWake && !issueId) return null;
+    if (executionReconciliationWake && !issueId) { opts.onSkip?.("execution_reconciliation_task_required"); return null; }
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
@@ -5197,11 +5202,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       ));
       const retry = readTaskRetryIntent(receipt?.payload);
       if (!receipt || retry?.generationId !== receipt.id || retry.canonicalIntentId || retry.queuedChatRequestId ||
-          retry.actorId !== receipt.requestedByActorId) return null;
+          retry.actorId !== receipt.requestedByActorId) { opts.onSkip?.("retry_source_changed"); return null; }
       const chatRetry = retry.chatActionId && durableRequest?.id === retry.chatActionId &&
         durableRequest.failedRunRetry?.failedRunId === retry.sourceRunId;
       if (retry.chatActionId ? !chatRetry :
-          opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
+          opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) {
+        opts.onSkip?.("retry_actor_mismatch");
+        return null;
+      }
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
       // Fork: a restart's automatic Retry may keep the verified checkpoint. Other Retry policies
@@ -5230,7 +5238,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const isMentionOnlyWake =
       reason === "issue_comment_mentioned" ||
       enrichedContextSnapshot.wakeReason === "issue_comment_mentioned";
-    if (isMentionOnlyWake) return null;
+    if (isMentionOnlyWake) { opts.onSkip?.("mention_only"); return null; }
 
     const initialIssueId = issueId;
     const initialProjectId = readNonEmptyString(enrichedContextSnapshot.projectId);
@@ -5371,6 +5379,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw err;
       }
       if (deliveryHeld || preflight.kind === "skipped") {
+        opts.onSkip?.(preflight.kind === "skipped" ? preflight.reason : "task_held");
         if (overlappedWakeReadWave) await overlappedWakeReadWave.catch(() => {});
         // Fork: a wake after a refused delivery is not kept, but the end of an awaited task lets the refused run's record go on now.
         if (deliveryHeld && reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON) {
@@ -6344,7 +6353,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 )
                 .limit(1);
               if (parent?.issueId === issueId && parent.agentId === agentId && await refuseCapRetry(tx as unknown as Db, parent))
-                return { kind: "skipped" as const };
+                return skippedWake(CAP_START_REFUSED);
               if (
                 parent &&
                 (parseObject(parent.context).issueId ??
@@ -6387,7 +6396,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   idempotencyKey: opts.idempotencyKey ?? null,
                   finishedAt: new Date(),
                 });
-              return { kind: "skipped" as const };
+              return skippedWake(proof.kind === "stopped" ? CHAT_CONTROL_RECOVERY_STOP_CODE : CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE);
             }
             const statusRetryDispatch = opts.requestedByActorId ?? "";
             const statusRetryIntentId = statusRetryDispatch.startsWith("native-status-wake-dispatch:")
@@ -6402,7 +6411,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason,
                 payload, status: "cancelled", error: "native_status_retry_superseded", requestedByActorType: "system",
                 requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
-              return { kind: "skipped" as const };
+              return skippedWake("native_status_retry_superseded");
             }
           }
 
@@ -6513,15 +6522,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: opts.idempotencyKey ?? null,
               finishedAt: new Date(),
             });
-            return { kind: "skipped" as const };
+            return skippedWake("issue_execution_issue_not_found");
           }
 
+          if (opts.agentMessageId) {
+            const [pending] = await tx.select({ id: agentMessages.commentId }).from(agentMessages).where(and(
+              eq(agentMessages.commentId, opts.agentMessageId), eq(agentMessages.issueId, issue.id),
+              eq(agentMessages.receiverAgentId, agentId), eq(agentMessages.state, "waiting")));
+            if (!pending || issue.assigneeAgentId !== agentId || ["done", "cancelled"].includes(issue.status)) {
+              return skippedWake("message_target_changed");
+            }
+          }
           // Fork: recheck late comments, not confirmations or answers sharing
           // the issue_commented reason. Mention-only wakes already exit above.
           if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
               [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
               await policyRefusalBlocksAgentComment(tx, issue)) {
-            return { kind: "skipped" as const };
+            return skippedWake(REFUSED_TEXT_STANDS_REASON);
           }
 
           // Fork: nor does the end of a blocker, or the server's own repair of a review that nobody has. The task is held again,
@@ -6537,7 +6554,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               status: "skipped", requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: blockerIssueIds.length ? buildIssueBlockersResolvedWakeStateKey({ dependentIssueId: issue.id, blockerIssueIds, blockedTransitionAt }) : opts.idempotencyKey ?? null,
               requestedAt: new Date(), finishedAt: new Date() });
-            return { kind: "skipped" as const };
+            return skippedWake(REFUSED_TEXT_STANDS_REASON);
           }
 
           // Completion can settle the conversation while admission is outside
@@ -6546,7 +6563,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             (isHumanAnnotationQuestionWake() && isConversation(issue) && issue.conversationUserId !== opts.requestedByActorId) ||
             (isWaitingConversation(issue) && !hasIndependentConversationWakeCause())
           ) {
-            return { kind: "skipped" as const };
+            return skippedWake("conversation_waiting");
           }
 
           if (taskRetryActorId) {
@@ -6568,7 +6585,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const issueStateGuard = opts.issueStateGuard;
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
-            return { kind: "skipped" as const };
+            return skippedWake("workspace_wait_changed");
           }
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
             : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -6588,7 +6605,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sql`${agentWakeupRequests.payload}->>'retryOfRunId' = ${successorRunId}`,
               notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
             )).limit(1).then(rows => rows.length > 0)
-          )) return { kind: "skipped" as const };
+          )) return skippedWake("monitor_successor_exists");
           if (
             issueStateGuard &&
             (!issueStateGuard.statuses.includes(issue.status) ||
@@ -6602,9 +6619,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) {
             // A deferred monitor retains its schedule; do not create a receipt
             // that could suppress its next admission attempt.
-            if (issueStateGuard.monitorNextCheckAt !== undefined) return { kind: "skipped" as const };
+            if (issueStateGuard.monitorNextCheckAt !== undefined) return skippedWake("monitor_state_changed");
             // Fork: nor for a message that is saved already. Its own request stays and is the record of it, and it is asked about again.
-            if (opts.queuedCommentRequestId) return { kind: "skipped" as const };
+            if (opts.queuedCommentRequestId) return skippedWake("queued_comment_state_changed");
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields,
               companyId: agent.companyId,
@@ -6630,7 +6647,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: opts.idempotencyKey ?? null,
               finishedAt: new Date(),
             });
-            return { kind: "skipped" as const };
+            return skippedWake("issue_state_guard_mismatch");
           }
 
           if (opts.failedRunId) {
@@ -6654,7 +6671,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (previousRetry) return { kind: "replayed" as const, run: previousRetry };
           }
 
-          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && await blockedAfterContinuation(tx as unknown as Db, issue)) return { kind: "skipped" as const };
+          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && await blockedAfterContinuation(tx as unknown as Db, issue)) return skippedWake("issue_blocked_after_continuation");
 
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
@@ -6688,7 +6705,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               issue.assigneeAgentId !== agentId ||
               ["done", "cancelled"].includes(issue.status)
             )
-              return { kind: "skipped" as const };
+              return skippedWake("execution_reconciliation_invalid");
 
             // The issue lock serializes all admissions for this source. Validate
             // the durable operator decision, then reconcile a prior queue commit
@@ -6728,7 +6745,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 String(action.evidence.continuationDelivery),
               )
             )
-              return { kind: "skipped" as const };
+              return skippedWake("execution_reconciliation_changed");
 
             const [existingWake] = await tx
               .select()
@@ -6772,7 +6789,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "replayed" as const, run: existingRun };
             }
             if (action.evidence.continuationDelivery !== "pending")
-              return { kind: "skipped" as const };
+              return skippedWake("execution_reconciliation_delivered");
             // Under the task lock: a fresh continuation is the task's next run
             // only while nothing else continued it. A run started since it was
             // recorded (active or already finished, from a person's Retry or
@@ -6808,7 +6825,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));
                 await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId, primaryId: action.id,
                   delivery: intervening ? "delivered" : "invalidated", continuationRunId: intervening?.id ?? null });
-                return { kind: "skipped" as const };
+                return skippedWake("continuation_superseded");
               }
             }
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
@@ -6823,7 +6840,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (hasWorkspaceRestoreFailure(reconciledRun?.resultJson)) {
               if ((readNonEmptyString(decision.workspaceRepairEvidence)?.length ?? 0) < 20)
-                return { kind: "skipped" as const };
+                return skippedWake("workspace_repair_evidence_missing");
               // Repair does not reset the remaining automatic retry budget.
               reconciledRestoreRetryCount = executionFailureRetryCount(reconciledRun!);
             }
@@ -6834,7 +6851,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await blockForProviderCrash(tx as unknown as Db, issue, action, sourceRunId, "session_changed", new Date());
                 await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId,
                   primaryId: action.id, delivery: "invalidated" });
-                return { kind: "skipped" as const };
+                return skippedWake("crash_session_changed");
               }
               // The task lock validated this watchdog's receipt. Carry it through checkout and final dispatch.
               enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
@@ -6930,7 +6947,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               requestedByActorType: opts.requestedByActorType ?? null, requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date(),
             });
-            return { kind: "skipped" as const };
+            return skippedWake("issue_continuation_pending");
           }
           const pendingContinuation = maintenance && shouldCheckUndeliveredContinuation ? await readPending() : readyContinuation;
           // Run detail names one failed run. Never substitute another run's crash decision.
@@ -6981,7 +6998,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
-            if (fresh?.kind === "person_owned" && fresh.reason === CAP_START_REFUSED) return { kind: "skipped" as const };
+            if (fresh?.kind === "person_owned" && fresh.reason === CAP_START_REFUSED) return skippedWake(CAP_START_REFUSED);
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
               // R53: a save the workspace's Git state refuses clears only by a
               // Retry, which continues from the last saved state. A person's
@@ -7000,7 +7017,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
               return deferBlockedExecution(continuationHold());
             }
-            return { kind: "skipped" as const };
+            return skippedWake("execution_reconciliation_required");
           }
 
 
@@ -7029,7 +7046,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: opts.idempotencyKey ?? null,
               finishedAt: new Date(),
             });
-            return { kind: "skipped" as const };
+            return skippedWake("heartbeat.worktree_execution_cutoff");
           }
 
           const cancelStaleScheduledRetry = async (
@@ -7410,11 +7427,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 await findExistingIssueBlockersResolvedWakeForReadyState(tx as unknown as Db, {
                   companyId: issue.companyId, dependentIssueId: issue.id, blockerIssueIds: dependencyReadiness.blockerIssueIds,
                   blockedTransitionAt: issue.blockedTransitionAt,
-                }))) return { kind: "skipped" as const };
+                }))) return skippedWake("dependency_wake_superseded");
           if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && dependencyReadiness?.blockerIssueIds.length === 0 &&
               opts.idempotencyKey && !enrichedContextSnapshot.nativeStatusWakeIntentId &&
               await removalOwnsDependencyWake(tx, issue.companyId, opts.idempotencyKey)) {
-            return { kind: "skipped" as const };
+            return skippedWake("dependency_wake_owned_by_removal");
           }
 
           // Blocked descendants should stay idle until the final blocker resolves.
@@ -7498,7 +7515,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 finishedAt: new Date(),
               },
             });
-            return { kind: "skipped" as const };
+            return skippedWake("issue_dependencies_blocked");
           }
 
           if (
@@ -7815,7 +7832,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   hasResolvablePriorSessionWorkspace,
                 },
               }, issueActivityPublications);
-              return { kind: "skipped" as const };
+              return skippedWake(WORKSPACE_WORKTREE_REQUIRES_PROJECT_CODE);
             }
           }
 
@@ -8162,7 +8179,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   idempotencyKey: opts.idempotencyKey ?? null,
                   finishedAt: throttleNow,
                 });
-                return { kind: "skipped" as const };
+                // Don't let a crash between admission and the HTTP reply defeat the brake.
+                if (opts.agentMessageId) await tx.update(agentMessages).set({ state: "returned",
+                  reason: "issue_rewake_throttled", dueAt: null }).where(and(eq(agentMessages.commentId, opts.agentMessageId),
+                  eq(agentMessages.state, "waiting")));
+                return { ...skippedWake("issue_rewake_throttled"), nextAllowedAt: throttleDecision.nextAllowedAt };
               }
             }
           }
@@ -8213,7 +8234,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 })
                 .where(eq(agents.id, agentId));
             }
-            return { kind: "skipped" as const };
+            return skippedWake(dailyCapBlock.reason);
           }
 
           // A just-finished run may have left older person input deferred.
@@ -8802,6 +8823,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         },
         {
           saved: () => admission?.saved?.(),
+          skipped: opts.onAdmissionSkip,
           publishIssueActivity() {
             for (const publication of issueActivityPublications) publishActivity(publication);
           },
@@ -9007,7 +9029,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       );
       // A company that is not active admits no run, and a deletion archives its company first (see deleteCompany). The unlocked
       // status read above is only the cheap path.
-      if (!(await companyAdmitsRuns(tx, agent.companyId))) return { kind: "skipped" as const };
+      if (!(await companyAdmitsRuns(tx, agent.companyId))) return skippedWake("company.inactive");
 
       const dailyCapBlock = await getHeartbeatDailyCapBlock(
         agent,
@@ -9050,7 +9072,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             })
             .where(eq(agents.id, agentId));
         }
-        return { kind: "skipped" as const };
+        return skippedWake(dailyCapBlock.reason);
       }
 
       const wakeupRequest = await tx
@@ -9109,7 +9131,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return { kind: "queued" as const, run: newRun };
     });
 
-    if (queueOutcome.kind === "skipped") return null;
+    if (queueOutcome.kind === "skipped") {
+      opts.onAdmissionSkip?.(queueOutcome.reason);
+      return null;
+    }
     admission?.saved?.();
     const newRun = queueOutcome.run;
 

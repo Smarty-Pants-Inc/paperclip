@@ -20,6 +20,7 @@ export type UpdatePrimaryAgent = z.infer<typeof updatePrimaryAgentSchema>;
 export const primaryAgentMessageSchema = z.object({
   body: multilineTextSchema.pipe(z.string().trim().min(1).max(20000)),
   idempotencyKey: z.string().trim().min(1).max(240),
+  note: z.boolean().optional(),
 }).strict();
 
 export type PrimaryAgentMessage = z.infer<typeof primaryAgentMessageSchema>;

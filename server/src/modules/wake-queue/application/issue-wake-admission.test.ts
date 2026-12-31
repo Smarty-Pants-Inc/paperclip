@@ -54,7 +54,7 @@ describe("issue wake preflight", () => {
     { label: "onboarding context fallback", issue: onboardingTask, reasons: { wakeReason: "issue_children_completed" },
       result: { kind: "eligible", onboardingCompletion: false } },
     { label: "execution context fallback", issue: activeConversation, reasons: { wakeReason: "issue_children_completed" },
-      result: { kind: "skipped" } },
+      result: { kind: "skipped", reason: "conversation_execution_wake" } },
     { label: "explicit reason over execution context", issue: activeConversation,
       reasons: { reason: "issue_commented", wakeReason: "issue_children_completed" },
       result: { kind: "eligible", onboardingCompletion: false } },
@@ -92,12 +92,27 @@ describe("issue wake admission handoff", () => {
     { outcome: { kind: "durable", receipt: { runId: "run" } }, returned: runningRun, handoff: ["read run"] },
     { outcome: { kind: "durable", receipt: { runId: null } }, returned: null, handoff: [] },
     { outcome: { kind: "deferred", admitted: true }, returned: null, handoff: [] },
-    { outcome: { kind: "skipped" }, returned: null, handoff: [] },
+    { outcome: { kind: "skipped", reason: "issue_state_guard_mismatch" }, returned: null, handoff: [] },
   ])("hands off $outcome.kind with the persisted run or receipt", async ({ outcome, returned, handoff }) => {
     const trace: string[] = [];
     await expect(admitIssueWake(async () => outcome, recordEffects(trace))).resolves.toBe(returned);
     const saved = outcome.kind === "deferred" || outcome.kind === "skipped" ? [] : ["saved"];
     expect(trace).toEqual([...saved, "issue activity", "issue actions", "cancelled", ...handoff]);
+  });
+
+  it("reports the quiet-turn refusal and its deadline only after commit, never as a saved start", async () => {
+    const trace: string[] = [];
+    const until = new Date();
+    let commit!: (outcome: IssueWakeAdmissionOutcome<Run>) => void;
+    const transaction = new Promise<IssueWakeAdmissionOutcome<Run>>(resolve => { commit = resolve; });
+    const result = admitIssueWake(() => transaction, { ...recordEffects(trace), skipped(reason, next) {
+      expect(next).toBe(until);
+      trace.push(reason);
+    } });
+    expect(trace).toEqual([]);
+    commit({ kind: "skipped", reason: "issue_rewake_throttled", nextAllowedAt: until });
+    await expect(result).resolves.toBeNull();
+    expect(trace).toEqual(["issue_rewake_throttled", "issue activity", "issue actions", "cancelled"]);
   });
 
   it("discards all buffered work when commit rejects", async () => {

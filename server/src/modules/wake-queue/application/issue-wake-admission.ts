@@ -23,7 +23,7 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
     annotationQuestionReaction?: boolean;
   }): Promise<
     | { kind: "eligible"; onboardingCompletion: boolean }
-    | { kind: "skipped" }
+    | { kind: "skipped"; reason: string }
     | { kind: "conversation_owner_required"; action: "start" | "retry" }
   > {
     const issue = await readIssue(input.companyId, input.issueId);
@@ -33,17 +33,17 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
     const onboardingCompletion = input.reason === "issue_children_completed" && issue?.originKind === "onboarding_first_task";
     if (issue && isConversation(issue)) {
       if (input.reason === "onboarding_chat_greeting" && (issue.originKind !== "onboarding_chat"
-        || issue.conversationUserId !== input.requestedByActorId)) return { kind: "skipped" };
+        || issue.conversationUserId !== input.requestedByActorId)) return { kind: "skipped", reason: "conversation_greeting_mismatch" };
       if (input.manualUserWake && issue.conversationUserId !== input.requestedByActorId) {
         return { kind: "conversation_owner_required", action: "start" };
       }
       if (input.annotationQuestionReaction && issue.conversationUserId !== input.requestedByActorId) {
-        return { kind: "skipped" };
+        return { kind: "skipped", reason: "conversation_owner_required" };
       }
-      if (isConversationExecutionWake(issue, input.reason ?? input.wakeReason)
-        || input.agentId !== issue.conversationAgentId
-        || (isWaitingConversation(issue) && !input.hasIndependentConversationWakeCause)) {
-        return { kind: "skipped" };
+      if (isConversationExecutionWake(issue, input.reason ?? input.wakeReason)) return { kind: "skipped", reason: "conversation_execution_wake" };
+      if (input.agentId !== issue.conversationAgentId) return { kind: "skipped", reason: "conversation_agent_changed" };
+      if (isWaitingConversation(issue) && !input.hasIndependentConversationWakeCause) {
+        return { kind: "skipped", reason: "conversation_waiting" };
       }
     }
     return { kind: "eligible", onboardingCompletion };
@@ -54,10 +54,11 @@ export type IssueWakeAdmissionOutcome<Run> =
   | { kind: "queued" | "coalesced" | "replayed"; run: Run }
   | { kind: "durable"; receipt: { runId: string | null } }
   | { kind: "deferred"; admitted?: boolean }
-  | { kind: "skipped" };
+  | { kind: "skipped"; reason: string; nextAllowedAt?: Date };
 
 export type IssueWakeAdmissionEffects<Run> = {
   saved?(): void;
+  skipped?(reason: string, nextAllowedAt?: Date): void;
   publishIssueActivity(): void;
   /** Tells open task pages that a deferred message was saved; runs only after commit. */
   publishQueuedComments?(): void;
@@ -78,7 +79,8 @@ export async function admitIssueWake<Run extends RunSummary & { status: string }
   const outcome = await commit();
   if (!outcome) return null;
 
-  if (outcome.kind !== "deferred" && outcome.kind !== "skipped") effects.saved?.();
+  if (outcome.kind === "skipped") effects.skipped?.(outcome.reason, outcome.nextAllowedAt);
+  else if (outcome.kind !== "deferred") effects.saved?.();
   effects.publishIssueActivity();
   if (outcome.kind === "deferred") effects.publishQueuedComments?.();
   await effects.executeIssueActions();

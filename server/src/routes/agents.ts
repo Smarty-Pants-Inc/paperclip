@@ -357,6 +357,7 @@ import { readObject } from "../lib/objects.js";
 import { agentNameFixed } from "../lib/primary-owner.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
+import { startReceipt } from "../services/agent-message-delivery.js";
 import {
   AGENT_PROFILE_CHANGE_CONSENT_FIELDS,
   agentInstructionsChangeTargetKey,
@@ -1980,10 +1981,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return decision.allowed;
   }
 
-  function peerWakeWithoutRun(deferred: boolean, reason: string | null) {
+  function peerWakeWithoutRun(deferred: boolean, reason: string | null, until?: Date) {
+    const delivery = startReceipt(null, deferred, reason, until);
     return deferred
-      ? { status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true }
-      : { status: "skipped", reason: reason ?? "heartbeat.not_admitted" };
+      ? { delivery, status: "skipped", reason: "heartbeat.deferred_issue_execution", deferred: true }
+      : { delivery, status: "skipped", reason: reason ?? "heartbeat.not_admitted" };
   }
 
   async function buildSkippedWakeupResponse(
@@ -7785,9 +7787,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     const peerWake = req.actor.type === "agent" && req.actor.agentId !== agent.id;
     let wakeSkipReason: string | null = null;
+    let until: Date | undefined;
     let deferred = false;
     const run = await heartbeat.wakeup(id, {
-      ...(peerWake ? { onDeferredIssueWake: () => { deferred = true; } } : {}),
+      ...(peerWake ? { onDeferredIssueWake: () => { deferred = true; },
+        onAdmissionSkip: (why: string, next?: Date) => { wakeSkipReason = why; until = next; } } : {}),
       failedRunId: req.body.failedRunId ?? null,
       ...(req.actor.type === "board" && !req.body.failedRunId ? { manualUserWake: true } : {}),
       onSkip: (skipReason) => {
@@ -7824,7 +7828,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     });
 
     if (!run) {
-      res.status(202).json(peerWake ? peerWakeWithoutRun(deferred, wakeSkipReason)
+      res.status(202).json(peerWake ? peerWakeWithoutRun(deferred, wakeSkipReason, until)
         : await opts.skippedResponse(agent, wakePayload, wakeSkipReason));
       return;
     }
@@ -7860,7 +7864,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     // Permission to wake a peer is not permission to read its saved session or dispatch context.
-    res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
+    res.status(202).json(peerWake ? { delivery: startReceipt(run.status, false), id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   };
 
   const prewarmAgentSchema = z.object({
@@ -8028,10 +8032,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     const peerWake = req.actor.type === "agent" && req.actor.agentId !== agent.id;
     let skipReason: string | null = null;
+    let until: Date | undefined;
     let deferred = false;
     const wakeOpts: Parameters<typeof heartbeat.wakeup>[1] = {
       ...(peerWake ? {
         onSkip: (reason: string) => { skipReason = reason; },
+        onAdmissionSkip: (why: string, next?: Date) => { skipReason = why; until = next; },
         onDeferredIssueWake: () => { deferred = true; },
       } : {}),
       ...(req.actor.type === "board" ? { manualUserWake: true } : {}),
@@ -8053,7 +8059,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const run = await heartbeat.wakeup(id, wakeOpts);
 
     if (!run) {
-      res.status(202).json(peerWake ? peerWakeWithoutRun(deferred, skipReason) : { status: "skipped" });
+      res.status(202).json(peerWake ? peerWakeWithoutRun(deferred, skipReason, until) : { status: "skipped" });
       return;
     }
 
@@ -8087,7 +8093,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       });
     }
 
-    res.status(202).json(peerWake ? { id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
+    res.status(202).json(peerWake ? { delivery: startReceipt(run.status, false), id: run.id, status: run.status } : withoutRunLogBookkeeping(run));
   });
 
   router.post("/agents/:id/claude-login", async (req, res) => {

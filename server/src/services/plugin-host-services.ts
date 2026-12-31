@@ -91,7 +91,8 @@ import {
   type GuardedRemoteHttpFetchOptions,
 } from "./remote-http-fetch.js";
 import { logger } from "../middleware/logger.js";
-import { agentMessage, canStartMessage } from "./agent-messages.js";
+import { agentMessage, canStartMessage, messageWake } from "./agent-messages.js";
+import { messageAnswer, startAgentMessage } from "./agent-message-delivery.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
 import {
@@ -2796,6 +2797,13 @@ export function buildHostServices(
             && postCommentIssue.status !== "done"
             && postCommentIssue.status !== "cancelled"
           ) {
+            if (message) {
+              const wake = messageWake(message);
+              return messageAnswer(db, comment, message, startAgentMessage(db, heartbeat.wakeup, message, {
+                ...wake, contextSnapshot: { ...wake.contextSnapshot, source: `plugin:${pluginKey}`, sourceCommentId: comment.id,
+                  ...(comment.createdByRunId ? { sourceRunId: comment.createdByRunId } : {}) },
+              }));
+            }
             await heartbeat.wakeup(postCommentIssue.assigneeAgentId, {
               source: "automation",
               triggerDetail: "system",
@@ -2825,7 +2833,7 @@ export function buildHostServices(
           }
         }
 
-        return comment;
+        return messageAnswer(db, comment, message);
       },
       async createInteraction(params) {
         const companyId = ensureCompanyId(params.companyId);

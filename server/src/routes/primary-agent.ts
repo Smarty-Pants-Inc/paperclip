@@ -21,7 +21,8 @@ import {
 } from "@paperclipai/shared";
 import { forbidden, notFound, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { agentMessage, canStartMessage } from "../services/agent-messages.js";
+import { agentMessage } from "../services/agent-messages.js";
+import { messageAnswer, startAgentMessage } from "../services/agent-message-delivery.js";
 import { PrimaryAgentLinkConflict, primaryAgentLinkService } from "../services/primary-agent-links.js";
 import { handlePrimaryAgentLinkExchangeWithOutcome } from "../services/primary-agent-link-trust.js";
 import { validate } from "../middleware/validate.js";
@@ -170,29 +171,22 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     assertCompanyAccess(req, companyId);
     const senderId = await assertPrimaryAgentCaller(req, companyId);
     const receipt = await sendPrimaryAgentMessage(db, req.actor, {
-      companyId, userId, body: req.body.body as string, idempotencyKey: req.body.idempotencyKey as string,
+      companyId, userId, body: req.body.body as string, idempotencyKey: req.body.idempotencyKey as string, note: req.body.note,
     });
     const message = await agentMessage(db, receipt.commentId);
-    if (receipt.delivery && canStartMessage(message)) {
-      const { agentId, conversationId, projectId } = receipt.delivery;
-      // A refused wake (a paused agent, say) is logged, never the sender's error: the message is saved either way.
-      await heartbeat.wakeup(agentId, {
+    let attempt;
+    if (receipt.delivery && message) {
+      const { conversationId, projectId } = receipt.delivery;
+      attempt = startAgentMessage(db, heartbeat.wakeup, message, {
         source: "automation", triggerDetail: "system", reason: "issue_commented",
         payload: { issueId: conversationId, commentId: receipt.commentId, mutation: "comment" },
         requestedByActorType: "agent", requestedByActorId: senderId,
         contextSnapshot: { issueId: conversationId, ...(projectId ? { projectId } : {}), taskId: conversationId,
           commentId: receipt.commentId, wakeCommentId: receipt.commentId, source: "issue.comment", wakeReason: "issue_commented" },
-      }).catch((err: unknown) => {
-        // Only the error's kind: a failed query's text can carry its parameters.
-        const failure = err as { name?: unknown; status?: unknown; code?: unknown } | null;
-        logger.warn({ companyId, commentId: receipt.commentId, error: {
-          name: typeof failure?.name === "string" ? failure.name.slice(0, 80) : null,
-          status: typeof failure?.status === "number" ? failure.status : null,
-          code: typeof failure?.code === "string" ? failure.code.slice(0, 80) : null,
-        } }, "primary agent message wake failed");
       });
     }
-    res.status(receipt.replayed ? 200 : 201).json({ userId, commentId: receipt.commentId, replayed: receipt.replayed });
+    res.status(receipt.replayed ? 200 : 201).json(await messageAnswer(db,
+      { userId, commentId: receipt.commentId, replayed: receipt.replayed }, message, attempt));
   });
   router.put("/companies/:companyId/primary-agent/me", validate(updatePrimaryAgentSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
