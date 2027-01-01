@@ -16,12 +16,16 @@ import { recordUnsetGoogleSignInCreditsOff } from "./ai-billing-policy.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
-import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, count, eq, gte, inArray, isNull, lt, notExists, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companies,
   companyLogos,
   assets,
+  issueAttachments,
+  caseAttachments,
+  recordAttachments,
+  runnerApiResponseReservations,
   agents,
   agentWakeupRequests,
   issues,
@@ -398,7 +402,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     ) => {
       const budgetPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
-        if (data.status !== undefined || data.budgetMonthlyCents !== undefined) {
+        if (data.status !== undefined || data.budgetMonthlyCents !== undefined || data.logoAssetId !== undefined) {
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, id)).for("no key update");
         }
         const existing = await tx
@@ -528,7 +532,20 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         }
 
         if (logoAssetId !== undefined && existing.logoAssetId && existing.logoAssetId !== logoAssetId) {
-          await tx.delete(assets).where(eq(assets.id, existing.logoAssetId));
+          const oldId = existing.logoAssetId;
+          const oldLogo = and(eq(assets.companyId, id), eq(assets.id, oldId));
+          // Wait for in-flight foreign key checks first. The DELETE gets a fresh snapshot
+          // of those references, and the row lock holds off new ones until commit.
+          await tx.select({ id: assets.id }).from(assets).where(oldLogo).for("update");
+          await tx.delete(assets).where(and(
+            oldLogo,
+            notExists(tx.select({ id: issueAttachments.id }).from(issueAttachments).where(eq(issueAttachments.assetId, oldId))),
+            notExists(tx.select({ id: caseAttachments.id }).from(caseAttachments).where(eq(caseAttachments.assetId, oldId))),
+            notExists(tx.select({ id: recordAttachments.id }).from(recordAttachments).where(eq(recordAttachments.assetId, oldId))),
+            notExists(tx.select({ id: companyLogos.companyId }).from(companyLogos).where(eq(companyLogos.assetId, oldId))),
+            notExists(tx.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations)
+              .where(eq(runnerApiResponseReservations.assetId, oldId))),
+          ));
         }
 
         if (data.budgetMonthlyCents !== undefined) {
