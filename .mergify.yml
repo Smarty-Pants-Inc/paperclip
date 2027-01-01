@@ -246,13 +246,25 @@ queue_rules:
               - -label = revert
               - '#files >= 1'
               - *review_before_credentials
-              - check-success = ci / Typecheck + Release Registry
+              - or:
+                  - check-success = ci / Typecheck + Release Registry
+                  - check-success = @github-actions/suite / Typecheck + Release Registry
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
-      - *det_direct
+      # The deterministic jobs as above, but taken from the count (count-start.yml): it runs the same jobs on the same
+      # commit, so the second suite in pr.yml isn't needed for them. Until pr.yml leaves it out, either one will do.
+      - or:
+          - *det_direct
+          - and:
+              - check-success = @github-actions/suite / policy
+              - check-success = @github-actions/suite / Build
+              - check-success = @github-actions/suite / Typecheck + Release Registry
+              - check-success = @github-actions/suite / Runner support suite (1/2)
+              - check-success = @github-actions/suite / Runner support suite (2/2)
+              - check-success = Migration snapshots kept
     merge_conditions: []
 priority_rules:
   - name: revert
