@@ -61,6 +61,7 @@ import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
+import { confirmStoppedProgramEnded, endProgramStoppedElsewhere } from "./heartbeat/stopped-elsewhere.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
@@ -2444,6 +2445,15 @@ export function heartbeatService(
     executionControl.phases.enter("host_execution");
     const executionPhaseContext = { onExecutionPhase: executionControl.phases.enter };
     const controllerLease = watchLegacyControllerLease(db, run, executionControl.controller);
+    // A run cancelled by another server refuses this server's next lease renewal.
+    // The process adapter takes no abort signal, so end its program here.
+    let directAdapterType: string | undefined;
+    const endIfStoppedElsewhere = () => {
+      if (!(executionControl.controller.signal.reason instanceof LegacyControllerLeaseLostError)) return;
+      void endProgramStoppedElsewhere(db, run, directAdapterType ?? "")
+        .catch(err => logger.warn({ err, runId: run.id }, "failed to end the program of a run stopped elsewhere"));
+    };
+    executionControl.controller.signal.addEventListener("abort", endIfStoppedElsewhere, { once: true });
     let runScratch: HeartbeatRunScratch | null = null;
     let githubLauncherLocation:
       Parameters<typeof cleanupGitHubOperationLaunchers>[0] | null = null;
@@ -4751,7 +4761,12 @@ export function heartbeatService(
             getRun,
             cancelRunInternal,
             enqueueWakeup,
-            persistRunProcessMetadata,
+            persistRunProcessMetadata: async (...args) => {
+              const saved = await persistRunProcessMetadata(...args);
+              // The lease was refused before this program existed.
+              if (executionControl.controller.signal.aborted) endIfStoppedElsewhere();
+              return saved;
+            },
             recordCurrentHeartbeatRunRuntimeProgress,
             dispatchPendingNativeStatusWakeups,
           },
@@ -4761,6 +4776,7 @@ export function heartbeatService(
             onTaskSessionPublicationReady: (value) => { taskSessionPublication = value; },
             onLegacyAdapterEntered: () => {
               legacyAdapterEntered = true;
+              directAdapterType = adapter.type;
               // A direct adapter reports its own progress from here on.
               try { endRunStartup(run.id); } catch { /* Status display never blocks dispatch. */ }
               legacyLocalAdapterEntered = legacyAdapterNeedsLocalProcessSettlement({
@@ -5619,6 +5635,12 @@ export function heartbeatService(
         } catch (error) {
           logger.warn({ err: error, runId: run.id }, "Stopped preparation still holds its remote workspace");
         }
+      }
+      if (latestRun?.runtimeMode === "legacy" && legacyLocalAdapterEntered) {
+        latestRun = await confirmStoppedProgramEnded(db, latestRun).catch(error => {
+          logger.warn({ runId: run.id, error }, "could not confirm the Stop of an ended program");
+          return latestRun;
+        });
       }
       // Scratch preparation is optional. Its removal cannot be the only proof
       // that a local legacy adapter's closed-stdio descendants stopped.
