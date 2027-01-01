@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, like, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -117,11 +117,11 @@ export async function ownPendingCardHolds(db: Pick<Db, "execute">, companyId: st
 
 /** Give the run's opening back as one normal deferred request (the run consumed its own wake). */
 async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentIds: string[]; userId: string;
-  now: Date; extra?: Record<string, unknown> }) {
+  now: Date; extra?: Record<string, unknown>; at?: Date | null }) {
   const { issueId, commentIds } = input, commentId = commentIds.at(-1)!;
   const [wake] = await tx.insert(agentWakeupRequests).values({
     companyId: input.companyId, agentId: input.agentId, source: "on_demand", triggerDetail: "manual",
-    reason: "issue_commented", status: "deferred_issue_execution", requestedAt: input.now,
+    reason: "issue_commented", status: "deferred_issue_execution", requestedAt: input.at ?? input.now,
     requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
     payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
       issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
@@ -628,8 +628,15 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     }
     if (returned.length) {
       const { issueId, userId } = opening!, together = wakes.get(userId);
+      // They stand where the person wrote the first of them: a text that has waited since must not pass it.
+      const [written] = await tx.select({ at: sql<Date>`min(${issueComments.createdAt})`.mapWith(issueComments.createdAt) }).from(issueComments)
+        .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, returned)));
       const wakeId = together ? await addToWaitingWake(tx, { companyId: input.companyId, issueId, wakeId: together, commentIds: returned, now })
-        : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, now });
+        : await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id, issueId, commentIds: returned, userId, now, at: written?.at });
+      // Only a message's own request moves. An answer's has its place already.
+      if (together && wakeId && written?.at) await tx.update(agentWakeupRequests).set({ requestedAt: written.at }).where(and(
+        eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, input.companyId),
+        like(agentWakeupRequests.idempotencyKey, "conversation-comment:%"), gt(agentWakeupRequests.requestedAt, written.at)));
       for (const commentId of returned) released[commentId] = { wakeId, at: now.toISOString() };
       done.push(...returned);
     }
