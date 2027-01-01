@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { asc, desc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
+import pino from "pino";
 import request_ from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { activityLog, agents, companyMemberships, environmentLeases, executionWorkspaceRepositories, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations, principalPermissionGrants, projects, projectWorkspaces } from "@paperclipai/db";
@@ -1216,9 +1217,14 @@ exec $own "$@"
       try { await expect((await ranges.read(0, ranges.plaintextBytes)).toArray()).rejects.toMatchObject({ name: "NoSuchKey" }); } finally { ranges.close(); }
       expect(lines()).toEqual([[now.id, "file"]]);
 
-      // A log that can't be written changes nothing for whoever asked.
-      log.mockImplementation(() => { throw new Error("the log is closed"); });
-      await expect(readBack()).rejects.toMatchObject({ status: 404 });
+      // A log that can't be written changes nothing for whoever asked. Here its file is closed, and pino throws.
+      const file = pino.destination({ dest: join(directory, "closed.log"), sync: true }), log_ = logger as unknown as Record<symbol, unknown>, to = pino.symbols.streamSym, before = log_[to];
+      file.destroy(); log_[to] = file;
+      try {
+        expect(() => logger.warn("unwritten")).toThrow("SonicBoom destroyed");
+        await expect(readBack()).rejects.toMatchObject({ status: 404 });
+      } finally { log_[to] = before; }
+      expect(log.mock.results.at(-1)).toMatchObject({ type: "throw" });
       expect(lines()).toEqual([[last.id, "readback"]]);
     } finally { log.mockRestore(); }
   }, 280_000);
