@@ -40,6 +40,7 @@ suite("masked copies of a native run's result", () => {
   async function completedRun(input: {
     result: Partial<PrpStructuredRunResult>;
     finalReply: string;
+    channel?: "final" | "unknown";
     before?: (ids: { issueId: string; runId: string }) => Promise<void>;
   }) {
     const issueId = randomUUID(), runId = randomUUID(), contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -66,8 +67,11 @@ suite("masked copies of a native run's result", () => {
       sourceKind: "runner", runId, normalizedSessionId: sessionId, turnId: "turn-1", eventType, schemaVersion: 1, priority: 0,
       emittedAt: new Date().toISOString(), payload });
     await port.appendEvent(event(1, "run.result.proposed", result as unknown as Record<string, unknown>));
-    await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: input.finalReply }));
-    await port.completeRun({ result, terminal, callerResultId: `${runId}:result` });
+    if (input.finalReply) await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: input.channel ?? "final", text: input.finalReply }));
+    // Recovery verifies the accepted result against its control-plane event and the exact turn.
+    await port.appendEvent({ ...event(1, "run.result.accepted", { result }), sourceKind: "control_plane",
+      sourceInstanceId: "masked-copies-control", sourceEventId: `${runId}:accepted` });
+    await port.completeRun({ result, terminal, turnId: "turn-1", callerResultId: `${runId}:result` });
     return { issueId, runId };
   }
 
@@ -183,12 +187,12 @@ suite("masked copies of a native run's result", () => {
     expect(copy).toContain("[content omitted]");
   }, 120_000);
 
-  async function boardAnswer(answer: string, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>) {
+  async function boardAnswer(answer: string, beforeYield: (input: { issueId: string; runId: string }) => Promise<void>,
+    summary = answer, recover = false, channel: "final" | "unknown" = "final") {
     const { issueId, runId } = await completedRun({
-      finalReply: answer,
-      result: { reportedWorkDisposition: "yielded", summary: answer,
+      finalReply: answer, channel,
+      result: { reportedWorkDisposition: "yielded", summary,
         continuation: { kind: "response_wake", summary: "Wait for the Board's reply.", idempotencyKey: "masked-copies-board" } },
-      // A Board comment woke the run, and the agent posted its answer itself before yielding the same answer.
       before: async ({ issueId, runId }) => {
         const asked = new Date(Date.now() - 60_000);
         const [question] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: "local-board",
@@ -198,13 +202,261 @@ suite("masked copies of a native run's result", () => {
           payload: { issueId, commentId: question!.id } }).returning();
         await db.update(heartbeatRuns).set({ wakeupRequestId: wake!.id, startedAt: new Date(Date.now() - 30_000) })
           .where(eq(heartbeatRuns.id, runId));
-        await postOwnAnswer({ issueId, runId });
+        await beforeYield({ issueId, runId });
       },
     });
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true,
+      skipNativeResponsePresentation: recover });
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
-    expect(decision?.reasonCode).toBe("board_response_waiting");
-    return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)));
+    if (recover) {
+      expect(decision?.reasonCode).toMatch(/^(governed_response_waiting|board_response_wait_superseded)$/);
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId)))
+        .toMatchObject([{ status: "pending" }]);
+    } else {
+      expect(decision?.reasonCode).toBe("board_response_waiting");
+    }
+    return db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId)))
+      .orderBy(issueComments.createdAt, issueComments.id);
+  }
+
+  const answer = "The report is ready.", question = "Send a PDF?", note = "The charts are attached.";
+  const publicAnswer = "Is the draft public? No.", share = "May I share it?", permission = share + " No.";
+  const bullets = "- Sales rose.\n- Costs fell.";
+  const report = "The report is ready:\n" + bullets;
+  const paragraph = note + " " + question;
+  const draftQuestion = "This is the draft. " + share, budgetQuestion = "This is the budget. " + share;
+  const draftReply = draftQuestion + " No.", budgetReply = budgetQuestion + " No.";
+  const draft = "> " + draftQuestion, budget = "> " + budgetQuestion;
+  const fenced = "Here is the example:\n\n\x60\x60\x60text\nfirst\n\nsecond\n\x60\x60\x60";
+  for (const when of ["prior", "own"]) {
+    it.each([
+      { scenario: "subject alone in final introduces the closing exchange", posted: [draftReply],
+        final: "This is the budget.", summary: permission, missing: ["This is the budget.\n\n" + permission] },
+      { scenario: "quoted first exchange and plain new subject", posted: [draft, "No."],
+        final: budgetQuestion, summary: "No.", missing: [budgetQuestion + "\n\nNo."] },
+      { scenario: "first subject in a separate comment", posted: ["This is the draft.", share, "No."],
+        final: budgetQuestion, summary: "No.", missing: [budgetQuestion + "\n\nNo."] },
+      { scenario: "new subject posted before final", posted: [draftReply, "This is the budget."],
+        final: share, summary: "No.", missing: [share + "\n\nNo."] },
+      { scenario: "already saved split subjects on replay", posted: [draftReply, "This is the budget.", share + " No."],
+        final: budgetQuestion, summary: "No.", missing: [] },
+      { scenario: "same exchange for a new subject", posted: [], final: draftReply, summary: budgetReply,
+        missing: [draftReply + "\n\n" + budgetReply] },
+      { scenario: "second subject in both fields", posted: [draftReply], final: budgetReply, summary: budgetReply,
+        missing: [budgetReply] },
+      { scenario: "first subject and reply posted separately", posted: [draftQuestion, "No."],
+        final: budgetQuestion, summary: "No.", missing: [budgetQuestion + "\n\nNo."] },
+      { scenario: "same trailing detail under different subjects", posted: ["Draft. Confidential. " + permission],
+        final: "Budget. Confidential. " + permission, summary: "No.", missing: ["Budget. Confidential. " + permission] },
+      { scenario: "same subject is a recap", posted: [draftReply], final: draftReply, summary: permission, missing: [] },
+      { scenario: "second subject already saved", posted: [draftReply, budgetReply], final: draftReply,
+        summary: budgetReply, missing: [] },
+      { scenario: "new subject after an unanswered question", posted: [draftQuestion],
+        final: budgetQuestion, summary: "No.", missing: [budgetQuestion + "\n\nNo."] },
+      { scenario: "blank line before answer", posted: [publicAnswer], final: share + "\n\nNo.",
+        summary: "No.", missing: [share + "\n\nNo."] },
+      { scenario: "blank line before affirmative", posted: ["Is the draft public? Yes."], final: share + "\n\nYes.",
+        summary: "Yes.", missing: [share + "\n\nYes."] },
+      { scenario: "blank line and extra closing question", posted: [publicAnswer], final: share + "\n\nNo.",
+        summary: "No. " + question, missing: [share + "\n\nNo.\n\n" + question] },
+      { scenario: "unbound value before a blank-line answer", posted: ["No."], final: share + "\n\nNo.",
+        summary: "No.", missing: [share + "\n\nNo."] },
+      { scenario: "receipt after the answer was already saved", posted: ["No. It still needs review.", "> " + share, "No."],
+        final: "No.", summary: share, missing: [] },
+      { scenario: "bare summary of posted quote", posted: ["No.", "> " + share], final: "No.",
+        summary: share, missing: ["No."] },
+      { scenario: "recap above quoted question", posted: [note], final: note + "\n\n> " + question,
+        summary: note, missing: ["> " + question] },
+      { scenario: "recap in final above quoted question", posted: [], final: note + "\n\n> " + question,
+        summary: note, missing: [note + "\n\n> " + question] },
+      { scenario: "separate subjects with the same question", posted: [draft, "No.", budget],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "answer to the second subject was saved", posted: [draft, "No.", budget, "No."],
+        final: "", summary: "No.", missing: [] },
+      { scenario: "quoted paragraphs with the same last sentence",
+        posted: ["> The draft:\n>\n> " + share, "No.", "> The budget:\n>\n> " + share],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "two plain posts with the same last question",
+        posted: ["This is the draft. " + share, "No.", "This is the budget. " + share],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "closing question above a divider", posted: ["No.", "> " + share + "\n\n---"],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "plain closing question above a divider", posted: ["No.", share + "\n\n---"],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "posted paragraph in closing recap", posted: [note], final: note + "\n\n" + question,
+        summary: note, missing: [question] },
+      { scenario: "posted list in closing recap", posted: [bullets], final: bullets + "\n\n" + question,
+        summary: bullets, missing: [question] },
+      { scenario: "recap without earlier comment", posted: [], final: note + "\n\n" + question,
+        summary: note, missing: [note + "\n\n" + question] },
+      { scenario: "recap in a longer final", posted: [note], final: answer + "\n\n" + note + "\n\n" + question,
+        summary: note, missing: [answer + "\n\n" + question] },
+      { scenario: "recap after list title", posted: [bullets], final: "What changed?\n" + bullets,
+        summary: bullets + "\n\n" + question, missing: ["What changed?\n\n" + question] },
+      { scenario: "recap after question heading", posted: [note], final: "Where is it?\n\n" + note,
+        summary: note + "\n\n" + question, missing: ["Where is it?\n\n" + question] },
+      { scenario: "posted question answered in both fields", posted: ["> " + share],
+        final: "No.", summary: permission, missing: ["No."] },
+      { scenario: "answer and plain question restate a qualified post", posted: [answer, question + " (A4)"],
+        final: answer, summary: question, missing: [] },
+      { scenario: "answer at the beginning of an earlier post", posted: ["No. It still needs review.", "> " + share],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "unbound post cannot answer a later question", posted: ["No.", "> " + share],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "standalone final after an unbound post", posted: ["No.", "> " + share],
+        final: "No.", summary: "No.", missing: ["No."] },
+      { scenario: "answer before a quote in one post", posted: ["No.\n\n> " + share], final: "",
+        summary: "No.", missing: ["No."] },
+      { scenario: "plain question after an unbound reply", posted: ["Yes.", share],
+        final: "", summary: "Yes.", missing: ["Yes."] },
+      { scenario: "closing repeats the answer after the quote", posted: ["No. It still needs review.", "> " + share, "No."],
+        final: "", summary: "No.", missing: [] },
+      { scenario: "separate earlier report ending", posted: [note], final: answer + "\n\n" + note,
+        summary: note + "\n\n" + question, missing: [answer + "\n\n" + question] },
+      { scenario: "replayed split report", posted: [note, answer + "\n\n" + question], final: answer + "\n\n" + note,
+        summary: note + "\n\n" + question, missing: [] },
+      { scenario: "separate earlier list", posted: [bullets], final: report, summary: bullets + "\n\n" + question,
+        missing: ["The report is ready:\n\n" + question] },
+      { scenario: "middle paragraph was posted", posted: [note], final: answer + "\n\n" + note + "\n\n" + question,
+        missing: [answer + "\n\n" + question] },
+      { scenario: "earlier answer between two new paragraphs", posted: ["No."], final: answer + "\n\n" + share + " No.",
+        summary: question, missing: [answer + "\n\n" + share + " No.\n\n" + question] },
+      { scenario: "extend list at the join", posted: [], final: report,
+        summary: bullets + "\n- Revenue doubled.\n\n" + question, missing: [report + "\n- Revenue doubled.\n\n" + question] },
+      { scenario: "extend numbered list with nested items", posted: [], final: "Results:\n1. Chart\n   - Weekly\n2. Map",
+        summary: "1. Chart\n   - Weekly\n2. Map\n3. Table", missing: ["Results:\n1. Chart\n   - Weekly\n2. Map\n3. Table"] },
+      { scenario: "extend a posted list", posted: [report], final: report,
+        summary: bullets + "\n- Revenue doubled.\n\n" + question, missing: ["- Revenue doubled.\n\n" + question] },
+      { scenario: "quoted question after an answer", posted: [], final: publicAnswer + "\n\n> " + share,
+        summary: "No.", missing: [publicAnswer + "\n\n> " + share + "\n\nNo."] },
+      { scenario: "closing answer to a posted quote", posted: [publicAnswer, "> " + share],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "answer to a nested formatted quote", posted: [publicAnswer, "> > **" + share + "**"],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "already answered quote", posted: [publicAnswer, "> " + share, "No."],
+        final: "> " + share, summary: "No.", missing: [] },
+      { scenario: "answer to a list question", posted: [publicAnswer, "- " + share],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "quoted code is not a question", posted: [">     " + question], final: "", missing: [question] },
+      { scenario: "list overlaps the closing", posted: [], final: report, summary: bullets + "\n\n" + question,
+        missing: [report + "\n\n" + question] },
+      { scenario: "posted report overlaps summary", posted: [report], final: "", summary: bullets + "\n\n" + question,
+        missing: [question] },
+      { scenario: "extension of closing paragraph", posted: [], final: report + "\n\n" + paragraph,
+        summary: paragraph + " Or a spreadsheet?", missing: [report + "\n\n" + paragraph + "\n\nOr a spreadsheet?"] },
+      { scenario: "plain paragraph overlap", posted: [answer + " " + paragraph], final: "",
+        summary: paragraph + " Or a spreadsheet?", missing: ["Or a spreadsheet?"] },
+      { scenario: "replay reuses extension", posted: [report + "\n\n" + paragraph + "\n\nOr a spreadsheet?"],
+        final: report + "\n\n" + paragraph, summary: paragraph + " Or a spreadsheet?", missing: [] },
+      { scenario: "multiple overlapping blocks", posted: [], final: report + "\n\n" + note,
+        summary: bullets + "\n\n" + note + "\n\n" + question, missing: [report + "\n\n" + note + "\n\n" + question] },
+      { scenario: "question at join", posted: [], final: publicAnswer + " " + share, summary: permission,
+        missing: [publicAnswer + " " + share + "\n\nNo."] },
+      { scenario: "first answer in earlier post", posted: [publicAnswer], final: share, summary: permission,
+        missing: [share + "\n\nNo."] },
+      { scenario: "standalone answer belongs to second question", posted: [publicAnswer], final: share, summary: "No.",
+        missing: [share + "\n\nNo."] },
+      { scenario: "standalone summary answers the last post", posted: [publicAnswer, share],
+        final: "", summary: "No.", missing: ["No."] },
+      { scenario: "standalone final answers the last post", posted: ["Is the draft public?", "No.", share],
+        final: "No.", summary: "No.", missing: ["No."] },
+      { scenario: "identical short answers to separate posts", posted: ["Is the draft public?", "No.", share],
+        final: share, summary: permission, missing: ["No."] },
+      { scenario: "answer already follows its own question", posted: [publicAnswer, share, "No."],
+        final: share, summary: permission, missing: [] },
+      { scenario: "list with closing paragraph", posted: [], final: report + "\n\n" + question,
+        missing: [report + "\n\n" + question] },
+      { scenario: "list repeated in closing", posted: [], final: report, summary: report + "\n\n" + question,
+        missing: [report + "\n\n" + question] },
+      { scenario: "list already saved", posted: [report], final: report, summary: report + "\n\n" + question,
+        missing: [question] },
+      { scenario: "blank lines inside fenced code", posted: [], final: fenced, summary: fenced + "\n\n" + question,
+        missing: [fenced + "\n\n" + question] },
+      { scenario: "question is not answered by an example", posted: [], final: "\x60\x60\x60\nSend a PDF?\n\x60\x60\x60",
+        missing: ["\x60\x60\x60\nSend a PDF?\n\x60\x60\x60\n\n" + question] },
+      { scenario: "live reply committed before recovery", posted: ["Is this public? No.\n\nMay I share it? No."],
+        final: "Is this public? No.", summary: "May I share it? No.", missing: [] },
+      { scenario: "complete closing after introductory text", posted: [note + "\n\nIs this public? No.\n\nMay I share it? No."],
+        final: "Is this public? No.", summary: "May I share it? No.", missing: [] },
+      { scenario: "split over two earlier posts", posted: [answer, note + "\n\n" + question], final: answer + " " + note, missing: [] },
+      { scenario: "multi-sentence answer already inline", posted: [answer + " " + note + " " + question],
+        final: answer + " " + note, missing: [] },
+      { scenario: "multi-sentence answer posted before question", posted: [answer + " " + note],
+        final: answer + " " + note + " " + question, missing: [question] },
+      { scenario: "soft-wrapped negation", posted: ["No"], final: "No\nchanges needed.", summary: "No", missing: ["No\nchanges needed."] },
+      { scenario: "answers belong to their questions", posted: [], final: "Is this public? No.", summary: "May I share it? No.",
+        missing: ["Is this public? No.\n\nMay I share it? No."] },
+      { scenario: "older answer to a different question", posted: ["Is this public? No."], final: "Is this public? No.",
+        summary: "May I share it? No.", missing: ["May I share it? No."] },
+      { scenario: "title and surname", posted: [], final: "Reviewed by Dr. Smith.", summary: "Send it to Dr. Smith.",
+        missing: ["Reviewed by Dr. Smith.\n\nSend it to Dr. Smith."] },
+      { scenario: "markdown question already shown", posted: [answer + " **Send a PDF?** " + note], summary: "**Send a PDF?**", missing: [] },
+      { scenario: "same question, different answers", posted: [], final: "Ready? No.", summary: "Ready? Yes.",
+        missing: ["Ready? No.\n\nReady? Yes."] },
+      { scenario: "plain after bold", posted: [answer + " **Send a PDF?** " + note], missing: [] },
+      { scenario: "question with context", posted: [answer + " " + question + " (A4)"], missing: [] },
+      { scenario: "numbered lists", posted: [], final: "1. Check labels.\n2. Export.", summary: "1. Send a PDF?\n2. Add a chart?",
+        missing: ["1. Check labels.\n2. Export.\n\n1. Send a PDF?\n2. Add a chart?"] },
+      { scenario: "summary includes unphased answer", posted: [], channel: "unknown" as const,
+        summary: answer + " " + question, missing: [answer + " " + question] },
+      { scenario: "stored unphased answer", posted: [answer], channel: "unknown" as const, missing: [question] },
+      { scenario: "question already inline", posted: [answer + " " + question], final: "", missing: [] },
+      { scenario: "answer inline with note", posted: [answer + " " + note], missing: [question] },
+      { scenario: "question first", posted: [question + " " + note], final: "", missing: [] },
+      { scenario: "three statements", posted: [answer + " " + question + " " + note], missing: [] },
+      { scenario: "overlap", posted: [answer], final: answer + " " + question, summary: question + "\n\n" + note,
+        missing: [question + "\n\n" + note] },
+      { scenario: "overlap without a post", posted: [], final: answer + " " + question, summary: question + "\n\n" + note,
+        missing: [answer + " " + question + "\n\n" + note] },
+      { scenario: "don't drop a negation", posted: ["No"], final: "No changes needed.", summary: "No", missing: ["No changes needed."] },
+      { scenario: "don't remove a word in the middle", posted: ["not"], final: "Do not send it.", summary: "not", missing: ["Do not send it."] },
+      { scenario: "comment without a final", posted: [answer], final: "", missing: [question] },
+      { scenario: "summary only", posted: [], final: "", missing: [question] },
+      { scenario: "summary already posted", posted: [question, note], final: "", missing: [] },
+      { scenario: "answer in summary without a final", posted: [answer], final: "", summary: answer + " " + question, missing: [question] },
+      { scenario: "same joined text", posted: [answer], final: answer + " " + question, summary: answer + " " + question, missing: [question] },
+      { scenario: "both then same joined text", posted: [answer, question], final: answer + " " + question, summary: answer + " " + question, missing: [] },
+      { scenario: "different layout", posted: [answer, question], final: answer + " " + question, summary: answer + "\n\n" + question, missing: [] },
+      { scenario: "inline above note", posted: [answer + " " + question + "\n\n" + note], missing: [] },
+      { scenario: "both then inline", posted: [answer, question], final: answer + " " + question, missing: [] },
+      { scenario: "already inline", posted: [answer + " " + question], missing: [] },
+      { scenario: "answer then inline", posted: [answer], final: answer + " " + question, missing: [question] },
+      { scenario: "question then inline", posted: [question], final: answer + " " + question, missing: [answer] },
+      { scenario: "answer in summary", posted: [], summary: answer + "\n\n" + question, missing: [answer + "\n\n" + question] },
+      { scenario: "plain", posted: [], missing: [answer + "\n\n" + question] },
+      { scenario: "same", posted: [], summary: answer, missing: [answer] },
+      { scenario: "masked", posted: [], summary: question + " TOKEN=ab", missing: [answer + "\n\n" + question + " TOKEN=***REDACTED***"] },
+      { scenario: "answer posted", posted: [answer], missing: [question] },
+      { scenario: "answer before note", posted: [answer, note], missing: [question] },
+      { scenario: "both posted separately", posted: [answer, question], missing: [] },
+      { scenario: "only question posted", posted: [question], missing: [answer] },
+      { scenario: "same after note", posted: [note], summary: answer, missing: [answer] },
+      { scenario: "inline question", posted: [note], final: answer + " " + question, missing: [answer + " " + question] },
+      { scenario: "partial word is not the summary", posted: [], final: "Order 142", summary: "42", missing: ["Order 142\n\n42"] },
+    ])(`recovers a reply once beside the ${when} card: $scenario`, async ({ final, summary, posted, missing, channel }) => {
+      const replies = await boardAnswer(final ?? answer, async ({ issueId, runId }) => {
+        const sourceRunId = when === "own" ? runId : randomUUID();
+        if (when === "prior") {
+          await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, status: "succeeded",
+            createdAt: new Date(Date.now() - 120_000) });
+          await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+        }
+        await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId, createdByAgentId: agentId,
+          status: "pending", kind: "ask_user_questions", title: "Report title", continuationPolicy: "wake_assignee",
+          payload: { version: 1, questions: [{ id: "title", prompt: "Which title?", selectionMode: "single",
+            required: true, options: [{ id: "short", label: "Short" }, { id: "long", label: "Long" }] }] } });
+        for (const body of posted) await issueService(db).addComment(issueId, body, { agentId, runId });
+      }, summary ?? question, true, channel);
+      expect(replies.map(row => row.body)).toEqual([...posted, ...missing]);
+      const last = replies.at(-1);
+      if (last && (missing.length || last.body === "No.")) {
+        const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, last.createdByRunId!));
+        expect(run?.result?.presentationDecision).toMatchObject({ commentId: last.id });
+      }
+    }, 120_000);
   }
 
   it("posts one comment when the agent already posted the answer it gives the Board", async () => {
