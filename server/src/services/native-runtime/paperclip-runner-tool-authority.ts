@@ -126,6 +126,7 @@ import type { StorageService } from "../../storage/types.js";
 import { assetService } from "../assets.js";
 import { canActorReadAssetContent } from "../asset-content-access.js";
 import { getSecretProvider } from "../../secrets/provider-registry.js";
+import { dispatchAssignmentWake, heldCreateReceipt } from "./assignment-wake-receipt.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
@@ -3933,6 +3934,10 @@ export class PaperclipRunnerToolAuthority {
         if (existingChild.originFingerprint !== inputFingerprint) {
           throw new Error("paperclip_runner_tool_idempotency_conflict");
         }
+        if (assigneeAgentId) {
+          const held = await heldCreateReceipt(tx, this.binding, existingChild, assigneeAgentId, idempotencyKey);
+          if (held) return held;
+        }
         const { accessiblePaths } = await resolveAccessibleTaskChannelPaths(
           tx,
           this.binding.companyId,
@@ -4114,8 +4119,11 @@ export class PaperclipRunnerToolAuthority {
     const assignedAgentId = typeof task.assigneeActorId === "string"
       ? task.assigneeActorId
       : null;
-    if (this.binding.enqueueWakeup && assignedAgentId && scheduledWakeIds.length > 0) {
-      await this.binding.enqueueWakeup(assignedAgentId, {
+    const wakeId = scheduledWakeIds[0];
+    if (assignedAgentId && wakeId) {
+      const wake = await dispatchAssignmentWake(this.db, {
+        companyId: this.binding.companyId, issueId: childId, agentId: assignedAgentId, wakeId, replay: !publication,
+      }, () => this.binding.enqueueWakeup?.(assignedAgentId, {
         source: "assignment",
         triggerDetail: "system",
         reason: "issue_assigned",
@@ -4124,7 +4132,7 @@ export class PaperclipRunnerToolAuthority {
           mutation: "create_child",
           parentIssueId: task.parentId ?? null,
         },
-        idempotencyKey: scheduledWakeIds[0]!,
+        idempotencyKey: wakeId,
         requestedByActorType: "agent",
         requestedByActorId: this.binding.agentId,
         contextSnapshot: {
@@ -4132,7 +4140,8 @@ export class PaperclipRunnerToolAuthority {
           source: "paperclip_runner.create_task",
           parentIssueId: task.parentId ?? null,
         },
-      });
+      }));
+      if (wake) return { ...result, scheduledWakeIds: [], wake };
     }
     return result;
   }
@@ -4140,7 +4149,8 @@ export class PaperclipRunnerToolAuthority {
 
   async #reassignTask(input: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
     const key = requiredString(input.idempotencyKey);
-    const taskId = requiredUuid(input.taskId);
+    // The queue and the database write IDs in lower case. Compare and record that form.
+    const taskId = requiredUuid(input.taskId).toLowerCase();
     const assigneeUserId = input.assigneeUserId == null ? null : requiredString(input.assigneeUserId);
     if (assigneeUserId && input.assigneeActorId != null) throw badRequest("Choose one agent or person assignee");
     const assigneeAgentId = assigneeUserId ? null : requiredUuid(input.assigneeActorId);
@@ -4349,14 +4359,18 @@ export class PaperclipRunnerToolAuthority {
     if (publication) publishActivity(publication);
     // Replay repairs a failed dispatch. The durable wake key and state/version guard
     // prevent duplicate successors and prevent waking a later, unrelated assignment.
-    if (assigneeAgentId && result.scheduledWakeIds.length && this.binding.enqueueWakeup) {
-      await this.binding.enqueueWakeup(assigneeAgentId, {
+    const wakeId = result.scheduledWakeIds[0];
+    if (assigneeAgentId && wakeId) {
+      const wake = await dispatchAssignmentWake(this.db, {
+        companyId: this.binding.companyId, issueId: taskId, agentId: assigneeAgentId, wakeId, replay: !publication,
+      }, () => this.binding.enqueueWakeup?.(assigneeAgentId, {
         source: "assignment", triggerDetail: "system", reason: "issue_assigned",
         payload: { issueId: taskId, mutation: "reassign_task", reason },
-        idempotencyKey: result.scheduledWakeIds[0]!, requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
+        idempotencyKey: wakeId, requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
         contextSnapshot: { issueId: taskId, source: "paperclip_runner.reassign_task", reassignmentReason: reason },
         issueStateGuard: { statuses: ["todo"], assigneeAgentId, statusVersion: result.stateRevision },
-      });
+      }));
+      if (wake) return { ...result, scheduledWakeIds: [], task: { id: taskId, assigneeActorId: assigneeAgentId }, wake };
     }
     return result;
   }
