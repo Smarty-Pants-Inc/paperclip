@@ -4,6 +4,7 @@ import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing
 import { notStopHeldAnswer } from "../../lib/person-stop-answer-hold.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { crashStartStillToCome } from "../native-runtime/crash-start-owed.fork.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { preTurnRetrySession } from "../native-runtime/pre-turn-session.js";
 import { answerCameBack, returnedMessageKeepsConversation, returnedMessageMayStart, returnInputOfFallenCrashStart, waitsAfterStoppedStart } from "../native-runtime/crash-start-returned.fork.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
@@ -1458,6 +1459,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         await resumeQueuedCommentInterrupt(wake.companyId, wake.id);
         continue;
       }
+      // Fork: this message came back from a later start that fell. Only the look for that start knows whether it goes on in the saved
+      // conversation, so this one hands it over instead of starting it for its own run.
+      const returnedBy = typeof payload.crashStartReturned === "string" && isUuidLike(payload.crashStartReturned) && payload.crashStartReturned !== run.id
+        ? await getRunExecutionWait(run.companyId, payload.crashStartReturned) : null;
+      if (returnedBy && await returnedMessageMayStart(db, returnedBy, issueId, wake)) {
+        await resumeRemoteStopComments(returnedBy, wake.id, late);
+        continue;
+      }
       let context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
       let commentId = deriveCommentId(context, payload);
       let messageAt = wake.requestedAt;
@@ -1501,7 +1510,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         { personId: requestedByActorId, byPerson: wake.requestedByActorType === "user", commentId: commentId ?? null })
         ? { ...context, crashStartKept: run.id, previousRunId: run.id }
         // A start that fell before its turn in another way can still name the save: then admission goes on from it.
-        : { ...context, previousRunId: run.id, ...(await preTurnRetrySession(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id }) ? {} : { forceFreshSession: true }) };
+        : { ...context, previousRunId: run.id, ...(await preTurnRetrySession(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id }) ? {} : { forceFreshSession: true,
+          // The "New session" line then says that the saved conversation couldn't be opened.
+          ...(run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED ? { refusedBackupSourceRunId: run.id } : {}) }) };
       // Fork: a Stop holds back only the words of the person who pressed it.
       const ownStop = (legacyContinuation || stoppedNativeContinuation) && !returned && commentId && requestedByActorId && isUserCommentContinuationReason(reason)
         ? await ownStopOnMessage(db, run, issueId, requestedByActorId, commentId, queuedCommentIdsFromWakePayload(payload)) : null;
