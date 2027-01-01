@@ -6,14 +6,14 @@
 // task-bound run. What each server stored is read back from its own database and routes.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, channelAccessMembers, channels, companies, companyMemberships, createDb, heartbeatRuns,
   instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
@@ -21,7 +21,6 @@ import {
 } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON } from "@paperclipai/shared";
-import { getServerAdapter } from "../adapters/index.js";
 import { createApp } from "../app.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -1028,6 +1027,17 @@ const support = await getEmbeddedPostgresTestSupport();
     const run = await liveRun(s1, { companyId: w.a1, agentId: agentOne, responsibleUserId: one, keyUserId: one });
     return { one, two, agentOne, agentTwo, link1, link2, run };
   }
+  /** Gives the agent a real program for its turns. It gets a file, `TURNS`; the answer reads the lines its turns left there. */
+  async function turnsOf(agentId: string, program: string, adapter: "process" | "claude_local" = "process") {
+    const directory = await mkdtemp(join(tmpdir(), "primary-agent-link-turns-"));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const turns = join(directory, "turns"), file = join(directory, "turn");
+    await writeFile(file, `#!${process.execPath}\n${program}`, { mode: 0o755 });
+    await s2.db.update(agents).set({ adapterType: adapter, adapterConfig: { command: file, env: { TURNS: turns, TEST_SERVER: s2.origin },
+      ...(adapter === "claude_local" ? { engine: "cli", model: "made-up-model" } : {}) } }).where(eq(agents.id, agentId));
+    return async () => (await readFile(turns, "utf8").catch(() => "")).split("\n").filter(Boolean);
+  }
+  const leavesItsRun = `require("node:fs").appendFileSync(process.env.TURNS, process.env.PAPERCLIP_RUN_ID + "\\n");`;
   const own = (s: TestServer, companyId: string, person: string, linkId: string, act: "stop" | "restart") =>
     request(s.app).post(`/api/companies/${companyId}/primary-agent-links/me/${linkId}/${act}`).set(asPerson(person)).send({});
   const outboxRow = async (s: TestServer, messageId: string) =>
@@ -1254,11 +1264,7 @@ const support = await getEmbeddedPostgresTestSupport();
   it("a replaced primary agent neither starts the run that waited for it nor reads the thread; the next one takes it over", async () => {
     const p = await linkedPerson("jo", { wakeOnDemand: true, maxConcurrentRuns: 1 });
     const busy = await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two, keyUserId: p.two });
-    const started: string[] = [];
-    const spy = vi.spyOn(getServerAdapter("process"), "execute").mockImplementation(async (ctx) => {
-      started.push(ctx.runId);
-      return { exitCode: 0, signal: null, timedOut: false, summary: "Finished." };
-    });
+    const started = await turnsOf(p.agentTwo, leavesItsRun);
     try {
       expect((await send(s1, p.run, p.link1, { body: "Only for your agent.", idempotencyKey: "waits" })).body.state).toBe("delivered");
       const thread = (await threadOf(s2, p.link2))!;
@@ -1275,7 +1281,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await s2.db.update(issues).set({ status: "done", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, busy.issueId));
       await heartbeatService(s2.db).resumeQueuedRuns();
       await expect.poll(async () => (await waiting()).map((run) => run.status), { timeout: 20_000 }).toEqual(["cancelled"]);
-      expect(started).toEqual([]);
+      expect(await started()).toEqual([]);
       // Made again, the thread is the current agent's.
       const remade = await request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-links`).set(asPerson(w.admin2)).send({ userId: p.two,
         peer: { server: s1.origin, companyId: w.a1, userId: p.one, companyName: "Alder Labs" }, checkedAt: new Date().toISOString() });
@@ -1285,7 +1291,6 @@ const support = await getEmbeddedPostgresTestSupport();
       expect([taken!.assigneeAgentId, await threadOf(s2, p.link2)]).toEqual([next, thread]);
     } finally {
       await heartbeatService(s2.db).drainActiveRunExecutions();
-      spy.mockRestore();
     }
   }, 60_000);
 
@@ -1483,11 +1488,7 @@ const support = await getEmbeddedPostgresTestSupport();
   it("a Stop holds a run that already waits, and after a Restart the question is still read", async () => {
     const p = await linkedPerson("stop", { wakeOnDemand: true, maxConcurrentRuns: 1 });
     const busy = await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two, keyUserId: p.two });
-    const started: string[] = [];
-    const spy = vi.spyOn(getServerAdapter("process"), "execute").mockImplementation(async (ctx) => {
-      started.push(ctx.runId);
-      return { exitCode: 0, signal: null, timedOut: false, summary: "Finished." };
-    });
+    const started = await turnsOf(p.agentTwo, leavesItsRun);
     const heartbeat = heartbeatService(s2.db);
     const mine = (act: "stop" | "restart") =>
       request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-links/me/${p.link2}/${act}`).set(asPerson(p.two)).send({});
@@ -1514,24 +1515,19 @@ const support = await getEmbeddedPostgresTestSupport();
         await heartbeat.drainActiveRunExecutions();
       };
       await recover();
-      expect([started, (await runs()).length], "while stopped nothing is even queued").toEqual([[], 1]);
+      expect([await started(), (await runs()).length], "while stopped nothing is even queued").toEqual([[], 1]);
       expect((await mine("restart")).status).toBe(200);
       await recover();
-      expect(started.length, "after the Restart").toBeGreaterThan(0);
+      expect((await started()).length, "after the Restart").toBeGreaterThan(0);
     } finally {
       await heartbeat.drainActiveRunExecutions();
-      spy.mockRestore();
     }
   }, 60_000);
 
   it("a Stop does not take a person's own message with it that joins the waiting run in that moment", async () => {
     const p = await linkedPerson("vera", { wakeOnDemand: true, maxConcurrentRuns: 1 });
     const busy = await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two, keyUserId: p.two });
-    const started: string[] = [];
-    const spy = vi.spyOn(getServerAdapter("process"), "execute").mockImplementation(async (ctx) => {
-      started.push(ctx.runId);
-      return { exitCode: 0, signal: null, timedOut: false, summary: "Finished." };
-    });
+    const started = await turnsOf(p.agentTwo, leavesItsRun);
     const heartbeat = heartbeatService(s2.db);
     try {
       expect((await send(s1, p.run, p.link1, { body: "Which shelf?", idempotencyKey: "shelf" })).body.state).toBe("delivered");
@@ -1559,10 +1555,9 @@ const support = await getEmbeddedPostgresTestSupport();
       });
       await resumed;
       await expect.poll(async () => (await runs()).map((run) => [run.status, run.errorCode]), { timeout: 20_000 }).toEqual([["succeeded", null]]);
-      expect(started).toHaveLength(1);
+      expect(await started()).toHaveLength(1);
     } finally {
       await heartbeat.drainActiveRunExecutions();
-      spy.mockRestore();
     }
   }, 60_000);
 
@@ -1929,36 +1924,43 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("the same person with a new key gets a fresh session, and both messages reach their agent", async () => {
     const p = await linkedPerson("mia");
-    const thread = async () => (await threadOf(s2, p.link2))!;
-    const runs: string[] = [];
-    const spy = vi.spyOn(getServerAdapter("claude_local"), "execute").mockImplementation(async (ctx) => {
-      runs.push(ctx.runId);
-      const sessionId = ctx.runtime?.sessionId ?? randomUUID();
-      await s2.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, await thread()));
-      return { exitCode: 0, signal: null, timedOut: false, sessionId, sessionParams: { sessionId }, summary: "Finished." };
-    });
+    // Stands in for the provider's command: it closes the thread with its own run's key and says which session it went on with.
+    const turns = await turnsOf(p.agentTwo, `
+      if (process.argv.includes("--version")) { console.log("2.1.286 (Claude Code)"); process.exit(0); }
+      const at = process.argv.indexOf("--resume"), resumed = at > 0 ? process.argv[at + 1] : null;
+      const session_id = resumed ?? require("node:crypto").randomUUID();
+      const { TEST_SERVER, TURNS, PAPERCLIP_API_KEY, PAPERCLIP_RUN_ID, PAPERCLIP_TASK_ID } = process.env;
+      void fetch(TEST_SERVER + "/api/issues/" + PAPERCLIP_TASK_ID, { method: "PATCH", body: JSON.stringify({ status: "done" }),
+        headers: { authorization: "Bearer " + PAPERCLIP_API_KEY, "x-paperclip-run-id": PAPERCLIP_RUN_ID, "content-type": "application/json" },
+      }).then((answer) => {
+        require("node:fs").appendFileSync(TURNS, [answer.status, resumed ? "resumed" : "fresh", session_id].join(" ") + "\\n");
+        console.log(JSON.stringify({ type: "system", subtype: "init", session_id, model: "made-up-model" }));
+        console.log(JSON.stringify({ type: "result", session_id, result: "Finished.", usage: { input_tokens: 1, cache_read_input_tokens: 0, output_tokens: 1 } }));
+      });`, "claude_local");
     try {
       const save = (apiKey: string, connectionId?: string) => aiConnectionService(s2.db).save(w.b1, p.two, { provider: "anthropic", method: "api_key",
         ownership: "shared", name: "Made up", apiKey, agentIds: [], allAgents: true, ...(connectionId ? { connectionId } : {}) } as never, apiKey);
       const saved = await save("made-up-first");
-      await s2.db.update(agents).set({ adapterType: "claude_local", adapterConfig: { command: "true", model: "made-up-model" },
+      await s2.db.update(agents).set({
         runtimeConfig: { aiConnection: { provider: "anthropic", method: "api_key", mode: "shared", ...saved }, heartbeat: { wakeOnDemand: true } },
       }).where(eq(agents.id, p.agentTwo));
       const deliver = async (key: string) => {
-        const before = runs.length;
+        const before = (await turns()).length;
         expect((await send(s1, p.run, p.link1, { body: `Message ${key}`, idempotencyKey: key })).body.state).toBe("delivered");
-        await expect.poll(() => runs.length, { timeout: 20_000 }).toBe(before + 1);
+        await expect.poll(async () => (await turns()).length, { timeout: 20_000 }).toBe(before + 1);
         await heartbeatService(s2.db).drainActiveRunExecutions();
       };
       await deliver("first");
       await save("made-up-second", saved.connectionId);
       await deliver("after the new key");
       await deliver("and again");
+      const [first, second, third] = (await turns()).map((line) => line.split(" "));
+      expect([first, second, third].map((turn) => turn!.slice(0, 2))).toEqual([["200", "fresh"], ["200", "fresh"], ["200", "resumed"]]);
+      expect(third![2], "the same key goes on with its session").toBe(second![2]);
       const kept = await s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, p.agentTwo));
       expect(kept.map((run) => [run.status, run.responsibleUserId])).toEqual(kept.map(() => ["succeeded", p.two]));
     } finally {
       await heartbeatService(s2.db).drainActiveRunExecutions();
-      spy.mockRestore();
     }
   }, 90_000);
 
