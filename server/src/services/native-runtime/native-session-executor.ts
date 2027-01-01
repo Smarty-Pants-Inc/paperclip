@@ -28891,7 +28891,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const refusal = remoteProviderStateUnreadable(error);
       // Fork: only the file's own bytes say something about the save. That it could not be fetched, for whatever reason, can pass.
       const ownBytes = error instanceof Error && /^runner_remote_provider_state_unavailable: (?:invalid_json|file_exceeds_16_mib)$/.test(error.message);
-      if (transientReadRefused || (source === "host_preparation" && !ownBytes)) transientResumeProviderStateReadFailure = refusal;
+      if (transientReadRefused || !ownBytes) transientResumeProviderStateReadFailure = refusal;
       throw refusal;
     }
     if (accept !== "suspended" && !idleReadyHarnessStateIsSettled(runnerState, providerState, expectedLifecycle)) {
