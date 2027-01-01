@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID as id } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -510,6 +510,22 @@ describe("Stop-held question answers", () => {
     const opening = await f.start((await f.send()).id);
     expect(opening).toContain("Which word?");
     expect(opening?.match(/GROVE/g)).toHaveLength(1);
+  });
+
+  it.each([["with the upgrade step", true], ["without it nobody brings it (control)", false]] as const)("7a: an answer that the previous release kept after a Stop reaches the agent with the next message, once: %s", async (_how, step) => {
+    const word = step ? "QUINCE" : "TAMARISK", f = await stopped(word, {});
+    const row = eq(deliveries.interactionId, f.interactionId), wake = and(eq(wakes.companyId, f.companyId), eq(wakes.idempotencyKey, `question-response:${f.interactionId}`));
+    // As that release leaves it: the wake is cancelled and names the stopped run, and the delivery row says nothing of a Stop.
+    await db.update(wakes).set({ status: "cancelled", finishedAt: new Date(), payload: sql`(${wakes.payload} - 'executionWait') || '{"heldByPersonStop": "an earlier run"}'::jsonb` }).where(wake);
+    await db.update(deliveries).set({ status: "fallback_queued", heldAt: null, answeringUserId: null }).where(row);
+    const upgrade = await readFile(new URL("../../../packages/db/src/migrations/0654_take_over_held_answers.sql", import.meta.url), "utf8");
+    if (step) {
+      for (let again = 0; again < 2; again++) await db.execute(sql.raw(upgrade));
+      expect(await f.delivery()).toMatchObject({ status: "held", answeringUserId: f.userId, targetRunId: null, heldAt: expect.any(Date) });
+      expect((await f.queue()).executionWait?.reason).toBe("person_stop_answer");
+    }
+    const opening = await f.start((await f.send()).id);
+    expect(opening?.match(new RegExp(word, "g")) ?? []).toHaveLength(step ? 1 : 0);
   });
 
   it("7b: /new retires a prior session's held answer and fences custody by conversation generation", async () => {
