@@ -25,7 +25,7 @@ import { GIT_STATE_RESTORED_KEY } from "./git-state-restore.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
-import { pendingFailedWriterCapture, preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
+import { pendingFailedWriterCapture, pendingStoppedWriterCapture, preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from "./native-runtime/native-failed-workspace-recovery.js";
 import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { canContinueCancelledRun, readRunCancellation, recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
@@ -850,10 +850,10 @@ export async function admitExplicitNativeContinuation(input: {
     }
     if (nativeQueuedSend && await hasPendingRunCleanup(db, companyId, run.id))
       return blocked("cleanup_pending", "Waiting for the previous run to finish cleanup. Your message is saved.");
-    // Ours (fork): a failed native writer still holds the task's dirty epoch, and the save recorded for its files
+    // Ours (fork): a failed or stopped native writer still holds the task's dirty epoch, and the save recorded for its files
     // (often by this Retry) is still being captured. A fresh workspace now would leave those files behind, never
     // captured: the Retry waits for the capture and continues from it, or starts fresh once the capture is exhausted.
-    if (freshIntent && await pendingFailedWriterCapture(db, run)) return blocked("workspace_repair_required",
+    if (freshIntent && (await pendingFailedWriterCapture(db, run) ?? await pendingStoppedWriterCapture(db, run))) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
     if (freshIntent && !superseded.has(run.id) && !await hasVerifiedWorkspaceRepair(db, run)) {
       freshSources.set(run.id, freshIntent);
