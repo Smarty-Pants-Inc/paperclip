@@ -81,7 +81,9 @@ export function createStoredObjectDeletion(db: Db, deps: {
           if (!store.remove) throw new Error("run_log_removal_unavailable");
           await store.remove({ store: row.logStore, logRef: row.objectKey }, signal);
         } else {
-          await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true });
+          // A store can keep the old versions of files by a rule, so that one taken off by mistake can be fetched back.
+          // There a file is done once it is hidden. A trace is done only when every version is gone.
+          await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true, hideIfRefused: row.kind === "file" });
         }
         await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
       } catch (error) {

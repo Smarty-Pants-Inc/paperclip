@@ -47,6 +47,11 @@ export interface DeleteObjectInput {
   signal?: AbortSignal;
   /** Remove every version and delete marker of this exact key before returning. */
   allVersions?: boolean;
+  /**
+   * With allVersions: a store may keep old versions by a rule and refuse to delete one (AccessDenied). Then hide the
+   * object, and return once the store shows it as hidden. The old versions stay. Without this, the refusal is thrown.
+   */
+  hideIfRefused?: boolean;
 }
 
 export interface GetObjectResult {
@@ -139,7 +144,7 @@ export interface StorageService {
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "singleAttempt">): Promise<HeadObjectResult>;
-  deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
+  deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions" | "hideIfRefused">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;
   presignGetObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

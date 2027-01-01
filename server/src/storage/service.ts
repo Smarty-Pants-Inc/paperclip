@@ -158,7 +158,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
     async deleteObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
       await cancellable(options?.signal, () => provider.deleteObject({ objectKey, signal: options?.signal,
-        ...(options?.allVersions ? { allVersions: true } : {}) }));
+        ...(options?.allVersions ? { allVersions: true } : {}), ...(options?.hideIfRefused ? { hideIfRefused: true } : {}) }));
     },
 
     async abortIncompleteUploads(companyId: string, objectKey: string, options) {

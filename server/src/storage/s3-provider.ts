@@ -280,8 +280,10 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     forcePathStyle: Boolean(config.forcePathStyle), maxAttempts: 1, credentials: client.config.credentials,
     requestHandler: { httpAgent: { keepAlive: false }, httpsAgent: { keepAlive: false } } });
 
+  /** The ids of this exact key's versions and delete markers, and which of the two the newest one is. */
   async function listExactVersions(key: string, signal?: AbortSignal) {
     const versions = new Set<string>(), cursors = new Set<string>();
+    let newest: "version" | "marker" | undefined;
     let keyMarker: string | undefined, versionMarker: string | undefined;
     while (true) {
       signal?.throwIfAborted();
@@ -292,9 +294,11 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         if (typeof entry.Key !== "string" || !entry.Key.startsWith(key) ||
           typeof entry.VersionId !== "string" || !entry.VersionId) throw new Error("s3_version_listing_invalid");
         // Prefix is the narrowest S3 listing filter, but neighboring keys are never ours to delete.
-        if (entry.Key === key) versions.add(entry.VersionId);
+        if (entry.Key !== key) continue;
+        versions.add(entry.VersionId);
+        if (entry.IsLatest) newest = output.DeleteMarkers?.includes(entry) ? "marker" : "version";
       }
-      if (!output.IsTruncated) return versions;
+      if (!output.IsTruncated) return { versions, newest };
       const nextKey = output.NextKeyMarker, nextVersion = output.NextVersionIdMarker;
       if (!nextKey || !nextKey.startsWith(key) || !nextVersion ||
         (keyMarker && Buffer.compare(Buffer.from(nextKey), Buffer.from(keyMarker)) < 0)) {
@@ -304,6 +308,19 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
       if (cursors.has(cursor)) throw new Error("s3_version_listing_cursor_invalid");
       cursors.add(cursor); keyMarker = nextKey; versionMarker = nextVersion;
     }
+  }
+
+  /**
+   * Hide an object whose versions the store doesn't let go. Returns only once the store itself shows a delete marker as
+   * the newest version, or nothing at all. An object that is hidden already gets no second marker.
+   */
+  async function ensureHidden(key: string, signal?: AbortSignal) {
+    const before = await listExactVersions(key, signal);
+    if (!before.versions.size || before.newest === "marker") return;
+    if (!before.newest) throw new Error("s3_version_listing_invalid");
+    await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
+    const after = await listExactVersions(key, signal);
+    if (after.versions.size && after.newest !== "marker") throw new Error("s3_object_not_hidden");
   }
 
   return {
@@ -493,16 +510,21 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     async deleteObject(input): Promise<void> {
       const key = buildKey(prefix, input.objectKey);
       if (input.allVersions) {
-        await sendThroughStorageOutage(() => withS3FailureDiagnostics("delete_object", async () => {
-          // Finish listing before deleting: removing a cursor version must not skip later pages.
-          const versions = await listExactVersions(key, input.signal);
-          for (const versionId of versions) {
-            input.signal?.throwIfAborted();
-            await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }),
-              { abortSignal: input.signal });
-          }
-          if ((await listExactVersions(key, input.signal)).size) throw new Error("s3_object_versions_still_present");
-        }, input.signal), input.signal);
+        try {
+          await sendThroughStorageOutage(() => withS3FailureDiagnostics("delete_object", async () => {
+            // Finish listing before deleting: removing a cursor version must not skip later pages.
+            const { versions } = await listExactVersions(key, input.signal);
+            for (const versionId of versions) {
+              input.signal?.throwIfAborted();
+              await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }),
+                { abortSignal: input.signal });
+            }
+            if ((await listExactVersions(key, input.signal)).versions.size) throw new Error("s3_object_versions_still_present");
+          }, input.signal), input.signal);
+        } catch (error) {
+          if (!input.hideIfRefused || (error as { name?: string }).name !== "AccessDenied") throw error;
+          await sendThroughStorageOutage(() => withS3FailureDiagnostics("delete_object", () => ensureHidden(key, input.signal), input.signal), input.signal);
+        }
         return;
       }
       await sendThroughStorageOutage(() => withS3FailureDiagnostics("delete_object", () => client.send(
