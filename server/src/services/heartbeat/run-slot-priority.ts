@@ -75,17 +75,13 @@ const cutOffSql = () => sql<boolean | null>`(select (array_agg(last.cut order by
       and before.agent_id = ${heartbeatRuns.agentId} and before.started_at is not null and before.id <> ${heartbeatRuns.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
 
-/** From how many blocked tasks on that wait for it a task goes right behind the critical ones, whatever its own priority:
- * each hour it waits, all of them wait. Those that wait behind a waiting one count, too: a chain of four has one that can
- * start, and it blocks only the next one itself. */
+/** From how many open tasks on that wait for it a task goes right behind the critical ones, whatever its own priority:
+ * each hour it waits, all of them wait. */
 const HOLDS_MANY = 3;
-export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<boolean>`(with recursive waits_for_it(id) as (
-    select edge.related_issue_id from ${issueRelations} edge join ${issues} held on held.id = edge.related_issue_id and held.status = 'blocked'
-    where edge.company_id = ${companyId} and edge.issue_id = ${issueId} and edge.type = 'blocks'
-    union select edge.related_issue_id from waits_for_it join ${issueRelations} edge on edge.company_id = ${companyId}
-      and edge.issue_id = waits_for_it.id and edge.type = 'blocks'
-    join ${issues} held on held.id = edge.related_issue_id and held.status = 'blocked')
-  select count(*) >= ${HOLDS_MANY} from (select 1 from waits_for_it limit ${HOLDS_MANY}) counted)`;
+export const holdsManySql = (companyId: SQLWrapper, issueId: SQLWrapper) => sql<boolean>`(select count(*) >= ${HOLDS_MANY}
+  from ${issueRelations} edge join ${issues} held on held.id = edge.related_issue_id
+    and held.company_id = edge.company_id and held.status not in ('done', 'cancelled')
+  where edge.company_id = ${companyId} and edge.issue_id = ${issueId} and edge.type = 'blocks')`;
 
 /** Every run that waits for a place, longest wait first, in one read. While the server is full only reserved runs come
  * back, and only with `reserved`. */
@@ -127,7 +123,7 @@ type RunWaitingForSlot = Awaited<ReturnType<typeof readRunsWaitingForSlot>>[numb
 
 const priorityRank = (priority: string | null) => priority === "critical" ? 1 : priority === "high" ? 2 : priority === "low" ? 4 : 3;
 
-/** The line at a free place: what a person asked for, then by the task's priority; a task that three or more blocked ones wait
+/** The line at a free place: what a person asked for, then by the task's priority; a task that three or more open ones wait
  * for comes right behind the critical ones. Within one priority, first what a lost
  * machine or this server cut off, as it had its place already; then what a reader of finished work has to read; then one
  * run of each agent that has nothing at work, or one busy agent after another could keep it waiting for hours; then the

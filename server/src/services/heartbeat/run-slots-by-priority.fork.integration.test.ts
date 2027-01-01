@@ -261,29 +261,25 @@ describe("a free place goes to the most important waiting task", () => {
       run("c", "cut", { cutOff: true })])).toEqual(["c", "r", "i", "b"]);
   });
 
-  it("puts a task that three blocked ones wait for right behind the critical ones, whatever its own priority", async () => {
+  it("puts a task that three open ones wait for right behind the critical ones, whatever its own priority", async () => {
     const blocks = async (run: { issueId: string }, states: string[]) => {
       for (const status of states) {
         const [task] = await db.insert(issues).values({ companyId: company, title: "waits", status, priority: "low" }).returning();
         await db.insert(issueRelations).values({ companyId: company, issueId: run.issueId, relatedIssueId: task!.id, type: "blocks" });
       }
     };
-    const high = await waits("high"), two = await waits("medium"), closed = await waits("medium"), chain = await waits("low");
+    const high = await waits("high"), two = await waits("medium"), closed = await waits("medium");
     const holder = await waits("low"), critical = await waits("critical"), asked = await waits("low", { asked: "issue_commented" });
-    await blocks(holder, ["blocked", "blocked", "blocked"]);
-    // It blocks one task, that one the next, and the last one the first again: three wait for it.
-    const links = await db.insert(issues).values([1, 2, 3].map(n => ({ companyId: company, title: `link ${n}`, status: "blocked", priority: "low" }))).returning();
-    await db.insert(issueRelations).values([[chain.issueId, links[0]!.id], [links[0]!.id, links[1]!.id], [links[1]!.id, links[2]!.id], [links[2]!.id, links[0]!.id]]
-      .map(([issueId, relatedIssueId]) => ({ companyId: company, issueId: issueId!, relatedIssueId: relatedIssueId!, type: "blocks" as const })));
+    await blocks(holder, ["blocked", "todo", "in_progress"]);
     await blocks(two, ["blocked", "blocked"]);
-    await blocks(closed, ["blocked", "blocked", "done", "cancelled", "in_progress"]);
+    await blocks(closed, ["blocked", "blocked", "done", "cancelled"]);
     // One that is critical itself stays where it is, by its age.
     const both = await waits("critical");
     await blocks(both, ["blocked", "blocked", "blocked", "blocked"]);
-    const s = server(9);
-    expect((await readRunsWaitingForSlot(db, { cutoff: null })).filter(run => run.holdsMany).map(run => run.id)).toEqual([chain, holder, both].map(run => run.runId));
+    const s = server(8);
+    expect((await readRunsWaitingForSlot(db, { cutoff: null })).filter(run => run.holdsMany).map(run => run.id)).toEqual([holder.runId, both.runId]);
     await s.drain();
-    expect(s.started).toEqual([asked, critical, both, chain, holder, high, two, closed].map(run => run.runId));
+    expect(s.started).toEqual([asked, critical, both, holder, high, two, closed].map(run => run.runId));
   }, 120_000);
 
   const reading = async (priority: Priority) =>
@@ -1088,7 +1084,7 @@ describe("a free place goes to the most important waiting task", () => {
     expect(row!.stalled).toBe(true);
   }, 120_000);
 
-  it.each([[3, false], [2, true]])("asks whether lesser tasks of its agent that %i blocked ones wait for passed a run over (%s)", async (count, replaced) => {
+  it.each([[3, false], [2, true]])("asks whether lesser tasks of its agent that %i open ones wait for passed a run over (%s)", async (count, replaced) => {
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
     vi.stubEnv("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS", "1");
     const high = await waits("high");
