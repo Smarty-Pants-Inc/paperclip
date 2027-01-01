@@ -86,3 +86,19 @@ exec pnpm "$@"
   assert.match(result.tail, /ERR_PNPM_META_FETCH_FAIL/);
   assert.match(result.status, /^Failed: pnpm install --frozen-lockfile in \d+s$/);
 });
+
+test("a stale lockfile of an install inside a postinstall is not taken for the repository's own", (t) => {
+  const { add, select, tmp, parent } = fixture(t);
+  const runs = path.join(tmp, "postinstall-runs");
+  const manifest = JSON.parse(readFileSync("package.json", "utf8"));
+  manifest.scripts.postinstall = `echo ran >> "${runs}" && cd nested && pnpm install --frozen-lockfile --ignore-workspace`;
+  let sha = add("package.json", JSON.stringify(manifest, null, 2) + "\n", parent);
+  sha = add("nested/package.json", '{ "name": "nested", "private": true, "dependencies": { "picocolors": "1.1.1" } }\n', sha);
+  sha = add("nested/pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n", sha);
+  sha = add(file, 'import { it, expect } from "vitest"; it("selected file ran", () => expect(1).toBe(1));', sha);
+
+  const result = select("head", { sha });
+  assert.match(result.tail, /ERR_PNPM_OUTDATED_LOCKFILE/);
+  assert.match(result.status, /^Failed: pnpm install --frozen-lockfile in \d+s$/);
+  assert.equal(readFileSync(runs, "utf8"), "ran\n");
+});
