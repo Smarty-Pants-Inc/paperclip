@@ -95,6 +95,8 @@ if (only.test('sum')) {
   wants('sum: as it came', sum(p), 0, /GREEN: 8 of 8/);
   wants('sum: another run than the plan', run(['sum', path.join(p.state, 'plan.json'), p.out, '--run', old.id]), 1, /is of run/);
   cases.forEach(([name, does, text], i) => { const at = path.join(p.at, `sum-${i}`); fs.cpSync(p.out, at, { recursive: true }); does(at); wants(`sum: ${name}`, sum(p, at), 1, text); });
+  fs.writeFileSync(file(p, 2), JSON.stringify({ run: p.id, shares: [2], notRun: 'package', results: [] }));
+  wants('sum: package not delivered', sum(p), 2, /Share 2: not run, GitHub didn't deliver the package\.\nNOT RUN: .* 1 of 2 shares/);
 }
 console.log(bad ? `${bad} BAD, see ${all}` : `all ok, ${all}`);
 process.exit(Number(bad > 0));
