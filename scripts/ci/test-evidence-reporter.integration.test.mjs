@@ -164,6 +164,11 @@ test("cause deep", () => { try { walk(12, fail); } catch (cause) { throw new Err
   const reasons = (name) => run(root, { args: ["-t", name] }).records[0].end.incomplete;
   assert.deepEqual(reasons("short|no answer|timer"), []);
   for (const name of ["library deep", "helper deep", "mock deep", "async deep", "cause deep"]) assert.deepEqual(reasons(name), ["cut-stack"], name);
+  // In one file the reason stands on the errors that it is about, and on no other.
+  const [{ cases, end }] = run(root).records;
+  assert.deepEqual([end.complete, end.incomplete], [false, ["cut-stack"]]);
+  assert.deepEqual(cases.filter((row) => row.errors.some((error) => error.incomplete)).map((row) => row.title[0]),
+    ["library deep", "helper deep", "mock deep", "async deep", "cause deep"]);
 });
 
 test("a file that breaks off is never whole, and none of its cases passed", (t) => {
@@ -205,7 +210,7 @@ test("a repeated case and a place that Vitest hides are not whole", (t) => {
     "packages/db/dist/index.js": 'export function built() { throw new Error("built"); }',
     "pkg/src/built.test.mjs": 'import { test } from "vitest"; import { built } from "../../packages/db/dist/index.js"; test("built", () => built());' });
   const again = run(root, { args: ["--retry=1", "src/again"] }).records[0];
-  assert.deepEqual([again.cases[0].errors.length, again.end.incomplete], [2, ["repeated-case"]]);
+  assert.deepEqual([again.cases[0].errors.length, again.cases[0].incomplete, again.end.incomplete], [2, ["repeated-case"], ["repeated-case"]]);
   const built = run(root, { args: ["src/built"] }).records[0];
   assert.deepEqual(built.cases[0].errors[0].sites.map((site) => site.file), ["packages/db/dist/index.js", "pkg/src/built.test.mjs"]);
   assert.deepEqual(built.end.incomplete, ["unmapped-sites"]);

@@ -104,7 +104,9 @@ export class EvidenceWriter {
     };
   }
 
-  error(error, reasons) {
+  /** One error. Why it can't be told whole stands on it, so that a reader can still use the other cases of the file. */
+  error(error, fileReasons) {
+    const reasons = new Set();
     if (error === null || typeof error !== "object") error = { message: String(error) };
     let sites = this.ownSites(error.stacks ?? []);
     // Vitest drops frames by patterns such as /packages/<name>/dist/, which can be ours. Show the unmapped ones then.
@@ -120,6 +122,8 @@ export class EvidenceWriter {
     } catch {
       reasons.add("unreadable-detail");
     }
+    for (const reason of reasons) fileReasons.add(reason);
+    if (reasons.size) entry.incomplete = [...reasons];
     return entry;
   }
 
@@ -141,9 +145,10 @@ export class EvidenceWriter {
       else if (state === "pending" || (state === "skipped" && mode === "run" && note === undefined && hookFailed(testCase.parent))) status = "incomplete";
       if (status === "incomplete") reasons.add("case-without-result");
       const { retryCount = 0, repeatCount = 0 } = testCase.diagnostic() ?? {};
-      if (retryCount || repeatCount) reasons.add("repeated-case");
+      const repeated = retryCount || repeatCount ? { incomplete: ["repeated-case"] } : {};
+      if (repeated.incomplete) reasons.add("repeated-case");
       // The log does not print what failed before a retry passed.
-      return { ...head, kind: "case", index, title: titles(testCase), status,
+      return { ...head, kind: "case", index, title: titles(testCase), status, ...repeated,
         errors: status === "failed" ? errors.map((error) => this.error(error, reasons)) : [] };
     });
 

@@ -545,10 +545,13 @@ the log. Green files print nothing. Every line is `PAPERCLIP_TEST_EVIDENCE ` and
   `cut-stack` (Node keeps ten lines of a stack, and the caller may stand below them), `unmapped-sites` (Vitest's own list
   of places was shorter), `unprinted-property` (the error has one that the log hides, as with an `AssertionError`) and
   `unreadable-detail`.
-- **An error** has `name`, `message` and `sites`: every place in the checkout that the stack names, innermost first, each with `file`, `line` and
-  `column`, counted from 1. Paths start at the root of the repository. Places in libraries are left out, so the first site
-  is the innermost one of ours, not always where the error was thrown. In a message, `<root>` stands for the folder of the
-  checkout, and colours are taken out.
+- **One case or the whole file:** the last four of these also stand in `incomplete` of the error they are about, and
+  `repeated-case` in that of its case. If `end` names only such reasons, and `case-without-result`, all other cases of the
+  file are whole.
+- **An error** has `name`, `message` and `sites`: every place in the checkout that the stack names, innermost first, each
+  with `file`, `line` and `column`, counted from 1. Paths start at the root of the repository. Places in libraries are left
+  out, so the first site is the innermost one of ours, not always where the error was thrown. In a message, `<root>` stands
+  for the folder of the checkout, and colours are taken out.
 - **`detailSha256`** is there if the log shows more than name, message and places. It is the SHA-256, in hex, of the UTF-8
   text of `JSON.stringify` of an object with the keys that exist among `cause`, `diff` and `properties`. What is absent
   has no key, so it differs from what is empty. `properties` are those that Vitest prints under "Serialized Error".
@@ -558,7 +561,8 @@ the log. Green files print nothing. Every line is `PAPERCLIP_TEST_EVIDENCE ` and
   diff change the hash.
 - **What Vitest shortens is short here too,** and `complete` says nothing about it: the content of a `Map`, a `Set` or a
   `Buffer` in a property, the outer text of an `AggregateError`, and the position fields of an error, such as `line`. A
-  test that returns the promise of an async helper without `await` has no place of its own in the stack.
+  test that returns the promise of an async helper without `await` has no place of its own in the stack, and neither has
+  one that imports a module which throws while it loads.
 - **Two cases can have the same title.** `index` numbers the lines and is no identity.
 - **Not in it:** errors outside any file's own run, such as an unhandled rejection. Vitest lists them at the end of the log.
   A test can print such a line too, so this is evidence and no signature.
