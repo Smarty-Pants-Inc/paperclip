@@ -39,6 +39,11 @@ async function waitingMessage(page: Page, f: Fixture, text: string) {
   await send(page, text);
   await expect(page.getByRole("button", { name: "Edit message" })).toHaveCount(1, { timeout: 20_000 });
 }
+/** Two messages wait, for the server and on the page. A page that knows of one only saves an edit of it without a conflict. */
+async function bothWaiting(page: Page, request: APIRequestContext, f: Fixture) {
+  await expect.poll(async () => (await queued(request, f)).length, { timeout: 20_000 }).toBe(2);
+  await expect(page.getByRole("button", { name: "Edit message" })).toHaveCount(2, { timeout: 20_000 });
+}
 async function edit(page: Page, was: string, becomes: string) {
   await page.getByTestId("task-chat-scroller").getByText(was).hover();
   await page.getByRole("button", { name: "Edit message" }).click();
@@ -148,7 +153,7 @@ for (const [size, viewport] of SIZES) {
       try {
         await waitingMessage(page, f, "Book the small room.");
         await send(page, "Invite the team.");
-        await expect.poll(async () => (await queued(request, f)).length, { timeout: 20_000 }).toBe(2);
+        await bothWaiting(page, request, f);
         await box(page).click();
         await page.keyboard.type("Ask about parking.");
         await page.getByTestId("task-chat-scroller").getByText("Book the small room.").hover();
@@ -175,7 +180,7 @@ for (const [size, viewport] of SIZES) {
         try {
           await waitingMessage(page, f, "Book the small room.");
           await send(page, "Invite the team.");
-          await expect.poll(async () => (await queued(request, f)).length, { timeout: 20_000 }).toBe(2);
+          await bothWaiting(page, request, f);
           const open = async (message: "first" | "last", text: string) => {
             await page.getByTestId("task-chat-scroller").getByText(text).last().hover();
             await page.getByRole("button", { name: "Edit message" })[message]().click();
@@ -238,6 +243,26 @@ for (const [size, viewport] of SIZES) {
         await expect(editing(page)).toHaveCount(0, { timeout: 20_000 });
         expect(await queued(request, f)).toEqual(["Book the large room.\n\nOrder lunch"]);
         await expect.poll(() => lines(page), { message: "the older draft, once" }).toEqual(["Ask about parking."]);
+      } finally { await f.restore(); }
+    });
+
+    test("I type on at the start of my new text after the save, also when my older draft begins with an empty line", async ({ page, request }) => {
+      const f = await setup(request);
+      try {
+        await waitingMessage(page, f, "Book the small room.");
+        await box(page).click();
+        await page.keyboard.type("Ask about parking.");
+        await page.keyboard.press("Home");
+        await page.keyboard.press("Shift+Enter");
+        await edit(page, "Book the small room.", "Book the large room.");
+        const saving = await saveSlowly(page);
+        await page.keyboard.type("order lunch");
+        await page.keyboard.press("Home");
+        saving.open();
+        await expect(editing(page)).toHaveCount(0, { timeout: 20_000 });
+        await expect.poll(() => lines(page), { message: "the box after the save" }).toEqual(["Ask about parking.", "order lunch"]);
+        await page.keyboard.type("Please ");
+        await expect.poll(() => lines(page), { message: "the box with what I typed on" }).toEqual(["Ask about parking.", "Please order lunch"]);
       } finally { await f.restore(); }
     });
 
