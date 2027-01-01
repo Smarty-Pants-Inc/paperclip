@@ -711,7 +711,7 @@ test("without a connection, and with the database away for a moment, nobody is t
   expect([...answers].filter(status => ![200, 503].includes(status))).toEqual([]);
 });
 
-test("a card or a table with pictures of another site asks nobody for them", async ({ world, smart, open }) => {
+test("a card, a table or a piece of HTML with pictures of another site asks nobody for them", async ({ world, smart, open }) => {
   const ada = await open(world.ada);
   const outside: string[] = [];
   // Whatever would leave is written down and stopped here.
@@ -724,6 +724,7 @@ test("a card or a table with pictures of another site asks nobody for them", asy
     store.addBlock("affine:bookmark", { url: `${at}card`, title: "A card", icon: `${at}icon.png`, image: `${at}image.png` }, note);
     store.addBlock("affine:bookmark", { url: `${at}other`, title: "Another card", icon: `${at}api/worker/image-proxy?url=icon`, image: `${at}api/worker/image-proxy?url=image` }, note);
     store.addBlock("affine:embed-github", { url: "https://github.com/made-up/thing/pull/1", owner: "made-up", repo: "thing", githubType: "pr", githubId: "1", title: "A change", image: `${at}change.png` }, note);
+    store.addBlock("affine:embed-html", { html: `<h1>A page</h1><img src="${at}html.png">` }, note);
     const table = store.addBlock("affine:database", { views: [], columns: [], cells: {} }, note), row = store.addBlock("affine:paragraph", {}, table);
     store.updateBlock(table, {
       columns: [{ id: "name", type: "title", name: "Name", data: {} }, { id: "face", type: "image", name: "Face", data: {} }],
@@ -736,6 +737,11 @@ test("a card or a table with pictures of another site asks nobody for them", asy
   await expect(pictures).toHaveCount(5);
   await expect.poll(() => pictures.evaluateAll(all => all.every(one => (one as HTMLImageElement).complete))).toBe(true);
   await expect(ada.locator(".smarts .live affine-database affine-database-image-cell").first()).toHaveText("https://pictures.invalid/face.png");
+  const html = ada.locator(".smarts .live affine-embed-html-block");
+  await html.scrollIntoViewIfNeeded();
+  await expect(html).toContainText("A piece of HTML. It isn’t shown here.");
+  // Such a frame is a process of its own in the browser, and what it asks for isn't seen here. So there must be none.
+  await expect(html.locator("iframe")).toHaveCount(0);
   expect(outside).toEqual([]);
 });
 
