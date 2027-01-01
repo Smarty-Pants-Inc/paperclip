@@ -84,8 +84,8 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       const target = window as TaskWindow;
       if (location.href !== taskPage || target.taskProbe) return;
       const channel = crypto.randomUUID();
-      const visible = () => [...document.querySelectorAll("p, span, div")].some(node =>
-        node.textContent === body && (node as HTMLElement).checkVisibility({ visibilityProperty: true }));
+      const markers = () => [...document.querySelectorAll("p, span, div")].filter(node => node.textContent === body);
+      const visible = () => markers().some(node => node.checkVisibility({ visibilityProperty: true }));
       target.taskProbe = { channel, visible };
       const returns: Observation[] = [];
       window.addEventListener("pageshow", event => {
@@ -100,29 +100,54 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
           sender.postMessage(returns);
           sender.close();
         };
-        let frame = 0;
-        const onHide = (exit: PageTransitionEvent) => {
+        // Animation and resize callbacks can still change the DOM before paint.
+        // Read the browser's intersection records instead of the DOM in either callback.
+        let frame: number;
+        let pending: IntersectionObserver | undefined;
+        const record = (entries: IntersectionObserverEntry[]) => {
+          const shown = entries.find(entry => "isVisible" in entry && entry.isVisible);
+          if (shown && result.textAfterMs === null) {
+            result.stayedHidden = false;
+            result.textAfterMs = Math.round(shown.time - start);
+          }
+        };
+        const drain = () => {
+          if (!pending) return;
+          record(pending.takeRecords());
+          pending.disconnect();
+        };
+        const stop = () => {
           cancelAnimationFrame(frame);
-          layout.disconnect();
+          replacements.disconnect();
+          drain();
+        };
+        const onHide = (exit: PageTransitionEvent) => {
+          stop();
           if (visible()) result.stayedHidden = false;
           if (!exit.persisted || !result.stayedHidden) report();
         };
-        // A later animation callback can show the text for just this frame. Read after
-        // animation callbacks, at layout. Re-observe to get a delivery even at unchanged size.
-        const watch = () => layout.observe(document.documentElement);
-        const layout = new ResizeObserver(() => {
-          layout.disconnect();
-          if (visible()) {
-            result.stayedHidden = false;
-            result.textAfterMs = Math.round(performance.now() - start);
+        const observe = () => {
+          drain();
+          // The API requires delay >= 100 for repeat notifications. Use just the initial
+          // snapshot of a fresh observer for each frame, without waiting for repeats.
+          pending = new IntersectionObserver(record, { trackVisibility: true, delay: 100 } as IntersectionObserverInit);
+          for (const node of markers()) pending.observe(node);
+        };
+        // A render can also replace the marked element after our animation callback.
+        const replacements = new MutationObserver(observe);
+        const sample = () => {
+          observe();
+          if (result.textAfterMs !== null) {
+            stop();
             window.removeEventListener("pagehide", onHide, true);
             report();
-          } else {
-            frame = requestAnimationFrame(watch);
+            return;
           }
-        });
+          frame = requestAnimationFrame(sample);
+        };
         window.addEventListener("pagehide", onHide, { capture: true, once: true });
-        watch();
+        replacements.observe(document.body, { subtree: true, childList: true, characterData: true });
+        sample();
       }, { capture: true });
     }, { body: text, taskPage });
 
