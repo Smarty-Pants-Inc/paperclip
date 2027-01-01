@@ -865,7 +865,7 @@ const budgetStopRecordedSql = sql`nullif(${heartbeatRuns.resultJson}->'startupCa
 export function runCancellationFenceSql(input: {
   cancellation: ReturnType<typeof requestedRunCancellation>;
   errorCode: string;
-  attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId">;
+  attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId" | "supersededByUserId">;
   reassignmentStopRequested?: boolean;
   preserveCancellation?: boolean;
   budgetEnforcement?: BudgetEnforcementScope;
@@ -2246,6 +2246,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const attribution = {
       cancelledByActorType: options.resultJson?.cancelledByActorType,
       cancelledByUserId: options.resultJson?.cancelledByUserId,
+      supersededByUserId: options.resultJson?.supersededByUserId, // Fork: any worker can finish this from the record.
     };
     // Result publication/event append takes the run lock too, so the caller holds it for this read.
     const providerFinished = async (tx: Db, current: typeof heartbeatRuns.$inferSelect) => {

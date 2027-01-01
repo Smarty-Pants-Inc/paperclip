@@ -10,6 +10,7 @@ import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { managedAiTaskSessionCompatible, movedByServer, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
+import { onlyAfterUnfinishedRun } from "../native-runtime/last-saved-turn-pin.fork.js";
 import { historyExclusions } from "../native-runtime/crash-start-waiting.fork.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -184,8 +185,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       input.config.responsibleUserId ?? null, context);
   }
   const retry = parseObjectValue(run.runnerProfileJson?.personRetryCheckpoint);
-  if (taskSession && issueRef && !preTurn.failedStartId && (context.forceFreshSession !== true || retry.digest) &&
-      (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
+  // Only preparation may reconsider this server reset. Leave it on the run:
+  // any subsequent retry has to prove its own opening after coalescing ends.
+  const serverReset = agent.adapterType === "paperclip_runner" && onlyAfterUnfinishedRun(context) &&
+    (context.savedInputFreshContinuation || context.recoveryActionId) && !context.requireSameSession &&
+    !context.refusedBackupSourceRunId && !context.taskRetryRequestId && !input.task.freshByServer && !retry.digest;
+  const retryCheck = (context.forceFreshSession !== true || retry.digest) &&
+    (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string");
+  if (taskSession && issueRef && !preTurn.failedStartId && (serverReset || retryCheck)) {
     const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
     let verifiedRetrySourceId: string | undefined;
     if (retry.digest && retry.writerId === taskSession.lastRunId && context.forceFreshSession === true &&
@@ -194,6 +201,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       const current = await personRetryCheckpoint(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
         sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
       if (current?.digest === retry.digest) verifiedRetrySourceId = current.firstLossId;
+    }
+    if (serverReset && taskSession.lastRunId && typeof taskSessionDecodedParams?.sessionId === "string" &&
+        !explicitResume && !acceptedPlanWakeRoutingDecision && input.config.responsibleUserId) {
+      const { unbegunStartWriter } = await import("../native-runtime/pre-turn-session.js");
+      if (await unbegunStartWriter(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id },
+          context, input.config.responsibleUserId, taskSession.lastRunId, taskSessionDecodedParams.sessionId)) {
+        verifiedRetrySourceId = taskSession.lastRunId;
+      }
     }
     if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
       issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context, verifiedRetrySourceId })) {

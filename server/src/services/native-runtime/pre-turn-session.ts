@@ -5,9 +5,10 @@ import { inspectStagedRunAttachmentHeader, type PersistedNativeSession } from ".
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { agentDirectoryPreparationWaitPredicate, noRetainedExecutionPredicate } from "../pre-dispatch-execution-evidence.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
-import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
+import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { onlyAfterUnfinishedRun } from "./last-saved-turn-pin.fork.js";
 import { MOST_TRIES } from "./unread-saved-conversation.fork.js";
 import { fellSilentAfterAttach } from "./fallen-start.fork.js";
 import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
@@ -37,6 +38,11 @@ function providerWork(input: Source) {
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
 export async function preTurnFailure(db: Reader, input: Source & { personRetry?: boolean }, purpose: "resume" | "legacy" | "publish" = "resume") {
+  return inspectFailedStart(db, input, purpose);
+}
+
+async function inspectFailedStart(db: Reader, input: Source & { personRetry?: boolean },
+  purpose: "resume" | "legacy" | "publish", earlierCancellation?: string) {
   const [row] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: boundRunIssueIdSql(), sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
@@ -66,7 +72,12 @@ export async function preTurnFailure(db: Reader, input: Source & { personRetry?:
   // Setup can fail before clearing the previous pointer. Retry cannot undo
   // the source wake's reset, whether explicit or required by wake policy.
   const { shouldResetTaskSessionForWake } = await import("../heartbeat/run-state.js");
-  if (shouldResetTaskSessionForWake(row.contextSnapshot)) return null;
+  // A later outage can interrupt the server's own replacement before selection.
+  // Only the interval check below can account for that earlier reset: it has
+  // already proved the named cancellation. Still require the full bootstrap proof.
+  if (shouldResetTaskSessionForWake(row.contextSnapshot) &&
+      !(earlierCancellation && row.mode === "legacy" && row.contextSnapshot?.previousRunId === earlierCancellation &&
+        onlyAfterUnfinishedRun(row.contextSnapshot))) return null;
   // Fork: an assignment for another person than the saved conversation's opened a new one, and so does its Retry.
   const [saved] = row.issueId ? await db.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, row.companyId), eq(agentTaskSessions.agentId, row.agentId),
@@ -432,6 +443,68 @@ export async function replacementRetryPin(db: Db, task: Task, parentId: string, 
   const pin = record(parent.pin);
   if (pin.receivingRunId !== parentId || typeof pin.failedStartId !== "string" || !isUuidLike(pin.failedStartId)) return { refused: true };
   return { ...pin, failedStartId: parent.status === "failed" ? parentId : pin.failedStartId, receivingRunId: receiverId };
+}
+
+/** Fork: a server reset for a withdrawn or blocked start. Check only at opening:
+ * neither a bare retry link nor a copied wake can authorize a saved session. */
+export async function unbegunStartWriter(db: Db, binding: Required<Source>, context: Record<string, unknown>,
+  person: string, writerId: string, sessionId: string) {
+  const { companyId, agentId, issueId, runId } = binding;
+  const { FRESH_CONTINUATION_SCHEMA } = await import("../fresh-continuation-fallback.js");
+  const actionId = context.recoveryActionId;
+  const input = record(context.savedInputFreshContinuation);
+  const source = context.previousRunId;
+  if (typeof source !== "string" || !isUuidLike(source)) return false;
+  if (actionId != null && (typeof actionId !== "string" || !isUuidLike(actionId))) return false;
+  if (!actionId && (input.schema !== FRESH_CONTINUATION_SCHEMA || input.sourceRunId !== source)) return false;
+  const [action] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+    eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.status, "resolved"),
+    eq(issueRecoveryActions.outcome, "restored"),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}
+      and ${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${source}`,
+    actionId ? and(eq(issueRecoveryActions.id, actionId),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'recorded'
+        and ${issueRecoveryActions.evidence}->>'continuationRunId' = ${runId}`)
+      : sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'
+        and ${issueRecoveryActions.evidence}->>'continuationDelivery' = 'not_requested'`)).limit(1);
+  if (!action) return false;
+  const saved = await savedTaskSession(db, binding);
+  if (saved?.lastRunId !== writerId || saved.nativeSessionId !== sessionId) return false;
+  const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, code: heartbeatRuns.errorCode,
+    person: heartbeatRuns.responsibleUserId, agent: heartbeatRuns.agentId,
+    withdrawnBy: sql<string | null>`${heartbeatRuns.resultJson}->>'supersededByUserId'`,
+    reset: sql<boolean>`${heartbeatRuns.contextSnapshot}->>'forceFreshSession' = 'true'`,
+    serverOnly: sql<boolean>`${heartbeatRuns.contextSnapshot}->>'freshOnlyAfterUnfinishedRun' = 'true'`,
+    unclaimed: sql<boolean>`${heartbeatRuns.finishedAt} is not null and ${heartbeatRuns.runnerInstanceId} is null
+      and ${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted' is distinct from 'true'
+      and ${heartbeatRuns.resultJson}#>>'{executionRecovery,providerWorkStarted}' is distinct from 'true'
+      and ${noRetainedExecutionPredicate()}`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(boundRunIssueIdSql(), issueId),
+    ne(heartbeatRuns.id, runId))).orderBy(desc(lastStartedAt()), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  const end = rows.findIndex(row => row.id === writerId);
+  if (end < 1 || rows[end]?.status !== "succeeded" || rows[0]?.id !== source || rows[0].status !== "cancelled") return false;
+  let earlierCancellation: string | undefined;
+  for (const row of rows.slice(0, end).reverse()) {
+    if (row.agent !== agentId || row.person !== person) return false;
+    if (row.status === "cancelled") {
+      // A blocked replacement that already owed a reset cannot undo that
+      // earlier decision. A second withdrawal must account for both people.
+      if (!row.unclaimed || row.code !== rows[0].code || (row.reset && !row.serverOnly)) return false;
+      if (row.code === "scheduled_retry_superseded") {
+        if (row.withdrawnBy !== person) return false; // including pre-upgrade rows without attribution
+      } else if (row.code !== "issue_dependencies_blocked" || row.reset) return false;
+      earlierCancellation = row.id;
+    } else {
+      const failed = await inspectFailedStart(db, { ...binding, runId: row.id }, "resume", earlierCancellation);
+      if (!failed || failed.sessionId !== sessionId) return false;
+    }
+  }
+  const { nativeSessionLineage } = await import("../managed-ai-session-personal-use.js");
+  const lineage = await nativeSessionLineage(db, { companyId, agentId, nativeSessionId: sessionId });
+  return lineage.persons.length === 1 && lineage.persons[0] === person &&
+    lineage.runs.every(run => run.taskId === issueId && run.actors.every(actor => actor === person));
 }
 
 // Recheck under the claim lock and again when the opening is prepared.
