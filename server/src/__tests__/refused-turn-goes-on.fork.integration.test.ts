@@ -5,7 +5,8 @@ import { createServer } from "node:http";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it as vitestIt, vi } from "vitest";
+import { inParts } from "./helpers/test-parts.fork.js";
 import { activityLog, agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, statusDecisions, toolApplications, toolConnections } from "@paperclipai/db";
 import { patchInstanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -36,6 +37,8 @@ const SAFEGUARDS = "Cyber safeguards flagged this message. If this is legitimate
 const SOL = "gateway/gpt-6.1-sol", FABLE = "gateway/claude-fable-5-2", OPUS = "gateway/claude-opus-5-5", ASTRA = "gateway/gpt-6.3-astra", SONNET = "gateway/claude-sonnet-5-5";
 const LIST = [{ from: SOL, to: OPUS, effort: "high" }, { from: FABLE, to: SOL, effort: "high" }, { from: OPUS, to: ASTRA, effort: "high" }] as const;
 type Entries = NonNullable<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getGeneral"]>>["modelAfterRefusal"]>[string];
+
+const it = inParts(vitestIt, 2);
 
 describe.skipIf(!support.supported)("a refused turn goes on on another model (fork)", () => {
   const { seed, expectStarted, cleanups } = settingsChangeFixture();
@@ -264,7 +267,9 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     /** The first turn works. Then every name that `by` answers is refused, and so is each name in `also`. */
     const answered = async (entries: readonly Record<string, unknown>[], options: { first?: string; by?: Record<string, string>; also?: string[] } = {}) => {
       const by: Record<string, string> = options.by ?? { [FABLE]: NEWER, [OPUS]: NEWER }, first = options.first ?? FABLE;
-      const t = await seed({ bindAgent: false, model: first });
+      // A gateway's last answer to a model name is remembered across the
+      // whole company. Keep each alias history local to its own case.
+      const t = await seed({ separateCompany: true, bindAgent: false, model: first });
       await listed(t, entries);
       t.gate.answers = launch => by[model(launch)] ?? null;
       expectStarted(await t.run(), null);
@@ -288,7 +293,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       expect(await lines(t)).toEqual([`${NEWER_NAME} refused this turn. The work goes on with gpt-6.3-astra. The whole conversation goes along.`]);
     }, 120_000);
 
-    /** A name that no run of the company asked for before: the cases share one company. */
+    /** A name that no run of the company asked for before. */
     const unknown = () => `gateway/next-${randomUUID().slice(0, 8)}`;
 
     it("where nothing is known of the next name, it is asked once, and the entry after it follows", async () => {

@@ -13,7 +13,9 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
@@ -40,7 +42,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   let t: Task;
   const fixture = nativeRestartFixture();
   const store = objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
   // A save that the store calls gone is asked for again after a minute. No case waits that long.
   const { secondLookMs } = LOST_SAVE;
   beforeAll(() => { LOST_SAVE.secondLookMs = 200; });
@@ -93,6 +95,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
   /** The model never answers this start's resume. Cut off: once the Runner has said so, no order of the server reaches
    * it any more, and its box stops with the Runner still up. */
   async function fall(begin: () => Promise<unknown>, cutOff: boolean, live: () => string | undefined) {
+    shortenProviderWait();
     await t.holdNextResume();
     // The Runner writes its answer down before it sends it.
     if (cutOff) t.provider.cutOff = () => {
@@ -240,6 +243,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     const first = await sleepingConversation(), NEXT = "Check May as well.";
     let live: string | undefined, pressed: Promise<void> | undefined;
     t.provider.beforeArchive = async path => { live = path; };
+    shortenProviderWait();
     await t.holdNextResume();
     // The Runner writes down that the conversation didn't open before it tells the server.
     if (when === "as it gives up") t.provider.cutOff = () => {
@@ -574,7 +578,10 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
 
   boxIt.each(["the model doesn't open the conversation", "an upload is refused"])("a task's first run, an assignment, that falls before its turn is followed by one that answers: %s", async why => {
     if (why.includes("upload")) t.provider.refuse = tr => { if (tr.direction !== "in") return false; t.provider.refuse = () => false; return true; };
-    else await t.holdNextStart();
+    else {
+      shortenProviderWait();
+      await t.holdNextStart();
+    }
     await assign();
     const [fallen] = await t.drain();
     expect(fallen!.status, fallen!.error ?? "first run").toBe("failed");
