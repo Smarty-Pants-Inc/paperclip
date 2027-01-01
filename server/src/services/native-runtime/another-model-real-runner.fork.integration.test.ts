@@ -1,8 +1,13 @@
 // Fork integration test: the real queue, heartbeat, executor, finalizer and Runner. Only the Pi program is scripted.
 // After a refused turn the Runner opens the same thread on the listed model.
+import { randomUUID } from "node:crypto";
+import request from "supertest";
+import { routeApp } from "../../__tests__/helpers/route-test-harness.js";
+import { issueRoutes } from "../../routes/issues.js";
 import { and, asc, eq } from "drizzle-orm";
 import { beforeEach, expect, vi } from "vitest";
-import { agents, heartbeatRunEvents, issueComments, issues } from "@paperclipai/db";
+import { addWorker, installCatalog, mixedGateway, pick } from "../../__tests__/helpers/task-model-protocol.fork.js";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -13,6 +18,57 @@ describeEmbeddedPostgres("another model after a refused turn, with the real Runn
   const open = piConversationFixture();
   // No scheduler runs here, so the finished run itself starts what follows it (heartbeat/runtime-execution.ts).
   beforeEach(() => { vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", "false"); });
+  realProcessIt("a review turn finishes on the reviewer's connection, not the task assignee's model", async () => {
+    const t = await open();
+    const gateway = await mixedGateway();
+    try {
+      const writer = await addWorker(t.db, t.companyId, t.owner, gateway.url, "openai", "Writer");
+      const reviewer = await addWorker(t.db, t.companyId, t.owner, gateway.url, "anthropic", "Reviewer");
+      await t.db.update(agents).set({ adapterConfig: { ...writer.adapterConfig, lifecycleMode: "per_turn" },
+        runtimeConfig: writer.runtimeConfig }).where(eq(agents.id, t.agentId));
+      const api = request(routeApp(t.db, { type: "board", source: "session", userId: t.owner, isInstanceAdmin: false,
+        companyIds: [t.companyId], memberships: [{ companyId: t.companyId, membershipRole: "owner", status: "active" }] }, issueRoutes));
+      const setModel = (id: string) => api.patch(`/api/issues/${t.issueId}`).send({ assigneeAdapterOverrides: pick(id) }).expect(200);
+      await setModel("gpt-5.4");
+      const first = (await t.wake()).at(-1)!;
+      expect(first.status, first.error ?? "first model").toBe("succeeded");
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      await setModel("gpt-5.2");
+      t.edits.reviewer = reviewer.id;
+      const second = (await t.wake()).at(-1)!;
+      expect(second.status, second.error ?? "changed model").toBe("succeeded");
+      expect(second.nativeSessionId).toBe(first.nativeSessionId);
+      await t.drain();
+      const [run] = await t.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, reviewer.id));
+      expect(run?.status, run?.error ?? "review turn").toBe("succeeded");
+      expect((await t.askedModels()).slice(-3)).toEqual(["paperclip/gpt-5.4", "paperclip/gpt-5.2", "paperclip/claude-sonnet-4-6"]);
+      const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+      expect(task).toMatchObject({ assigneeAgentId: t.agentId, assigneeAdapterOverrides: pick("gpt-5.2") });
+    } finally { gateway.close(); }
+  });
+
+  realProcessIt("a fallback to the other provider uses the new connection's catalog", async () => {
+    const t = await open();
+    const gateway = await mixedGateway();
+    try {
+      const source = await addWorker(t.db, t.companyId, t.owner, gateway.url, "anthropic", "First");
+      const next = await addWorker(t.db, t.companyId, t.owner, gateway.url, "openai", "Next");
+      await installCatalog(t.root);
+      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", t.root);
+      const from = "paperclip/claude-sonnet-4-6", to = "paperclip/gpt-5.4";
+      const { connectionId } = next.runtimeConfig.aiConnection as { connectionId: string };
+      await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [{ from, to, effort: "high", connectionId, contextWindow: 200_000 }] } });
+      await t.db.update(agents).set({ adapterConfig: { ...source.adapterConfig, lifecycleMode: "per_turn" },
+        runtimeConfig: source.runtimeConfig }).where(eq(agents.id, t.agentId));
+      t.edits.refusedModel = from;
+      await t.refusing({ turnId: randomUUID() });
+      const runs = await t.wake();
+      expect(runs.map(run => run.status), JSON.stringify(runs.map(run => run.errorCode))).toEqual(["succeeded", "failed", "succeeded"]);
+      expect((await t.askedModels()).slice(-2)).toEqual([from, to]);
+      expect(gateway.hits).toContain("/v1/models");
+    } finally { gateway.close(); }
+  });
+
   /** One answered turn, then an agent whose model refuses every text. */
   const refusedTask = async (how: { category?: string; answeredBy?: string; calls?: string[] }) => {
     const t = await open();

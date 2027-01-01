@@ -473,6 +473,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
+  resolveResponsibleUserIdForIssueCreate,
 } from "../services/issues.js";
 import {
   loadParentChainWith,
@@ -542,6 +543,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
+import { assertTaskModelConnection, taskModel, type TaskModelPlacement } from "../services/task-model-protocol.fork.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
@@ -5879,6 +5881,23 @@ export function issueRoutes(
     // Under a deployment model policy, the agent names both choices for a native Pi assignee (none inherited).
     assertAgentTaskModelPolicy(assignee, overrides, point);
     if (overrides != null) assertAgentPiTaskLevel(assignee, overrides);
+  }
+
+  async function assertNewTaskChoice(req: Request, companyId: string, assigneeId: string | null | undefined, overrides: unknown,
+    task: TaskModelPlacement) {
+    if (!assigneeId) return;
+    if (taskModel(overrides)) {
+      const agent = await agentsSvc.getById(assigneeId);
+      if (agent?.companyId === companyId) {
+        const userId = await resolveResponsibleUserIdForIssueCreate(db, companyId, {
+          actorResponsibleUserId: authenticatedActorResponsibleUserId(req), actorRunId: req.actor.runId,
+          parentId: task.parentId, createdByUserId: req.actor.userId,
+        });
+        await assertTaskModelConnection(db, req.actor, agent, userId, overrides, task);
+      }
+    }
+    await assertAgentTaskPiLevel(req, companyId, assigneeId, overrides);
+    await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, companyId, assigneeId, task);
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect, tx: Db) {
@@ -15580,12 +15599,9 @@ export function issueRoutes(
       // replays. A keyed request this check refuses goes to the service with the refusal: a replay returns its stored
       // task as before, a new task is refused there before any insert, and the named channel below is created only
       // after the service replays (smarty-dev#22761).
-      const piLevelRefusalForNewIssue = await assertAgentTaskPiLevel(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides)
-        .then(() => assertAgentTaskInAssigneeTrustBoundary(db, req.actor, companyId, createBody.assigneeAgentId, {
-          projectId: createAssignmentScope.projectId,
-          parentId: createAssignmentScope.parentIssueId,
-          executionPolicy: createBody.executionPolicy,
-        }))
+      const piLevelRefusalForNewIssue = await assertNewTaskChoice(req, companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides,
+        { projectId: createAssignmentScope.projectId, parentId: createAssignmentScope.parentIssueId,
+          executionPolicy: createBody.executionPolicy, environmentId: createBody.executionWorkspaceSettings?.environmentId })
         .then(() => null, (error: unknown) => {
           if (!(error instanceof HttpError && error.status === 422 && createBody.idempotencyKey?.trim())) throw error;
           return error;
@@ -16059,8 +16075,8 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
-      await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
-      await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, parent.companyId, createBody.assigneeAgentId, {
+      await assertNewTaskChoice(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides, {
+        environmentId: createBody.executionWorkspaceSettings?.environmentId,
         projectId: childAssignmentScope.projectId,
         parentId: childAssignmentScope.parentIssueId ?? parent.id,
         executionPolicy: createBody.executionPolicy,
@@ -16338,12 +16354,9 @@ export function issueRoutes(
             assigneeUserId: childBody.assigneeUserId ?? null,
           });
         }
-        piLevelRefusalForNewClaim ??= await assertAgentTaskPiLevel(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides)
-          .then(() => assertAgentTaskInAssigneeTrustBoundary(db, req.actor, sourceIssue.companyId, childBody.assigneeAgentId, {
-            projectId: childBody.projectId ?? sourceIssue.projectId ?? null,
-            parentId: placedChildParentId,
-            executionPolicy: childBody.executionPolicy,
-          }))
+        piLevelRefusalForNewClaim ??= await assertNewTaskChoice(req, sourceIssue.companyId, childBody.assigneeAgentId, childBody.assigneeAdapterOverrides,
+          { projectId: childBody.projectId ?? sourceIssue.projectId ?? null, parentId: placedChildParentId,
+            executionPolicy: childBody.executionPolicy, environmentId: childBody.executionWorkspaceSettings?.environmentId })
           .then(() => null, (error: unknown) => {
             if (!(error instanceof HttpError && error.status === 422)) throw error;
             return error;
@@ -17376,6 +17389,21 @@ export function issueRoutes(
           : null;
       const modelAssigneeId = normalizedAssigneeAgentId === undefined
         ? existing.assigneeAgentId : normalizedAssigneeAgentId;
+      const nextOverrides = updateFields.assigneeAdapterOverrides === undefined
+        ? existing.assigneeAdapterOverrides : updateFields.assigneeAdapterOverrides;
+      const changedHolder = modelAssigneeId !== existing.assigneeAgentId;
+      if (modelAssigneeId && !existing.conversationAgentId && taskModel(nextOverrides)
+        && (changedHolder || taskModel(nextOverrides) !== taskModel(existing.assigneeAdapterOverrides))) {
+        const agent = await agentsSvc.getById(modelAssigneeId);
+        if (agent?.companyId === existing.companyId) {
+          await assertTaskModelConnection(db, req.actor, agent, existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null,
+            nextOverrides, { id: existing.id, projectId: updateFields.projectId === undefined ? existing.projectId : updateFields.projectId,
+              parentId: updateFields.parentId === undefined ? existing.parentId : updateFields.parentId,
+              executionPolicy: updateFields.executionPolicy ?? existing.executionPolicy,
+              environmentId: (updateFields.executionWorkspaceSettings === undefined
+                ? existing.executionWorkspaceSettings : updateFields.executionWorkspaceSettings)?.environmentId });
+        }
+      }
       let endPiHeldTurn = false;
       // A submitted override is judged against the holder this request will actually produce: the participant a
       // stage transition selects, else the body's assignee, else the current one. The policy transition is pure:

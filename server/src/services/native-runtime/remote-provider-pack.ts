@@ -38,8 +38,9 @@ export async function installedNativePiDriverAvailable(): Promise<boolean> {
   return true;
 }
 
-export async function readPinnedPiChatModels(provider: "openai" | "anthropic", environmentId: string) {
-  if (!environmentId) return null;
+export async function readPinnedPiChatModels(provider: "openai" | "anthropic", environmentId: string | null) {
+  // With a single shared pack the catalog is known even before a task gets an environment.
+  if (!environmentId && process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT?.trim()) return null;
   try {
     const root = providerPackPathForEnvironment(environmentId);
     if (!root || !isAbsolute(root) || root === "/opt/paperclip-runner/provider-pack") return null;

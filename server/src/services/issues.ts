@@ -580,7 +580,7 @@ function readStringFromRecord(record: unknown, key: string) {
     : null;
 }
 
-async function resolveResponsibleUserIdForIssueCreate(
+export async function resolveResponsibleUserIdForIssueCreate(
   reader: DbReader,
   companyId: string,
   input: {

@@ -7,6 +7,7 @@ import { HttpError, unprocessable } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { hasPiTaskModelChoice, isNativePiAgent, assertAgentTaskModelPolicy, validatePiGatewayModelSelection } from "../../adapters/pi-model-selection.js";
+import { assertTaskModelConnection } from "../task-model-protocol.fork.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { isConversation } from "../agent-conversations.js";
 import { aiConnectionService } from "../ai-connections.js";
@@ -414,7 +415,11 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
     const connection = error instanceof HttpError ? (error.details as { providerFamily?: unknown } | undefined)?.providerFamily : undefined;
     return notUsed(`the model policy does not allow it at ${effort ?? "the agent's level"} for this agent${typeof connection === "string" ? ` on its ${connection} connection` : ""}`, error);
   }
-  try { await validatePiGatewayModelSelection(db, target, run.responsibleUserId, overrides); }
+  try {
+    await assertTaskModelConnection(db, null, target, run.responsibleUserId, overrides,
+      { ...issue, environmentId: issue.executionWorkspaceSettings?.environmentId });
+    await validatePiGatewayModelSelection(db, target, run.responsibleUserId, overrides);
+  }
   catch (error) { return notUsed("the agent's AI connection does not offer it", error); }
   const full = entry.contextWindow ? await noRoom(db, run, entry.contextWindow) : null;
   if (full) return notUsed(full);

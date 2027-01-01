@@ -231,7 +231,8 @@ import {
   type SchemaBlocksResponseBudget,
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
-import { nativeToolAssigneeOverrides, normalizePiIssueModelSelection, validatePiGatewayModelSelection } from "../../adapters/pi-model-selection.js";
+import { assertTaskModelConnection, reportTaskModelMismatch, taskModel, type TaskModelPlacement } from "../task-model-protocol.fork.js";
+import { nativeToolAssigneeOverrides, normalizePiIssueModelSelection, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../../adapters/pi-model-selection.js";
 import { measureToolPhase } from "./native-tool-trace.js";
 
 type AssigneePickPreflight = { fingerprint: string | null; error: unknown };
@@ -980,18 +981,26 @@ export class PaperclipRunnerToolAuthority {
    * not thrown, so a retry whose receipt already exists still replays; #applyAssigneePick throws it after that. */
   async #preflightAssigneePick(assigneeAgentId: string | null, input: Record<string, unknown>,
     point: "task_create" | "task_reassign"): Promise<AssigneePickPreflight> {
-    if (!assigneeAgentId || (input.model == null && input.reasoningLevel == null)) return { fingerprint: null, error: null };
+    if (!assigneeAgentId || (point === "task_create" && input.model == null && input.reasoningLevel == null)) return { fingerprint: null, error: null };
     try {
       const [assignee] = await this.db.select().from(agents)
         .where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
       if (!assignee) return { fingerprint: null, error: null };
       const fingerprint = assigneePickFingerprint(assignee);
-      const overrides = nativeToolAssigneeOverrides(assignee, { model: input.model, reasoningLevel: input.reasoningLevel }, point);
-      if (!overrides) return { fingerprint, error: null };
-      const [run] = await this.db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+      const [run] = await this.db.select({ responsibleUserId: heartbeatRuns.responsibleUserId, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)));
-      await validatePiGatewayModelSelection(this.db, assignee, run?.responsibleUserId ?? null,
-        normalizePiIssueModelSelection(assignee, overrides));
+      if (!run) return { fingerprint, error: null };
+      const [target] = point === "task_reassign" ? await this.db.select({
+        overrides: issues.assigneeAdapterOverrides, userId: issues.responsibleUserId,
+      }).from(issues).where(and(eq(issues.companyId, this.binding.companyId), eq(issues.id, requiredString(input.taskId)),
+        await issueReadSqlCondition(this.db, this.#privacyActor(run)))) : [];
+      const userId = target?.userId ?? run.responsibleUserId;
+      if (input.model == null && input.reasoningLevel == null && taskModel(target?.overrides)) {
+        await warmPiGatewayModelCatalog(this.db, assignee, userId, target?.overrides);
+      } else if (input.model != null) {
+        await validatePiGatewayModelSelection(this.db, assignee, userId,
+          normalizePiIssueModelSelection(assignee, { adapterConfig: { model: input.model, piRpcThinkingLevel: input.reasoningLevel } }));
+      }
       return { fingerprint, error: null };
     } catch (error) {
       return { fingerprint: null, error };
@@ -1003,11 +1012,18 @@ export class PaperclipRunnerToolAuthority {
    * network), with the preflight's gateway answer. The assignee's saved adapter and binding must be the ones the
    * preflight checked. Returns the override to save, or undefined. */
   async #applyAssigneePick(tx: Db, assigneeAgentId: string, input: Record<string, unknown>,
-    point: "task_create" | "task_reassign", preflight: AssigneePickPreflight): Promise<Record<string, unknown> | undefined> {
+    point: "task_create" | "task_reassign", preflight: AssigneePickPreflight, run: LockedMutationRun,
+    task: TaskModelPlacement & Partial<Pick<typeof issues.$inferSelect, "assigneeAdapterOverrides" | "responsibleUserId">>): Promise<Record<string, unknown> | undefined> {
     const [assignee] = await tx.select().from(agents)
       .where(and(eq(agents.id, assigneeAgentId), eq(agents.companyId, this.binding.companyId)));
+    const next = input.model == null ? task.assigneeAdapterOverrides
+      : { adapterConfig: { model: input.model, piRpcThinkingLevel: input.reasoningLevel } };
+    if (assignee && taskModel(next)) {
+      await assertTaskModelConnection(tx, this.#privacyActor(run), assignee, task.responsibleUserId ?? run.responsibleUserId,
+        next, task, this.db);
+    }
     const overrides = nativeToolAssigneeOverrides(assignee ?? null, { model: input.model, reasoningLevel: input.reasoningLevel }, point);
-    if (!overrides || !assignee) return undefined;
+    if (!assignee || (!overrides && point === "task_create")) return undefined;
     if (preflight.error) throw preflight.error;
     if (preflight.fingerprint !== assigneePickFingerprint(assignee)) {
       throw new Error("paperclip_runner_assignee_changed: the assignee's settings changed during this call; retry it");
@@ -1941,8 +1957,8 @@ export class PaperclipRunnerToolAuthority {
       case "request_human_input": return this.#requestHumanInput(input,
         (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null, false, call.callId);
       case "create_task": return this.#createTask(input,
-        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
-      case "reassign_task": return this.#reassignTask(input);
+        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null).catch(reportTaskModelMismatch);
+      case "reassign_task": return this.#reassignTask(input).catch(reportTaskModelMismatch);
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);
       case "set_dependencies": return this.#setDependencies(input);
@@ -3966,7 +3982,8 @@ export class PaperclipRunnerToolAuthority {
       // pinned model policy after the idempotent replay and before the first write; the gateway check ran before
       // this transaction.
       const assigneeAdapterOverrides = assigneeAgentId
-        ? await this.#applyAssigneePick(tx as unknown as Db, assigneeAgentId, input, "task_create", createPreflight)
+        ? await this.#applyAssigneePick(tx as unknown as Db, assigneeAgentId, input, "task_create", createPreflight, context.run,
+          { projectId, parentId: placedParentId, executionPolicy: createExecutionPolicy })
         : nativeToolAssigneeOverrides(null, { model: input.model, reasoningLevel: input.reasoningLevel }, "task_create");
       const resolvedChannel = authorizedChannel
         ? await materializeRunnerTaskChannel(tx, this.binding.companyId, channelActor, authorizedChannel)
@@ -4237,7 +4254,8 @@ export class PaperclipRunnerToolAuthority {
         // After a retry's receipt is found (that retry only repairs a committed handoff) and before the old holder
         // is stopped: the new holder's model and level for this task (input model and reasoningLevel), checked
         // against a pinned model policy.
-        reassignOverrides = await this.#applyAssigneePick(tx as unknown as Db, assigneeAgentId, input, "task_reassign", reassignPreflight);
+        reassignOverrides = await this.#applyAssigneePick(tx as unknown as Db, assigneeAgentId, input, "task_reassign", reassignPreflight, context.run,
+          { ...target, environmentId: target.executionWorkspaceSettings?.environmentId });
       } else if (!assigneeAgentId) {
         nativeToolAssigneeOverrides(null, { model: input.model, reasoningLevel: input.reasoningLevel }, "task_reassign");
       }
@@ -4310,8 +4328,9 @@ export class PaperclipRunnerToolAuthority {
       }
       const changed = target.assigneeAgentId !== assigneeAgentId || target.assigneeUserId !== assigneeUserId;
       // Recheck before the write: the new holder's settings and the pinned policy are still the ones checked.
-      if (changed && assigneeAgentId && reassignOverrides) {
-        reassignOverrides = await this.#applyAssigneePick(tx, assigneeAgentId, input, "task_reassign", reassignPreflight);
+      if (changed && assigneeAgentId) {
+        reassignOverrides = await this.#applyAssigneePick(tx, assigneeAgentId, input, "task_reassign", reassignPreflight, context.run,
+          { ...target, environmentId: target.executionWorkspaceSettings?.environmentId });
       }
       await assertReassignmentComment(tx, target);
       const updated = changed ? await issueService(tx).update(taskId, {

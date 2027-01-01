@@ -259,10 +259,12 @@ async function getPiGatewaySelection(
 }
 
 /** Start a refresh on chat open without holding up the response. */
-export async function warmPiGatewayModelCatalog(db: Db, agent: PiSelectionAgent, userId: string, overrides: unknown) {
+export async function warmPiGatewayModelCatalog(db: Db, agent: PiSelectionAgent, userId: string | null, overrides: unknown) {
   const selection = await getPiGatewaySelection(db, agent, userId, normalizePiIssueModelSelection(agent, overrides));
   if (selection) await listGatewayModels(selection.url, selection.headers, selection.connectionId);
 }
+
+export { getPiGatewaySelection };
 
 async function piChatHasRun(db: Db, companyId: string, chatId: string) {
   const [earlier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

@@ -53,7 +53,7 @@ import {
 } from "@/lib/composer-draft";
 import { useKeptQueuedEdit } from "@/lib/queued-edit-draft.fork";
 import { classifySendFailure, type SendOutcome } from "@/lib/pending-send";
-import { describeError, errorStatus } from "@/api/errors";
+import { describeError, errorCodes, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
@@ -1584,6 +1584,10 @@ export function TaskChatComposer({
       }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
+      if (errorCodes(error).includes("task_model_connection_mismatch")
+        && localRunSettingsRef.current === submittedRunSettings && !heldSendRef.current) {
+        changeLocalRunSettings(null);
+      }
       if (!queuedEdit && classifySendFailure(error) === "rejected")
         setActionError(describeError(error, { action: "send this message" }).body);
       const nextDraft = bodyRef.current;

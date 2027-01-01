@@ -55,13 +55,15 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JS
     : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap' ? [] : ['--terminal-result-file', ${JSON.stringify(report)}]),
   '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
+const refused = policy && existsSync(${JSON.stringify(refusal)}) ? JSON.parse(readFileSync(${JSON.stringify(refusal)}, 'utf8')) : {};
 let threadId;
 createInterface({input:child.stdout}).on('line', line => {
-  const frame = JSON.parse(line);
+  // Pi mints a UUID per turn. A managed account's input check can reject the fake Codex turn name.
+  const frame = JSON.parse(line, (key, value) => refused.turnId && (key === 'turnId' || key === 'id')
+    && typeof value === 'string' && /^provider-turn-[0-9]+$/.test(value) ? refused.turnId : value);
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
-    const refused = existsSync(${JSON.stringify(refusal)}) ? JSON.parse(readFileSync(${JSON.stringify(refusal)}, 'utf8')) : {};
     frame.params.turn.error = { code, message, providerFailure: { schema: 'paperclip.provider-failure.v1',
       provider: 'pi_rpc', phase: 'turn', category: 'invalid_request', providerCode: code, retryability: 'requires_action', message },
       ...(refused.category ? { refusalCategory: refused.category } : {}), ...(refused.answeredBy ? { responseModel: refused.answeredBy } : {}) };
@@ -166,12 +168,14 @@ child.on('exit', code => process.exit(code ?? 0));
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       const environmentLeaseId = execution.binding.executionWorkspaceId!;
-      const review = edits.everyTurnLeavesOpen || edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
+      const reviewer = run!.agentId === agentId ? edits.reviewer : undefined;
+      const review = reviewer || edits.everyTurnLeavesOpen || edits.awaitReview && run!.contextSnapshot?.requireSameSession === true;
       await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: review ? "needs_review" : "done",
         summary: "March checked.",
         completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
           criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
-        evidence: [], verification: [], artifacts: [], attentionRequests: review
+        evidence: [], verification: [], artifacts: [], attentionRequests: reviewer
+          ? [{ kind: "review", ownerClass: "agent", targetAgentId: reviewer, summary: "Check the totals." }] : review
           ? [{ kind: "review", ownerClass: "human", summary: "Owner: approve the March report for publication." }] : [] }));
       const running = (execution.provider as { model?: string }).model ?? model;
       if (edits.refusedModel) await writeFile(mode, running === edits.refusedModel ? "policy" : "ok");
@@ -205,7 +209,7 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    const edits: { /** The provider refuses every text sent to this model, and answers on any other. */ refusedModel?: string; holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
+    const edits: { /** The provider refuses every text sent to this model, and answers on any other. */ refusedModel?: string; reviewer?: string; holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
       duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
       beforeResume?: (execution: NativeExecutionInput) => Promise<void>; everyTurnLeavesOpen?: boolean } = {};
     const heartbeat = heartbeatService(db, {
@@ -302,7 +306,7 @@ child.on('exit', code => process.exit(code ?? 0));
       resume: `thread/resume:${checkpoint.sessionId}`, drain, runs, edits, root, calls, turns, mode, wake,
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"), earlyPass: () => earlyPass,
       /** What the provider says of the refusal, and the calls a refused turn finishes first. */
-      refusing: (how: { category?: string; answeredBy?: string; calls?: string[] }) => writeFile(refusal, JSON.stringify(how)),
+      refusing: (how: { category?: string; answeredBy?: string; calls?: string[]; turnId?: string }) => writeFile(refusal, JSON.stringify(how)),
       /** The message of each turn. */
       inputs: async () => (await readFile(inputs, "utf8")).trim().split("\n"),
       /** The model each start of the Pi program was asked for. */
