@@ -6,7 +6,9 @@ import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
 import { heartbeatRunEvents, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions } from "@paperclipai/db";
-import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { shortenProviderWait } from "../../__tests__/helpers/short-provider-wait.fork.js";
+import { describeEmbeddedPostgres, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { createAgentLifecycle } from "../agent-lifecycle.js";
@@ -34,9 +36,12 @@ const toldAsStopped = (input: string, text: string, heardBefore = false) => {
   expect(input.replace(noted, ""), "without the note").not.toContain(text);
   expect(input, "as a requirement").not.toMatch(/requirement\\*":\\*"\[Its sender stopped this/);
 };
+const realProcessIt = inParts(nativeTest, 3);
+
 describeEmbeddedPostgres("a person comes before the server's own start after a crash", () => {
   const crash = piCrashFixture();
   async function task(fault: "exit" | "timeout" = "exit", during: "workspace" | "opening" | "opening-two" | "opening-three" | "opening-four" | undefined = "workspace") {
+    if (fault === "timeout") shortenProviderWait();
     const t = await crash(fault, during);
     // The plays share one database: a task that an earlier play left waiting would be served in this one.
     await t.db.update(issues).set({ status: "cancelled" }).where(ne(issues.id, t.issueId));
