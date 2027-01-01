@@ -1,3 +1,5 @@
+import { inventory } from './repeat-inventory.mjs';
+
 // Select files once for the entire count. The signer recomputes the set from
 // the completed attempt; repeat outcomes are never inputs to the count.
 const vitest = /^(?:[\w@-][\w.@-]*\/)*[\w@-][\w.@-]*\.(?:test|spec)\.[cm]?[jt]sx?$/;
@@ -9,61 +11,74 @@ export function planFiles(rows) {
   return [...new Set(rows.filter(isTest).map(row => row.file))].sort();
 }
 
-export function batches(files) {
-  if (!files.length || files.length > 40) return [];
-  // Three workers per revision, one wave. Each file skips one worker and
-  // runs once on each of the other two, in separate checkouts.
-  const groups = [0, 1, 2].map(skip => files.filter((_, i) => i % 3 !== skip)).filter(group => group.length);
-  return groups.map((paths, i) => ({ id: i + 1, files: paths,
-    rust: paths.some(path => /^(server|packages\/paperclip-runner)\//.test(path)) }));
+export function schedule(rows, jobs, dirs, estimates = {}) {
+  const files = planFiles(rows);
+  const data = inventory(files, jobs, dirs, estimates);
+  const cost = file => data.get(file).ms || Infinity;
+  const manual = files.filter(file => data.get(file).ms > 480_000);
+  const selected = files.filter(file => !manual.includes(file)).sort((a, b) => cost(a) - cost(b));
+  // Distribute a single shortest-first pass over up to three workers per side.
+  const groups = files.length > 40 ? [] : [0, 1, 2]
+    .map(slot => selected.filter((_, i) => i % 3 === slot)).filter(paths => paths.length)
+    .map((paths, i) => ({ id: i + 1, files: paths,
+      rust: paths.some(path => /^(server|packages\/paperclip-runner)\//.test(path)) }));
+  return { files, data, manual, groups };
 }
 
 export const repeatPrefix = 'suite / repeat / ';
 
-// Only read the worker's own records, not the child output prefixed with "| ".
-// A missing, clipped or contradictory file contributes no hint for that leg.
-function readBatch(job, sha, files) {
-  if (job?.status !== 'completed' || job.conclusion !== 'success' || job.logError || !job.log) return;
-  const results = new Map();
+// Keep only closed file records, even if a later file or round was cut off.
+// Child output is prefixed with "| " and cannot start a record.
+function readBatch(job, sha, files, problems) {
+  const pass = [new Map(), new Map()];
+  const incomplete = () => problems.add('Incomplete repeat: ' + job.name);
+  if (job.status !== 'completed' || job.conclusion !== 'success' || job.logError || !job.log) incomplete();
+  const lines = (job.log ?? '').replace(/^\uFEFF?[\dT:.-]+Z /gm, '').replace(/\r$/gm, '').split('\n');
+  let current;
   let checkout = false;
-  let file;
-  let cases;
-  let incomplete;
-  for (const raw of job.log.split('\n')) {
-    const line = raw.replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /, '').replace(/\r$/, '');
-    if (!line.startsWith('COUNT ')) continue;
-    if (line === 'COUNT checkout ' + sha && !checkout) {
-      checkout = true;
-    } else if (checkout && !file && line.startsWith('COUNT file ')) {
-      file = line.slice('COUNT file '.length);
-      if (file !== files[results.size]) return;
-      cases = new Map();
-      incomplete = false;
-    } else if (file && line === 'COUNT clipped') {
-      incomplete = true;
-    } else if (file && line.startsWith('COUNT case ')) {
-      const item = JSON.parse(line.slice('COUNT case '.length));
-      if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !item[0]) return;
-      const [name, status] = item;
-      if (cases.has(name) || !['passed', 'failed', 'skipped'].includes(status)) incomplete = true;
-      cases.set(name, status);
-    } else if (file && line.startsWith('COUNT end ')) {
-      const complete = !incomplete && cases.size && line === 'COUNT end ' + cases.size;
-      results.set(file, complete ? cases : undefined);
-      file = undefined;
-    } else return;
+  let round = 0;
+  try {
+    for (const line of lines) {
+      if (!line.startsWith('COUNT ')) continue;
+      const results = pass[round];
+      if (!checkout && line === 'COUNT checkout ' + sha) {
+        checkout = true;
+      } else if (checkout && !current && !round && results.size === files.length && line === 'COUNT second ' + sha) {
+        round = 1;
+      } else if (checkout && !current && line.startsWith('COUNT file ')) {
+        const file = line.slice('COUNT file '.length);
+        if (file !== files[results.size]) throw Error();
+        current = { file, cases: new Map() };
+      } else if (current && line === 'COUNT clipped') {
+        current.clipped = true;
+      } else if (current && line.startsWith('COUNT case ')) {
+        const item = JSON.parse(line.slice('COUNT case '.length));
+        if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !item[0]) throw Error();
+        const [name, status] = item;
+        if (current.cases.has(name) || !['passed', 'failed', 'skipped'].includes(status)) throw Error();
+        current.cases.set(name, status);
+      } else if (current && line.startsWith('COUNT end ')) {
+        const { file, cases, clipped } = current;
+        if (clipped || !cases.size || line !== 'COUNT end ' + cases.size) throw Error();
+        results.set(file, cases);
+        current = undefined;
+      } else throw Error();
+    }
+  } catch {
+    incomplete();
   }
-  if (!file && results.size === files.length) return results;
+  if (current || pass[0].size !== files.length) incomplete();
+  return pass;
 }
 
-function collect(files, { jobs, commits }) {
+function collect({ files, groups }, { jobs, commits }, runs, problems) {
   if (files.length > 40) throw Error('Over 40 files; investigate the count');
   const plans = jobs.filter(j => j.name === repeatPrefix + 'Plan');
   const plan = plans[0];
   const start = Date.parse(plan?.started_at);
   if (plans.length !== 1 || !Number.isFinite(start) || plan.status !== 'completed' ||
       plan.conclusion !== 'success' || plan.logError || !plan.log) throw Error('Missing or incomplete repeat plan');
-  if (!files.length) {
+  if (!groups.length) {
     const idle = jobs.find(j => j !== plan);
     if (jobs.length !== 2 || idle?.name.trimEnd() !== repeatPrefix + 'Vitest  batch' ||
         idle.status !== 'completed' || idle.conclusion !== 'skipped' || !Array.isArray(idle.steps) || idle.steps.length ||
@@ -72,36 +87,55 @@ function collect(files, { jobs, commits }) {
     }
     jobs = plans;
   }
-  if (jobs.some(j => !(Date.parse(j.started_at) >= start && Date.parse(j.completed_at) >= Date.parse(j.started_at) &&
-      Date.parse(j.completed_at) <= start + 20 * 60_000))) throw Error('Invalid repeat timing or over 20 minutes');
+  if (jobs.some(j => !(Date.parse(j.started_at) >= start && Date.parse(j.completed_at) >= Date.parse(j.started_at)))) {
+    throw Error('Invalid repeat timing');
+  }
+  if (jobs.some(j => Date.parse(j.completed_at) > start + 1_200_000)) {
+    problems.add('Repeat exceeded 1,200 seconds');
+  }
 
-  const groups = batches(files);
-  const runs = new Map(files.map(file => [file, []]));
-  if (jobs.length !== 1 + 2 * groups.length) throw Error('Incomplete repeat matrix');
+  if (jobs.length !== 1 + 2 * groups.length) problems.add('Incomplete repeat matrix');
   for (const side of ['merge', 'base']) {
     for (const group of groups) {
-      const match = jobs.filter(j => j.name === repeatPrefix + 'Vitest ' + side + ' batch ' + group.id);
-      if (match.length !== 1) throw Error('Missing or ambiguous repeat job');
-      const result = readBatch(match[0], commits[side], group.files);
-      for (const file of group.files) runs.get(file).push(result?.get(file));
+      const name = repeatPrefix + 'Vitest ' + side + ' batch ' + group.id;
+      const match = jobs.filter(j => j.name === name);
+      if (match.length !== 1) {
+        problems.add('Missing or ambiguous repeat job: ' + name);
+        continue;
+      }
+      const [first, second] = readBatch(match[0], commits[side], group.files, problems);
+      for (const file of group.files) {
+        const offset = side === 'merge' ? 0 : 2;
+        runs.get(file)[offset] = first.get(file);
+        // In a stopped or late job keep the first, closed file records.
+        if (match[0].conclusion === 'success' && !match[0].logError &&
+            Date.parse(match[0].completed_at) <= start + 1_200_000) {
+          runs.get(file)[offset + 1] = second.get(file);
+        }
+      }
     }
   }
-  return runs;
 }
 
-function hint(title, results, name) {
-  const values = [0, 1, 2, 3].map(i => results?.[i]?.get(name));
-  const colors = values.map(value => value === 'failed' ? 'red' : value === 'passed' ? 'green' : value ?? '?');
-  const label = colors.every(c => c === 'red') ? 'red in all four'
-    : colors.every(c => c === 'green') ? 'green in all four'
-    : colors.join() === 'red,red,green,green' ? 'red only with the change' : 'unclear';
-  return '- ' + title + ' — ' + label + ' (merge: ' + colors.slice(0, 2).join(', ') +
-    '; base: ' + colors.slice(2).join(', ') + ')';
+function hint(title, results = [], name) {
+  const values = [0, 1, 2, 3].map(i => results[i]?.get(name));
+  const color = value => value === 'failed' ? 'red' : value === 'passed' ? 'green' : value ?? '?';
+  const finished = i => ['failed', 'passed'].includes(values[i]);
+  const once = finished(0) && finished(2);
+  const twice = once && finished(1) && finished(3);
+  const show = results[1] || results[3];
+  const colors = (show ? values : [values[0], values[2]]).map(color);
+  const label = colors.every(c => c === 'red') ? (twice ? 'red in all four' : 'red in both')
+    : colors.every(c => c === 'green') ? (twice ? 'green in all four' : 'green in both')
+    : ['red,red,green,green', 'red,green'].includes(colors.join()) ? 'red only with the change' : 'unclear';
+  const split = colors.length / 2;
+  return '- ' + title + ' — ' + (twice ? 'twice' : once ? 'once' : 'incomplete') + ': ' + label +
+    ' (merge: ' + colors.slice(0, split).join(', ') + '; base: ' + colors.slice(split).join(', ') + ')';
 }
 
-// Include neighbours that failed, skipped or disappeared in a reported leg.
-// An unreadable leg alone is not evidence that each sibling disappeared.
-function caseHints(own, runs) {
+// Check names from original green and red jobs as well as all readable
+// repeats. A second round that was never started is not a missing case.
+function caseHints(own, runs, data, problems) {
   const original = new Map();
   const lines = own.map(row => {
     const title = row.file && !row.title.includes(row.file) ? row.file + ' | ' + row.title : row.title;
@@ -114,33 +148,40 @@ function caseHints(own, runs) {
   const others = [];
   for (const [file, legs] of runs) {
     const reported = legs.filter(Boolean);
-    const names = new Set(reported.flatMap(leg => [...leg.keys()]));
+    if (!reported.length) continue;
+    const info = data.get(file);
+    const names = new Set([...info.names, ...original.get(file), ...reported.flatMap(leg => [...leg.keys()])]);
     for (const name of names) {
-      if (original.get(file)?.has(name) || reported.every(leg => leg.get(name) === 'passed')) continue;
-      others.push(hint(file + ' > ' + name, legs, name));
+      if (reported.every(leg => leg.get(name) === 'passed')) continue;
+      const title = file + ' > ' + name;
+      if (reported.some(leg => !leg.has(name) || leg.get(name) === 'skipped')) {
+        problems.add('Missing or skipped repeat case: ' + title);
+      }
+      if (!original.get(file).has(name)) others.push(hint(title, legs, name));
     }
+    if (info.total > names.size) problems.add('Unidentified original cases: ' + file + ' (' + (info.total - names.size) + ')');
   }
-  if (others.length) lines.push('', 'Other cases observed on repeat (not added to OWN):', ...others);
+  if (others.length) lines.push('', 'Other cases observed (not added to OWN):', ...others);
   return lines;
 }
 
-// Never receive or update a verdict. These colors describe executions of a
-// named case, not whether their errors, assertion sites or siblings match.
-export function repeatHints(own, repeats) {
-  let runs = new Map();
-  let problem = repeats?.problem;
-  if (repeats && !problem) {
+// Never receive or update a verdict. Original failures stay in the count.
+export function repeatHints(own, repeats, jobs, dirs, estimates) {
+  const problems = new Set();
+  const runs = new Map();
+  const plan = schedule(own, jobs, dirs, estimates);
+  if (repeats?.problem) problems.add(repeats.problem);
+  else if (repeats) {
+    for (const group of plan.groups) for (const file of group.files) runs.set(file, []);
     try {
-      runs = collect(planFiles(own), repeats);
-      if ([...runs.values()].some(legs => legs.some(leg => !leg || [...leg.values()].includes('skipped')))) {
-        problem = 'Incomplete repeat results';
-      }
+      collect(plan, repeats, runs, problems);
     } catch (error) {
-      problem = error instanceof SyntaxError ? 'Unreadable repeat record' : error.message;
+      problems.add(error.message);
     }
   }
   const notes = own.length ? ['### Repeat hints only — decide each original failure by hand.',
-    'Colors apply to one case, not the whole file or the cause of a failure. ? means no usable result.',
-    ...caseHints(own, runs), ''] : [];
-  return { notes, problem };
+    'Colors apply to one case, not a whole file or the cause. ? means no usable result.',
+    ...plan.manual.map(file => 'Read by hand (over 480 seconds): ' + file),
+    ...caseHints(own, runs, plan.data, problems), ''] : [];
+  return { notes, problems: [...problems] };
 }

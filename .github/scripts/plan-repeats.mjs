@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { reader } from './count-sign.mjs';
-import { planFiles, batches, repeatPrefix } from './count-repeat.mjs';
+import { schedule, repeatPrefix } from './count-repeat.mjs';
 
 const { GITHUB_REPOSITORY: repo, GITHUB_RUN_ID: run, GITHUB_RUN_ATTEMPT: attempt,
   GITHUB_SHA: merge, HEAD_SHA: head, PR, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY } = process.env;
@@ -54,12 +54,13 @@ async function plan() {
   // A partial judgment can only schedule work, never grant a pass or a skip.
   const verdict = counter.judge({ jobs, known, dirs, ownTests });
   if (!Array.isArray(verdict.verifiedSkippedJobIds) || !Array.isArray(verdict.open)) return 'Waiting for the combined reader.';
-  const paths = planFiles(verdict.own);
+  const { files: paths, groups, manual } = schedule(verdict.own, jobs, dirs, source.estimates);
   if (paths.length > 40) return 'Over 40 files. No repeats; investigate the count.';
-  if (!paths.length) return emptyPlan();
-  const matrix = { group: batches(paths), target: [{ side: 'merge', sha: merge }, { side: 'base', sha: base }] };
+  for (const file of manual) console.log('Read by hand (over 480 seconds): ' + file);
+  if (!groups.length) return emptyPlan();
+  const matrix = { group: groups, target: [{ side: 'merge', sha: merge }, { side: 'base', sha: base }] };
   appendFileSync(GITHUB_OUTPUT, 'matrix=' + JSON.stringify(matrix) + '\n');
-  return `Repeating ${paths.length} files twice at ${merge} and twice at ${base}. Reader: ${line}.`;
+  return `Repeating ${paths.length - manual.length} files at ${merge} and ${base}, shortest first. A second round is optional. Reader: ${line}.`;
 }
 
 appendFileSync(GITHUB_STEP_SUMMARY, (await plan()) + '\n');

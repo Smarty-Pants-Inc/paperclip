@@ -1,7 +1,7 @@
 // Read a single finished Count start attempt. Only the trusted line supplies
 // executable code and exceptions. The PR supplies paths, never executable files.
 import { execFile } from 'node:child_process';
-import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -23,8 +23,13 @@ export async function reader(line) {
   const paths = (await exec('git', ['-C', line, 'ls-files', '-z', 'package.json', '*/package.json'])).stdout;
   const dirs = Object.fromEntries(paths.split('\0').filter(Boolean).map(path =>
     [json(resolve(line, path)).name, path.replace(/\/?package\.json$/, '')]).filter(([name]) => name));
+  const estimates = {};
+  for (const file of ['scripts/general-server-shard-durations.json', 'packages/paperclip-runner/scripts/vitest-lane-durations.json']) {
+    const path = resolve(line, file);
+    if (existsSync(path)) Object.assign(estimates, json(path).durations);
+  }
   // Keep intermittent failures for a person even when repeats pass.
-  return { counter, known: { ...known, intermittent: (known.intermittent ?? []).filter(row => row.reviewOnly) }, dirs };
+  return { counter, known: { ...known, intermittent: (known.intermittent ?? []).filter(row => row.reviewOnly) }, dirs, estimates };
 }
 
 // The run's PR entry identifies the line and head, but its base SHA can move.
@@ -85,7 +90,7 @@ function hasTrailingError(log) {
   return false;
 }
 
-export function count({ jobs, files, conclusion, run, pull, repeats }, { counter, known, dirs }) {
+export function count({ jobs, files, conclusion, run, pull, repeats }, { counter, known, dirs, estimates }) {
   const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
   const ownTests = paths.filter(counter.holdsTests);
   const pr = run && pull && planContext(run, pull, paths, files);
@@ -150,8 +155,8 @@ export function count({ jobs, files, conclusion, run, pull, repeats }, { counter
   }
   // No repeat can reduce OWN, supply a missing original job, or grant success.
   const fresh = verdict.own.length;
-  const { notes, problem } = repeatHints(verdict.own, repeats);
-  if (problem) verdict.unread.push('Check repeats: ' + problem);
+  const { notes, problems } = repeatHints(verdict.own, repeats, suite, dirs, estimates);
+  for (const problem of problems) verdict.unread.push('Check repeats: ' + problem);
   const missing = verdict.unread.length + verdict.notRun.length;
   const state = fresh ? 'failure' : missing || verdict.state !== 'success' ? 'error' : 'success';
   // Older readers do not report open failures. Never infer zero or copy titles into a status.
@@ -203,7 +208,10 @@ async function main() {
       if (String(job.run_id) !== RUN || String(job.run_attempt) !== ATTEMPT || job.head_sha !== HEAD_SHA) {
         throw new Error('Job does not belong to this head and attempt');
       }
-      if (finished(job)) job.log = await api(`actions/jobs/${job.id}/logs`, '--allow-escape-sequences').catch(() => '');
+      // A cancelled optional pass may still have complete first-pass records.
+      if (finished(job) || (job.name.startsWith(repeatPrefix) && job.conclusion === 'cancelled')) {
+        job.log = await api(`actions/jobs/${job.id}/logs`, '--allow-escape-sequences').catch(() => '');
+      }
     }));
   }
   // Failed workflow verification withholds success and all hints, not the
