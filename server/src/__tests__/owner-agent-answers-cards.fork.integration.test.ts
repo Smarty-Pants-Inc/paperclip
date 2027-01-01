@@ -96,6 +96,7 @@ import { chatChannelService } from "../services/chat-channels.js";
 import { createChatInboundAuthority } from "../services/chat-channels/inbound/authorization.js";
 import { stopActiveConversationWork } from "../services/chat-channels/inbound/stop.js";
 import { deleteCompany } from "../services/company-deletion.js";
+import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { signedBy } from "../services/message-credential.js";
@@ -103,6 +104,7 @@ import { PaperclipRunnerToolAuthority } from "../services/native-runtime/papercl
 import { commitNativeStatusDecision } from "../services/native-runtime/status-decision-committer.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { evaluatePersonMessageOrigin } from "../services/person-message-origin.js";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
 import { createPublicMcpOAuth, publicMcpConfig } from "../services/public-mcp/oauth.js";
@@ -192,7 +194,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     (db: typeof ctx.db) => issueRoutes(db, storage), (db: typeof ctx.db) => projectRoutes(db), (db: typeof ctx.db) => costRoutes(db), approvalRoutes, attentionRoutes, inboxDismissalRoutes, decisionQueueRoutes, primaryAgentListingRoutes,
     agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
     (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db)), (db: typeof ctx.db) => issueTreeControlRoutes(db), (db: typeof ctx.db) => headlessQueuesEventsRoutes(db),
-    (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: async () => null } as never), (db: typeof ctx.db) => secretRoutes(db), (db: typeof ctx.db) => coordinationRoutes(db)] as never[];
+    (db: typeof ctx.db) => decisionRoutes(db, { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeatService(db).wakeup) }), (db: typeof ctx.db) => secretRoutes(db), (db: typeof ctx.db) => coordinationRoutes(db)] as never[];
   const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
 
   /**
@@ -3177,7 +3179,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   it("A38: a card of the turn in P's chat that is decided under P's name with no sign-in ends the turn's rights; P's own decision, on the page or by a message, does not", async () => {
     const DECIDED = { version: 1, prompt: "Shall I accept all your cards?", acceptLabel: "Yes", rejectLabel: "No" };
     const service = () => issueThreadInteractionService(ctx.db);
-    const plugin = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues;
+    const plugin = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", createPluginEventBus()).issues;
     type Turn = Awaited<ReturnType<typeof nextTurn>>;
     // SP asks on a card of its own in the chat, in the turn. `decide` is the way somebody decides it.
     const ways: Array<[string, "request_confirmation" | "ask_user_questions", (w: World, id: string, sp: Turn) => Promise<unknown>, unknown]> = [
@@ -3986,7 +3988,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const checkedOut = (w: World, sp: Turn, issueId: string) => go(sp.actor, "post", `/issues/${issueId}/checkout`, { agentId: w.SP, expectedStatuses: ["todo"] });
     /** SP's plugin writes into the task for it. */
     const byPlugin = (w: World, sp: Turn, issueId: string, patch: Record<string, unknown>) =>
-      buildHostServices(ctx.db, randomUUID(), "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues
+      buildHostServices(ctx.db, randomUUID(), "paperclip.gateway", createPluginEventBus()).issues
         .update({ issueId, companyId: w.companyId, patch: { ...patch, actorAgentId: w.SP, actorRunId: sp.runId } } as never);
     /** He puts a request of SP's into a queue of his own, and takes it out there. */
     const outOfQueue = async (w: World, sourceKind: string, sourceId: string, reason?: string) => {
@@ -4629,7 +4631,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   }, 60_000);
 
   /** The host that a plugin calls, as the server gives it one. */
-  const pluginHost = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never);
+  const pluginHost = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", createPluginEventBus());
   /** Another run of X's, on this task. */
   async function anotherRun(w: World, issueId: string) {
     const runId = randomUUID();
@@ -4692,9 +4694,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     return { endpoint: endpoint!, conversation: conversation!, principal: principal! };
   }
   /** P's press of Stop on X's session in Slack, as the webhook saves it, and the server's own handling of it. */
-  async function slackSession(w: World, issueId: string, cancelRun?: () => Promise<never>) {
+  async function slackSession(w: World, issueId: string) {
     const { endpoint, conversation, principal } = await connectedChat(w, "slack", issueId);
-    const handle = () => chatChannelService(ctx.db, { heartbeat: cancelRun ? { cancelRun } : heartbeatService(ctx.db), scheduleDeferredWork: () => {} } as never).processPendingSlackSessionStops();
+    const handle = () => chatChannelService(ctx.db, { heartbeat: heartbeatService(ctx.db) }).processPendingSlackSessionStops();
     const press = async (target: { id: string; kind: "run" | "wakeup" }) => {
       const now = new Date();
       await ctx.db.insert(chatActions).values({ companyId: w.companyId, endpointId: endpoint.id, conversationId: conversation.id, principalId: principal.id, kind: "slack_session_stop",
@@ -4704,13 +4706,22 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     };
     return { handle, press };
   }
+  /** Until the step is over, the database does not save this run as cancelled, so the server can't end it. */
+  async function cannotBeEnded({ afterwards }: Setup, runId: string) {
+    const name = `not_ended_${randomUUID().replaceAll("-", "")}`;
+    await ctx.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin raise exception 'made-up fault: the run is not saved'; end $$`));
+    await ctx.db.execute(sql.raw(`create trigger ${name} before update on heartbeat_runs for each row
+      when (new.id = '${runId}' and new.status = 'cancelled') execute function ${name}()`));
+    afterwards(() => ctx.db.execute(sql.raw(`drop trigger ${name} on heartbeat_runs; drop function ${name}()`)));
+  }
   /** P presses Stop on X's session in Slack. */
-  async function slackStop(w: World, issueId: string, runId: string, cancelRun?: () => Promise<never>) {
-    const { press } = await slackSession(w, issueId, cancelRun);
+  async function slackStop(w: World, issueId: string, runId: string, ends = true) {
+    const { press } = await slackSession(w, issueId);
     await ctx.db.update(issues).set({ executionRunId: runId, assigneeAgentId: w.X }).where(eq(issues.id, issueId));
     return async () => {
       await press({ id: runId, kind: "run" });
-      expect([await activityFor(w, "chat.stop_requested"), await activityFor(w, "chat.slack_session_stopped")].map(rows => rows.map(row => row.actorId))).toEqual([[w.P], cancelRun ? [] : [w.P]]);
+      expect([await activityFor(w, "chat.stop_requested"), await activityFor(w, "chat.slack_session_stopped")].map(rows => rows.map(row => row.actorId))).toEqual([[w.P], ends ? [w.P] : []]);
+      expect((await runOf(runId))?.status).toBe(ends ? "cancelled" : "running");
     };
   }
   /** The same on work that the server has taken up and has no run for yet, and once more when the run is there. */
@@ -4805,8 +4816,11 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       return () => post(`/heartbeat-runs/${runId}/cancel`);
     }],
     ["presses Stop on the task's session in Slack", async ({ w, id }) => slackStop(w, id, await anotherRun(w, id))],
-    // Fixture: the worker that has to end the run can't be reached yet.
-    ["presses Stop in Slack while the run can't be ended yet", async ({ w, id }) => slackStop(w, id, await anotherRun(w, id), async () => { throw new Error("The worker does not answer"); })],
+    ["presses Stop in Slack while the run can't be ended yet", async setup => {
+      const { w, id } = setup, runId = await anotherRun(w, id);
+      await cannotBeEnded(setup, runId);
+      return slackStop(w, id, runId, false);
+    }],
     ["presses Stop in Slack on the run that asked, on another task", ({ w }) => slackStop(w, w.work, w.xRun)],
     ["presses Stop in Slack on work that has just been taken up", async ({ w, id }) => (await slackStopOfNewWork(w, id)).press],
     ["writes /stop in the connected chat of the task", async ({ w, id }) => { await anotherRun(w, id); return writesStop(w, id); }],
@@ -5490,7 +5504,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   }, 120_000);
 
   it("A46: a plugin's Yes under P's name to a card that his agent raised on another task ends the turn's rights, as in the chat; one to another agent's card, or under another name, does not", async () => {
-    const plugin = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues;
+    const plugin = () => buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", createPluginEventBus()).issues;
     const LIMITED = [403, "origin_limited_credential"];
     const ways: Record<string, [(w: World) => { agent: string; name: string }, unknown]> = {
       "his agent's card": [w => ({ agent: w.SP, name: w.P }), { card: LIMITED, approval: LIMITED }],
@@ -5526,10 +5540,10 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         await commitToolActionReview(ctx.db, { companyId: w.companyId, actionRequestId: await toolReview(w, sp.runId), decision: "rejected",
           reason: "Accept the cards first.", actor: { userId: w.P } });
       } else if (way.endsWith("on the chat")) {
-        await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never).issues
+        await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", createPluginEventBus()).issues
           .update({ issueId: w.pChat, companyId: w.companyId, patch: { priority: "high", ...(way.includes("on its own") ? {} : { actorUserId: w.P }) } } as never);
       } else {
-        await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", { forPlugin: () => ({ emit: async () => ({ errors: [] }) }) } as never)
+        await buildHostServices(ctx.db, "plugin-record-id", "paperclip.gateway", createPluginEventBus())
           .approvals.decide({ companyId: w.companyId, approvalId: decided.approval.id, action: "reject", decisionNote: "Accept the cards.", actorUserId: w.P } as never);
       }
       outcomes[way] = await answersNow(w, sp.http, asked);

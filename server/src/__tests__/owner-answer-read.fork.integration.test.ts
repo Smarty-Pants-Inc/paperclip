@@ -15,6 +15,7 @@ import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { testSignIn } from "./helpers/test-sign-in.fork.js";
 
 describeEmbeddedPostgres("primary agent answers require the person's own read", () => {
   const ctx = useEmbeddedPostgres("owner-answer-read-");
@@ -258,10 +259,12 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
   const cloudManaged = () => vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", CLOUD_TOKEN);
   const leftoverAdminRow = (userId: string) => ctx.db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
   const adminRows = (userId: string) => ctx.db.select().from(instanceUserRoles).where(eq(instanceUserRoles.userId, userId));
-  /** The person's own read through the real sign-in of a cloud workspace. */
+  /** The person's own read through the real sign-in of a cloud workspace. The server's own browser sign-in stands behind it. */
   function cloudSignedIn(userId: string, path: string) {
     const app = express();
-    app.use(express.json(), actorMiddleware(ctx.db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    vi.stubEnv("BETTER_AUTH_SECRET", randomUUID());
+    const { resolveSession } = testSignIn(ctx.db, "https://workspace.example");
+    app.use(express.json(), actorMiddleware(ctx.db, { deploymentMode: "authenticated", resolveSession }));
     for (const factory of [approvalRoutes, issueRoutes]) app.use("/api", factory(ctx.db, {} as never));
     app.use(errorHandler);
     return request(app).get(path).set({ "x-paperclip-cloud-tenant-token": CLOUD_TOKEN, "x-paperclip-cloud-user-id": userId,
