@@ -106,7 +106,7 @@ export function leftOutMessagesNote(continuation: ExecutionContinuationEnvelope,
  * (allInOneTurn). From then on a turn doesn't show the same cuts again. It brings some whole, the oldest first, and says how
  * many wait (someWhole).
  *
- * Each turn is done with the oldest one that waits, so they come to an end, whatever the next wakes bring. Null when the
+ * Each turn is done with the next one that waits, so they come to an end, whatever the next wakes bring. Null when the
  * turn has no room for a message at all.
  */
 type Bound = { issueId: string; wakeCommentIds: ReadonlySet<string>; requestIds: ReadonlySet<string>;
@@ -151,18 +151,21 @@ function allInOneTurn(messages: DeltaMessage[], input: Bound): { messages: Delta
 
 /**
  * Some of the messages whole; the others wait. First what the turn is for: the wake's own messages and the current request.
- * Then those that have waited: the ones that their sender took back, cut, because their note is what counts, and the others,
- * the oldest first. The turn's own are cut when they leave no room for the oldest one. When it has no room even so, it comes
- * cut, and if an earlier turn has shown it cut, that is the last time: this turn says to read it.
+ * Then those that have waited: what an earlier turn was for and could only show cut, the ones that their sender took back,
+ * cut, because their note is what counts, and the others, the oldest first. The turn's own are cut when they leave no room
+ * for the first of these. When it has no room even so, it comes cut, and if an earlier turn has shown it cut, that is the
+ * last time: this turn says to read it.
  */
 function someWhole(messages: DeltaMessage[], input: Bound): string | null {
   const [long, short] = DELTA_CUT_MAX_CHARS;
   const cut = (message: DeltaMessage, maxChars: number) => cutMessage(message, maxChars, input.issueId);
-  const isOwn = (message: DeltaMessage) => input.wakeCommentIds.has(message.id) || input.requestIds.has(message.id);
+  const isFor = (message: DeltaMessage) => input.wakeCommentIds.has(message.id) || input.requestIds.has(message.id);
+  // The current request can be the same one over many wakes. Once it was shown cut, it is the next to be done with.
+  const isOwn = (message: DeltaMessage) => isFor(message) && !input.shownCutBefore(message);
   const { isAgain } = input;
-  const rank = (message: DeltaMessage) => isAgain(message) ? 2 : isTakenBack(message) ? 0 : 1;
+  const rank = (message: DeltaMessage) => isFor(message) ? 0 : isAgain(message) ? 3 : isTakenBack(message) ? 1 : 2;
   const own = messages.filter(isOwn).reverse(), waited = messages.filter((message) => !isOwn(message)).sort((one, other) => rank(one) - rank(other));
-  const oldest = waited.find((message) => !isAgain(message));
+  const next = waited.find((message) => !isAgain(message));
   const asCarried = (message: DeltaMessage) => isTakenBack(message) ? cut(message, short) : input.followsWhole(message) ? message : cut(message, long);
   const turn = (entries: DeltaMessage[], settled: DeltaMessage[] = []) => {
     const carried = new Map(entries.map((message) => [message.id, message]));
@@ -182,14 +185,14 @@ function someWhole(messages: DeltaMessage[], input: Bound): string | null {
   const rest = waited.map(asCarried), ownCut = own.map((message) => cut(message, short));
   for (const first of [own, own.map((message) => cut(message, long)), ownCut]) {
     const entries = fill([...first, ...rest]), ids = new Set(entries.map(({ id }) => id));
-    if (own.every(({ id }) => ids.has(id)) && (!oldest || ids.has(oldest.id))) return turn(entries);
+    if (own.every(({ id }) => ids.has(id)) && (!next || ids.has(next.id))) return turn(entries);
   }
-  if (oldest) {
-    const alone = turn([...ownCut, asCarried(oldest)]);
+  if (next) {
+    const alone = turn([...ownCut, asCarried(next)]);
     if (commandBytes(alone) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES) return alone;
   }
-  const entries = fill([...ownCut, ...(oldest ? [cut(oldest, short)] : []), ...rest.filter(({ id }) => id !== oldest?.id)]);
-  return entries.length ? turn(entries, oldest && input.followsWhole(oldest) && input.shownCutBefore(oldest) ? [oldest] : []) : null;
+  const entries = fill([...ownCut, ...(next ? [cut(next, short)] : []), ...rest.filter(({ id }) => id !== next?.id)]);
+  return entries.length ? turn(entries, next && input.followsWhole(next) && input.shownCutBefore(next) ? [next] : []) : null;
 }
 
 /** Fork: what a turn says of messages that it shows cut once more and that no turn brings whole. */
