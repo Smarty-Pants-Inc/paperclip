@@ -23,7 +23,8 @@ export function savedStopReceipt() {
 
 type Capture = Awaited<ReturnType<typeof saveRemoteWorkspace>>;
 
-export async function recordRemoteRecovery(db: Db, input: WorkspaceRecoverySourceIdentity, source: Source, saved: Capture) {
+/** `conversation`: what became of the copy that this save took along, for the pass that publishes it. That can be another server's. */
+export async function recordRemoteRecovery(db: Db, input: WorkspaceRecoverySourceIdentity, source: Source, saved: Capture, conversation?: object) {
   const { lease, remoteReference: ref } = source;
   const [existing] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.heartbeatRunId, input.runId),
@@ -38,7 +39,7 @@ export async function recordRemoteRecovery(db: Db, input: WorkspaceRecoverySourc
     phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: {
       recoveryActionId: input.actionId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId,
       snapshotId: saved.snapshotId, generation: saved.generation, sha256: saved.sha256,
-      storage: "remote_workspace", epoch: ref!.epoch,
+      storage: "remote_workspace", epoch: ref!.epoch, ...conversation,
     } }).returning({ id: workspaceOperations.id });
   return operation!.id;
 }
@@ -46,7 +47,7 @@ export async function recordRemoteRecovery(db: Db, input: WorkspaceRecoverySourc
 /** Commit the handoff before dispatch. An older worker sees a normal evidence
  * wait due only at expiry, not another export or an agent-stop rearm. */
 export async function bookSavedStop(db: Db, input: WorkspaceRecoverySourceIdentity, current: SystemRecoveryState,
-  source: Source, lease: Source["lease"], token: string, capture: Capture, proof: SavedStop["proof"]) {
+  source: Source, lease: Source["lease"], token: string, capture: Capture, proof: SavedStop["proof"], conversation?: object) {
   const intent = readStopOnlyCleanup(lease);
   if (!intent) throw new SystemRecoveryFailure("snapshot_verification_failed", "service_required");
   const now = Date.now();
@@ -55,7 +56,7 @@ export async function bookSavedStop(db: Db, input: WorkspaceRecoverySourceIdenti
   });
   const until = Math.min(wait.deadlineAt!, now + 5 * 60_000);
   return writeEnvironmentCleanup(db, async tx => {
-    const operationId = await recordRemoteRecovery(tx, input, source, capture);
+    const operationId = await recordRemoteRecovery(tx, input, source, capture, conversation);
     const next: SystemRecoveryState = { ...wait, phase: "reconcile_effects", state: "awaiting_evidence",
       nextAttemptAt: until, deadlineAt: until, savedStop: { leaseId: lease.id, requestId: intent.requestId, operationId, proof },
       preservationOperationIds: [...new Set([...current.preservationOperationIds, operationId])] };

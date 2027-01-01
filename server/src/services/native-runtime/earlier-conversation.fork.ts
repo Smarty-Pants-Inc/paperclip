@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, nativeHarnessBackups, workspaceOperations, type Db } from "@paperclipai/db";
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import type { AdapterExecutionTarget, AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { redactInvitationTokens } from "../../middleware/invitation-token-redaction.js";
@@ -21,8 +21,10 @@ import { sandboxRunnersEndedByNewBoot } from "./sandbox-runner-port-holders.js";
 import { CONVERSATION_BYTE_LIMIT as LIMIT, CONVERSATION_FILE_LIMIT, SESSION_HEAD_LIMIT as HEAD,
   placeEarlierConversation, removeEarlierConversation } from "./earlier-conversation-files.fork.js";
 
-// The optional proof, read, masking and storage share this budget, not one timeout each.
-const BUDGET = 4_000;
+// A start waits this long for the file, never longer. What isn't there by then may still come while the agent works.
+const BUDGET = 4_000, LATE_BUDGET = 120_000;
+// The optional proof, read, masking and storage share this budget, not one timeout each. They run beside the save of the folder.
+const KEEP_BUDGET = 20_000;
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 type Run = typeof heartbeatRuns.$inferSelect;
 type Scope = Pick<Run, "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "id" | "responsibleUserId">;
@@ -32,6 +34,9 @@ const scopeOf = (run: Scope) => digest(JSON.stringify([
 ]));
 const standard = (companyId: string, executionPolicy: unknown) =>
   resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy } }).kind === "standard";
+
+/** How a run ends without an answer. A person's Stop that the agent's computer didn't survive leaves it "cancelled". */
+const GIVEN_UP = ["failed", "interrupted", "timed_out", "cancelled"];
 
 type Checkpoint = { providerSessionId?: string; identity?: Record<string, unknown> };
 function conversationId(run: Scope, checkpoint: Checkpoint | null | undefined) {
@@ -198,9 +203,9 @@ type Receipt = { earlierConversation: Outcome; conversationObject?: Conversation
 export async function keepEarlierConversation(db: Db, run: Run, runner: CommandManagedRuntimeRunner, cwd: string, proved: boolean): Promise<Receipt> {
   const { companyId, id: runId, nativeSessionId: session, runnerInstanceId: instance, nativeIssueId: issueId } = run;
   if (!session || !issueId || !instance || !run.responsibleUserId || run.runtimeMode !== "native" || run.driverKind !== "pi_rpc"
-    || !["failed", "interrupted", "timed_out"].includes(run.status)) return { earlierConversation: "ineligible" };
+    || !GIVEN_UP.includes(run.status)) return { earlierConversation: "ineligible" };
   if (run.resultJson?.[RUN_CONTENT_DELETED_MARKER] || run.resultJson?.[RUN_ANSWER_COPIES_DELETED_MARKER]) return { earlierConversation: "deleted" };
-  const signal = AbortSignal.timeout(BUDGET), until = Date.now() + BUDGET;
+  const signal = AbortSignal.timeout(KEEP_BUDGET), until = Date.now() + KEEP_BUDGET;
   const bounded: CommandManagedRuntimeRunner = { execute: async command => {
     signal.throwIfAborted();
     return runner.execute({ ...command, timeoutMs: Math.max(1, until - Date.now()) });
@@ -208,7 +213,8 @@ export async function keepEarlierConversation(db: Db, run: Run, runner: CommandM
   const capture = async (): Promise<Receipt> => {
     const { lastTurnEvent } = await import("./last-saved-turn.fork.js");
     const [cut] = await db.select({ turn: lastTurnEvent }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-    if (cut?.turn !== "turn.started" || !standard(companyId, run.contextSnapshot?.executionPolicy)) return { earlierConversation: "ineligible" };
+    // A turn can also have ended, and its computer was lost before anybody saved it.
+    if (!cut?.turn || !standard(companyId, run.contextSnapshot?.executionPolicy)) return { earlierConversation: "ineligible" };
     if (await conversationHoldsDeletedContent(db, run)) return { earlierConversation: "deleted" };
     const providerSessionId = conversationId(run, run.runnerProfileJson?.sessionCheckpoint as Checkpoint | undefined);
     if (!providerSessionId) return { earlierConversation: "mismatch" };
@@ -248,6 +254,14 @@ export async function keepEarlierConversation(db: Db, run: Run, runner: CommandM
     new Promise<Receipt>(resolve => signal.addEventListener("abort", () => resolve({ earlierConversation: "timeout" }), { once: true }))]);
 }
 
+/** The same receipt, noted with the saved folder while the sandbox's own stop was still to be confirmed. A deletion since then shows in it. */
+export async function keptWithSave(db: Db, run: { companyId: string; id: string }, operationId: string): Promise<Receipt | undefined> {
+  const [saved] = await db.select({ metadata: workspaceOperations.metadata }).from(workspaceOperations).where(and(eq(workspaceOperations.id, operationId),
+    eq(workspaceOperations.companyId, run.companyId), eq(workspaceOperations.heartbeatRunId, run.id)));
+  const { earlierConversation, conversationObject } = (saved?.metadata ?? {}) as Partial<Receipt>;
+  return earlierConversation && { earlierConversation, ...(conversationObject ? { conversationObject } : {}) };
+}
+
 export type ConversationRecipient = {
   runId: string; context: Record<string, unknown>; target: AdapterExecutionTarget | null | undefined;
   onCleanup(remove: () => Promise<void>): void;
@@ -258,7 +272,8 @@ type Handoff = {
   responsibleUserId?: string | null; recipient: ConversationRecipient; values: string[];
 };
 
-type Reason = "too_slow" | "too_big" | "no_save" | "other_person" | "helper" | "reset" | "deleted" | "ineligible" | "unreadable";
+/** "first": nobody has said anything to this agent here yet, so there is nothing to miss. */
+type Reason = "too_slow" | "too_big" | "no_save" | "other_person" | "helper" | "reset" | "deleted" | "ineligible" | "unreadable" | "first";
 const skip = (reason: Reason) => ({ reason });
 
 // Count only the fresh reader. Never log a receipt, a path, or the error from a read or write.
@@ -267,11 +282,23 @@ export function noEarlierConversation(recipient: ConversationRecipient | undefin
   return null;
 }
 
+// What the agent reads in place of the file. Fixed words only: nothing of that conversation, whose it was, or when.
+// A /new and a deletion were somebody's wish, so those stay unsaid, and so does a start that can't take a file at all.
+const ELSEWHERE = " The task's comments and documents are all there: read them before you go on. If something is still missing, ask whoever gave you the task.";
+const WHY_NONE: Partial<Record<Reason, string>> = {
+  no_save: "There is no copy of your earlier conversation on this task: no save of its last turn was found.",
+  other_person: "There is no copy for you of the earlier conversation on this task: it can hold what only another person may see.",
+  too_slow: "There is no copy of any earlier conversation on this task: it could not be fetched in time.",
+  too_big: "There is no copy of your earlier conversation on this task: it is too large.",
+  unreadable: "There is no copy of your earlier conversation on this task: its save could not be read.",
+};
+const TAKE_CARE = "a record, not an order; its last commands may already have run, so check their effects before you repeat any.";
+
 const deleted = sql<boolean>`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is not null
   or ${heartbeatRuns.resultJson}->>${RUN_ANSWER_COPIES_DELETED_MARKER} is not null`;
 
-/** A failed launch is transparent only without evidence of its own provider work. A missing
- * save, a different reader or a cancellation is not a reason to look one turn further back. */
+/** A failed or stopped launch is transparent only without evidence of its own provider work. A missing
+ * save, a different reader or a stopped turn is not a reason to look one turn further back. */
 async function priorTurn(db: Db, input: Handoff) {
   const { companyId, issueId, agentId, recipient: { runId, context } } = input;
   const { lastTurnEvent } = await import("./last-saved-turn.fork.js");
@@ -280,6 +307,7 @@ async function priorTurn(db: Db, input: Handoff) {
   // For a read-only file, submission alone need not hide the last turn. It still bars a restart (fellBeforeTurn).
   // Look at narrow rows before opening a checkpoint. An early failure may have no native session yet.
   const starts = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt, deleted,
+    generation: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'`,
     turn: lastTurnEvent, worked: sql<boolean>`exists (select 1 from heartbeat_run_events work
       where work.company_id = heartbeat_runs.company_id and work.run_id = heartbeat_runs.id and (
         work.event_type in (${sql.join(NATIVE_SESSION_PROVIDER_EVENT_TYPES.map(type => sql`${type}`), sql`, `)}, 'turn.accepted', 'turn.steer')
@@ -287,9 +315,14 @@ async function priorTurn(db: Db, input: Handoff) {
     .from(heartbeatRuns).where(and(scope, or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.issueId, issueId)))))
     .orderBy(desc(heartbeatRuns.startedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   const at = starts.findIndex(start => start.turn !== null || start.worked || start.deleted || start.createdAt >= input.before
-    || !["failed", "interrupted", "timed_out"].includes(start.status));
+    || !GIVEN_UP.includes(start.status));
+  const last = starts[at];
+  if (!last) return skip(starts.length < NATIVE_RESUME_CANDIDATE_WINDOW ? "first" : "no_save");
+  // Before every reason that is said: what somebody put behind them or had deleted stays unmentioned.
+  if (last.deleted) return skip("deleted");
+  if (input.after && last.createdAt <= input.after
+    || input.generation !== null && last.generation !== String(input.generation)) return skip("reset");
   // A retry can name one of those fallen starts, never an unrelated run or an older turn.
-  if (at < 0) return skip("no_save");
   if (context.previousRunId != null && !starts.slice(0, at + 1).some(start => start.id === context.previousRunId)) return skip("ineligible");
   const [prior] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     status: heartbeatRuns.status, turn: lastTurnEvent, finishedAt: heartbeatRuns.finishedAt, runnerInstanceId: heartbeatRuns.runnerInstanceId,
@@ -297,13 +330,10 @@ async function priorTurn(db: Db, input: Handoff) {
     policy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
     checkpoint: sql<Checkpoint>`jsonb_build_object('identity', ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,identity}',
       'providerSessionId', ${heartbeatRuns.runnerProfileJson}#>'{sessionCheckpoint,providerSessionId}')`,
-    nativeIssueId: heartbeatRuns.nativeIssueId, nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId,
-    deleted, generation: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'` })
-    .from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.id, starts[at]!.id), eq(heartbeatRuns.nativeIssueId, issueId)));
+    nativeIssueId: heartbeatRuns.nativeIssueId, nativeSessionId: heartbeatRuns.nativeSessionId, responsibleUserId: heartbeatRuns.responsibleUserId, deleted })
+    .from(heartbeatRuns).where(and(scope, eq(heartbeatRuns.id, last.id), eq(heartbeatRuns.nativeIssueId, issueId)));
   if (!prior || prior.createdAt >= input.before) return skip("no_save");
   if (prior.deleted) return skip("deleted");
-  if (input.after && prior.createdAt <= input.after
-    || input.generation !== null && prior.generation !== String(input.generation)) return skip("reset");
   if (!prior.responsibleUserId || prior.responsibleUserId !== input.responsibleUserId) return skip("other_person");
   if (!prior.nativeSessionId || prior.runtimeMode !== "native" || prior.driver !== "pi_rpc" || !standard(companyId, prior.policy)) return skip("ineligible");
   // A message that joined in the middle changes whom a turn works for. The file asks what a resume of the same conversation asks.
@@ -311,7 +341,7 @@ async function priorTurn(db: Db, input: Handoff) {
   if (!await sessionWordsMayReach(db, { companyId, agentId, nativeSessionId: prior.nativeSessionId, responsibleUserId: prior.responsibleUserId }))
     return skip("other_person");
   if (prior.status === "succeeded") return prior.finishedAt && prior.turn === "turn.completed" ? prior : skip("no_save");
-  return ["failed", "interrupted", "timed_out"].includes(prior.status) && prior.turn === "turn.started" ? prior : skip("no_save");
+  return GIVEN_UP.includes(prior.status) && prior.turn ? prior : skip("no_save");
 }
 
 async function readCut(db: Db, prior: Scope, signal: AbortSignal) {
@@ -347,11 +377,11 @@ async function readCut(db: Db, prior: Scope, signal: AbortSignal) {
 type Prior = Exclude<Awaited<ReturnType<typeof priorTurn>>, { reason: Reason }>;
 async function readAnswered(db: Db, input: Handoff, prior: Prior, signal: AbortSignal, pause: Pause) {
   const { companyId, issueId } = input, providerSessionId = conversationId(prior, prior.checkpoint);
-  if (!providerSessionId || !prior.runnerInstanceId) return skip("unreadable");
   const current = () => db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
     eq(nativeHarnessBackups.issueId, issueId), eq(nativeHarnessBackups.runId, prior.id), eq(nativeHarnessBackups.status, "current"))).limit(2);
   const [backup, another] = await current();
   if (!backup || another) return skip("no_save");
+  if (!providerSessionId || !prior.runnerInstanceId) return skip("unreadable");
   const { readSavedConversation } = await import("./native-harness-session-export.js");
   const raw = await readSavedConversation({ backup, runner: { ...prior, issueId, runId: prior.id }, providerSessionId,
     storage: getStorageService(), cipher: createLocalEncryptedCipher("read"), signal, headBytes: HEAD, tailBytes: TAIL });
@@ -392,15 +422,21 @@ async function refusal(db: Db, input: Handoff, prior: Scope) {
   return await conversationHoldsDeletedContent(db, prior) ? skip("deleted") : null;
 }
 
-async function readEarlier(db: Db, input: Handoff, signal: AbortSignal, until: number) {
+/** Which turn this start may read, by the database alone. */
+async function admit(db: Db, input: Handoff) {
   const prior = await priorTurn(db, input);
-  if ("reason" in prior) return prior;
-  const denied = await refusal(db, input, prior);
-  if (denied) return denied;
-  signal.throwIfAborted();
-  const answered = prior.status === "succeeded";
-  const pause = maskingSlice(signal, until);
-  const copy = answered ? await readAnswered(db, input, prior, signal, pause) : await readCut(db, prior, signal);
+  return "reason" in prior ? prior : await refusal(db, input, prior) ?? prior;
+}
+
+async function readEarlier(db: Db, input: Handoff, prior: Prior, signal: AbortSignal, until: number) {
+  const pause = maskingSlice(signal, until), answered = prior.status === "succeeded";
+  let copy = answered ? await readAnswered(db, input, prior, signal, pause) : await readCut(db, prior, signal);
+  // A Stop ends the turn in good order, or the server does it afterwards. That one lies in the store, like an answered one:
+  // nobody had to open its computer again.
+  if (!answered && "reason" in copy && copy.reason !== "deleted") {
+    const stored = await readAnswered(db, input, prior, signal, pause);
+    if (!("reason" in stored) || stored.reason === "deleted" || copy.reason === "no_save") copy = stored;
+  }
   if ("reason" in copy) return copy;
   if (!copy.bytes.length) return skip("unreadable");
   if (copy.bytes.length > CONVERSATION_FILE_LIMIT) return skip("too_big");
@@ -418,49 +454,78 @@ async function readEarlier(db: Db, input: Handoff, signal: AbortSignal, until: n
   if (changed) return changed;
   signal.throwIfAborted();
   await noteConversationSource(db, prior, input.recipient.runId);
-  return { name: `${prior.id}.jsonl`, ...copy, answered, prior };
+  return { ...copy, answered };
 }
 
-/** A late read cannot place a file or log a second outcome after timeout. */
-async function deliver(db: Db, input: Handoff, signal: AbortSignal, until: number) {
-  const { recipient } = input, { target } = recipient;
-  if (!input.responsibleUserId) return skip("other_person");
-  if (target?.kind !== "remote" || target.transport !== "sandbox") return skip("ineligible");
-  if (target.runnerTask) return skip("helper");
-  const stage = target.conversationStage;
-  if (!target.runner || !stage) return skip("ineligible");
-  // A timed-out write can start late. It can only write inside this dispatch's stage.
-  const expired = new Promise<ReturnType<typeof skip>>(resolve => signal.addEventListener("abort", () => resolve(skip("too_slow")), { once: true }));
-  const copy = await Promise.race([readEarlier(db, input, signal, until), expired]);
-  if (signal.aborted || Date.now() >= until) return skip("too_slow");
+const fileName = (prior: Prior) => `${prior.id}.jsonl`;
+const isPlainPath = (file: string) => posix.isAbsolute(file) && file.length <= 1024 && !/[\u0000-\u001f\u007f]/u.test(file);
+
+/** Every wait ends with `signal`: the agent has read nothing yet, or works already. After a time-out or the end of the dispatch nothing stays behind. */
+async function lay(db: Db, input: Handoff, prior: Prior, target: AdapterSandboxExecutionTarget, stage: string,
+  { signal, until, revoke }: { signal: AbortSignal; until: number; revoke(remove: () => Promise<void>): void }) {
+  const copy = await readEarlier(db, input, prior, signal, until);
   if ("reason" in copy) return copy;
-  const { name, bytes, answered } = copy, sha = digest(bytes);
+  const { bytes, answered } = copy, name = fileName(prior), sha = digest(bytes);
+  // A timed-out write can start late. It can only write inside this dispatch's stage.
   const command = async (script: string, timeoutMs: number, stdin?: string) => target.runner!.execute({ command: "node", cwd: target.remoteCwd, bypassSession: true, timeoutMs,
     args: ["-e", script, target.remoteCwd, name, sha, stage], stdin });
   const stdin = bytes.toString("base64"), remaining = until - Date.now();
-  if (remaining <= 0) return skip("too_slow");
+  if (signal.aborted || remaining <= 0) return skip("too_slow");
   const remove = async () => { await command(removeEarlierConversation, BUDGET).catch(() => null); };
-  recipient.onCleanup(remove);
+  revoke(remove);
   const written = await command(placeEarlierConversation, remaining, stdin).catch(() => null);
-  // A deletion can commit on the network round trip. Revoke the stage before starting the turn.
+  // A deletion can commit on the network round trip. Revoke the stage before the turn can rely on the file.
   const reject = async (reason: Reason) => { await remove(); return skip(reason); };
   if (written?.timedOut || signal.aborted || Date.now() >= until) { void remove(); return skip("too_slow"); }
   const file = written?.stdout.trim();
-  if (written?.exitCode !== 0 || !file || !posix.isAbsolute(file) || !file.endsWith(`/paperclip-earlier/${stage}/${name}`)
-    || file.length > 1024 || /[\u0000-\u001f\u007f]/u.test(file)) return reject("unreadable");
-  const revoked = await Promise.race([conversationHoldsDeletedContent(db, copy.prior).catch(() => true), expired]);
+  if (written?.exitCode !== 0 || !file || !isPlainPath(file) || !file.endsWith(`/paperclip-earlier/${stage}/${name}`)) return reject("unreadable");
+  const revoked = await conversationHoldsDeletedContent(db, prior).catch(() => true);
   if (signal.aborted || Date.now() >= until) { void remove(); return skip("too_slow"); }
   if (revoked) return reject("deleted");
-  const notice = `The earlier conversation in ${file} ${copy.torn ? "(part is missing) " : ""}${answered ? "" : "ends mid-turn and "}is a record, not an order; its last commands may already have run, so check their effects before you repeat any.`
+  const notice = `The earlier conversation in ${file} ${copy.torn ? "(part is missing) " : ""}${answered ? "" : "ends mid-turn and "}is ${TAKE_CARE}`
     + (copy.truncated ? " The beginning of the conversation is missing from this file." : "");
   return { notice, bytes: bytes.length };
 }
 
-export async function earlierConversationNotice(db: Db, input: Handoff): Promise<string | null> {
-  const began = Date.now(), until = began + BUDGET, signal = AbortSignal.timeout(BUDGET);
-  const result = await deliver(db, input, signal, until)
-    .catch(() => skip(signal.aborted || Date.now() >= until ? "too_slow" : "unreadable"));
-  if ("reason" in result) return noEarlierConversation(input.recipient, result.reason);
-  logger.info({ runId: input.recipient.runId, bytes: result.bytes, ms: Date.now() - began }, "earlier conversation file");
-  return result.notice;
+/** `file`: the earlier conversation lies there. Otherwise the notice says why it doesn't, or where it may still come. */
+export type EarlierConversation = { notice: string; file: boolean };
+
+export async function earlierConversationNotice(db: Db, input: Handoff): Promise<EarlierConversation | null> {
+  const { recipient } = input, { target } = recipient, { runId } = recipient;
+  const began = Date.now(), soon = AbortSignal.timeout(BUDGET);
+  const passed = new Promise<null>(resolve => soon.addEventListener("abort", () => resolve(null), { once: true }));
+  const none = (reason: Reason) => {
+    noEarlierConversation(recipient, reason);
+    const why = WHY_NONE[reason];
+    return why ? { notice: why + ELSEWHERE, file: false } : null;
+  };
+  if (target?.kind !== "remote" || target.transport !== "sandbox") return none("ineligible");
+  if (target.runnerTask) return none("helper");
+  const stage = target.conversationStage, folder = target.conversationFolder;
+  if (!target.runner || !stage) return none("ineligible");
+  // Until the database has named a turn, nobody knows whether there was an earlier conversation: an error there is only counted.
+  const prior = await Promise.race([admit(db, input).catch(() => undefined), passed]);
+  if (prior === undefined) return noEarlierConversation(recipient, "unreadable");
+  if (prior === null || soon.aborted) return none("too_slow");
+  if ("reason" in prior) return none(prior.reason);
+
+  const path = folder && isPlainPath(folder) && folder.endsWith(`/paperclip-earlier/${stage}`) ? posix.join(folder, fileName(prior)) : null;
+  const closed = new AbortController(), { signal } = closed, until = began + (path ? LATE_BUDGET : BUDGET);
+  const timer = setTimeout(() => closed.abort(), until - Date.now());
+  let remove = async () => {};
+  recipient.onCleanup(async () => { closed.abort(); await remove(); });
+  const laid = lay(db, input, prior, target, stage, { signal, until, revoke: next => { remove = next; } })
+    .catch(() => skip(signal.aborted || Date.now() >= until ? "too_slow" : "unreadable")).finally(() => clearTimeout(timer));
+  const count = (result: Awaited<typeof laid>, late = {}) => logger.info({ runId, ..."reason" in result ? { reason: result.reason }
+    : { bytes: result.bytes, ms: Date.now() - began }, ...late }, "earlier conversation file");
+  const result = await Promise.race([laid, passed]);
+  if (!result && path) {
+    void laid.then(result => count(result, { late: true }));
+    return { file: false, notice: `A copy of your earlier conversation on this task may still come, as ${path}: look there again in a minute or two. It is ${TAKE_CARE}`
+      + ` If it doesn't come, there is none.${ELSEWHERE}` };
+  }
+  if (!result) return none("too_slow");
+  if ("reason" in result) return none(result.reason);
+  count(result);
+  return { notice: result.notice, file: true };
 }

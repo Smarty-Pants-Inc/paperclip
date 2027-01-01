@@ -276,7 +276,7 @@ export async function buildNativeSessionHandoff(input: {
   // of a person's text: both registries of the issue's runs, read strictly, text only (provider-input-redaction.ts).
   const redacted = mask([...prioritized, ...earlier]);
   const lost = await lastTurnWasNotSaved(db, input), why = lost ? unsavedLastTurnHandoff(lost) : undefined; // Fork
-  const done = conversation ?? undefined; // Fork
+  const done = conversation?.notice; // Fork
   return renderNativeSessionHandoff({ why, done, issueId, generation: issue.conversationAgentId ? issue.generation : null,
     entries: redacted.slice(0, prioritized.length), omittedEntriesAtLeast, earlier: { entries: redacted.slice(prioritized.length),
       provisional: Number(recent.length > LIMIT),

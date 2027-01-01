@@ -12,7 +12,7 @@ export const conversationCopyKey = (run: { companyId: string; id: string }) => `
 const keySql = sql`${heartbeatRuns.companyId}::text || ${`/${FOLDER}/`}::text || ${heartbeatRuns.id}::text`;
 /** Only such a run is ever copied (keepEarlierConversation). */
 const mayHaveCopySql = sql`${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.driverKind} = 'pi_rpc' and ${heartbeatRuns.nativeSessionId} is not null
-  and ${heartbeatRuns.status} in ('running', 'failed', 'interrupted', 'timed_out')`;
+  and ${heartbeatRuns.status} in ('running', 'failed', 'interrupted', 'timed_out', 'cancelled')`;
 
 /** For the queue of a deleted company: company, kind, log store, key. */
 export const companyConversationCopiesSql = (companyId: string) => sql`select ${heartbeatRuns.companyId}, 'saved_response', null, ${keySql} from ${heartbeatRuns}

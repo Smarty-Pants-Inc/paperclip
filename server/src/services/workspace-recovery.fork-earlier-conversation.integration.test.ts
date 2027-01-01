@@ -32,6 +32,7 @@ import { recoverRetainedWorkspace } from "./workspace-recovery.js";
 
 const targets = new Map<string, AdapterSandboxExecutionTarget>();
 const notice = "The earlier conversation in ";
+const noCopy = /There is no copy .*earlier conversation on this task: (.+?)\. The task's comments and documents are all there.*ask whoever gave you the task\./;
 const fileEvent = "earlier conversation file";
 const token = 'old-"quoted"-secret', env = "environment-value-known-only-to-the-old-turn";
 const hash = (id: string) => createHash("sha256").update(id).digest("hex");
@@ -64,7 +65,7 @@ describe("a fresh conversation after retained workspace recovery", () => {
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "succeeded")));
 
   async function cut(fault = "", earlier = 0) {
-    const f = await seed(), { runId, companyId, issueId } = f;
+    const f = await seed(), { runId, companyId, issueId } = f, stopped = fault.startsWith("stopped");
     const { agentId } = await run(runId), runnerInstanceId = randomUUID(), nativeSessionId = randomUUID(), thread = randomUUID();
     const scope = { companyId, issueId, agentId }, before = new Date(Date.now() - 5000);
     await db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId, driverKind: "pi_rpc", responsibleUserId: "board",
@@ -73,8 +74,10 @@ describe("a fresh conversation after retained workspace recovery", () => {
       })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
     await db.insert(heartbeatRunEvents).values([
       { companyId, agentId, runId, seq: 1, eventType: "turn.started" },
-      { companyId, agentId, runId, seq: 2, eventType: "turn.failed", payload: { error: { code: "notification_transport_failed" } } },
+      ...stopped ? fault === "stopped in order" ? [{ companyId, agentId, runId, seq: 2, eventType: "turn.cancelled" }] : []
+        : [{ companyId, agentId, runId, seq: 2, eventType: "turn.failed", payload: { error: { code: "notification_transport_failed" } } }],
     ]);
+    if (stopped) await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, runId));
     await createRunSecretRedactionRegistry(db).register(companyId, runId, token);
     await createRunOutputSecretStore(db).registerAll(companyId, runId, [env]);
     const id = hash(nativeSessionId), runner = join(f.remote, ".paperclip-runtime/paperclip-runner/sessions", id, "runner");
@@ -108,6 +111,13 @@ describe("a fresh conversation after retained workspace recovery", () => {
       execute: ({ command, args, cwd, env, stdin, timeoutMs }) => target.runner!.execute({ command, args, cwd, env, stdin, timeoutMs }),
     }] });
     if (fault === "deleted") await markEarlierTurns(companyId);
+    if (fault === "slow") {
+      const execute = target.runner!.execute.bind(target.runner);
+      vi.spyOn(target.runner!, "execute").mockImplementation(async input => {
+        if (input.args?.[1]?.includes("runner-state.json")) await new Promise(resolve => setTimeout(resolve, 5_000)); // test-budget:allow-sleep: longer than the four real seconds that the copy used to have
+        return execute(input);
+      });
+    }
     await recoverRetainedWorkspace({ ...f.input, environmentRuntime });
     // Restore the registry before the normal fresh handoff, which itself refuses unreadable masks.
     if (fault === "registry") await db.update(heartbeatRuns).set({ contextSnapshot: original }).where(eq(heartbeatRuns.id, runId));
@@ -125,13 +135,13 @@ describe("a fresh conversation after retained workspace recovery", () => {
     const { agentId } = await run(runId), nativeSessionId = randomUUID(), runnerInstanceId = randomUUID(), thread = randomUUID();
     const identity = { companyId, agentId, issueId, runId, sessionId: nativeSessionId };
     const startedAt = new Date(Date.now() - 5000);
-    await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, createdAt: startedAt, startedAt, driverKind: "pi_rpc",
+    await db.update(heartbeatRuns).set({ status: fault === "stopped" ? "cancelled" : "succeeded", errorCode: null, createdAt: startedAt, startedAt, driverKind: "pi_rpc",
       nativeSessionId, runnerInstanceId, responsibleUserId: "board", resultJson: fault === "deleted" ? { [RUN_CONTENT_DELETED_MARKER]: true } : {},
       contextSnapshot: { issueId, ...(fault === "policy" ? { executionPolicy: { trustPreset: "low_trust_review" } } : {}) },
       runnerProfileJson: { sessionCheckpoint: { providerSessionId: thread, identity: { ...identity,
         ...(fault === "agent" ? { agentId: randomUUID() } : {}), ...(fault === "company" ? { companyId: randomUUID() } : {}) } } },
     }).where(eq(heartbeatRuns.id, runId));
-    await db.insert(heartbeatRunEvents).values(["turn.started", fault === "cancelled" ? "turn.cancelled" : "turn.completed"]
+    await db.insert(heartbeatRunEvents).values(["turn.started", ["cancelled", "stopped"].includes(fault) ? "turn.cancelled" : "turn.completed"]
       .map((eventType, seq) => ({ companyId, agentId, runId, seq: seq + 1, eventType, sourceInstanceId: runnerInstanceId, sourceEventId: randomUUID() })));
     await createRunSecretRedactionRegistry(db).register(companyId, runId, token);
     await createRunOutputSecretStore(db).registerAll(companyId, runId, [env]);
@@ -184,8 +194,9 @@ describe("a fresh conversation after retained workspace recovery", () => {
     await mkdir(sandboxTmp, { recursive: true });
     const tmp = await realpath(sandboxTmp);
     const { clearEarlierConversations } = await import("./native-runtime/earlier-conversation-files.fork.js");
-    const conversationStage = execFileSync(process.execPath, ["-e", clearEarlierConversations, "--", remoteCwd], { env: { TMPDIR: tmp }, encoding: "utf8" });
-    const target: AdapterSandboxExecutionTarget = { ...f.target, remoteCwd, conversationStage, runner: {
+    const [conversationStage = "", conversationFolder] = execFileSync(process.execPath, ["-e", clearEarlierConversations, "--", remoteCwd],
+      { env: { TMPDIR: tmp }, encoding: "utf8" }).split("\n");
+    const target: AdapterSandboxExecutionTarget = { ...f.target, remoteCwd, conversationStage, conversationFolder, runner: {
       execute: command => f.target.runner!.execute({ ...command, env: { ...command.env, TMPDIR: tmp } }),
     } };
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: options.author ?? responsibleUserId,
@@ -316,7 +327,8 @@ describe("a fresh conversation after retained workspace recovery", () => {
       executionWorkspace: { baseCwd: f.host, cwd: f.host, source: "task_session", strategy: "project_primary", projectId: null,
         workspaceId: null, repoUrl: null, repoRef: null, branchName: null, worktreePath: null, warnings: [], created: false, branchCreatedByRuntime: false },
     });
-    expect(executionTarget).toMatchObject({ conversationStage: expect.stringMatching(/^stage-/) });
+    expect(executionTarget).toMatchObject({ conversationStage: expect.stringMatching(/^stage-[0-9a-f-]+$/),
+      conversationFolder: expect.stringMatching(/^\/.+\/paperclip-earlier\/stage-[0-9a-f-]+$/) });
     expect(atPreparation?.sort()).toEqual(["draft", expect.stringMatching(/^stage-/)]);
     await expect(stat(dir)).rejects.toMatchObject({ code: "ENOENT" });
     // Even a placement still waiting to start in the old dispatch cannot reopen its stage.
@@ -808,4 +820,151 @@ describe("a fresh conversation after retained workspace recovery", () => {
       expect(next.logs).toEqual([[{ runId: next.runId, reason }, fileEvent]]);
       await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
     });
+
+  // A Stop that the computer didn't survive, one that the agent still ended in order, and one whose conversation lies in the store.
+  it.each(["its computer was stopped", "the turn still ended", "it was saved"])("brings the turn that a person stopped: %s", async how => {
+    const f = how === "it was saved" ? await answered("stopped") : await cut(how === "the turn still ended" ? "stopped in order" : "stopped", 1);
+    if ("outcome" in f) expect(f.outcome).toBe("saved");
+    const next = await fresh(f, { elsewhere: true });
+    expect(next.prompt).toContain(next.file);
+    expect(next.prompt).toMatch(/ends mid-turn.*record, not an order.*may already have run/);
+    expect(next.prompt).not.toMatch(noCopy);
+    const text = await readFile(next.file, "utf8");
+    expect(text).toContain(how === "it was saved" ? "sent receipt indigo" : "sent receipt violet");
+    expect(text).not.toMatch(/old-|hidden-credential/);
+    expect(text).not.toContain(env);
+    await next.cleanup();
+  }, 30_000);
+
+  it("looks past a start that a person stopped before the agent heard anything", async () => {
+    const f = await answered(), { companyId, issueId, agentId } = f, startedAt = new Date(Date.now() - 1000);
+    await db.insert(heartbeatRuns).values({ companyId, issueId, agentId, nativeIssueId: issueId, runtimeMode: "native", driverKind: "pi_rpc",
+      nativeSessionId: randomUUID(), status: "cancelled", responsibleUserId: "board", createdAt: startedAt, startedAt, finishedAt: new Date() });
+    const next = await fresh(f);
+    expect(next.prompt).toContain(next.file);
+    await next.cleanup();
+  });
+
+  it.each(["reset", "deleted"])("keeps quiet about a stopped turn after it was put aside: %s", async why => {
+    const f = await cut("stopped", 1);
+    if (why === "deleted") await deleteContentOf(f.companyId, f.runId);
+    else {
+      const [boundary] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "board", body: "/new" }).returning();
+      await db.update(issues).set({ conversationBoundaryCommentId: boundary!.id }).where(eq(issues.id, f.issueId));
+    }
+    const next = await fresh(f);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: why }, fileEvent]]);
+    expect(next.prompt).not.toMatch(/earlier conversation/i);
+    await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 60_000);
+
+  it.each([["superseded", "no_save", "no save of its last turn was found"], ["digest", "unreadable", "its save could not be read"]])(
+    "says why there is no file, and whom to ask: %s", async (fault, reason, words) => {
+      const next = await fresh(await answered(fault));
+      expect(next.logs).toEqual([[{ runId: next.runId, reason }, fileEvent]]);
+      expect(noCopy.exec(next.prompt)?.[1]).toBe(words);
+    });
+
+  it.each([["missing", "no save of its last turn was found"], ["large", "it is too large"]])("says the same of a turn that was cut off: %s", async (fault, words) => {
+    const next = await fresh(await cut(fault));
+    expect(noCopy.exec(next.prompt)?.[1]).toBe(words);
+  });
+
+  it("says nothing of an earlier conversation to an agent that had none", async () => {
+    const f = await answered();
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId));
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.runId)); // a start that fell before its turn
+    await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "board", body: "Please check March.", createdAt: new Date(Date.now() - 1000) });
+    const next = await fresh(f);
+    expect(next.prompt).toContain("Please check March.");
+    expect(next.prompt).not.toMatch(/earlier conversation/i);
+    expect(next.logs).toEqual([[{ runId: next.runId, reason: "first" }, fileEvent]]);
+  });
+
+  it.each(["answered", "cut", "stopped"])("tells another person's turn only that there is no copy for it: %s", async kind => {
+    const f = kind === "answered" ? await answered() : await cut(kind === "stopped" ? "stopped" : "", 1);
+    await db.update(heartbeatRuns).set({ responsibleUserId: "ben-the-other" }).where(eq(heartbeatRuns.issueId, f.issueId));
+    const commands = vi.spyOn(f.target.runner!, "execute"), reads = vi.spyOn(getStorageService(), "getObject");
+    try {
+      const next = await fresh(f);
+      const sentence = next.prompt.split("\n").find(line => noCopy.test(line))!;
+      // Fixed words: the same whoever it was, whenever, and whatever was said.
+      expect(sentence).toBe("There is no copy for you of the earlier conversation on this task: it can hold what only another person may see. "
+        + "The task's comments and documents are all there: read them before you go on. If something is still missing, ask whoever gave you the task.");
+      expect(next.prompt).not.toMatch(/violet|indigo|previous 0|ben-the-other|paperclip-earlier/);
+      expect(next.prompt).not.toContain(f.runId);
+      // Nothing of it was even fetched, or sent to the computer.
+      expect(commands).not.toHaveBeenCalled();
+      expect(reads).not.toHaveBeenCalled();
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(next.logs).toEqual([[{ runId: next.runId, reason: "other_person" }, fileEvent]]);
+    } finally { commands.mockRestore(); reads.mockRestore(); }
+  }, 30_000);
+
+  it("keeps the copy of a cut turn from a computer that takes five seconds to answer", async () => {
+    const f = await cut("slow");
+    expect(f.outcome).toBe("saved");
+    const next = await fresh(f);
+    expect(next.prompt).toContain(next.file);
+    await next.cleanup();
+  }, 30_000);
+
+  /** The write of the file reaches the computer only when it is let go. */
+  function slowPlacement(f: Source) {
+    const runner = f.target.runner!, execute = runner.execute.bind(runner);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const spy = vi.spyOn(runner, "execute").mockImplementation(async input => {
+      if (input.stdin) await gate;
+      return execute(input);
+    });
+    return { release, restore: () => spy.mockRestore() };
+  }
+  const late = /A copy of your earlier conversation on this task may still come, as (\S+?): look there again/;
+  const outcomes = (info: { mock: { calls: unknown[][] } }, runId: string) => info.mock.calls.filter(([fields, message]) => message === fileEvent && (fields as { runId: string }).runId === runId);
+
+  it.each(["answered", "stopped"])("starts after four seconds, and the file comes while the agent works: %s", async kind => {
+    const f = kind === "answered" ? await answered() : await cut("stopped"), slow = slowPlacement(f);
+    try {
+      const began = Date.now(), next = await fresh(f);
+      expect(Date.now() - began).toBeLessThan(8_000);
+      expect(next.prompt).not.toContain(notice);
+      // The path that he is told is the one where it will lie.
+      expect(late.exec(next.prompt)?.[1]).toBe(next.file);
+      expect(next.prompt).toMatch(/record, not an order.*may already have run.*ask whoever gave you the task/);
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(next.logs).toEqual([]);
+      const info = vi.spyOn(logger, "info");
+      slow.release();
+      await expect.poll(() => outcomes(info, next.runId), { timeout: 10_000 }).toEqual([[{ runId: next.runId, bytes: expect.any(Number), ms: expect.any(Number), late: true }, fileEvent]]);
+      expect(await readFile(next.file, "utf8")).toContain(kind === "answered" ? "indigo" : "violet");
+      await next.cleanup();
+      await expect(readFile(next.file)).rejects.toMatchObject({ code: "ENOENT" });
+      info.mockRestore();
+    } finally { slow.restore(); }
+  }, 30_000);
+
+  it.each(["content deleted", "turn over", "another person joined"])("leaves no late file behind: %s", async what => {
+    const f = await answered(), store = getStorageService(), get = store.getObject.bind(store);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    // In two of the cases the save itself comes slowly, in the other only the write into the computer.
+    const slow = what === "another person joined" ? undefined : slowPlacement(f);
+    const reads = vi.spyOn(store, "getObject").mockImplementation(async (...args) => { if (!slow) await gate; return get(...args); });
+    try {
+      const next = await fresh(f), info = vi.spyOn(logger, "info");
+      expect(late.exec(next.prompt)?.[1]).toBe(next.file);
+      if (what === "content deleted") await db.update(heartbeatRuns).set({ resultJson: { [RUN_CONTENT_DELETED_MARKER]: new Date().toISOString() } }).where(eq(heartbeatRuns.id, f.runId));
+      if (what === "turn over") await next.cleanup();
+      if (what === "another person joined") {
+        const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: "ben-the-other", body: "Me too." }).returning();
+        await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ commentId: comment!.id })}::jsonb` }).where(eq(heartbeatRuns.id, next.runId));
+      }
+      slow?.release(); release();
+      const reason = { "content deleted": "deleted", "turn over": "too_slow", "another person joined": "other_person" }[what];
+      await expect.poll(() => outcomes(info, next.runId), { timeout: 10_000 }).toEqual([[{ runId: next.runId, reason, late: true }, fileEvent]]);
+      await expect.poll(() => readFile(next.file).then(() => "there", () => "gone"), { timeout: 5_000 }).toBe("gone");
+      info.mockRestore();
+    } finally { slow?.restore(); reads.mockRestore(); }
+  }, 30_000);
 });

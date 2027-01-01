@@ -67,10 +67,12 @@ async function sealPack(root: string, shared: string, previous?: string) {
 ${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { basename, dirname } = require("node:path");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
-const home = process.env.PAPERCLIP_PI_RUNTIME_DIR ? process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model" : process.env.CODEX_HOME + "/sessions/model", transcript = home + "/session.jsonl";
+const runtime = process.env.PAPERCLIP_PI_RUNTIME_DIR, asPi = runtime && existsSync(shared + "/as-pi");
+const home = runtime ? runtime + "/pi-sessions/" + (asPi ? basename(dirname(runtime)) : "model") : process.env.CODEX_HOME + "/sessions/model", transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
@@ -88,12 +90,22 @@ let thread = lines()[0]?.id, cut = false, atWork = false, stopping = false;
 setInterval(() => { if (atWork) appendFileSync(shared + "/at-work", Date.now() + "\\n"); }, 250).unref();
 // The child waits for its finish call's reply. While it waits, the model can call a tool in that same turn.
 let modelCall;
+// Pi has one name for its conversation, in its file and in every answer.
+const send = frame => process.stdout.write((asPi ? JSON.stringify(frame).replaceAll("codex-account-session", thread) : JSON.stringify(frame))
+  .replaceAll("codex-thread-1", thread) + "\\n");
+// Told of a file with an earlier conversation, it opens that in the same turn, before it answers. It waits a minute for one that is still to come.
+let told, toldUntil;
 createInterface({ input: child.stdout }).on("line", line => answer(JSON.parse(line)));
 function answer(frame) {
   if (lost && frame.result?.thread?.turns) frame.result.thread.turns = [{ id: lost, status: "failed",
     error: { code: "provider_turn_lost_on_restore", recoverable: true } }];
   // The program begins a turn for a new goal, also while one is running. Codex doesn't.
   if (frame.method === "turn/started" && frame.params.turn.id === "provider-goal-turn-1") return;
+  if (told && frame.method === "item/tool/call") {
+    if (!existsSync(told) && Date.now() < toldUntil) return setTimeout(() => answer(frame), 25);
+    log({ event: "opened", thread, text: existsSync(told) ? readFileSync(told, "utf8") : undefined });
+    told = undefined;
+  }
   if (frame.method === "item/tool/call" && existsSync(shared + "/hold-answer")) {
     if (existsSync(shared + "/call.json")) {
       renameSync(shared + "/call.json", shared + "/called.json");
@@ -111,14 +123,14 @@ function answer(frame) {
   if (cut && frame.method === "turn/completed") {
     frame.params.turn.status = cut;
     cut = false;
-    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+    send(frame);
     return;
   }
   // An endless turn says nothing more after its start, until it is told to stop.
   if (stopping && frame.method === "turn/completed") {
     atWork = stopping = false;
     frame.params.turn.status = "interrupted";
-    process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+    send(frame);
     return;
   }
   if (atWork && frame.method && frame.method !== "turn/started") return;
@@ -137,7 +149,7 @@ function answer(frame) {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
     appendFileSync(shared + "/answers", "answer\\n");
   }
-  process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+  send(frame);
 }
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
@@ -175,6 +187,8 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    told = asPi ? /\\/[\\w./-]*\\/paperclip-earlier\\/[\\w./-]+?\\.jsonl/.exec(text)?.[0] : undefined;
+    toldUntil = Date.now() + 60_000;
     atWork = existsSync(shared + "/endless");
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
@@ -249,8 +263,8 @@ function runnersOf(pid: number): number {
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean, cutOff: () => boolean, bootsAnew: () => boolean) {
-  const files = join(root, "files"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
-  await mkdir(files, { recursive: true });
+  const files = join(root, "files"), tmp = join(root, "tmp"), bootId = join(root, "boot-id"), kernelBootId = "/proc/sys/kernel/random/boot_id";
+  for (const folder of [files, tmp]) await mkdir(folder, { recursive: true });
   await writeFile(bootId, readFileSync(kernelBootId));
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
@@ -288,7 +302,7 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, freeze: (on: boolean) => freezeAll(pid, on), runners: () => runnersOf(pid), async stop() {
+  return { pid, tmp, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => { killAll(pid); if (bootsAnew()) writeFileSync(bootId, `${randomUUID()}\n`); }, freeze: (on: boolean) => freezeAll(pid, on), runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -355,7 +369,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_CODEX_PATH", options.codex ? join(pack, "codex") : "");
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
-  let made = 0;
+  let made = 0, ownTmp = false;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
@@ -432,7 +446,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
       `--wdns=${cwd ?? HOME}`, "--",
-      ...(provider.ordinaryUser ? ["setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
+      ...(provider.ordinaryUser ? ["setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] : []), command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...(ownTmp ? { TMPDIR: box.tmp } : {}), ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
@@ -612,7 +626,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   };
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer"; thread: string; text?: string; before?: number }) : [];
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "steer" | "opened"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
@@ -631,6 +645,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     /** The provider ends the next turn by itself, before its answer. Nobody asked it to stop. */
     cutNextTurn: (status: "interrupted" | "cancelled" = "interrupted") => writeFile(join(shared, "cut-next-turn"), status),
+    /** The model names and keeps its conversation as Pi itself does, and opens an earlier one that it is told of. Each box gets a temporary folder of its own. */
+    worksAsPi: () => { ownTmp = true; return writeFile(join(shared, "as-pi"), ""); },
+    /** What the model read in the earlier conversations that it was told of. */
+    opened: async () => (await model()).filter(e => e.event === "opened").map(e => e.text ?? null),
     waitForInput: () => writeFile(join(shared, "hold-answer"), ""),
     async calls(tool: string, args: Record<string, unknown>) {
       await writeFile(join(shared, "call.next"), JSON.stringify({ tool, arguments: args }));

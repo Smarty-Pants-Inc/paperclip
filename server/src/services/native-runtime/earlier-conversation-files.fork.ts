@@ -28,7 +28,7 @@ const stage = 'stage-' + require('node:crypto').randomUUID();
 try {
   if (!entry) fs.mkdirSync(dir,{mode:0o700});
   fs.mkdirSync(path.join(dir,stage),{mode:0o700});
-  process.stdout.write(stage);
+  process.stdout.write(stage + '\n' + path.join(dir,stage)); // its name, and where the agent will find it
 } catch { /* optional file unavailable */ }`;
 
 const conversationFile = temporaryDirectory + String.raw`

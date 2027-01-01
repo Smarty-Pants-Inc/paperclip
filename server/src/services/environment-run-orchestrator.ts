@@ -936,7 +936,7 @@ export function environmentRunOrchestrator(
       effectiveExecutionWorkspaceMode,
     } = input;
     let { lease, persistedExecutionWorkspace } = input;
-    let conversationStage: string | undefined;
+    let conversationStage: string | undefined, conversationFolder: string | undefined;
     const assertSandboxLease = () => {
       if (input.sandboxLeaseAcquisition && lease.providerLeaseId !== input.sandboxLeaseAcquisition.providerLeaseId) {
         throw remoteRecoveryLeaseMismatch("environment_resume", "provider_lease_id");
@@ -953,12 +953,12 @@ export function environmentRunOrchestrator(
       if (cleared.timedOut || cleared.exitCode !== 0) {
         throw new EnvironmentRunError("workspace_realization_failed", "Could not clear temporary conversations in the sandbox");
       }
-      conversationStage = cleared.stdout.trim();
+      [conversationStage, conversationFolder] = cleared.stdout.trim().split("\n");
     }
     const withAcquisitionReceipt = (target: AdapterExecutionTarget | null): AdapterExecutionTarget | null => {
       if (target?.kind !== "remote" || target.transport !== "sandbox") return target;
       assertSandboxLease();
-      return { ...target, conversationStage, sandboxLeaseAcquisition: input.sandboxLeaseAcquisition ?? target.sandboxLeaseAcquisition };
+      return { ...target, conversationStage, conversationFolder, sandboxLeaseAcquisition: input.sandboxLeaseAcquisition ?? target.sandboxLeaseAcquisition };
     };
     const remoteAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
     if (remoteAuthority && persistedExecutionWorkspace) {

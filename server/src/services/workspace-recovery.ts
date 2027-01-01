@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { sandboxRunnerLineageEnded } from "./native-runtime/sandbox-runner-port-holders.js";
-import { keepEarlierConversation } from "./native-runtime/earlier-conversation.fork.js";
+import { keepEarlierConversation, keptWithSave } from "./native-runtime/earlier-conversation.fork.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
@@ -438,7 +438,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             } else if (current!.nextAttemptAt !== deadline) await progress({ nextAttemptAt: deadline });
             return;
           }
-          if (booked.proof !== "needs_recapture") continue;
+          if (booked.proof !== "needs_recapture") {
+            conversation ??= await keptWithSave(db, { companyId: input.companyId, id: input.runId }, booked.operationId);
+            continue;
+          }
           // Keep the first snapshot as the parent, not as the recovery receipt.
           await progress({ state: "running", phase: "preserve_files", savedStop: undefined, nextAttemptAt: null, failure: null,
             preservationOperationIds: current!.preservationOperationIds.filter(id => id !== booked.operationId) });
@@ -541,7 +544,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{pendingCleanupLeaseExpiresAtMs}', ${JSON.stringify(Date.now() + 15 * 60_000)}::jsonb)` })
             .where(and(eq(environmentLeases.id, lease.id), sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${ownership.token}`));
         }).catch(() => undefined); }, 30_000);
-        let stopHandled = false;
+        let stopHandled = false, keeping: ReturnType<typeof keepEarlierConversation> | undefined;
         try {
           const opened = await input.environmentRuntime.resumeWorkspaceRecoveryLease({ source: input,
             leaseId: cleanupLease.id, environmentId: environment.id, ownership }).catch(error => {
@@ -572,7 +575,8 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           const proof = booked ? "after_stop" : ended ? "lineage_ended" : "needs_recapture";
           await progress({ phase: "preserve_files" });
           if (reopened.sources.length === 1 && reopened.run.driverKind === "pi_rpc") {
-            conversation = await keepEarlierConversation(db, reopened.run, target.runner, remoteCwd, mustProve)
+            // Beside the save, which takes longer as a rule. Before the sandbox stops again the copy is made or given up.
+            keeping = keepEarlierConversation(db, reopened.run, target.runner, remoteCwd, mustProve)
               .catch(() => ({ earlierConversation: "unreadable" as const }));
           }
           let operationId: string;
@@ -621,9 +625,10 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             }
             await ownership.assertHeld();
             if (remoteCapture) {
+              conversation = await keeping ?? conversation;
               clearInterval(keepalive); await renewal;
               const dispatch = { deadlineAt: performance.now() + 60_000 };
-              const { pending, next } = await bookSavedStop(db, input, current!, source, cleanupLease, ownership.token, saved, proof);
+              const { pending, next } = await bookSavedStop(db, input, current!, source, cleanupLease, ownership.token, saved, proof, conversation);
               current = next;
               stopHandled = true; // Cleanup owns any unanswered stop; never send a second one in finally.
               await ownership.assertHeld();
@@ -661,6 +666,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
             operationId = await preserveWorkspaceSnapshot({ ...input, leaseId: lease.id,
               providerLeaseId: lease.providerLeaseId!, target, assertHeld: ownership.assertHeld });
           }
+          conversation = await keeping ?? conversation;
           await progress({ preservationOperationIds: [...new Set([...current!.preservationOperationIds, operationId])] });
           clearInterval(keepalive); await renewal;
           await ownership.assertHeld();
@@ -671,6 +677,7 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
           if (!stopHandled) throw new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence");
         } finally {
           clearInterval(keepalive); await renewal;
+          await keeping; // It never fails, and none of its commands may reach the sandbox after the stop.
           if (!stopHandled) {
             // A lost resume/export reply retains the same stop-only obligation.
             // The maintenance worker must never turn it into destructive cleanup.

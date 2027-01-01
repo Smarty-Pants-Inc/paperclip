@@ -246,6 +246,8 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   readonly reusableLeaseConfigured?: boolean;
   /** Private temporary directory reserved during this dispatch's sandbox preparation. */
   readonly conversationStage?: string;
+  /** That directory's own path in the sandbox. */
+  readonly conversationFolder?: string;
   /** Host-observed provenance for this exact sandbox acquisition. */
   readonly sandboxLeaseAcquisition?: SandboxLeaseAcquisition | null;
   /** Host-only reads for a disconnected Runner. Provider availability is not lease authority. */
