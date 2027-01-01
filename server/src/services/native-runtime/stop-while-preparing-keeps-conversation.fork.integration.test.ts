@@ -1,27 +1,33 @@
 // Fork: a person's Stop while the start is still being prepared (its pack is unpacked, or it pauses between two tries of that)
 // leaves the task and its conversation as they were. Real Stop route, queue, worker, PostgreSQL, executor, Runner and tar. The
-// sandbox provider and the model are stand-ins.
+// sandbox provider and the model are stand-ins. So does a Pause, twice, before the run of her answer to a card has begun.
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, expect, vi } from "vitest";
-import { agents, authUsers, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions,
+import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueThreadInteractions,
   nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
+import { agentLifecycleDeliveryTask } from "../../modules/agent-lifecycle/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { getStorageService } from "../../storage/index.js";
 import { createStorageService } from "../../storage/service.js";
+import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
+import { startAgentLifecycle } from "../agent-lifecycle.js";
 import { startCrossProcessWork } from "../cross-process-work.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { deploymentNotifications } from "../deployment-notifications.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -42,7 +48,7 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let t: Task, letGo = () => {}, stopServer = async () => {};
+  let t: Task, letGo = () => {}, stopServer = async () => {}, work: ReturnType<typeof createDeliveryWorkCoordinator>;
 
   /** One case on a task of its own. It ends here and not in a hook: the fixture closes the database before any hook of ours. */
   async function onTask(body: () => Promise<void>) {
@@ -71,7 +77,7 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
 
   /** The server's own background work, as index.ts registers it. */
   async function startServer() {
-    const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
+    work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined });
     const run = () => true, { heartbeat } = t;
     const passes = [
       registerEnvironmentCleanupWork(t.db, work, { canRun: run, minimumSpacingMs: 1_000,
@@ -116,9 +122,10 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
   }
 
   /** An answered and saved turn that wrote a file, and then a new pack: the next start has to unpack it. */
-  async function firstTurn(): Promise<Run> {
+  async function firstTurn(words?: string): Promise<Run> {
     await t.writeMonthOnNextTurn();
-    const [first] = await t.wake();
+    if (words) await t.say(words);
+    const [first] = words ? await t.drain() : await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status), { timeout: 15_000 }).toContain("current");
@@ -129,7 +136,7 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
 
   type Moment = "in the pause between two tries" | "while the pack is unpacked" | "while the pack is sent";
   /** A start that has come to that moment and stays there. */
-  async function preparing(moment: Moment) {
+  async function preparing(moment: Moment, write: () => Promise<unknown> = () => t.say(STOPPED)) {
     let tries = 0, release!: () => void;
     const over = new Promise<void>(resolve => { release = resolve; });
     letGo = release;
@@ -141,7 +148,7 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
       if (step && !tries++) await over;
       return call(plugin, method, params);
     };
-    await t.say(STOPPED);
+    await write();
     const draining = t.drain();
     await expect.poll(() => tries, { timeout: 60_000 }).toBe(moment === "in the pause between two tries" ? 2 : 1);
     const run = (await t.runs()).at(-1)!;
@@ -489,4 +496,98 @@ describeEmbeddedPostgres("a person's Stop while the start is still being prepare
     expect(answers).toEqual(Object.fromEntries(Object.keys(contrary).map(what => [what, false])));
     expect(await nativeRunAskedForNoRunner(t.db, input)).toBe(true);
   }), 240_000);
+
+  // The agent has asked with a card, and the run of the person's answer has to wait: another agent is at work in the server's only place. The person
+  // pauses the agent and lets it go on, twice, before that run begins. In the second case the first Pause also cuts off the start of a message with a
+  // file. Only the card is seeded. Her answer, that message and each press go through the board's routes, and the rest is the server's own work.
+  boxIt.each([["alone", false], ["beside a message with a file", true]] as const)("a person's answer that waits for its run, %s, reaches the model once after two Pauses", (_what, withMessage) => onTask(async () => {
+    const { db, issueId, companyId, agentId, owner } = t, MESSAGE = "The number is on the invoice.", FILE = "invoice-4711.txt";
+    t.provider.reopenRecordedFolder = true;
+    const first = await firstTurn("Check March, please.");
+    let workerMayGoOn = true;
+    const lifecycle = startAgentLifecycle(db, createLifecycleDriver(db, t.pluginWorkerManager), () => workerMayGoOn);
+    const presses = work.register(DELIVERY_QUEUES.agentLifecycle, agentLifecycleDeliveryTask(lifecycle));
+    lifecycle.setWake(presses.wake);
+    const signals = deploymentNotifications(db, work, { directDatabaseUrl: fixture.current.temporary.connectionString });
+    await signals.ready();
+    const app = express().use(express.json(), (req, _res, next) => {
+      req.actor = { type: "board", userId: owner, source: "session", companyIds: [companyId], isInstanceAdmin: true } as never;
+      next();
+    });
+    const manager = { pluginWorkerManager: t.pluginWorkerManager };
+    app.use("/api", issueRoutes(db, getStorageService(), manager), agentRoutes(db, manager), errorHandler);
+    const post = async (path: string, body: object = {}) => {
+      const response = await request(app).post(`/api${path}`).send(body);
+      expect(response.status, JSON.stringify(response.body)).toBeLessThan(300);
+      return response.body as { id: string };
+    };
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId, sourceRunId: first.id,
+      kind: "ask_user_questions", title: "Which ledger?", continuationPolicy: "wake_assignee", status: "pending",
+      payload: { version: 1, questions: [{ id: "ledger", prompt: "Which ledger?", selectionMode: "single", required: true,
+        options: [{ id: "plum", label: "Plum ledger" }, { id: "teal", label: "Teal ledger" }] }] } }).returning();
+    await db.update(issues).set({ status: "in_review", completedAt: null }).where(eq(issues.id, issueId));
+    const answer = () => post(`/issues/${issueId}/interactions/${card!.id}/respond`, { answers: [{ questionId: "ledger", optionIds: ["plum"] }] });
+    /** The turns in which the model was given her choice: as the answer that the turn is for, or in the task's history at the start of a new conversation. */
+    const turnsWithAnswer = async () => (await t.turns()).filter(turn => turn.text!.replaceAll("\\", "").includes('"optionIds":["plum"]')).length;
+    const waitingRuns = async () => (await t.runs()).filter(run => run.status === "queued").length;
+    const pause = async () => {
+      // The route stops the run and the server's worker saves what waited for it, side by side. Here the route is always done first: then the saved
+      // answer still names the message that its card asks about. The other way round the stopped run's end has taken that name off it.
+      workerMayGoOn = false;
+      await post(`/agents/${agentId}/pause`);
+      workerMayGoOn = true;
+      presses.wake();
+      await expect.poll(async () => (await db.select({ state: agents.lifecycleState }).from(agents).where(eq(agents.id, agentId)))[0]!.state, { timeout: 30_000 }).toBe("paused");
+      // The server goes on with the oldest saved request first. Two saved at one Pause can be equally old: here the answer's is older.
+      await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '10 minutes'` })
+        .where(and(eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.idempotencyKey, `question-response:${card!.id}`)));
+    };
+    /** Another agent takes the server's only place, and keeps it until it is let go. */
+    const otherAgent = async () => {
+      const done = join(t.controller, "other-agent-is-done"), id = randomUUID();
+      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "1");
+      await db.insert(agents).values({ id, companyId, name: "Other", role: "engineer", status: "idle", adapterType: "process", runtimeConfig: {},
+        adapterConfig: { command: process.execPath, args: ["-e", `setInterval(() => require("node:fs").existsSync(${JSON.stringify(done)}) && process.exit(0), 50)`], cwd: process.cwd() } });
+      await t.heartbeat.wakeup(id, { source: "on_demand", triggerDetail: "manual", requestedByActorType: "user", requestedByActorId: owner });
+      await expect.poll(async () => (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, id))).map(run => run.status), { timeout: 30_000 }).toEqual(["running"]);
+      letGo = () => writeFileSync(done, "");
+    };
+    try {
+      if (withMessage) {
+        const upload = await request(app).post(`/api/companies/${companyId}/issues/${issueId}/attachments`).attach("file", Buffer.from("Invoice 4711"), { filename: FILE, contentType: "text/plain" });
+        expect(upload.status, JSON.stringify(upload.body)).toBe(201);
+        const { run, draining, release } = await preparing("while the pack is unpacked", () => post(`/issues/${issueId}/comments`, { body: MESSAGE, attachmentIds: [upload.body.id] }));
+        await answer();
+        const paused = pause();
+        await expect.poll(async () => { const row = (await t.runs()).find(each => each.id === run.id)!; return row.status === "cancelled" || row.resultJson?.startupCancellation; }, { timeout: 15_000 }).toBeTruthy();
+        release();
+        await paused;
+        await draining;
+        await otherAgent();
+      } else {
+        await otherAgent();
+        await answer();
+        expect(await waitingRuns(), "the answer's run waits").toBe(1);
+        await pause();
+      }
+      await post(`/agents/${agentId}/resume`);
+      await expect.poll(waitingRuns, { timeout: 30_000, message: "a run waits after the first Resume" }).toBe(1);
+      await pause();
+      await post(`/agents/${agentId}/resume`);
+      // What is still to come waits in a run now.
+      await expect.poll(waitingRuns, { timeout: 15_000 }).toBe(1).catch(() => undefined);
+      expect(await turnsWithAnswer(), "the other agent still has the only place").toBe(0);
+      letGo();
+      await expect.poll(turnsWithAnswer, { timeout: 60_000 }).toBeGreaterThan(0).catch(() => undefined);
+      const waits = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.status} in ('queued', 'deferred_issue_execution')`))).length;
+      await expect.poll(async () => await waits() + (await t.runs()).filter(run => ["queued", "running", "scheduled_retry"].includes(run.status)).length, { timeout: 60_000 }).toBe(0);
+      const heard = { answer: await turnsWithAnswer(), message: await t.heard(MESSAGE), file: await t.heard(FILE) };
+      expect(heard, await report()).toEqual(withMessage ? { answer: 1, message: 1, file: 1 } : { answer: 1, message: 0, file: 0 });
+    } finally {
+      letGo();
+      vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", undefined);
+      await lifecycle.stop();
+      await signals.stop();
+    }
+  }), 300_000);
 });
