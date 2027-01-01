@@ -7,6 +7,7 @@ import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { recordRunPresentationDecision } from "../services/heartbeat/run-completion.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { ensureSteeredWakeRelease } from "../services/pending-steered-wake-release.js";
@@ -366,6 +367,23 @@ describe.skipIf(!support.supported)("messages that joined a chat turn whose answ
     if (end === "dies") { await turn.serverDies(); await turn.otherServerPasses(); await turn.pass(); }
     else { await turn.saves(["beans", "peas"]); await turn.ownEnd(); await turn.pass(); }
     expect(await turn.done()).toEqual(expected);
+  }, 60_000);
+
+  it.each([["that asked nothing wakes nobody", false, 0], ["and that asked wakes a pass", true, 1]])("the end of a turn that two messages opened %s", async (_what, asked, passes) => {
+    const turn = await turnEnded("succeeded", { openingUnanswered: true, justNow: true, noWaiter: true }), { runId, companyId, agentId, issueId, names } = turn, pair = ["beans", "peas"].map(name => names.get(name)!);
+    await db.update(heartbeatRuns).set({ resultJson: {}, contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({ wakeCommentId: pair[1], wakeCommentIds: pair })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "turn.started", sourceEventId: runId + ":1", payload: { prpEvent: { turnId: "turn-1" } } });
+    if (asked) await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId: runId, createdByAgentId: agentId, sourceCommentId: pair[1], idempotencyKey: "bed", kind: "ask_user_questions",
+      status: "pending", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [] } });
+    let woken = 0;
+    const stopListening = subscribeDeliveryWork(db, DELIVERY_QUEUES.deferredExecutionReceipts, () => { woken++; });
+    try {
+      await db.transaction(async tx => {
+        const [ended] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+        await settleNativeTerminalWake(tx as unknown as typeof db, ended!);
+      });
+    } finally { stopListening(); }
+    expect(woken).toBe(passes);
   }, 60_000);
 
   // BEANS waits on a question, and its answer's turn is stopped, paused or refused. Until that turn has begun, the answer's own request still has BEANS.

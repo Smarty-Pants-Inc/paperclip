@@ -1206,7 +1206,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       const updated = await write(tx);
       if (updated && isHeartbeatRunTerminalStatus(updated.status)) await answerCustody.release(tx, updated);
       if (updated && (updated.resultJson?.queuedSteeringAcknowledgements || beganWithMore(updated.contextSnapshot)) && isHeartbeatRunTerminalStatus(status)) {
-        await noteSteeredWakeRelease(tx, { companyId: updated.companyId, runId: updated.id });
+        await noteSteeredWakeRelease(tx, { companyId: updated.companyId, runId: updated.id, joined: Boolean(updated.resultJson?.queuedSteeringAcknowledgements) });
       }
       return updated;
     });
