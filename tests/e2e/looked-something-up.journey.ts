@@ -214,16 +214,18 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
 
   // The run log, read back through the server's own route: of a saved file it holds the ID and nothing else.
   const runs = await json(await request.get(`/api/companies/${company.id}/heartbeat-runs`)) as { id: string }[];
-  const results: { apiOperationId: string; artifact?: Record<string, unknown>; data: unknown }[] = [];
+  const results: { apiOperationId: string; savedArtifactId?: string; data: unknown }[] = [];
   for (const run of runs) {
     const events = await json(await request.get(`/api/heartbeat-runs/${run.id}/events?limit=1000`)) as any[];
     results.push(...events.map(event => event.payload?.prpEvent?.payload?.item)
       .filter(item => item?.type === "tool_result" && item.result?.apiOperationId).map(item => item.result));
   }
-  const saved = results.filter(result => result.artifact);
+  const saved = results.filter(result => result.savedArtifactId);
   expect(saved.length).toBeGreaterThan(10);
   for (const result of saved) {
-    expect(Object.keys(result.artifact!)).toEqual(["artifactId"]);
+    // Nothing else of the file: no name, address, size or hash.
+    expect(Object.keys(result).sort()).toEqual(["apiOperationId", "apiPayloadRedacted", "apiPayloadSha256", "contentType",
+      "data", "ok", "savedArtifactId", "status"]);
     expect(result.data).toBe("***REDACTED***");
   }
 
