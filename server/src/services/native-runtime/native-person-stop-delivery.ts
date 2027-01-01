@@ -8,7 +8,7 @@ import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { cancellationIntentId } from "./native-cancellation-request.js";
-import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, waitForNativeCommandAck,
+import { lockNativeCommandOwner, nativeCommandOwnerLive, notifyNativeCommand, readActiveNativeTurn, readNativeTurnEnd, waitForNativeCommandAck,
   type NativeCommandOwnerTarget } from "./native-command-delivery.js";
 
 /** Fork: runs whose held Stop this process waits for itself (routes/agents.ts, a server of its own). Their Stop goes to the provider from there. It
@@ -283,9 +283,11 @@ async function changeOwnedAttempt(db: Db, target: Owned, attemptId: string, expe
   }).catch(error => { if (error === refused) return null; throw error; });
 }
 
-async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, state: Attempt["state"]) {
+async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, state: Attempt["state"], turnOver = false) {
   const { owner } = target;
-  return changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending", (saved, presses) => {
+  // Without the lease this server may settle only what it sent itself: a newer owner can have sent the Stop again.
+  const own = (saved: Attempt) => saved.ownerBootId === owner.bootId && saved.ownerGeneration === owner.generation;
+  return changeOwnedAttempt(db, target, attempt.attemptId, saved => saved.state === "pending" && (!turnOver || own(saved)), (saved, presses) => {
     // An unconfirmed interrupt owes the run cancellation a single server's Stop falls back to, under one
     // request identity: the first of its presses that sent one, otherwise a new one for its first press.
     const canonical = presses.find(press => press.requestId) ?? presses[0];
@@ -296,7 +298,7 @@ async function settlePersonStopAttempt(db: Db, target: Owned, attempt: Attempt, 
     // Each press hands back its own person's queued messages, up to its own press time.
     for (const press of presses) if (press.userId) await returnQueuedStopInput(tx, { id: run.id, companyId: run.companyId,
       agentId: run.agentId, issueId: target.issueId }, { userId: press.userId, pressedAt: press.pressedAt }, { cutoff: "press", lockedWakeIds });
-  }, undefined, state === "acknowledged" ? true : undefined);
+  }, turnOver ? () => true : undefined, state === "acknowledged" ? true : undefined);
 }
 
 /** The owner carries out the owed cancellation as the route's Stop does. The cancel is admitted by
@@ -346,10 +348,12 @@ async function deliverPersonStopInterrupt(db: Db, target: Owned, attempt: Attemp
   const result = await interruptAttachedPersonTurn(runId, attempt.turnId, claim).catch(() => null);
   if (claimFailures.length) throw claimFailures[0];
   if (result === undefined) return;
-  // No live turn means this call sent nothing. A predecessor that sent this
+  // No live turn means this call stopped nothing. A predecessor that sent this
   // attempt may still have stopped the turn, so that case stays unconfirmed.
-  await settlePersonStopAttempt(db, target, attempt,
-    result === "no_turn" ? attempt.dispatchedAt ? "unconfirmed" : "no_turn" : result ? "acknowledged" : "unconfirmed");
+  const missed = result === "no_turn" && !attempt.dispatchedAt;
+  // Fork: a run that ends its turn by itself can give up its lease at any moment. Its saved end is a fact without that lease.
+  await settlePersonStopAttempt(db, target, attempt, missed ? "no_turn" : result && result !== "no_turn" ? "acknowledged" : "unconfirmed",
+    missed && await readNativeTurnEnd(db, companyId, runId, attempt.turnId) === "turn.completed");
 }
 
 /** The owner binds a held Stop (pressed before any turn was published) to the run's first turn once it

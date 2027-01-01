@@ -58,7 +58,7 @@ async function sealPack(root: string, shared: string, modelArgs: readonly string
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } = require("node:fs");
 const { basename, dirname, join } = require("node:path");
 const { createInterface } = require("node:readline");
 ${wordByWord(shared)}
@@ -81,12 +81,63 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home
 let thread = lines()[0]?.id;
 // As Pi's driver does it: the turn that a person's Stop ends is a completed one, not an interrupted one.
 let personStopped = false;
+// A test can have a person's Stop reach Pi for a turn that Pi has ended and the Runner doesn't know to be over yet. As Pi's
+// driver does it: the first Stop on a turn is answered at once and ends it, and a Stop on a turn that has ended is refused.
+// So that they meet in every run, the turn's end is kept back until that Stop is here, or until the test lets it go.
+let keptStop, keptEnd;
+const answeredStops = new Set();
+function refuseStop(id) {
+  log({ event: "stop", thread, refused: true });
+  process.stdout.write(JSON.stringify({ id, error: { code: -32000,
+    message: "Pi request failed; check launch binding, resources.json, runtime context and RPC input" } }) + "\\n");
+}
+function endStoppedTurn() {
+  if (!keptStop) return;
+  const { id, line, watcher } = keptStop;
+  keptStop = undefined;
+  watcher.close();
+  answeredStops.add(id);
+  child.stdin.write(line + "\\n");
+}
+/** Whether this Stop is dealt with here. If not, the stand-in server ends its turn in the ordinary way. */
+function meetStop(id, line) {
+  if (keptEnd) {
+    // The file says which of the two the Runner reads first: Pi's refusal, or the end of the turn. Or the end takes its time: Pi saves the turn's history.
+    const { give, order } = keptEnd;
+    keptEnd = undefined;
+    if (order === "end-first" || order === "unanswered") give();
+    if (order === "unanswered") log({ event: "stop", thread, unanswered: true }); else refuseStop(id);
+    if (order === "refusal-first") give();
+    if (order === "end-later") setTimeout(give, 2_000);
+    return true;
+  }
+  if (keptStop) { refuseStop(id); endStoppedTurn(); return true; }
+  if (existsSync(shared + "/refuse-stops")) { refuseStop(id); return true; }
+  log({ event: "stop", thread, refused: false });
+  if (!existsSync(shared + "/keep-stopped-turn")) return false;
+  rmSync(shared + "/keep-stopped-turn");
+  process.stdout.write(JSON.stringify({ id, result: {} }) + "\\n");
+  const release = () => { if (existsSync(shared + "/end-stopped-turn")) endStoppedTurn(); };
+  keptStop = { id, line, watcher: watch(shared, release) };
+  release();
+  return true;
+}
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (!frame.method && answeredStops.delete(frame.id)) return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed" && personStopped) { personStopped = false; frame.params.turn.status = "completed"; }
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
   const give = sent => process.stdout.write(JSON.stringify(sent).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
+  if (frame.method === "turn/completed" && existsSync(shared + "/keep-turn-end")) {
+    const [order, cut] = readFileSync(shared + "/keep-turn-end", "utf8").split(" ");
+    // The provider cut the turn short: nobody asked for it, and the reply is not finished.
+    if (cut) frame.params.turn.status = "interrupted";
+    keptEnd = { give: () => give(frame), order };
+    rmSync(shared + "/keep-turn-end");
+    log({ event: "ended", thread });
+    return;
+  }
   give(frame);
   // A held turn has said something and used a tool, both to the end, before it is held.
   if (holds && frame.method === "item/agentMessage/delta" && ++pieces === 20) {
@@ -113,7 +164,10 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
-  if (method === "turn/interrupt" && params.reason === "person_stop") personStopped = true;
+  if (method === "turn/interrupt" && params.reason === "person_stop") {
+    if (!keptEnd && !existsSync(shared + "/refuse-stops")) personStopped = true;
+    if (meetStop(id, thread ? line.replaceAll(thread, "codex-thread-1") : line)) return;
+  }
   folder = params?.cwd ?? folder;
   if (method === "turn/start") {
     // A held turn leaves a file in the task's folder; each turn notes what it finds there.
@@ -410,17 +464,20 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = saves.heard(channel(worker, (method, [params]) => provider(method, params)));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: () => ask("work"),
+    return { wake: () => ask("wake"), say: (words, by) => ask("say", words, by), reset: () => ask("reset"), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serve: () => ask("serve"), pass: () => ask("pass"), work: more => ask("work", more),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
       }, shareWork: () => ask("shareWork"), round: () => ask("round") } as Controller & { kill(): Promise<void> };
   }
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
-  const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
-    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; files?: string[]; folder?: string; at: number }) : [];
+  const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8"))
+    // The model can be in the middle of writing its last line.
+    .split("\n").slice(0, -1)
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn" | "stop" | "ended"; thread: string; text?: string; before?: number; files?: string[]; folder?: string;
+      refused?: boolean; unanswered?: boolean; at: number }) : [];
   return { db, companyId, agentId, issueId, owner, startController, stops,
-    openedAt: async () => (await model()).filter(e => e.event !== "turn").map(({ at }) => at),
+    openedAt: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ at }) => at),
     /** The box slept: reading its pack takes this long from now on. */
     coolPack: (ms: number) => { coldPack = ms; silentFrom = Infinity; packChecks.length = 0; },
     /** From this check of the pack on, the box says nothing. */
@@ -469,10 +526,22 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     /** The server loses sight of the Runner. */
     sight,
-    opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    opens: async () => (await model()).filter(e => e.event === "start" || e.event === "resume").map(({ event, thread }) => ({ event, thread })),
     /** The saved folders, and what is left in the sandboxes. */
     saves,
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),
+    /** Pi answers the next Stop at once and keeps its turn open until a second Stop, or until `endStoppedTurn`. */
+    keepStoppedTurn: () => writeFile(join(shared, "keep-stopped-turn"), ""),
+    endStoppedTurn: () => writeFile(join(shared, "end-stopped-turn"), ""),
+    /** The next turn ends in Pi, by itself or cut short by the provider, and the report of that end is kept back until a Stop reaches Pi, which refuses it, or
+     * never answers it. */
+    keepTurnEnd: (order: "refusal-first" | "end-first" | "end-later" | "unanswered", cut = false) => writeFile(join(shared, "keep-turn-end"), cut ? `${order} cut` : order),
+    /** Pi refuses every person's Stop from now on, and its turn goes on. */
+    refuseStops: () => writeFile(join(shared, "refuse-stops"), ""),
+    /** Whether Pi ended a turn whose end was kept back. */
+    turnEndKept: async () => (await model()).some(e => e.event === "ended"),
+    /** The person's Stops that reached Pi, and whether Pi refused each. */
+    stopsAtPi: async () => (await model()).filter(e => e.event === "stop").map(({ refused, unanswered }) => unanswered ? "unanswered" : refused ? "refused" : "accepted"),
     /** Each turn as the model got it: the words, and the text files in the task's folder. */
     heard: async () => (await model()).filter(e => e.event === "turn"),
     async close() {

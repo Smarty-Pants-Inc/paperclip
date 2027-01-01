@@ -27,8 +27,8 @@ export type Controller = {
   pause(): Promise<WarmNativeSessionCloseResult>;
   /** Everything that the server does by itself, once. */
   pass(): Promise<string[]>;
-  /** Starts all of the server's own passes, as its start does. Returns their names. */
-  work(): Promise<string[]>;
+  /** Starts all of the server's own passes, as its start does. Returns their names. Asked for, also the one that carries out an agent's Pause and Resume. */
+  work(more?: "agent lifecycle"): Promise<string[]>;
   /** Serves the board's task and agent routes from this process, signed in as the owner. Returns the address. */
   serve(): Promise<string>;
   /** The person's own Reset of the saved conversation. */
@@ -139,7 +139,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
     },
     reset: async () => { await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }); },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),
-    async work() {
+    async work(more) {
       const { createDeliveryWorkCoordinator } = await import("../../services/delivery-work-coordinator.js");
       const { registerOwnershipReconciliationWork } = await import("../../services/native-runtime/native-finalization-reconciler.js");
       const can = () => true, done: string[] = [];
@@ -172,6 +172,13 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       const { registerWorkspaceRecoveryWork } = await import("../../services/workspace-recovery-work.js");
       const { environmentRuntimeService } = await import("../../services/environment-runtime.js");
       await registerWorkspaceRecoveryWork(db, work, environmentRuntimeService(db, { pluginWorkerManager }), heartbeat.resumeRemoteStopComments, can).ready;
+      if (more === "agent lifecycle") {
+        const [{ startAgentLifecycle }, { createLifecycleDriver }, { agentLifecycleDeliveryTask }, { DELIVERY_QUEUES }] = await Promise.all([
+          import("../../services/agent-lifecycle.js"), import("../../services/agent-lifecycle-driver.js"), import("../../modules/agent-lifecycle/index.js"),
+          import("../../services/delivery-work-notifications.js")]);
+        const lifecycle = startAgentLifecycle(db, createLifecycleDriver(db, pluginWorkerManager), can);
+        lifecycle.setWake(work.register(DELIVERY_QUEUES.agentLifecycle, agentLifecycleDeliveryTask(lifecycle)).wake);
+      }
       const all = heartbeat as unknown as Record<string, (...args: unknown[]) => { ready?: Promise<unknown> }>;
       const early = all.registerQueuedRunDispatchWork!(work, can);
       done.push("registerQueuedRunDispatchWork");

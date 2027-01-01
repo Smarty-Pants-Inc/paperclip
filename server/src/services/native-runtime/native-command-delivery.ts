@@ -4,16 +4,28 @@ import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { crossProcessWorkEnabled, registerCrossProcessWorkTopic } from "../cross-process-work.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "../delivery-work-notifications.js";
 
-export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
-  const activeEvents = ["turn.started", "turn.accepted"];
+const activeTurnEvents = ["turn.started", "turn.accepted"];
+
+async function readLastTurnEvent(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [event] = await db.select({ type: heartbeatRunEvents.eventType,
     turnId: sql<string | null>`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId'`,
   }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
-    inArray(heartbeatRunEvents.eventType, [...activeEvents, "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]),
+    inArray(heartbeatRunEvents.eventType, [...activeTurnEvents, "turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]),
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' is not null`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  return event && activeEvents.includes(event.type) ? event.turnId : null;
+  return event;
+}
+
+export async function readActiveNativeTurn(db: Pick<Db, "select">, companyId: string, runId: string) {
+  const event = await readLastTurnEvent(db, companyId, runId);
+  return event && activeTurnEvents.includes(event.type) ? event.turnId : null;
+}
+
+/** Fork: the event with which this turn ended, as the Runner reported it. Undefined while that isn't saved, and once the run has begun another turn. */
+export async function readNativeTurnEnd(db: Pick<Db, "select">, companyId: string, runId: string, turnId: string) {
+  const event = await readLastTurnEvent(db, companyId, runId);
+  return event?.turnId === turnId && !activeTurnEvents.includes(event.type) ? event.type : undefined;
 }
 
 export type NativeCommandOwner = { bootId: string; generation: number };
