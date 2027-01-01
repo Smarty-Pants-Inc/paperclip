@@ -20,6 +20,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
 import { noteSaveUpload } from "./ended-turn-unsaved.fork.js";
 import { MAX_NATIVE_HARNESS_BYTES } from "./native-harness-backup-archive.js";
+import { preTurnRetrySession } from "./pre-turn-session.js";
 
 const WORDS = "Yes, it may delete them.";
 
@@ -507,6 +508,14 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
       }
     };
     await t.say(WORDS);
+    if (!when.startsWith("between")) {
+      // What the page asks before a Retry, and the Retry itself: both look past that answer, back to the turn that was saved.
+      const fell = (await t.drain())[2]!, asked = { companyId: fell.companyId, issueId: t.issueId, agentId: t.agentId, runId: fell.id, retry: "task" } as const;
+      expect([fell.status, fell.nativeSessionId]).toEqual(["failed", first.nativeSessionId]);
+      const found = { sessionId: first.nativeSessionId, lastRunId: first.id };
+      expect(await preTurnRetrySession(t.db, asked)).toMatchObject(found);
+      expect(await preTurnRetrySession(t.db, { ...asked, preview: true })).toMatchObject({ ...found, firstFailedStartId: fell.id });
+    }
     const later = await untilHeard();
     expect(refused, `one upload of the save was refused ${story(later)}`).toBe(true);
     if (when.startsWith("between")) expect(again?.startedAt, "it was put back once").toEqual(later[1]!.startedAt);
