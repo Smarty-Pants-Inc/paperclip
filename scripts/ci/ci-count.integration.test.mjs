@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkKnown, readFailures } from './ci-count.mjs';
+import { checkKnown, judge, readFailures } from './ci-count.mjs';
 
 const count = fileURLToPath(new URL('./ci-count.mjs', import.meta.url));
 const job = 'fork journeys (own server)';
@@ -195,6 +195,36 @@ test('same Node title and filename in two directories cannot share a standing ro
   assert.equal(both.state, 'failure');
   assert.equal(both.standing, 1);
   assert.deepEqual(both.own.map(entry => entry.file), ['b/demo.test.mjs']);
+});
+
+// Exercise the signer's reader entry point, not the CLI (which has no verified pull request context).
+test('the strict count gives the signer evidence only for allowed skips on the tested merge', () => {
+  const known = checkKnown(JSON.parse(readFileSync(new URL('./known-reds.json', import.meta.url), 'utf8')));
+  const workflow = readFileSync(new URL('../../.github/workflows/fix-line-ci.yml', import.meta.url), 'utf8');
+  const name = id => new RegExp('^  ' + id + ':\\n    name: (.+)$', 'm').exec(workflow)[1];
+  const pr = { base: 'a'.repeat(40), head: 'b'.repeat(40), files: ['ui/src/App.tsx'], fullCi: false };
+  const checkout = 'Uses: example/project/.github/workflows/fix-line-ci.yml@refs/pull/1/merge (' + 'c'.repeat(40) + ')\n'
+    + 'HEAD is now at cccccccc Merge ' + pr.head + ' into ' + pr.base + '\n';
+  const gate = { name: name('gate'), id: 1, status: 'completed', conclusion: 'success', log: checkout };
+  const release = { ...gate, id: 2, name: name('canary_scope'),
+    log: checkout + 'No release inputs changed; skipping Canary Dry Run.\n' };
+  const skip = (id, name) => ({ id, name, status: 'completed', conclusion: 'skipped' });
+  const jobs = [gate, release, skip(3, name('test_selection')), skip(4, name('count_own_reds')),
+    skip(5, name('canary_dry_run')), { ...gate, id: 6, name: native, log: green }];
+  const ids = (jobs, context = pr) => judge({ jobs, known, pr: context }).verifiedSkippedJobIds;
+  assert.deepEqual(ids(jobs), [3, 4, 5]);
+  assert.deepEqual(ids([...jobs, skip(7, 'Build'), skip(8, 'General tests (server (1/8))'),
+    skip(9, 'e2e shard (5/16)'), skip(10, 'renamed Count of own reds')]), [3, 4, 5]);
+  assert.deepEqual(ids(jobs, null), []);
+  assert.deepEqual(ids(jobs, { ...pr, head: pr.base }), []);
+  assert.deepEqual(ids(jobs, { ...pr, files: ['.github/workflows/fix-line-ci.yml'] }), []);
+  assert.deepEqual(ids([{ ...gate, logError: 'cut off' }, ...jobs.slice(1)]), []);
+  assert.deepEqual(ids([gate, { ...release, log: checkout }, ...jobs.slice(2)]), [3, 4]);
+  assert.deepEqual(ids([gate, { ...release, log: release.log.replaceAll('cccccccc', 'dddddddd') }, ...jobs.slice(2)]), [3, 4]);
+  assert.deepEqual(ids([...jobs, skip(3, 'other'), skip(11, name('count_own_reds'))]), [5]);
+  for (const change of [{ status: 'queued' }, { conclusion: 'cancelled' }, { steps: [{ name: 'Set up job' }] }]) {
+    assert.deepEqual(ids(jobs.map(j => j.conclusion === 'skipped' ? { ...j, ...change } : j)), []);
+  }
 });
 
 test('a skipped own-server job is not a result', () => {

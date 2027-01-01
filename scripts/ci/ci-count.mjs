@@ -292,10 +292,39 @@ export function checkKnown(known) {
   return known;
 }
 
+// Only the signer supplies a verified PR and the workflow's bare job names. A skipped job
+// has no log of its own, so require independent evidence from this same tested merge.
+function verifiedSkippedJobIds(jobs, pr) {
+  if (!pr || typeof pr.fullCi !== 'boolean' || ![pr.base, pr.head].every(sha => /^[a-f0-9]{40}$/.test(sha))
+    || !Array.isArray(pr.files) || pr.files.some(file => /^\.github\/workflows\/(?:count-start|fix-line-ci|e2e-native)\.yml$/.test(file))) return [];
+
+  const unique = job => Number.isSafeInteger(job.id) && job.id > 0 && !job.logError && job.status === 'completed'
+    && jobs.filter(other => other.id === job.id || other.name === job.name).length === 1;
+  function proof(name) {
+    const job = jobs.find(row => row.name === name);
+    if (!job || !unique(job) || job.conclusion !== 'success') return;
+    const log = strip(job.log ?? '');
+    const merge = /^Uses: \S+\/fix-line-ci\.yml@refs\/pull\/\d+\/merge \(([a-f0-9]{40})\)\r?$/m.exec(log)?.[1];
+    const checkout = /^HEAD is now at ([a-f0-9]{7,40}) Merge ([a-f0-9]{40}) into ([a-f0-9]{40})\r?$/m.exec(log);
+    if (checkout && merge?.startsWith(checkout[1]) && checkout[2] === pr.head && checkout[3] === pr.base) return { merge, log };
+  }
+
+  const gate = proof('Full-suite plan');
+  if (!gate) return [];
+  // The line leaves the upstream selection plan empty and runs its own count only outside PRs.
+  const allowed = new Set(['Select Vitest files', 'Count of own reds']);
+  const release = proof('Check release inputs');
+  if (release?.merge === gate.merge && /^No release inputs changed; skipping Canary Dry Run\.\r?$/m.test(release.log)) {
+    allowed.add('Canary Dry Run');
+  }
+  return jobs.filter(job => job.conclusion === 'skipped' && !job.steps?.length && allowed.has(job.name) && unique(job))
+    .map(job => job.id);
+}
+
 /**
- * @param {{ jobs: { name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string> }} input
+ * @param {{ jobs: { id?: number, status?: string, steps?: unknown[], name: string, conclusion: string | null, log?: string, logError?: string }[], known: object, ownTests?: string[], dirs?: Record<string, string>, pr?: {base:string, head:string, files:string[], fullCi:boolean} }} input
  */
-export function judge({ jobs, known, ownTests = [], dirs = {} }) {
+export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
   const standing = new Set((known.standing ?? []).filter(hasEvidence).map(failureKey).filter(Boolean));
   const review = new Set((known.standing ?? []).filter(row => row.reviewOnly).map(failureKey));
   const tracked = new Map([...(known.standing ?? []), ...(known.intermittent ?? [])]
@@ -303,7 +332,8 @@ export function judge({ jobs, known, ownTests = [], dirs = {} }) {
   // A recorded observation is not permission to ignore a missing message or an unread assertion.
   const chance = new Set((known.intermittent ?? []).filter(row => !row.reviewOnly && row.at).map(failureKey).filter(Boolean));
   const listed = new Set((known.standing ?? []).map(row => plain(row.title)));
-  const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0 };
+  const verdict = { own: [], unread: [], standing: 0, changed: [], chance: [], byDesign: [], notRun: [], titles: 0,
+    verifiedSkippedJobIds: verifiedSkippedJobIds(jobs, pr) };
   const seen = new Map();
   const ran = new Set();
   const complete = new Map();
