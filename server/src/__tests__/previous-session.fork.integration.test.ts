@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it as test } from "vitest";
 import { activityLog, agentWakeupRequests, agents, approvals, createDb, decisions, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, runIdentityContexts, toolActionDeliveries, toolActionRequests, toolInvocations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -20,9 +20,12 @@ import { waitForCondition } from "./helpers/native-restart.js";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { writeLoopbackSandboxPlugin } from "./helpers/stop-loopback-sandbox-plugin.js";
 import { failHandoffReads } from "./helpers/fail-handoff-reads.fork.js";
+import { inParts } from "./helpers/test-parts.fork.js";
 
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const tool = "read_previous_session";
+// Each case starts servers and runs turns. In one piece the file is too long for a CI lane.
+const it = inParts(test, 8);
 /** Hang guards, far above a normal case. */
 const CASE_MS = 300_000, STEP_MS = 150_000, READY_MS = 180_000;
 type Provider = "codex" | "pi_rpc";
