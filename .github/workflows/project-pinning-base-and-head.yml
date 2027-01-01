@@ -6,24 +6,16 @@ name: Project pinning, base and head
 permissions:
   contents: read
 jobs:
-  side:
-    name: pinning on the ${{ matrix.side }}
+  turns:
+    name: base and head on one machine
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - side: base
-          ref: 840a52def2fed39e6188dd8d82a3603fe25eb5dd
-        - side: head
-          ref: 78caf9bd8f32f7144fbc008f9b6e8e72ce8a2ec9
     steps:
     - name: Check out the exact commit
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         persist-credentials: false
-        ref: ${{ matrix.ref }}
+        ref: 840a52def2fed39e6188dd8d82a3603fe25eb5dd
         fetch-depth: 1
     - name: Setup Node.js for pnpm bootstrap
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -67,9 +59,8 @@ jobs:
       run: google-chrome --version
     - name: Generate Paperclip config
       run: "mkdir -p ~/.paperclip/instances/default\ncat > ~/.paperclip/instances/default/config.json << 'CONF'\n{\n  \"$meta\": { \"version\": 1, \"updatedAt\": \"2026-01-01T00:00:00.000Z\", \"source\": \"onboard\" },\n  \"database\": { \"mode\": \"embedded-postgres\" },\n  \"logging\": { \"mode\": \"file\" },\n  \"server\": { \"deploymentMode\": \"local_trusted\", \"host\": \"127.0.0.1\", \"port\": 3100 },\n  \"auth\": { \"baseUrlMode\": \"auto\" },\n  \"storage\": { \"provider\": \"local_disk\" },\n  \"secrets\": { \"provider\": \"local_encrypted\", \"strictMode\": false }\n}\nCONF\n"
-    - name: Run the test ten times
+    - name: Both pages on one machine, taking turns
       env:
-        SIDE: ${{ matrix.side }}
         PAPERCLIP_E2E_SKIP_LLM: 'true'
         PAPERCLIP_PLAYWRIGHT_CHANNEL: chrome
-      run: "set +e -uo pipefail\necho \"side $SIDE, commit $(git rev-parse HEAD)\"; git status --short\nfor i in 1 2; do\n  [ -f server/ui-dist/index.html ] && [ \"$i\" -gt 1 ] && export PAPERCLIP_E2E_SKIP_UI_BUILD=1\n  npx playwright test project-pinning.spec.ts --config tests/e2e/playwright.config.ts --repeat-each=5 --workers=1 --retries=0 --reporter=list 2>&1 | grep -v '^\\[WebServer\\]'\ndone | tee log.txt\n{ echo \"### project-pinning on the $SIDE, $(git rev-parse HEAD)\"; grep -E '^ +[0-9]+ (passed|failed|flaky|did not run)' log.txt; } >> \"$GITHUB_STEP_SUMMARY\"\nexit 0\n"
+      run: "set +e -uo pipefail\ngrep -m1 'model name' /proc/cpuinfo\nbuild() { git checkout -q -f \"$1\" && rm -rf server/ui-dist ui/dist && pnpm --filter @paperclipai/ui build > /dev/null 2>&1 && cp -r ui/dist \"$RUNNER_TEMP/$2\"; echo \"built $2 from $(git rev-parse HEAD)\"; }\ngit fetch -q --depth=1 origin 78caf9bd8f32f7144fbc008f9b6e8e72ce8a2ec9\nbuild 78caf9bd8f32f7144fbc008f9b6e8e72ce8a2ec9 head; build 840a52def2fed39e6188dd8d82a3603fe25eb5dd base\nexport PAPERCLIP_E2E_SKIP_UI_BUILD=1\nfor round in 1 2 3; do for side in base head; do\n  rm -rf server/ui-dist; cp -r \"$RUNNER_TEMP/$side\" server/ui-dist\n  echo \"round $round $side\"\n  npx playwright test project-pinning.spec.ts --config tests/e2e/playwright.config.ts --repeat-each=5 --workers=1 --retries=0 --reporter=list 2>&1 | grep -E '(✓|✘) |passed|failed'\ndone; done | tee log.txt\nexit 0\n"
