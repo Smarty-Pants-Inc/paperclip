@@ -13,7 +13,7 @@ import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 
 const world = vi.hoisted(() => ({ objects: new Map<string, Buffer>(),
   beforeCopy: null as null | (() => Promise<void>), afterCopy: null as null | (() => Promise<void>) }));
-vi.mock("../storage/index.js", () => ({ getStorageService: () => ({
+vi.mock("../storage/index.js", async importOriginal => ({ ...await importOriginal<typeof import("../storage/index.js")>(), getStorageService: () => ({
   provider: "s3",
   async putFile(input: { companyId: string; namespace: string; body: Readable }) {
     const chunks: Buffer[] = [];
