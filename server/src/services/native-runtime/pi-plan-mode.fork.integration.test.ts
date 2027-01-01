@@ -354,6 +354,10 @@ child.on('exit', code => process.exit(code ?? 0));
         payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
         contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
       await t.drain();
+      // As after the first start, dispatch the deferred reminder before advancing the task timer.
+      await t.heartbeat.dispatchPendingNativeStatusWakeups({ companyId: t.companyId });
+      await t.drain();
+      expect(REASONS(await t.runs()).slice(4)).toEqual(["issue_commented", "issue_status_changed"]);
       await timers();
     } });
     expect(REASONS(task.runs)).toEqual(["manual", "issue_status_changed", "issue_monitor_due", "issue_status_changed",
