@@ -368,7 +368,14 @@
   "ui/src/lib/trust-policy-ui.test.ts",
   "ui/src/pages/IssueDetail.mobile.test.tsx",
   "ui/src/pages/McpConnect.test.tsx",
-  "ui/src/pages/tools/profiles/profile-model.test.ts"
+  "ui/src/pages/tools/profiles/profile-model.test.ts",
+  "ui/src/hooks/useRecentTaskOpenWarmup.test.tsx",
+  "ui/src/hooks/useRecentTasks.test.tsx",
+  "ui/src/lib/analytics/replay-work-content.test.tsx",
+  "ui/src/lib/issue-chat-bootstrap.test.ts",
+  "ui/src/lib/persisted-query-cache.test.ts",
+  "ui/src/lib/saved-task-chat.test.ts",
+  "ui/src/lib/skill-studio.test.ts"
  ],
  "pendingReview": [
   ".github/scripts/tests/check-pr-lockfile.test.mjs",
