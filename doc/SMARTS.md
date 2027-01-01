@@ -85,7 +85,8 @@ the draft. The process makes one of the draft
 - after 5 minutes in which nobody has typed;
 - after 30 minutes of steady typing, at the next pause of 3 seconds, or 5 minutes
   later without one;
-- right before the document is locked, and when Smarts are switched off. If that can't
+- right before the document is locked, and when Smarts are switched off. What people type
+  while it is being locked waits, and the lock looks once more in its own transaction. If it can't
   be done just then, because the process is starting for example, the document isn't
   locked, and whoever wanted to is told to try again (`503`). A server that doesn't run
   the process can't have it done, so there that holds as long as something is unfinished.

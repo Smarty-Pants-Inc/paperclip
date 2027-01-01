@@ -172,22 +172,26 @@ export function createSmartsSupervisor(input: { databaseUrl: string; listenUrl: 
       saveVersions = save;
     },
     /**
-     * Has a finished version made of what is in this document's draft now, and saves it. At most FINISH_MS later it returns also
-     * without that, and at once if the process isn't there: whether it was done is read from the database (versions.ts).
-     * True if it can't ever be done.
+     * Has a finished version made of what is in this document's draft now, saves it, and then does `work`. What people type
+     * meanwhile waits until that is done. `work` also comes without a version: after FINISH_MS, and at once if the process isn't
+     * there. Whether there is one is read from the database (versions.ts). `never`: there can't ever be one.
      */
-    async finish(documentId: string): Promise<boolean> {
+    async whileFinished<T>(documentId: string, work: (never: boolean) => Promise<T>): Promise<T> {
       const running = child;
-      if (!running?.connected || state !== "ready") return false;
+      if (!running?.connected || state !== "ready") return work(false);
       const id = ++lastAsked;
-      const never = await new Promise<boolean>((resolve) => {
-        const patience = setTimeout(() => resolve(false), FINISH_MS);
-        asked.set(id, (never) => (clearTimeout(patience), resolve(never)));
-        running.send({ t: "finish", id, documentId } satisfies ToService, () => undefined);
-      });
-      asked.delete(id);
-      await saveVersions();
-      return never;
+      try {
+        const never = await new Promise<boolean>((resolve) => {
+          const patience = setTimeout(() => resolve(false), FINISH_MS);
+          asked.set(id, (never) => (clearTimeout(patience), resolve(never)));
+          running.send({ t: "finish", id, documentId } satisfies ToService, () => undefined);
+        });
+        await saveVersions();
+        return await work(never);
+      } finally {
+        asked.delete(id);
+        if (running.connected) running.send({ t: "go-on", id } satisfies ToService, () => undefined);
+      }
     },
     /** Everything that has arrived is saved; then the process ends, after at most 5 seconds. What it has finished is saved too, with all that follows. */
     async stop() {

@@ -107,20 +107,20 @@ export class Finisher {
     u.timer.unref();
   }
 
-  /** Makes a version of what is saved now. One after the other for each document. */
-  finish(documentId: string): Promise<Outcome> {
-    const mine = (this.turns.get(documentId) ?? Promise.resolve()).then(() => this.finishNow(documentId));
+  /** Makes a version of what is saved once `before` is done. One after the other for each document. */
+  finish(documentId: string, before = () => this.settled(documentId)): Promise<Outcome> {
+    const mine = (this.turns.get(documentId) ?? Promise.resolve()).then(() => this.finishNow(documentId, before));
     this.turns.set(documentId, mine);
     void mine.then(() => this.turns.get(documentId) === mine && this.turns.delete(documentId));
     return mine;
   }
 
-  private async finishNow(documentId: string): Promise<Outcome> {
+  private async finishNow(documentId: string, before: () => Promise<void>): Promise<Outcome> {
     const u = this.unfinished.get(documentId);
     if (u?.timer) clearTimeout(u.timer);
     this.unfinished.delete(documentId);
     try {
-      await this.settled(documentId);
+      await before();
       const made = await this.withRight(async () => {
         if (!(await this.store.hasUnfinished(documentId, this.page))) return false;
         return textOf(this.store, documentId, this.page, (text) => this.store.saveVersion(documentId, this.page, text));

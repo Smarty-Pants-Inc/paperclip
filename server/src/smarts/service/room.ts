@@ -573,6 +573,15 @@ export class Room implements memory.Tenant {
     for (const c of [...this.conns]) this.cut(c, close);
   }
 
+  /** Saves everything that has arrived so far, and then nothing more until the returned function is called: what comes meanwhile waits. */
+  async standStill(): Promise<() => void> {
+    await Promise.all(this.arriving);
+    let go!: () => void;
+    const until = new Promise<void>((done) => (go = done));
+    await new Promise<void>((begun) => void this.run(() => (begun(), until)));
+    return go;
+  }
+
   /** Once everything that has arrived so far is saved or refused. It only looks on: two who wait here at once would else wait for each other, for ever. */
   async settled() {
     while (this.arriving.size || this.jobs > 0 || this.pending.length) {

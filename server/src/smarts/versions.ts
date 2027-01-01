@@ -1,6 +1,6 @@
 // Saves the finished versions that the documents' process has made
 // (smart_versions), one after the other, like any other write of a document.
-import { and, asc, desc, eq, exists, gte, isNotNull, isNull, not, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gt, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { documents, issueDocuments, issues, smartDocuments, smartUpdates, smartVersions, type Db } from "@paperclipai/db";
 import { documentService } from "../services/documents.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -15,20 +15,18 @@ export type AsDocumentWrite = (input: { issueId: string; userId: string }, write
 
 type Log = { error(o: object, m: string): void; warn(o: object, m: string): void };
 
-/** The last edit that is saved of a Smart's page; "0" if there is none. */
-export async function lastEditOf(db: Db, documentId: string): Promise<string> {
-  const [row] = await db.select({ seq: sql<string>`coalesce(max(${smartUpdates.seq}), 0)::text` }).from(smartUpdates)
-    .where(and(eq(smartUpdates.documentId, documentId), eq(smartUpdates.part, "page")));
-  return row!.seq;
-}
+/** What was typed last isn't in the text that agents and today's view have. */
+export class NotFinished extends Error {}
 
-/** Whether everything up to this edit is in the text that agents and today's view have. */
-export async function isFinished(db: Db, documentId: string, seq: string): Promise<boolean> {
+/** Throws NotFinished unless every saved edit of the page is in that text. In a transaction that holds the document's row, no save can come after this. */
+export async function assertFinished(db: Pick<Db, "select">, documentId: string): Promise<void> {
+  const typed = db.select({ seq: smartUpdates.seq }).from(smartUpdates)
+    .where(and(eq(smartUpdates.documentId, documentId), eq(smartUpdates.part, "page"), gt(smartUpdates.seq, smartDocuments.finishedSeq)));
   const waiting = db.select({ id: smartVersions.id }).from(smartVersions)
     .where(and(eq(smartVersions.documentId, documentId), isNull(smartVersions.revisionId), isNotNull(smartVersions.byUserId)));
-  const rows = await db.select({ id: smartDocuments.documentId }).from(smartDocuments)
-    .where(and(eq(smartDocuments.documentId, documentId), gte(smartDocuments.finishedSeq, BigInt(seq)), not(exists(waiting))));
-  return rows.length > 0;
+  const unfinished = await db.select({ id: smartDocuments.documentId }).from(smartDocuments)
+    .where(and(eq(smartDocuments.documentId, documentId), or(exists(typed), exists(waiting))));
+  if (unfinished.length) throw new NotFinished();
 }
 
 export function createSmartVersionSaver(db: Db, asDocumentWrite: AsDocumentWrite, log: Log) {

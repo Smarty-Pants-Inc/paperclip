@@ -42,6 +42,8 @@ const STOP_MS = 4_500;
 const FAREWELL_MS = 1_500;
 /** Whoever opens a document waits this long for the right to write: longer than it lasts after a crash. */
 const RIGHT_MS = 20_000;
+/** While a document is locked, nothing is saved in it for no longer than this. The server says earlier that it's done. */
+const STILL_MS = 6_000;
 /** With nobody there, the right to write is given back after this. */
 const LINGER_MS = 2_000;
 
@@ -65,14 +67,16 @@ const LEFT = (code: number, reason: string) => code === 1000 || code === 1001 ||
 process.on("uncaughtException", (err) => fail(`ended by an error: ${kindOf(err)}`));
 
 let stop: ((close: { code: number; say: string }) => Promise<void>) | null = null;
-let finish: ((documentId: string) => Promise<Outcome>) | null = null;
+let finish: ((documentId: string, id: number) => Promise<Outcome>) | null = null;
+let goOn: ((id: number) => void) | null = null;
 process.on("message", (msg: ToService) => {
   if (msg.t === "start") void start(msg).catch((err) => {
     const why = kindOf(err);
     tell({ t: "failed", why });
     fail(`could not start: ${why}`);
   });
-  if (msg.t === "finish") void Promise.resolve(finish?.(msg.documentId)).catch(() => undefined).then((outcome) => tell({ t: "finished", id: msg.id, never: outcome === "never" }));
+  if (msg.t === "finish") void Promise.resolve(finish?.(msg.documentId, msg.id)).catch(() => undefined).then((outcome) => tell({ t: "finished", id: msg.id, never: outcome === "never" }));
+  if (msg.t === "go-on") goOn?.(msg.id);
   if (msg.t === "stop") void stop?.(CLOSE.restarting);
   if (msg.t === "switched-off") void stop?.(CLOSE.switchedOff);
 });
@@ -150,7 +154,24 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
     tell: () => tell({ t: "version" }),
   });
   store.onSaved = (documentId, docId) => finisher.saved(documentId, docId);
-  finish = (documentId) => finisher.finish(documentId);
+  /** Documents that are being locked just now: what people type there waits, for STILL_MS at most. */
+  const still = new Map<number, { over: boolean; go: () => void }>();
+  finish = (documentId, id) => {
+    const lock = { over: false, go: () => undefined as void };
+    still.set(id, lock);
+    setTimeout(() => goOn?.(id), STILL_MS).unref();
+    return finisher.finish(documentId, async () => {
+      lock.go = (await rooms.get(documentId)?.standStill()) ?? lock.go;
+      if (lock.over) lock.go(); // it took so long that nobody waits for it any more
+    });
+  };
+  goOn = (id) => {
+    const lock = still.get(id);
+    if (!lock) return;
+    still.delete(id);
+    lock.over = true;
+    lock.go();
+  };
 
   const expected = Buffer.from(secret);
   const isServer = (req: http.IncomingMessage) => {
@@ -267,6 +288,7 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
     stopping = true;
     setTimeout(() => fail("stopped before everything was closed; what wasn't confirmed stays in the browser", 0), STOP_MS).unref();
     server.close();
+    for (const id of [...still.keys()]) goOn?.(id);
     // What has arrived is saved and confirmed first. Then everyone is sent away, and may come back to the next one.
     await Promise.all([...rooms.values()].map((r) => r.settled()));
     const gone = Promise.all([...wss.clients].map((c) => new Promise((go) => c.once("close", go))));
