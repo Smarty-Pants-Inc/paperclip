@@ -2,7 +2,7 @@ import { redactNativeReplyText } from "../../redaction.js";
 import { CHAT_CARD_WAIT_NOTICE_KEY_PREFIX } from "../chat-card-wait-notice.js";
 import { REOPENED_REPORT_NOTICE_KEY_PREFIX } from "../chat-completion-delivery.js";
 import { and, asc, desc, eq, isNotNull, isNull, lte, notInArray, or, sql, gte, inArray } from "drizzle-orm";
-import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, runIdentityContexts, type Db } from "@paperclipai/db";
 import { WAKE_DISPATCH_SLOT } from "../../modules/wake-queue/index.js";
 import { HANDED_ON_FOR, NOT_ON_THEIR_ACCESS } from "../../lib/queued-comment-context.js";
 import { maskProviderCredentials, providerInputRedactor, providerTextPrefix } from "../provider-input-redaction.js";
@@ -102,6 +102,10 @@ export async function buildNativeSessionHandoff(input: {
    * A card belongs to them also when they brought its answer (`cardIds`), or when it was answered since, whoever had asked. Not the one that
    * this very run brings (`ownCardIds`): that is in its own text. */
   missing?: { runIds: string[]; commentIds: string[]; cardIds: string[]; ownCardIds: string[]; since: Date; /** The newest of them was ended before it had an answer: what it had said until then counts as well. */ unfinished?: boolean };
+  /** Fork: whom the new conversation is for; null is nobody in particular. From a run that acted for anybody else, also only for a while after
+   * somebody steered into it, it gets what stands on the task: its comments, cards and documents. That run's other words are not told. Left out
+   * where the conversation is not new: it had those turns itself. */
+  person?: string | null;
   /** Fork: the server began this conversation, because the saved one could not go on. */
   notContinued?: boolean;
   /** Fork: whom the new turn works for. Without it nothing is said about earlier turns. */
@@ -167,6 +171,13 @@ export async function buildNativeSessionHandoff(input: {
     missing ? undefined : through);
   const runIssueScope = or(eq(heartbeatRuns.nativeIssueId, issueId), and(isNull(heartbeatRuns.nativeIssueId),
     or(sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId}`)));
+  // Fork: the persons are read as nativeSessionLineage reads them (managed-ai-session-personal-use.ts).
+  const actedOnlyForPerson = input.person === undefined ? undefined : and(sql`${heartbeatRuns.responsibleUserId} is not distinct from ${input.person}::text`,
+    sql`not exists (select 1 from ${runIdentityContexts} actor where actor.company_id = ${companyId} and actor.run_id = ${heartbeatRuns.id}
+      and actor.responsible_user_id is distinct from ${input.person}::text
+      and ((actor.cause = 'steering' and actor.status = 'accepted') or actor.id = ${heartbeatRuns.activeIdentityContextId}
+        or actor.revision = (select max(opening.revision) from ${runIdentityContexts} opening where opening.company_id = actor.company_id
+          and opening.run_id = actor.run_id and opening.cause <> 'steering')))`);
   const runSummaryBody = sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{sessionCheckpoint,semanticResult,summary}',
     case when ${heartbeatRuns.runtimeMode} = 'legacy' then coalesce(${heartbeatRuns.resultJson}->>'summary', ${heartbeatRuns.resultJson}->>'result') end,
     ${heartbeatRuns.nextAction}, '')`;
@@ -207,7 +218,7 @@ export async function buildNativeSessionHandoff(input: {
       delivery: sql<string | null>`(${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,sourceEventId}') || ':' || (${heartbeatRunEvents.payload} #>> '{prpEvent,runnerDelivery,ordinal}')`,
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRuns.agentId, agentId),
-        runIssueScope, eq(heartbeatRunEvents.eventType, "item.completed"),
+        runIssueScope, actedOnlyForPerson, eq(heartbeatRunEvents.eventType, "item.completed"),
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
         missing?.unfinished ? undefined : sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
         sql`nullif(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}', '') is not null`,
@@ -231,7 +242,7 @@ export async function buildNativeSessionHandoff(input: {
       executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
       // The whole summary, masked before it is cut (below): the checkpoint keeps the runner's copy as received.
       body: sql<string>`${runSummaryBody}`,
-    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope, actedOnlyForPerson,
       missing ? inArray(heartbeatRuns.id, missing.runIds) : undefined,
       lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
