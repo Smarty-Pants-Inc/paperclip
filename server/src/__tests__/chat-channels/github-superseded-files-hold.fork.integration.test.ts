@@ -57,11 +57,11 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
       const request = github.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
         payload: { action, installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull(),
           repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } });
-      expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
+      return (await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status;
     };
     const wakes = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)).orderBy(agentWakeupRequests.requestedAt);
     const processed = (id: string) => expect.poll(async () => (await h.readChatActionsById(id))[0]?.status, { timeout: 10_000 }).toBe("processed");
-    await deliver("reopened");
+    expect(await deliver("reopened")).toBe(202);
     await expect.poll(async () => (await wakes()).length, { timeout: 10_000 }).toBe(1);
     const [first] = await wakes();
     await processed(first.id);
@@ -101,7 +101,7 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
       remoteCwd: location.remoteCwd, epoch: 1, state: "prepared", snapshotId: null } } }).where(eq(heartbeatRuns.id, runId));
     const pending = async () => (await wakes()).filter(w => w.status === "deferred_issue_execution");
     head = newHead;
-    await deliver("synchronize");
+    expect(await deliver("synchronize")).toBe(202);
     await expect.poll(pending, { timeout: 10_000 }).toHaveLength(1);
     const [replacement] = await pending();
     await processed(replacement.id);
@@ -170,9 +170,9 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
         .where(eq(environmentLeases.id, leaseId));
     };
     const cleanup = async () => heartbeat.resumeRemoteStopComments((await h.readHeartbeatRunsById(runId))[0]!);
-    const queue = async () => {
+    const queue = async (passes = 3) => {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < passes; i++) {
         await settleUnrecoverableExecutions(db);
         await continueHeldExecutions(db, new Date(Date.now() + 61 * 60_000));
         await heartbeat.resumeDeferredExecutionReceipts({ companyId });
@@ -180,7 +180,7 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
         await heartbeat.drainActiveRunExecutions();
       }
     };
-    return { saveCompletes, db, companyId, issueId, runId, newestId: replacement.id, filesHold, recordFiles, save, boxStops, cleanup, queue, starts,
+    return { deliver, wakes, saveCompletes, db, companyId, issueId, runId, newestId: replacement.id, filesHold, recordFiles, save, boxStops, cleanup, queue, starts,
       withdraw: () => db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, replacement.id)),
       promote: () => heartbeat.resumeDeferredExecutionReceipts({ companyId }),
       settleFiles: () => settleStoppedFilesHold(db, { companyId, issueId, runId }),
@@ -285,15 +285,30 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
   }, 120_000);
 
   // The refused run of the newer review never started. It is no newer work: the rules for a replaced review still hold.
-  async function refusedOnce() {
+  async function refusedOnce(passes = 3) {
     const f = await stoppedReview("automatic retry");
     await f.promote();
     await f.recordFiles();
     await f.save();
-    await f.queue();
+    await f.queue(passes);
     expect(await f.request()).toMatchObject({ status: "deferred_issue_execution", runId: null });
     return f;
   }
+
+  it("starts no second review on reopen after dispatch handed the review request back", async () => {
+    // A later recovery pass can update the request. Reopen immediately after dispatch returns it.
+    const f = await refusedOnce(1);
+    const [refused] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, f.newestId));
+    expect(refused).toMatchObject({ errorCode: "execution_reconciliation_required" });
+    expect((await f.request()).updatedAt).toEqual(refused!.finishedAt);
+    const before = await f.wakes();
+    expect(await f.deliver("reopened")).toBe(200);
+    expect(await f.wakes()).toEqual(before);
+    await f.boxStops();
+    await f.cleanup();
+    await f.queue();
+    expect(f.starts).toEqual([f.newestId]);
+  }, 120_000);
 
   it("makes no second run for a returned request while the hold stands", async () => {
     const f = await refusedOnce();
