@@ -8772,7 +8772,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               && !explicitContinuation.failedRunId && queuedInteractionId(payload) !== null;
             const keepsOpening = samePerson && (startupStopper !== null || answersCard) && reason === "issue_commented" && !opts.queuedCommentInterruptId && !durableRequest
               && !deliveryId && !recovery.conversationResetCommentId && agent.adapterType === "paperclip_runner"
-              && await calledOffAfter(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId });
+              && await calledOffAfter(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: explicitContinuation.previousRunId }, answersCard);
             if (!taskRetryKeepsSession && !startRefused && !stoppedFall && !keepsOpening
               && !(samePerson && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
               && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,

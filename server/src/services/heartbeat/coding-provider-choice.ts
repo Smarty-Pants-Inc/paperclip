@@ -65,7 +65,7 @@ export async function readCoders(db: Db, companyIds: string[]) {
   if (!companyIds.length) return coders;
   const work = db.select({ id: r.agentId, load: sql<number>`count(*)::int`.as("load"),
     running: sql<number>`count(*) filter (where ${r.status} = 'running')::int`.as("running") })
-    .from(r).where(sql`${r.status} in ('running','queued')`).groupBy(r.agentId).as("work");
+    .from(r).where(and(inArray(r.companyId, companyIds), sql`${r.status} in ('running','queued')`)).groupBy(r.agentId).as("work");
   const rows = await db.select({ id: a.id, companyId: a.companyId, name: a.name, reportsTo: a.reportsTo, status: a.status,
     group, maker, load: work.load, room: sql<number>`case when ${group} is not null and ${ready}
       then ${maxConcurrentRunsSql()} - coalesce(${work.running}, 0) else -1 end` })

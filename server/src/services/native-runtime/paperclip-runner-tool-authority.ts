@@ -4019,16 +4019,19 @@ export class PaperclipRunnerToolAuthority {
         if (existingChild.originFingerprint !== inputFingerprint) {
           throw new Error("paperclip_runner_tool_idempotency_conflict");
         }
-        if (assigneeAgentId) {
-          const held = await heldCreateReceipt(tx, this.binding, existingChild, assigneeAgentId, idempotencyKey);
-          if (held) return held;
-        }
         const { accessiblePaths } = await resolveAccessibleTaskChannelPaths(
           tx,
           this.binding.companyId,
           channelActor,
           [existingChild.channelId],
         );
+        if (assigneeAgentId) {
+          const held = await heldCreateReceipt(tx, this.binding, existingChild, assigneeAgentId, idempotencyKey);
+          // The saved receipt is from the day the task was created. Its channel is shown as this agent may see it today.
+          if (held) return { ...held, task: { ...record((held as Record<string, unknown>).task),
+            channelId: existingChild.channelId ?? null,
+            channelPath: existingChild.channelId ? (accessiblePaths.get(existingChild.channelId) ?? null) : null } };
+        }
         return {
           commandId: `create-task:${existingChild.id}`,
           disposition: "duplicate",
