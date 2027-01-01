@@ -134,6 +134,7 @@ import {
   type AttentionPresentationBundle,
 } from "./attention-post-hydration.js";
 import { createAttentionReadTiming, type AttentionReadTiming } from "./attention-read-timing.js";
+import { ownComputerPerson } from "../modules/external-agents/index.js";
 import {
   PENDING_INTERACTION_STATUSES,
   isPlanDocumentTarget,
@@ -3175,6 +3176,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           // Chat ownership is server-owned: a chat question stays with its owner.
           throw unprocessable("A chat question stays with the person in the chat.", {
             code: "interaction_chat_addressee_mismatch",
+          });
+        }
+        if (await ownComputerPerson(db, companyId, row.createdByAgentId)) {
+          throw unprocessable("A question from a person's own computer stays with that person.", {
+            code: "interaction_own_computer_addressee_mismatch",
           });
         }
         if (row.addresseeAgentId) {

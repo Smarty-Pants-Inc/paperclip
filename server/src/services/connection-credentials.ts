@@ -1,31 +1,84 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, ne, or } from "drizzle-orm";
-import { companySecrets, companySecretVersions, companySecretProposals, managedAgentProfiles, routineTriggers, userSecretDefinitions, type Db, type connectionGrants, type toolConnections } from "@paperclipai/db";
+import { and, eq, inArray, isNull, ne, or, sql, type AnyColumn } from "drizzle-orm";
+import { companySecrets, companySecretVersions, companySecretProposals, connectionGrants, managedAgentProfiles, routineTriggers, toolConnections, userSecretDefinitions, type Db } from "@paperclipai/db";
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { assertCredentialDestination, CONNECTION_SECRET_KEY_PREFIX } from "./connection-credential-destination.js";
 import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js";
 
-function isConnectionOAuthTokenPath(configPath: string) {
+export { connectionCredentialConfigPath } from "@paperclipai/shared";
+
+/** The config paths at which a connection keeps its sign-in tokens. */
+export function isConnectionOAuthTokenPath(configPath: string) {
   return (CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(configPath);
 }
 
-export { connectionCredentialConfigPath } from "@paperclipai/shared";
+/**
+ * The sign-in tokens among `secretIds`: each a secret that a connection of the
+ * company, or a grant of one, names at a sign-in token path. Each is mapped to
+ * the connections that hold it so and the path each names it at. It goes by
+ * that path alone, never by a mark, a key or a name.
+ */
+export async function findSignInTokens(
+  db: Pick<Db, "select">,
+  companyId: string,
+  secretIds: string[],
+): Promise<Map<string, Array<{ connectionId: string; configPath: string }>>> {
+  const ids = [...new Set(secretIds)];
+  const found = new Map<string, Array<{ connectionId: string; configPath: string }>>();
+  if (ids.length === 0) return found;
+  const atTokenPath = (refs: AnyColumn) => sql`exists (select 1 from jsonb_array_elements(${refs}) as ref
+    where ref->>'secretId' in (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+    and ref->>'configPath' in (${sql.join(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS.map((path) => sql`${path}`), sql`, `)}))`;
+  const rows = [
+    ...await db.select({ connectionId: toolConnections.id, refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId), atTokenPath(toolConnections.credentialSecretRefs))),
+    ...await db.select({ connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, companyId), atTokenPath(connectionGrants.credentialSecretRefs))),
+  ];
+  for (const row of rows) {
+    for (const ref of row.refs ?? []) {
+      if (!isConnectionOAuthTokenPath(ref.configPath) || !ids.includes(ref.secretId)) continue;
+      found.set(ref.secretId, [...(found.get(ref.secretId) ?? []), { connectionId: row.connectionId, configPath: ref.configPath }]);
+    }
+  }
+  return found;
+}
+
+/**
+ * A condition, for a query over company secrets, that the secret in
+ * `secretId` is no sign-in token of a connection of `companyId`: that no
+ * connection or grant of the company names it at a sign-in token path (as
+ * `findSignInTokens` reads it).
+ */
+export function isNoSignInToken(secretId: AnyColumn, companyId: string) {
+  const tokenPaths = sql.join(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS.map((path) => sql`${path}`), sql`, `);
+  const namedIn = (refs: AnyColumn) => sql`ref->>'secretId' = ${secretId}::text and ref->>'configPath' in (${tokenPaths})`;
+  return sql`not exists (select 1 from ${toolConnections}, jsonb_array_elements(${toolConnections.credentialSecretRefs}) as ref
+      where ${toolConnections.companyId} = ${companyId} and ${namedIn(toolConnections.credentialSecretRefs)})
+    and not exists (select 1 from ${connectionGrants}, jsonb_array_elements(${connectionGrants.credentialSecretRefs}) as ref
+      where ${connectionGrants.companyId} = ${companyId} and ${namedIn(connectionGrants.credentialSecretRefs)})`;
+}
 
 type CredentialDb = Parameters<typeof secretService>[0];
 type SecretActor = Parameters<ReturnType<typeof secretService>["create"]>[2];
 type ConsumerContext = NonNullable<Parameters<ReturnType<typeof secretService>["resolveUserSecretValue"]>[2]>;
 
-/** These consumers reference secrets directly, without connection bindings. */
-export async function connectionSecretsUsedByOtherConsumers(db: CredentialDb, secretIds: string[]) {
+/**
+ * These consumers reference secrets directly, without connection bindings.
+ * Only this company's rows count: a row of another company that names one of
+ * these ids is not a holder of this company's secret.
+ */
+export async function connectionSecretsUsedByOtherConsumers(db: Pick<CredentialDb, "select">, companyId: string, secretIds: string[]) {
   if (!secretIds.length) return new Set<string>();
   const profiles = await db.select({ secretId: managedAgentProfiles.apiKeySecretId }).from(managedAgentProfiles)
-    .where(inArray(managedAgentProfiles.apiKeySecretId, secretIds));
+    .where(and(eq(managedAgentProfiles.companyId, companyId), inArray(managedAgentProfiles.apiKeySecretId, secretIds)));
   const triggers = await db.select({ secretId: routineTriggers.secretId }).from(routineTriggers)
-    .where(inArray(routineTriggers.secretId, secretIds));
+    .where(and(eq(routineTriggers.companyId, companyId), inArray(routineTriggers.secretId, secretIds)));
   const proposals = await db.select({ secretId: companySecretProposals.secretId, createdSecretId: companySecretProposals.createdSecretId })
-    .from(companySecretProposals).where(or(inArray(companySecretProposals.secretId, secretIds), inArray(companySecretProposals.createdSecretId, secretIds)));
+    .from(companySecretProposals).where(and(eq(companySecretProposals.companyId, companyId),
+      or(inArray(companySecretProposals.secretId, secretIds), inArray(companySecretProposals.createdSecretId, secretIds))));
   return new Set([...profiles, ...triggers, ...proposals, ...proposals.map((row) => ({ secretId: row.createdSecretId }))]
     .flatMap((row) => row.secretId ? [row.secretId] : []));
 }
@@ -37,6 +90,20 @@ export function connectionGrantCredentialRef(
   return grant.credentialSecretRefs.find((candidate) =>
     candidate.configPath === ref.name || candidate.configPath === connectionCredentialConfigPath(ref),
   );
+}
+
+/**
+ * Whether a company secret a connection's own setup, reconnect or sign-in just
+ * wrote is marked as the connection's own: this write created it, or it
+ * rotated in place a secret a ref already marked as the connection's own. A
+ * secret an existing unmarked ref named stays unmarked.
+ */
+export function madeByConnectionWrite(
+  created: boolean,
+  existingRef: Pick<ToolCredentialSecretRef, "secretId" | "madeByConnection"> | null | undefined,
+  secretId: string,
+) {
+  return created || (existingRef?.madeByConnection === true && existingRef.secretId === secretId);
 }
 
 /** Create/replace invocation credentials in the selected identity's vault. */

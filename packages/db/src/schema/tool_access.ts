@@ -190,6 +190,8 @@ export const connectionGrants = pgTable(
     subjectUserId: text("subject_user_id"),
     subjectAgentId: uuid("subject_agent_id").references(() => agents.id, { onDelete: "cascade" }),
     providerTenant: jsonb("provider_tenant").$type<{
+      /** Set on the one revoked grant that only keeps refs taken off its connection. It never authorized anybody. */
+      keepsTakenOffRefs?: true;
       name?: string;
       externalId?: string;
       oauth?: {
