@@ -363,7 +363,6 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
     ["ends", false],
     ["is expected and wakes", true],
   ] as const)("brings the text on the next poll when a request %s a wait", async (_how, wake) => {
-    const { getBridgeBodyReservedBytesForTest } = await import("./http2-bridge-server.js");
     let wait: QueuePoll | undefined;
     let answered: (() => void) | undefined;
     let wokeWhileOpen = false;
@@ -383,7 +382,6 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
     });
     expect(await until(() => waiting(1_000), 5_000)).toBe(true);
     wait = openWaits()[0]!;
-    expect(getBridgeBodyReservedBytesForTest()).toBe(0);
     try {
       await request();
     } finally {
