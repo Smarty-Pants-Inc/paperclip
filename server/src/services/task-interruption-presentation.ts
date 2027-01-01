@@ -28,6 +28,7 @@ import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { notStopHeldAnswer } from "../lib/person-stop-answer-hold.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
@@ -1118,8 +1119,8 @@ export async function taskInterruptionPresentations(
         sql`${chatActions.status} in ('issued', 'processing', 'failed', 'cancelled')`))
       .where(and(eq(agentWakeupRequests.companyId, companyId), inArray(wakeIssue, ids),
         sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
-        // Pre-dispatch handback saves input for the next run; it does not request one.
-        sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+        // Pre-dispatch handback saves input for the next run; it does not request one. Fork: nor does an answer that is held.
+        sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`, notStopHeldAnswer,
         sql`${agentWakeupRequests.requestedByActorType} = 'user'`))
       .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id))),
     observe("wave1_gates", () => loadActiveInterruptionContextAndGates(db, companyId, { activeIds, agentIds, projectIds })),

@@ -94,6 +94,7 @@ import {
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
+import { holdFallenAnswers, returnFallenAnswers } from "../../../services/fallen-card-answer.fork.js";
 import { heardBlockedQuestion, scopeWaitingAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
@@ -391,6 +392,7 @@ async function insertIssueRun(tx: Db, seed: IssueRunSeed, continuation?: AnswerC
       };
     }
   }
+  if (issueId) await holdFallenAnswers(tx, { companyId, issueId, agentId, userId: seed.responsibleUserId, continuation });
   const [run] = await tx.insert(heartbeatRuns).values(effectiveSeed).returning();
   if (issueId && run.retryOfRunId && !continuation) {
     await answerCustody.inherit(tx, { companyId, issueId, agentId, runId: run.id }, run.retryOfRunId);
@@ -2610,6 +2612,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const issueRow =
           (contextIssueId ? candidateIssues.find((candidate) => candidate.id === contextIssueId) : candidateIssues[0]) ?? null;
 
+        // Fork: an answer this run was to bring goes back into the line before the line is looked at. What decides over any other start decides over this one.
+        if (issueRow?.assigneeAgentId === run.agentId && !issueRow.assigneeUserId && !issueRow.hiddenAt && issueRow.originKind !== "chat_channel" &&
+            !["done", "cancelled"].includes(issueRow.status) && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
+            await returnFallenAnswers(tx, { companyId: input.companyId, issueId: issueRow.id, agentId: run.agentId, runId: run.id }))
+          runSnapshot.automaticRecoveryRefused = true;
 
         // A stale-lock sweep or another server may have moved the issue on to a different run.
         // Releasing this lock is safe, but no drain may pass the unfinished handback. This pass's own is finished: a note
