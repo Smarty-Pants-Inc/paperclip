@@ -54,6 +54,26 @@ function restoreCase({ file, title }) {
   );
 }
 
+// Older strict readers can match the first assertion but ignore an error
+// after its frame. Only guard a potential success; let newer readers name it.
+function hasTrailingError(log) {
+  if (!log?.includes('FAIL') || !log.includes('Error:')) return false;
+  let inFailure = false;
+  let afterFrame = false;
+  for (const raw of log.split('\n')) {
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z /, '').trim();
+    if (/^(?:FAIL\s|⎯{3,}|##\[)/.test(line)) {
+      inFailure = /^FAIL\s/.test(line);
+      afterFrame = false;
+    } else if (inFailure && /^(?:❯ |at |\|\s*\^)/.test(line)) {
+      afterFrame = true;
+    } else if (afterFrame && /^\w*Error(?: \[\w+\])?:/.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function count({ jobs, files, conclusion, run, pull }, { counter, known, dirs }) {
   const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
   const ownTests = paths.filter(counter.holdsTests);
@@ -72,6 +92,17 @@ export function count({ jobs, files, conclusion, run, pull }, { counter, known, 
     return { ...job, name, logError };
   });
   const verdict = counter.judge({ jobs: suite, known, ownTests, dirs, ...(pr && { pr }) });
+  // An API record proves that a job was skipped, not that skipping it was
+  // allowed. Only the trusted reader can confirm that from this run's plan.
+  const verifiedSkips = new Set(verdict.verifiedSkippedJobIds ?? []);
+  for (const job of suite) {
+    if (job.conclusion === 'skipped' && !verifiedSkips.has(job.id)) {
+      verdict.unread.push(`${job.name}: the reader did not confirm this skip`);
+    }
+    if (verdict.state === 'success' && hasTrailingError(job.log)) {
+      verdict.unread.push(`${job.name}: check the extra error after the test failure`);
+    }
+  }
   const restoreFailures = new Set();
   if (files.some(file => [file.filename, file.previous_filename].some(path =>
     path?.startsWith('server/src/services/native-runtime/')))) {
