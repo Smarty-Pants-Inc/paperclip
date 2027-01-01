@@ -22,7 +22,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 
 const refused = {
   task: "task_changed", savedTask: "saved_scope_changed", person: "person_changed", missingPerson: "person_changed",
-  replay: "state_changed", replaced: "state_changed", disabled: "disabled", unreadable: "state_unreadable", ended: "not_attached",
+  replay: "state_changed", replaced: "state_changed", disabled: "disabled", unset: "disabled", unreadable: "state_unreadable", ended: "not_attached",
 } as const;
 const scenarios = ["returns", ...Object.keys(refused) as (keyof typeof refused)[], "timing"] as const;
 
@@ -124,6 +124,8 @@ describeEmbeddedPostgres("return to an attached Runner", () => {
     const setReuse = (runnerLiveStateReuse?: boolean) => db.update(agents)
       .set({ adapterConfig: { provider: "codex", runnerLiveStateReuse } }).where(eq(agents.id, agentId));
     try {
+      // Off until an agent's own settings turn it on.
+      if (scenario !== "unset") await setReuse(true);
       await db.update(heartbeatRuns).set({ ...profile(first), responsibleUserId, startedAt: new Date() }).where(eq(heartbeatRuns.id, firstRunId));
       const start = await run(first, native.runnerInstanceId);
       expect(start).toMatchObject({ fastPathHit: false, fastPathMissReason: "no_live_owner" });
@@ -212,7 +214,7 @@ describeEmbeddedPostgres("return to an attached Runner", () => {
       }
       expect(await nextTurn()).toMatchObject({ fastPathHit: false, fastPathMissReason: refused[scenario] });
     } finally {
-      if (scenario === "disabled" || scenario === "timing") await setReuse();
+      await setReuse();
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
       await tunnel.close();
       vi.unstubAllEnvs();

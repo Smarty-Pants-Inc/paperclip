@@ -11035,7 +11035,7 @@ async function liveRunnerMigration(input: {
     id: heartbeatRuns.id, status: heartbeatRuns.status, person: heartbeatRuns.responsibleUserId,
     runner: heartbeatRuns.runnerInstanceId,
     saved: sql<unknown>`case when ${heartbeatRuns.id} = ${ownerRunId} then ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' end`,
-    enabled: sql<boolean>`coalesce((${agents.adapterConfig}->'runnerLiveStateReuse') = 'true'::jsonb, true)`,
+    enabled: sql<boolean>`coalesce((${agents.adapterConfig}->'runnerLiveStateReuse') = 'true'::jsonb, false)`,
   }).from(heartbeatRuns).innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
     .where(and(inArray(heartbeatRuns.id, [runId, ownerRunId]), eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),

@@ -49,7 +49,7 @@ export const PAPERCLIP_RUNNER_ADAPTER_CONFIG_SESSION_INPUTS = {
   search: kept("Codex web search, when Codex is the provider; dropped for another provider."),
   lifecycleMode: kept(`${NATIVE_LIFECYCLE} An explicit switch to warm also deliberately starts a new session.`),
   idleTimeoutMs: kept(NATIVE_LIFECYCLE),
-  runnerLiveStateReuse: excluded("Server-side verification policy, not a provider or session setting."),
+  runnerLiveStateReuse: excluded("Server-side verification policy, off unless true; not a provider or session setting."),
   runnerIdleTimeoutOverrideMs: excluded("Run-only warm retention. A new Runner can re-attach the same conversation."),
   managedProfileId: kept("Managed agent profile."),
   managedAgentsRetentionAcknowledged: kept("Managed agent retention terms."),
