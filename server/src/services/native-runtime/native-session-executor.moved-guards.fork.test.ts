@@ -5189,6 +5189,10 @@ describe("runnerd provider runtime wiring", () => {
       syncIn.mockClear();
       await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
       expect(syncIn).not.toHaveBeenCalled();
+      // The receipt of a launch is written before the launch command goes out.
+      const receipt = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent")
+        .mockResolvedValue({ row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never);
+      onTestFinished(() => receipt.mockRestore());
       const launched = options.runnerProcessLauncher({
         command: "/controller/paperclip-runnerd", args: [], cwd: "/controller", environment: {},
       });
@@ -5748,6 +5752,10 @@ describe("runnerd provider runtime wiring", () => {
         runnerVersion,
         runnerDigest,
       } as never);
+      // The receipt of a launch is written before the launch command goes out.
+      const receipt = vi.spyOn(runEventWriter, "appendHeartbeatRunEvent")
+        .mockResolvedValue({ row: { seq: 1 }, disposition: "committed", highestContiguousSourceSeq: 1 } as never);
+      onTestFinished(() => receipt.mockRestore());
       onTestFinished(() => {
         restore.mockRestore();
         header.mockRestore();

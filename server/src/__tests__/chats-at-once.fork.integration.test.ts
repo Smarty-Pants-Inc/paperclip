@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, issueComments, issues } from "@paperclipai/db";
+import { agents, companies, createDb, dedicatedDbConnectionStats, issueComments, issues, withDedicatedDbConnection } from "@paperclipai/db";
+import { postgresErrorCode } from "../services/transient-lock-contention.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 
@@ -41,6 +42,62 @@ describe.skipIf(!support.supported)("chats that get a message at the same time",
       clientRequestId: randomUUID() });
     return issue!;
   }
+
+  it("keeps the chat lock and starts each run on the open pool when PostgreSQL refuses every new connection", async () => {
+    const chats = [await chatWithMessage(), await chatWithMessage()];
+    // Fill only this disposable login's slots, never the test server's. Each wake needs the other slot.
+    const url = new URL(database.connectionString);
+    const role = `chat_${randomUUID().replaceAll("-", "")}`;
+    const password = randomUUID();
+    url.username = role;
+    url.password = password;
+    await outside.execute(sql.raw(`create role ${role} login password '${password}' connection limit 2`));
+    const limited = createDb(url.toString(), { maxConnections: 2 });
+    try {
+      await outside.execute(sql.raw(`grant usage on schema public to ${role}`));
+      await outside.execute(sql.raw(`grant select on all tables in schema public to ${role}`));
+      const first = await limited.$client.reserve();
+      try {
+        await first`select 1`;
+        await limited.execute(sql`select 1`);
+      } finally { first.release(); }
+      const refusal = await withDedicatedDbConnection(limited, conn => conn.transaction(async () => true))
+        .then(() => null, postgresErrorCode);
+      expect(refusal).toBe("53300");
+
+      const started: string[] = [];
+      const sending = Promise.all(chats.map(chat => deliverConversationComments(limited, chat, async (agentId, wake) => {
+        // Let both dedicated attempts finish before the first wake asks for a pool connection.
+        await expect.poll(() => dedicatedDbConnectionStats(limited)?.inUse, { timeout: 3_000 }).toBe(0);
+        const [probe] = await outside.execute<{ free: boolean }>(sql`select pg_try_advisory_xact_lock(
+          hashtextextended(${"conversation-delivery:" + chat.id}, 0)) as free`);
+        expect(probe?.free).toBe(false);
+        expect(wake.idempotencyKey).toBe(`conversation-comment:${wake.payload.commentId}`);
+        await limited.transaction(async tx => { await tx.select({ id: agents.id }).from(agents); });
+        started.push(agentId);
+      })));
+      let done = false;
+      sending.then(() => { done = true; }, () => { done = true; });
+      await expect.poll(() => done, { timeout: 5_000 }).toBe(true);
+      expect(await sending).toEqual(["delivered", "delivered"]);
+      expect(started.sort()).toEqual(chats.map(chat => chat.assigneeAgentId).sort());
+    } finally {
+      await limited.$client.end({ timeout: 1 });
+      await outside.execute(sql.raw(`drop owned by ${role}`));
+      await outside.execute(sql.raw(`drop role ${role}`));
+    }
+  }, 20_000);
+
+  it("does not replay a wake that itself reports too many connections", async () => {
+    const chat = await chatWithMessage();
+    const failure = Object.assign(new Error("wake lost its connection slot"), { code: "53300" });
+    let attempts = 0;
+    await expect(deliverConversationComments(db, chat, async () => {
+      attempts++;
+      throw failure;
+    })).rejects.toBe(failure);
+    expect(attempts).toBe(1);
+  });
 
   it("starts a run for every chat when as many get a message as the pool has connections", async () => {
     const chats = [];

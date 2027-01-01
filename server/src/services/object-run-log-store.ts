@@ -1,5 +1,5 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import type { StorageProvider } from "../storage/types.js";
 import type { RunLogStore, RunLogHandle, RunLogBeginInput } from "./run-log-store.js";
 import { createObjectByteJournal, ObjectJournalConflictError, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
@@ -42,6 +42,11 @@ interface WriterState {
   signal?: AbortSignal;
   publishPastAbort?: boolean;
   releaseUploadDemand: () => void;
+  /**
+   * The digest of what this writer has published of a log that it began itself, so that closing the log does not download
+   * every segment again. Absent when an earlier writer had begun it: finalize then reads the stored log.
+   */
+  written?: { bytes: number; hash: Hash };
   sourcePrefixVerified: boolean;
   coverageEligible: boolean;
   admittedSourceCursor: number;
@@ -139,6 +144,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
             state.writer.head.sourceCursor,
           ),
         );
+        if (state.written) {
+          state.written.bytes += bytes.length;
+          state.written.hash.update(bytes);
+        }
         if (state.sourcePrefixVerified) await recordProofAfterCommit(state);
         for (const item of batch) item.resolve(item.bytes.length);
       } catch (error) {
@@ -263,6 +272,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       writers.set(handle, {
         journal: store,
         writer,
+        ...(writer.head.end === 0 ? { written: { bytes: 0, hash: createHash("sha256") } } : {}),
         pending: [],
         pendingBytes: 0,
         closed: false,
@@ -342,6 +352,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         state.writer = await state.journal.close(state.writer, publicationSignal(state));
         if (finalizeOptions?.computeDigest === false)
           return { bytes: state.writer.head.end, sha256: null, compressed: false };
+        // Every batch was published by a conditional write on the head this writer holds, and close() has just confirmed
+        // that head. So the stored log is exactly these bytes, unless an earlier writer had begun it.
+        if (state.written?.bytes === state.writer.head.end)
+          return { bytes: state.written.bytes, sha256: state.written.hash.digest("hex"), compressed: false };
         const hash = createHash("sha256");
         for (let start = 0; start < state.writer.head.end; start += MAX_READ_BYTES) {
           hash.update(

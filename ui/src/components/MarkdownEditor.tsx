@@ -30,6 +30,10 @@ import {
 import { createPortal } from "react-dom";
 import {
   BoldItalicUnderlineToggles,
+  $createImageNode,
+  ImageNode,
+  createRootEditorSubscription$,
+  realmPlugin,
   ListsToggle,
   toolbarPlugin,
   CodeMirrorEditor,
@@ -65,8 +69,10 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { isSafeMarkdownLinkUrl, markdownEditorPlugins } from "../lib/markdown-editor-plugins";
-import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
-import { $getRoot, $getSelection, $isRangeSelection, type LexicalEditor } from "lexical";
+import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, prependPlainText, readPlainCaret } from "../lib/plain-text-editor";
+import {
+  $getRoot, $getSelection, $isRangeSelection, $nodesOfType, HISTORY_MERGE_TAG, SKIP_DOM_SELECTION_TAG, type LexicalEditor,
+} from "lexical";
 import { cn } from "../lib/utils";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -106,6 +112,8 @@ export interface MarkdownEditorProps {
   onBlur?: () => void;
   imageUploadHandler?: (file: File) => Promise<string>;
   imagePreviewHandler?: (src: string) => Promise<string>;
+  /** A document with local image previews can finish them in place, without moving the selection. */
+  imagePreviews?: ReadonlyMap<string, string | null>;
   /** Called when a non-image file is dropped onto the editor (e.g. .zip). */
   onDropFile?: (file: File) => Promise<void>;
   /** When set to `parent`, a wrapper owns drag/drop behavior and visuals. */
@@ -131,11 +139,16 @@ export interface MarkdownEditorProps {
    * no Markdown paste import, no auto-links. Mentions stay chips.
    */
   plainText?: boolean;
+  /** Fork: where the editor puts its boxes, as for a link's address. In a dialog, inside it: the dialog keeps the focus in. */
+  overlayContainer?: HTMLElement | null;
+  /** Fork: the editor's own rewrite of the value it loaded, which is not a change. */
+  onNormalize?: (value: string) => void;
 }
 
 export interface MarkdownEditorRef {
   focus: () => void;
   insertMarkdown: (markdown: string) => void;
+  insertPreviews?: (urls: string[]) => boolean;
   clear: () => void;
   /** Give the editor a new value now, before the owner's re-render, so a keystroke in between edits it.
    * `insertedAt`: where in the old value the new text was inserted, when the owner knows. */
@@ -790,6 +803,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   contentClassName,
   onBlur,
   imageUploadHandler,
+  imagePreviews,
   imagePreviewHandler,
   onDropFile,
   fileDropTarget = "editor",
@@ -803,6 +817,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   submitKey = "mod-enter",
   readOnly = false,
   plainText = false,
+  onNormalize,
+  overlayContainer,
 }: MarkdownEditorProps, forwardedRef) {
   const plainTextRef = useRef(plainText);
   plainTextRef.current = plainText;
@@ -840,6 +856,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   // Plain text mounts empty; the plain-text plugin loads it once the editor exists.
   const latestValueRef = useRef(plainText ? "" : editorValue);
   const lexicalEditorRef = useRef<LexicalEditor | null>(null);
+  const previewEditor = useRef<LexicalEditor | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const readOnlyRef = useRef(readOnly);
@@ -1017,18 +1034,42 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   // removes their source row or draws their thread echo.
   const applyExternalValue = useCallback((next: string, insertedAt?: number) => {
     if (next === latestValueRef.current || !ref.current) return;
+    const rich = previewEditor.current;
+    if (imagePreviews && rich) {
+      // A whole-document load would move the caret, even out of another input.
+      let resolved = latestValueRef.current;
+      for (const [url, src] of imagePreviews) {
+        if (src !== null) resolved = src ? resolved.replaceAll(url, src) : resolved.replaceAll(`![](${url})`, "");
+      }
+      if (resolved === next) {
+        latestValueRef.current = next;
+        rich.update(() => {
+          for (const node of $nodesOfType(ImageNode)) {
+            const src = imagePreviews.get(node.getSrc());
+            if (src) node.setSrc(src);
+            else if (src === "") node.remove();
+          }
+        }, { tag: [SKIP_DOM_SELECTION_TAG, HISTORY_MERGE_TAG], discrete: true });
+        return;
+      }
+    }
     // Pair with onChange echo suppression (echoIgnoreMarkdownRef).
     echoIgnoreMarkdownRef.current = next;
     // A load puts the caret at the start; while the person is typing, keep it
     // with their text (a Stop can return a message mid-word).
     const lexical = plainTextRef.current ? lexicalEditorRef.current : null;
     const old = latestValueRef.current, caret = lexical ? readPlainCaret(lexical) : null;
+    if (lexical?.isComposing() && insertedAt === 0 && next.endsWith(old)) {
+      prependPlainText(lexical, next.slice(0, next.length - old.length));
+      latestValueRef.current = next;
+      return;
+    }
     setEditorContent(next);
     if (lexical && caret !== null) {
       lexical.update(() => $selectPlainOffset(movedPlainOffset(old, next, caret, insertedAt)), { discrete: true });
     }
     latestValueRef.current = next;
-  }, [setEditorContent]);
+  }, [imagePreviews, setEditorContent]);
 
   useImperativeHandle(forwardedRef, () => ({
     setValue: (next: string, insertedAt?: number) => {
@@ -1044,6 +1085,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
     },
     insertMarkdown,
+    insertPreviews: urls => {
+      const rich = previewEditor.current;
+      if (!rich || richEditorError) return false;
+      rich.update(() => {
+        const selection = $getSelection();
+        const range = $isRangeSelection(selection) ? selection : $getRoot().selectEnd();
+        range.insertNodes(urls.map(src => $createImageNode({ src, altText: "" })));
+      }, { discrete: true });
+      return true;
+    },
     clear: () => {
       latestValueRef.current = "";
       echoIgnoreMarkdownRef.current = "";
@@ -1190,6 +1241,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       codeBlockEditorDescriptors: [FALLBACK_CODE_BLOCK_DESCRIPTOR],
       codeBlockLanguages: CODE_BLOCK_LANGUAGES,
     }).slice(0, -1);
+    if (imagePreviews) {
+      all.push(realmPlugin({
+        init(realm) {
+          realm.pub(createRootEditorSubscription$, editor => {
+            previewEditor.current = editor;
+            return () => { previewEditor.current = null; };
+          });
+        },
+      })());
+    }
     if (formattingToolbar) {
       all.push(toolbarPlugin({
         toolbarContents: () => <>
@@ -1200,7 +1261,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     }
     all.push(imagePlugin({ imageUploadHandler: imageHandler, imagePreviewHandler, disableImageSettingsButton: true }));
     return all;
-  }, [hasImageUpload, plainText, setEditorContent, toStoredForm, imagePreviewHandler, formattingToolbar]);
+  }, [hasImageUpload, plainText, setEditorContent, toStoredForm, imagePreviews, imagePreviewHandler, formattingToolbar]);
 
   useLayoutEffect(() => applyExternalValue(editorValue), [applyExternalValue, editorValue]);
 
@@ -1534,8 +1595,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   // MDXEditor reads markdown on mount. Later external replacements already
   // go through setMarkdown above. Keep the plugin tree stable for local echoes
   // and unrelated parent renders while forwarding the latest callbacks.
-  const callbacks = useRef({ onChange, onBlur });
-  callbacks.current = { onChange, onBlur };
+  const callbacks = useRef({ onChange, onBlur, onNormalize });
+  callbacks.current = { onChange, onBlur, onNormalize };
   const richEditor = useMemo(() => richEditorError ? null : (
     <MDXEditor
       ref={setEditorRef}
@@ -1552,6 +1613,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       suppressHtmlProcessing
       placeholder={placeholder}
       readOnly={readOnly}
+      overlayContainer={overlayContainer}
       onChange={(rawNext, initialMarkdownNormalize) => {
         if (readOnly || (plainText && lexicalEditorRef.current)) return;
         // Reverse the editor-only rewrites: blockquotes the exporter escaped
@@ -1586,7 +1648,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         // dirty tracking as unsaved before any keystroke. `latestValueRef`
         // stays on the parent's value, so the prop-sync effect does not
         // push the original back over the editor.
-        if (initialMarkdownNormalize) return;
+        if (initialMarkdownNormalize) {
+          callbacks.current.onNormalize?.(next);
+          return;
+        }
         // `latestValueRef` is compared against `valueRef.current`, so it has to
         // hold editor space; storing `next` would make every edit containing
         // an escaped bracket look like a pending prop sync and trigger a

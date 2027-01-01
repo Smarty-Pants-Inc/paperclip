@@ -1,6 +1,6 @@
 {
-  "id": "d827795e-5c59-4230-82c4-60f7457e34b2",
-  "prevId": "852775b8-75e6-48a9-a3da-d88dcbb382d3",
+  "id": "8b60e0b7-daf8-497a-90b4-6820ad0ef781",
+  "prevId": "f63aee0d-b7b3-43f6-8e6c-2c27caf521f6",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -69389,6 +69389,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "inserted_xact": {
+          "name": "inserted_xact",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false,
+          "default": "(pg_current_xact_id()::text)::bigint"
         }
       },
       "indexes": {
@@ -69419,6 +69426,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "runner_api_response_reservations_company_xact_idx": {
+          "name": "runner_api_response_reservations_company_xact_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "inserted_xact",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"runner_api_response_reservations\".\"inserted_xact\" is not null",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -87040,16 +87069,6 @@
       "startWith": "1",
       "minValue": "1",
       "maxValue": "2147483647",
-      "cache": "1",
-      "cycle": false
-    },
-    "public.smart_rights_changes": {
-      "name": "smart_rights_changes",
-      "schema": "public",
-      "increment": "1",
-      "startWith": "1",
-      "minValue": "1",
-      "maxValue": "9223372036854775807",
       "cache": "1",
       "cycle": false
     }

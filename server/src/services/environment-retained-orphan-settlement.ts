@@ -2,6 +2,7 @@ import { homeLeftOutHeld, homeLeftOutHeldSql } from "./home-left-out.fork.js";
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { leaseBackupSavedThroughSql } from "./native-runtime/native-backup-saved-through.fork.js";
 import { nativeWorkspaceExportPendingForLease } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql } from "./remote-workspace-abandoned-files-hold.js";
 import type { OwnerProof } from "./owner-proof.js";
@@ -15,6 +16,10 @@ import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, re
 
 /** Failure reason on a retained orphan sandbox released for destruction. */
 export const RETAINED_ORPHAN_RELEASED_REASON = "retained_orphan_sandbox_released";
+
+/** Fork: lease metadata. The task finished (or the workspace closed) while another server could still be closing the session,
+ * so the cleanup left the sandbox alone. It names its lease, so a copy on a later lease owes nothing. */
+export const FINISHED_TASK_CLEANUP_OWED_KEY = "finishedTaskCleanupOwed";
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 /** Runs on the same issue that may still continue from this sandbox. */
@@ -50,6 +55,17 @@ function taskMovedToAnotherWorkspace() {
       and bound.execution_workspace_id = ${environmentLeases.executionWorkspaceId})`);
 }
 
+/** Fork: that cleanup is owed, the task (or workspace) is still closed, and the session was saved after its run began. An
+ * unsaved one stays stopped and kept: a destroy would refuse it each time (warmSessionBackupOwed). */
+function finishedTaskCleanupOwed() {
+  return and(sql`${environmentLeases.metadata}->${FINISHED_TASK_CLEANUP_OWED_KEY}->>'leaseId' = ${environmentLeases.id}::text`,
+    sql`(exists (select 1 from issues task where task.id = ${environmentLeases.issueId} and task.status in ('done', 'cancelled'))
+      or exists (select 1 from execution_workspaces closed where closed.id = ${environmentLeases.executionWorkspaceId}
+        and closed.status in ('archived', 'cleanup_failed')))`,
+    sql`exists (select 1 from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}
+      and ${leaseBackupSavedThroughSql()} >= date_trunc('milliseconds', run.started_at))`);
+}
+
 /**
  * A warm sandbox kept running for reuse (`retained` after a keep-running
  * release) whose task moved to another workspace. Its idle timer lived in the
@@ -78,6 +94,7 @@ export function supersededRunningWarmSandboxCondition() {
  * - the row is `released` (stopped, kept for reuse) but bound to a workspace the
  *   task no longer runs in: a Retry on a remote task keeps a fresh workspace,
  *   and reuse matches only the same workspace.
+ * - or (fork) the row is `released` and its finished task still owes its cleanup.
  * Releases before this change wrote exactly these rows, so the condition reads
  * existing columns only. A row without a confirmed stop is never listed.
  */
@@ -93,7 +110,7 @@ export function abandonedWarmSandboxCondition() {
     sql`${environmentLeases.metadata}#>>'{remoteExecutionTermination,runId}' = ${environmentLeases.heartbeatRunId}::text`,
     or(
       sql`${environmentLeases.status} = 'failed'`,
-      and(sql`${environmentLeases.status} = 'released'`, taskMovedToAnotherWorkspace()),
+      and(sql`${environmentLeases.status} = 'released'`, or(taskMovedToAnotherWorkspace(), finishedTaskCleanupOwed())),
       // Fork: a cleanup wanted to destroy it and stopped it for its agent's home instead. Held until that time is over.
       sql`${environmentLeases.metadata}->${ORPHANED_SANDBOX_RECOVERY_KEY}->>'homeLeftOut' = 'true'`,
     ),
@@ -188,8 +205,7 @@ function alwaysHeldSql() {
     -- here, each destroy would only become the next stop.
     or (${reusableSandboxRetiredSql()} and coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'onlyCopy', '') = 'true')
     or (${reusableSandboxRetiredSql()} and coalesce((select run.finished_at is null
-        or not coalesce(case when ${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$'
-          then (${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}')::timestamptz >= date_trunc('milliseconds', run.finished_at) end, false)
+        or not coalesce(${leaseBackupSavedThroughSql()} >= date_trunc('milliseconds', run.finished_at), false)
           -- A start that a person's Stop ended left no turn: the runs before it are asked when the sandbox is destroyed.
           and coalesce(run.result_json->>'providerStartEndedByStop', '') <> 'true'
       from heartbeat_runs run where run.id = ${environmentLeases.heartbeatRunId}), false))
@@ -227,8 +243,24 @@ function onlyForRetainedOrphans(
   return and(
     retainedOrphanCandidateCondition(),
     preFilter,
-    sql`not ${localAlwaysHeldSql()}`,
-    sql`(case when ${candidate} then ${condition} else false end)`,
+    // Except for failed and ephemeral leases, both warm paths require a moved task
+    // and no remaining binding. Reject bound workspaces before opening lease metadata.
+    // Fork: a finished task keeps its workspace, and can still owe the cleanup of its stopped sandbox. Asked once for all
+    // leases, like the binding, not once for each.
+    // Keep the exact move, newest-row and hold checks (and the locked recheck) intact.
+    // Fork: ask for the binding through its index. A list of all bound workspaces that outgrows work_mem is read again
+    // for each lease. A sandbox stopped for its agent's home goes while its task is still bound to the workspace.
+    sql`case when ${environmentLeases.status} = 'failed' or ${environmentLeases.leasePolicy} = 'ephemeral'
+      or (${environmentLeases.executionWorkspaceId} is not null and not exists (select 1 from issues still_bound
+        where still_bound.company_id = ${environmentLeases.companyId}
+          and still_bound.execution_workspace_id = ${environmentLeases.executionWorkspaceId}))
+      or ${environmentLeases.metadata}->${ORPHANED_SANDBOX_RECOVERY_KEY}->>'homeLeftOut' = 'true'
+      or (${environmentLeases.status} = 'released' and (
+        ${environmentLeases.issueId} in (select id from issues where status in ('done', 'cancelled'))
+        or ${environmentLeases.executionWorkspaceId} in (select id from execution_workspaces where status in ('archived', 'cleanup_failed')))
+        and ${environmentLeases.metadata} ? ${FINISHED_TASK_CLEANUP_OWED_KEY})
+      then not ${localAlwaysHeldSql()} and (case when ${candidate} then ${condition} else false end)
+      else false end`,
   );
 }
 

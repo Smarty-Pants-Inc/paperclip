@@ -1311,7 +1311,7 @@ describe("Stop-held question answers", () => {
     const [hold] = await db.insert(issueTreeHolds).values({ companyId, rootIssueId: issueId, mode: "pause", status: "active",
       createdByActorType: "user", createdByUserId: userId, createdAt: pausedAt, updatedAt: pausedAt }).returning();
     await db.insert(issueTreeHoldMembers).values({ holdId: hold.id, companyId, issueId, issueTitle: "Question", issueStatus: "in_progress", activeRunId: runId, skipped: false });
-    await issueTreeControlService(db).cancelUnclaimedWakeupsForTree(companyId, issueId, "Cancelled by subtree pause hold");
+    await issueTreeControlService(db).cancelUnclaimedWakeupsForTree(companyId, issueId, "pause");
     const [marked] = await db.update(runs).set({
       resultJson: { ...(await db.select({ resultJson: runs.resultJson }).from(runs).where(eq(runs.id, runId)))[0].resultJson,
         treeHoldTurnStop: { holdId: hold.id, stoppedAt: pausedAt.toISOString() } },

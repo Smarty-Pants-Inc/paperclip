@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { agents, authUsers, companyMemberships, issueRelations, issues } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { agents, authUsers, companyMemberships, executionWorkspaces, issueRelations, issues, projects, workspaceOperations } from "@paperclipai/db";
+import { issueService } from "../services/issues.js";
 import type { AttentionFeed } from "@paperclipai/shared";
 import { attentionRoutes } from "../routes/attention.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -11,7 +13,7 @@ describeEmbeddedPostgres("the blocker that a blocked task's card names", () => {
   const pg = useEmbeddedPostgres("finished-blocker-card-");
 
   /** A task that the server blocked for a person, with blockers in this order, and the person's card for it. */
-  async function cardWithBlockers(...statuses: string[]) {
+  async function setup(...statuses: string[]) {
     const { db } = pg;
     const { companyId, actor } = await seedCompanyWithBoardAccess(db, "Cards");
     const responsibleUserId = randomUUID();
@@ -36,10 +38,57 @@ describeEmbeddedPostgres("the blocker that a blocked task's card names", () => {
     }
     const app = routeApp(db, { ...actor, userId: responsibleUserId,
       memberships: [{ companyId, status: "active", membershipRole: "member" }] }, attentionRoutes);
-    const response = await request(app).get(`/api/companies/${companyId}/attention?all=true&view=mine`).expect(200);
-    const card = (response.body as AttentionFeed).items.find(item => item.subject.id === held.id);
-    return { card, blockers };
+    const feed = async () => {
+      const response = await request(app).get(`/api/companies/${companyId}/attention?all=true&view=mine`).expect(200);
+      return (response.body as AttentionFeed).items;
+    };
+    const readCard = async () => (await feed()).find(item => item.subject.id === held.id);
+    return { held, blockers, readCard };
   }
+
+  async function cardWithBlockers(...statuses: string[]) {
+    const { readCard, blockers } = await setup(...statuses);
+    return { card: await readCard(), blockers };
+  }
+
+  it("names a done blocker during its save, drops it when saved and names it again when reopened", async () => {
+    const { db } = pg;
+    const { held, blockers, readCard } = await setup("todo");
+    const { companyId, id: issueId } = blockers[0]!;
+    const [project] = await db.insert(projects).values({ companyId, name: "Workshop" }).returning();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId, projectId: project!.id, name: "Files", mode: "isolated_workspace", strategyType: "git_worktree", status: "active",
+    }).returning();
+    const executionWorkspaceId = workspace!.id;
+    const [save] = await db.insert(workspaceOperations).values({
+      companyId, issueId, executionWorkspaceId, phase: "workspace_finalize", status: "running",
+    }).returning();
+    await db.update(issues).set({ status: "done", executionWorkspaceId }).where(eq(issues.id, issueId));
+
+    const check = async (ready: boolean, saving: boolean) => {
+      expect(await issueService(db).getDependencyReadiness(held.id)).toMatchObject({
+        isDependencyReady: ready,
+        unresolvedBlockerIssueIds: ready ? [] : [issueId],
+        pendingFinalizeBlockerIssueIds: saving ? [issueId] : [],
+      });
+      const card = await readCard();
+      expect(card?.detail).toMatchObject({ kind: "blocker", blockingIssue: ready ? null : { id: issueId, title: "Blocker 0" } });
+      if (ready) expect(card?.whyNow).toBe("Check the failed run, then retry the task.");
+    };
+    await check(false, true);
+    await db.update(workspaceOperations).set({ status: "succeeded", finishedAt: new Date() }).where(eq(workspaceOperations.id, save!.id));
+    await check(true, false);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+    await check(false, false);
+  });
+
+  it("names every remaining blocker in relation order, not just the first one", async () => {
+    const { card, blockers } = await cardWithBlockers("done", "todo", "done", "cancelled", "todo");
+    expect(card?.detail).toMatchObject({
+      kind: "blocker", blockingIssue: { id: blockers[1]!.id },
+      additionalBlockingIssues: [{ id: blockers[3]!.id }, { id: blockers[4]!.id }],
+    });
+  });
 
   it("names none when every blocker is done, and says the next step instead", async () => {
     const { card } = await cardWithBlockers("done", "done");

@@ -14,6 +14,8 @@ export interface DashboardRunActivityDay {
    */
   recovered: number;
   other: number;
+  /** `other` by run status: runs that wait, are at work, or were stopped. Missing from an older server. */
+  otherByStatus?: Record<string, number>;
   total: number;
   /**
    * Per-error-code breakdown of the (true) `failed` count for the day, so a

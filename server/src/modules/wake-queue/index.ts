@@ -17,7 +17,9 @@ import { isChatDispatchRevision } from "./adapters/chat-dispatch-group.js";
 import { settleLateSteers } from "./adapters/late-steering-receipt.fork.js";
 import { closeConversationResetHold, createBoardQueuedCommentSteering, lockBoardQueuedComments, readBoardQueuedComments, sendWouldSteer } from "./adapters/queued-comment-board-postgres.js";
 import { logger } from "../../middleware/logger.js";
-import { releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
+import { answerStillBeingSaved, releaseUncoveredSteeredWakes } from "../../services/steered-wake-release.js";
+import { ensureSteeredWakeRelease } from "../../services/pending-steered-wake-release.js";
+import { postgresErrorCode, retryTransientLockContention } from "../../services/transient-lock-contention.js";
 import type { QueuedCommentQueuePostgresAdapterDeps } from "./adapters/queued-comment-postgres.js";
 import { createFreshIssueRunAdmission } from "./application/fresh-issue-run.js";
 import { createWakeRecoveryAdmission } from "./application/recovery-admission.js";
@@ -51,6 +53,7 @@ export { createQueuedCommentSteeringAdapter, localSteeringOwnerId, registerBoard
 export { reconsiderQueuedCommentSteering, steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
 export { QUEUED_MESSAGE_DISCARD_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON } from "./domain/values.js";
 export { waitedOnSettledHoldSql } from "./adapters/postgres.js";
+export { handOverWaitingStarts, isForTheHolder, KEPT_FOR_NEXT_HOLDER, NOT_ON_THEIR_ACCESS, wordsWaitBehindTheStart, worksOnTheirAccess } from "./adapters/hand-over.fork.js";
 export { WAKE_DISPATCH_SLOT, wakeDispatchOrder, wakeDispatchesBefore, wakeDispatchesBeforeNewReceipt } from "./dispatch-order.js";
 export type {
   IssueSnapshot,
@@ -122,10 +125,20 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       // Fork: a message this run has, whose receipt nobody waited for, gets no run of its own.
       try { await settleLateSteers(db, { companyId: input.companyId, runId: input.runId }); }
       catch (error) { logger.warn({ error, runId: input.runId }, "could not settle late steering receipts"); }
-      // A run that ends owes its acknowledged steered messages a reply: any that no reply covers get their cancelled wake back before the drain promotes the next one.
-      try { await releaseUncoveredSteeredWakes(db, { companyId: input.companyId, runId: input.runId, now: input.now }); }
-      catch (error) { logger.warn({ error, runId: input.runId }, "could not release uncovered steered wakes"); }
-      return releaseIssue(input);
+      // Even a pass that has to wait for the writer leaves a durable obligation. This also covers
+      // a turn ended by an older server. Do not put the note in the transaction that might fail.
+      const retryLock = <T>(attempt: () => Promise<T>) => retryTransientLockContention(attempt, 4, {
+        shouldRetry: error => ["40P01", "55P03"].includes(postgresErrorCode(error) ?? ""),
+      });
+      await retryLock(() => ensureSteeredWakeRelease(db, input));
+      if (input.resumeStrandedQueue && await answerStillBeingSaved(db, input)) return { outcome: { kind: "released" as const }, postCommitEffects: [] };
+      let steeredWakesReleased = false;
+      try { await retryLock(() => releaseUncoveredSteeredWakes(db, input)); steeredWakesReleased = true; }
+      catch (err) {
+        // Release the issue lock as usual, but the locked drain will not promote past the note.
+        logger.warn({ err, runId: input.runId }, "could not release uncovered steered wakes");
+      }
+      return releaseIssue({ ...input, steeredWakesReleased });
     },
     async admitIssueWake(
       target: IssueAdmissionTarget,
