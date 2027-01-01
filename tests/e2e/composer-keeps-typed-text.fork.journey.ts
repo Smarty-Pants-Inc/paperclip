@@ -65,6 +65,98 @@ for (const [size, viewport] of SIZES) {
   test.describe(size, () => {
     test.use({ viewport });
 
+    test("a send confirmed after reload leaves the open edit and the next draft separate", async ({ page, request }) => {
+      const f = await setup(request);
+      let sending: Awaited<ReturnType<typeof slowLine>> | undefined;
+      try {
+        await waitingMessage(page, f, "Book the small room.");
+        sending = await slowLine(page, "POST", /\/comments$/);
+        await send(page, "Invite the team.");
+        await sending.underWay;
+        await box(page).click();
+        await page.keyboard.type("Order lunch.");
+        await edit(page, "Book the small room.", "Book the large room.");
+        await page.reload();
+        await expect(editing(page)).toBeVisible({ timeout: 30_000 });
+        await expect(box(page)).toHaveText("Book the large room.");
+        sending.open();
+        await expect.poll(() => queued(request, f), { timeout: 20_000 }).toEqual(["Book the small room.", "Invite the team."]);
+        await expect.poll(() => page.evaluate(() => Object.keys(sessionStorage).some(key => key.endsWith(":submission:v1")))).toBe(false);
+        await expect(box(page)).toHaveText("Book the large room.");
+        await page.getByRole("button", { name: "Cancel", exact: true }).click();
+        await expect(box(page)).toHaveText("Order lunch.");
+      } finally {
+        sending?.open();
+        await f.restore();
+      }
+    });
+
+    test("a full browser store does not erase the text typed during a queued save", async ({ page, request }) => {
+      const f = await setup(request);
+      try {
+        await waitingMessage(page, f, "Book the small room.");
+        await box(page).fill("Ask about parking.");
+        await edit(page, "Book the small room.", "Book the large room.");
+        const saving = await saveSlowly(page);
+        // Fill this chat's real tab storage, down to the last character.
+        await page.evaluate(() => {
+          let value = "";
+          for (let size = 2 ** 22; size >= 1; size /= 2) {
+            const next = value + "x".repeat(size);
+            try {
+              sessionStorage.setItem("filler", next);
+              value = next;
+            } catch (error) {
+              if (!(error instanceof DOMException && error.name === "QuotaExceededError")) throw error;
+            }
+          }
+        });
+        const typed = "Order lunch for the team. ".repeat(16).trim();
+        await page.keyboard.insertText(typed);
+        await expect(box(page)).toHaveText(typed);
+        saving.open();
+        await expect(editing(page)).toHaveCount(0);
+        expect(await queued(request, f)).toEqual(["Book the large room."]);
+        await expect.poll(() => lines(page)).toEqual(["Ask about parking.", typed]);
+        await page.evaluate(() => sessionStorage.removeItem("filler"));
+        await page.reload();
+        await expect.poll(() => lines(page)).toEqual(["Ask about parking.", typed]);
+      } finally { await f.restore(); }
+    });
+
+    test("my task draft survives a reload while another tab is sending a message", async ({ page, request, context }) => {
+      const f = await setup(request);
+      const other = await context.newPage();
+      const sending = await slowLine(page, "POST", /\/comments$/);
+      try {
+        const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, {
+          data: { title: "Organize lunch", status: "todo", assigneeUserId: "local-board" },
+        }));
+        for (const tab of [page, other]) {
+          await tab.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+          await expect(box(tab)).toBeVisible({ timeout: 30_000 });
+        }
+        await send(page, "Book the room.");
+        await sending.underWay;
+        await box(other).fill("Order lunch.");
+        await other.reload();
+        await expect(box(other)).toHaveText("Order lunch.");
+        const comments = async () => (await json(await request.get(`/api/issues/${task.id}/comments`)))
+          .map((comment: { body: string }) => comment.body);
+        expect(await comments()).toEqual([]);
+        sending.open();
+        await expect.poll(comments).toEqual(["Book the room."]);
+        await expect(box(page)).toHaveText("");
+        await other.reload();
+        await expect(box(other)).toHaveText("Order lunch.");
+        expect(await comments()).toEqual(["Book the room."]);
+      } finally {
+        sending.open();
+        await other.close();
+        await f.restore();
+      }
+    });
+
     test("what I type while my edit of a waiting message is saved stays in the box, below my older draft", async ({ page, request }) => {
       const f = await setup(request);
       try {
