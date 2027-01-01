@@ -40,6 +40,9 @@ const environmentChecks = {
   environment_target_unsupported: "The agent's environment does not allow this agent's harness.",
   environment_lease_acquire_failed: "Paperclip could not start a sandbox in the agent's environment.",
   environment_workspace_realize_failed: "Paperclip could not prepare the workspace in the agent's environment.",
+  // Fork: a file of the server that the test would have sent there (runner-artifact-wait.fork.ts).
+  runner_remote_artifact_checksum_mismatch: "The Runner program on the server does not have the expected checksum.",
+  runner_remote_provider_archive_invalid: "The server's copy of the agent's tool pack is damaged.",
 } as const;
 
 /** The check code that refused a verification test (an identifier, never its message), if any. */

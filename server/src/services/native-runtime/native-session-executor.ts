@@ -148,6 +148,7 @@ import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } fr
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
 import { nativeRunNeverBegan } from "./refused-start.fork.js";
+import { checkRunnerBinary, sendCheckedRunner, type CheckedRunnerBinary } from "./runner-binary-checksum.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError, readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
@@ -25968,6 +25969,9 @@ export async function createRunnerdBackend(input: {
   runnerPublicUrl?: string | null;
   runnerCaBundlePath?: string | null;
   runnerRemoteBinaryPath?: string | null;
+  /** Fork: the one check of the configured Runner program in this start (runner-binary-checksum.fork.ts), and its result unless it refused. */
+  runnerCheck?: Promise<CheckedRunnerBinary>;
+  checkedRunner?: CheckedRunnerBinary;
   runnerRemoteCodexPath?: string | null;
   runnerRemoteCodexNpmSpec?: string | null;
   runnerRemoteProviderPackPath?: string | null;
@@ -26024,6 +26028,16 @@ export async function createRunnerdBackend(input: {
   }
   try {
     input.executionContext?.signal.throwIfAborted();
+    const configuredRunner = input.runnerExecutionTarget?.kind === "remote" && !("runnerTask" in input.runnerExecutionTarget && input.runnerExecutionTarget.runnerTask)
+      ? input.runnerRemoteBinaryPath?.trim() : undefined;
+    if (configuredRunner) {
+      // Fork: a program that is not the expected one refuses this start before anything else happens in the sandbox. A Runner that may still be
+      // alive is taken over as it is: only if another one has to be sent in its place, the refusal counts (prepare).
+      const runnerCheck = checkRunnerBinary(configuredRunner);
+      const takesOver = input.retainedWarmAttachment || input.remoteWarmRecovery || input.restartRecovery?.kind === "reattach_remote_runner";
+      const checkedRunner = await (takesOver ? runnerCheck.catch(() => undefined) : runnerCheck);
+      input = { ...input, runnerCheck, ...(checkedRunner ? { checkedRunner, runnerRemoteBinaryPath: checkedRunner.path } : {}) };
+    }
     let retainedTransition: VerifiedWarmTransitionBinding | undefined;
     // executePaperclipNativeSession holds the full session-scope claim and
     // verifies/migrates the durable root before it acquires the coordinator
@@ -26081,9 +26095,15 @@ export async function createRunnerdBackend(input: {
   }
 }
 
+/** Fork: what a new Runner has to prove about itself is the checksum that was compared, not that of a later look at its file. */
+function checkedRunnerArtifact(path: string, checked: CheckedRunnerBinary | undefined): { version: string; digest: string } {
+  const artifact = readRunnerdArtifactBinding(path);
+  return checked?.digest && checked.path === path ? { ...artifact, digest: checked.digest } : artifact;
+}
+
 export async function prepareRemoteExternalRunnerArtifact({
   target, runner, runnerBinary, remoteBinary, requiredMode, requiredProvider, expectedDigest,
-  explicitRunnerBinary, recovery, trace,
+  explicitRunnerBinary, recovery, trace, stageRunner,
 }: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -26095,6 +26115,8 @@ export async function prepareRemoteExternalRunnerArtifact({
   explicitRunnerBinary: boolean;
   recovery?: "reattach_verified" | "reattach_unverified";
   trace?: NativeRunTrace;
+  /** Fork: sends the bytes that were compared with their expected checksum. */
+  stageRunner?: (stage: (sourcePath: string) => Promise<void>) => Promise<void>;
 }): Promise<void> {
   if (recovery === "reattach_verified") return;
   if (recovery !== "reattach_unverified") {
@@ -26122,7 +26144,8 @@ export async function prepareRemoteExternalRunnerArtifact({
       }),
     );
     if (reused === "unsafe-directory") throw new Error("runner_remote_artifact_directory_unsafe");
-    if (!reused) await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
+    const stage = (sourcePath: string) => stageRemoteRunnerFile({ target, runner, sourcePath, targetPath: remoteBinary, mode: 0o700 });
+    if (!reused) await (stageRunner ? stageRunner(stage) : stage(runnerBinary));
   }
   const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
   if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
@@ -26157,17 +26180,22 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
   const runnerStateDirectory = posix.join(remoteRoot, "sessions",
     createHash("sha256").update(identity.normalizedSessionId).digest("hex"), "runner");
   const requiredMode = resolveRemoteRunnerTransportMode({ target, runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl });
-  const artifact = input.controllerPersistence?.runnerArtifact ?? readRunnerdArtifactBinding(runnerBinary);
-  const prepare = () => prepareRemoteExternalRunnerArtifact({
-    target, runner, runnerBinary, remoteBinary, requiredMode,
-    requiredProvider: muse ? "muse_external_v1" : input.execution.provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp",
-    expectedDigest: artifact.digest,
-    explicitRunnerBinary: Boolean(input.runnerRemoteBinaryPath?.trim()),
-    trace: input.trace,
-    recovery: input.restartRecovery?.kind === "reattach_remote_runner"
-      ? input.controllerPersistence?.runnerArtifact ? "reattach_verified" : "reattach_unverified"
-      : undefined,
-  });
+  const artifact = input.controllerPersistence?.runnerArtifact ?? checkedRunnerArtifact(runnerBinary, input.checkedRunner);
+  const prepare = async () => {
+    // Fork: a Runner that is taken over is sent nowhere.
+    const checked = input.restartRecovery?.kind === "reattach_remote_runner" ? undefined : await input.runnerCheck;
+    return prepareRemoteExternalRunnerArtifact({
+      target, runner, runnerBinary: checked?.path ?? runnerBinary, remoteBinary, requiredMode,
+      requiredProvider: muse ? "muse_external_v1" : input.execution.provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp",
+      expectedDigest: checked?.digest ?? artifact.digest,
+      ...(checked ? { stageRunner: stage => sendCheckedRunner(checked, stage) } : {}),
+      explicitRunnerBinary: Boolean(input.runnerRemoteBinaryPath?.trim()),
+      trace: input.trace,
+      recovery: input.restartRecovery?.kind === "reattach_remote_runner"
+        ? input.controllerPersistence?.runnerArtifact ? "reattach_verified" : "reattach_unverified"
+        : undefined,
+    });
+  };
   const readProviderState = async () => {
     const result = await runner.execute({ command: "sh", args: ["-c",
       READ_PROVIDER_CHECKPOINT_SCRIPT,
@@ -26235,7 +26263,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     onLog: input.onLog,
     trace: input.trace,
   });
-  return { runnerBinary, readProviderState, ...executionDriver };
+  return { runnerBinary, checkedArtifact: input.checkedRunner?.digest ? artifact : undefined, readProviderState, ...executionDriver };
 }
 
 type ManagedRunnerdBackend = NativeSessionBackend & {
@@ -27430,7 +27458,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const recoveredProcess = input.restartRecovery?.kind === "reattach_existing_runner" ? input.restartRecovery.process : null;
     const externalOptions = {
         stateDirectory: root, runnerBinary: remoteDot?.runnerBinary ?? resolvePaperclipRunnerBinary(),
-        runnerArtifact: input.controllerPersistence?.runnerArtifact,
+        runnerArtifact: input.controllerPersistence?.runnerArtifact ?? remoteDot?.checkedArtifact,
         runnerReconnectGraceMs: remoteDot ? REMOTE_RUNNER_RECONNECT_GRACE_MS : undefined,
         recoverSemanticToolInput: (call: { operationId: string; callId: string; input: unknown; admission: SemanticInputAdmission }) =>
           authorityEpoch.recover({ tool: call.operationId, callId: call.callId, arguments: call.input }, call.admission),
@@ -27640,7 +27668,7 @@ async function createRunnerdBackendWithinSessionClaim(
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
       coldPi,
-      runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
+      runnerArtifact: () => checkedRunnerArtifact(controllerRunnerBinary, input.checkedRunner),
       current: () => {
         if (providerArtifacts?.manifest) return providerArtifacts.manifest as RemoteProviderPackManifest;
         providerPackAuthorityFromFallback = true;
@@ -27794,7 +27822,7 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const remoteNativeArtifacts = remoteTarget && remoteCommandRunner && remoteBinary && remoteRuntimeRoot
     ? createRemoteNativeArtifactPreparation({
-        target: remoteTarget, runner: remoteCommandRunner, remoteBinary, controllerRunnerBinary,
+        target: remoteTarget, runner: remoteCommandRunner, remoteBinary, controllerRunnerBinary, runnerCheck: input.runnerCheck,
         remoteRuntimeRoot, remoteCodexBinary, runnerRemoteBinaryPath: input.runnerRemoteBinaryPath,
         runnerRemoteCodexPath: input.runnerRemoteCodexPath, runnerRemoteCodexNpmSpec: input.runnerRemoteCodexNpmSpec,
         model: input.execution.provider.kind === "codex" ? input.execution.provider.model : null,
@@ -30585,7 +30613,8 @@ async function createRunnerdBackendWithinSessionClaim(
         stateDirectory: root,
         inheritControllerNetworkSettings,
         runnerBinary: controllerRunnerBinary,
-        runnerArtifact: input.controllerPersistence?.runnerArtifact ?? providerPackAuthority?.runnerArtifact,
+        runnerArtifact: input.controllerPersistence?.runnerArtifact ?? providerPackAuthority?.runnerArtifact
+          ?? (input.checkedRunner?.digest ? checkedRunnerArtifact(controllerRunnerBinary, input.checkedRunner) : undefined), // Fork
         recoverSemanticToolInput: createSessionSemanticToolInputRecovery({
           sessionScopeId,
           authorityEpoch,
@@ -31230,6 +31259,8 @@ export function createRemoteNativeArtifactPreparation(input: {
   runner: CommandManagedRuntimeRunner;
   remoteBinary: string;
   controllerRunnerBinary: string;
+  /** Fork: the check of that program in this start. Without one it is an unconfigured program. */
+  runnerCheck?: Promise<CheckedRunnerBinary>;
   remoteRuntimeRoot: string;
   remoteCodexBinary?: string | null;
   runnerRemoteBinaryPath?: string | null;
@@ -31246,7 +31277,10 @@ export function createRemoteNativeArtifactPreparation(input: {
 }) {
   const remoteTarget = input.target;
   const remoteCommandRunner = input.runner;
-  const { remoteBinary, controllerRunnerBinary, remoteRuntimeRoot } = input;
+  const { remoteBinary, remoteRuntimeRoot } = input;
+  // Fork: prepare() sets both from the check of this start, and every copy in the sandbox is compared with that checksum.
+  let controllerRunnerBinary = input.controllerRunnerBinary, checkedRunner: CheckedRunnerBinary | undefined;
+  const controllerRunnerSha256 = async () => checkedRunner?.digest ?? await cachedFileSha256(controllerRunnerBinary);
   const remoteCodexBinary = input.remoteCodexBinary ?? null;
   const explicitRemoteCodex = input.runnerRemoteCodexPath?.trim() || null;
   const remoteCodexNpmSpec = input.runnerRemoteCodexNpmSpec?.trim() || null;
@@ -31308,7 +31342,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   // (about 0.2-0.4 s). Start it now, detached, while the controller finishes preparing.
   const pageInNode = 'if command -v node >/dev/null 2>&1; then if command -v setsid >/dev/null 2>&1; then (setsid node -e 0 </dev/null >/dev/null 2>&1 &); else (node -e 0 </dev/null >/dev/null 2>&1 &); fi; fi';
   const verifyFixedRunner = async (requiredMode: RemoteRunnerTransportMode) => {
-    const digest = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
+    const digest = (await controllerRunnerSha256()).slice("sha256:".length);
     // Check the fixed install before running it. The workspace link preserves the
     // launch path used by existing controllers, including cold relaunch.
     const result = await remoteCommandRunner.execute({
@@ -31393,10 +31427,12 @@ export function createRemoteNativeArtifactPreparation(input: {
   };
 
   const prepare = async (requiredMode: RemoteRunnerTransportMode) => {
+    checkedRunner = await input.runnerCheck;
+    if (checkedRunner) controllerRunnerBinary = checkedRunner.path;
     const matchesControllerRunnerArtifact = async (executable: string): Promise<boolean> => {
       // Streamed once per boot and reused while the binary is unchanged; a
       // synchronous 31 MB read here blocked the event loop on every run.
-      const expected = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
+      const expected = (await controllerRunnerSha256()).slice("sha256:".length);
       try {
         const probe = await remoteCommandRunner.execute({
           command: "sh",
@@ -31421,7 +31457,7 @@ export function createRemoteNativeArtifactPreparation(input: {
     // with the provider-pack inventory. A digest mismatch says so (exit 86) and staging runs as
     // before. Any other failure keeps the old two-command path.
     const verifyRetainedRunner = async (): Promise<"verified" | "mismatch" | "unknown"> => {
-      const expected = (await cachedFileSha256(controllerRunnerBinary)).slice("sha256:".length);
+      const expected = (await controllerRunnerSha256()).slice("sha256:".length);
       const result = await remoteCommandRunner.execute({
         command: "sh",
         args: ["-c", [
@@ -31448,7 +31484,7 @@ export function createRemoteNativeArtifactPreparation(input: {
     };
     const prepareRunner = async () => {
       input.assertStartupActive?.();
-      const controllerArtifactAvailable = existsSync(controllerRunnerBinary);
+      const controllerArtifactAvailable = !!checkedRunner?.digest || existsSync(controllerRunnerBinary);
       if (input.tryFixedRunnerArtifact && controllerArtifactAvailable) {
         try {
           await measureNativeRunnerSpan(input.trace, "runner.artifact.verify_fixed", () => verifyFixedRunner(requiredMode));
@@ -31464,7 +31500,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       let controllerRunnerDigest: string | null = null;
       if (
         input.reuseRetainedRunner === true &&
-        existsSync(controllerRunnerBinary)
+        controllerArtifactAvailable
       ) {
         const retained = await measureNativeRunnerSpan(input.trace, "runner.artifact.verify_retained", verifyRetainedRunner);
         if (retained === "verified") return;
@@ -31517,7 +31553,7 @@ export function createRemoteNativeArtifactPreparation(input: {
         }
       }
       if (!runnerArtifactPrepared && remoteTarget.transport === "ssh" && controllerArtifactAvailable) {
-        controllerRunnerDigest = await cachedFileSha256(controllerRunnerBinary);
+        controllerRunnerDigest = await controllerRunnerSha256();
         const cachedRunner = await measureNativeRunnerSpan(
           input.trace,
           "runner.artifact.cache_lookup",
@@ -31557,7 +31593,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       if (!runnerArtifactPrepared) await measureNativeRunnerSpan(input.trace, "runner.artifact.stage", async () => {
         input.assertStartupActive?.();
         const sourceBinary = controllerRunnerBinary;
-        if (!existsSync(sourceBinary)) {
+        if (!checkedRunner?.digest && !existsSync(sourceBinary)) {
           throw new Error("runner_remote_artifact_unavailable");
         }
         if (!explicitRemoteBinary && !input.targetPlatformArtifactVerified) {
@@ -31597,20 +31633,21 @@ export function createRemoteNativeArtifactPreparation(input: {
             );
           }
         }
-        await stageRemoteRunnerFile({
+        const stage = (sourcePath: string) => stageRemoteRunnerFile({
           target: remoteTarget,
           runner: remoteCommandRunner,
-          sourcePath: sourceBinary,
+          sourcePath,
           targetPath: remoteBinary,
           mode: 0o700,
         });
+        await (checkedRunner ? sendCheckedRunner(checkedRunner, stage) : stage(sourceBinary));
         uploadedRunner = true;
       });
       await measureNativeRunnerSpan(input.trace, "runner.artifact.verify", () =>
         verifyRemoteRunner(requiredMode, undefined, true),
       );
       if (uploadedRunner && remoteTarget.transport === "ssh" && controllerArtifactAvailable) {
-        controllerRunnerDigest ??= await cachedFileSha256(controllerRunnerBinary);
+        controllerRunnerDigest ??= await controllerRunnerSha256();
         await populateCachedSshRunner({
           runner: remoteCommandRunner,
           cwd: remoteTarget.remoteCwd,

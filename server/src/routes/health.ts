@@ -44,6 +44,7 @@ import {
 import { serverVersion } from "../version.js";
 import { getStartupRecoveryState } from "../startup-recovery-state.js";
 import { nativeRestartRecoverySummary } from "../services/native-runtime/native-restart-recovery.js";
+import { runnerBinaryHealth } from "../services/native-runtime/runner-binary-checksum.fork.js";
 import {
   removeHotRestartIntent,
   writeHotRestartIntent,
@@ -560,6 +561,7 @@ export function healthRoutes(
       serverInfo,
       startupRecovery,
       nativeRecovery,
+      ...runnerBinaryHealth(runtimeEnv), // Fork
       ...(databaseBackup ? { databaseBackup } : {}),
       ...(warnings ? { warnings } : {}),
       ...(devServer ? { devServer } : {}),

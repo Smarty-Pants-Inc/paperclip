@@ -6,7 +6,7 @@ import { CODEX_CHATGPT_MODEL_REJECTION_RE, codexChatGptRetirementHint } from "@p
 import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
 import type { AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "@paperclipai/shared";
-import { NativeEnvironmentProbeCleanupError, probeNativeRunnerEnvironment, providerFailureFromError, resolveSourceCodexHome } from "../../vendor/paperclip-runner/index.js";
+import { NativeEnvironmentProbeCleanupError, probeNativeRunnerEnvironment, providerFailureFromError, readRunnerdArtifactBinding, resolveSourceCodexHome } from "../../vendor/paperclip-runner/index.js";
 import { resolvePaperclipRunnerBinary, resolveRemotePaperclipRunnerBinary } from "./native-codex-runner.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import { CREATE_SETUP_DIRECTORY_SCRIPT, READ_REFRESHED_FILE_SCRIPT } from "./remote-file-checks.js";
@@ -18,6 +18,8 @@ import { createNativeRunnerExecutionDriver } from "./native-runner-execution-dri
 import { setupProbeFailure } from "./setup-probe-failure.js";
 import { resolvePaperclipRunnerNativeProviderInput } from "./provider-profile.js";
 import { providerPackPathForEnvironment, runnerBinaryPathForEnvironment } from "./provider-pack-path.js";
+import { checkRunnerBinary, type CheckedRunnerBinary } from "./runner-binary-checksum.fork.js";
+import { refusedArtifactTestResult, runnerArtifactRefusal } from "../runner-artifact-wait.fork.js";
 
 
 const PROBE_TRANSPORT_ENV_KEYS = ["PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"];
@@ -88,8 +90,15 @@ async function probePreparedNativeRuntime(runtimeDirectory: string, prepare: () 
   }
 }
 
+/** Fork: the configured Runner program is checked as before every start: first, before anything else happens in the environment. */
+async function checkedRunnerFor(environmentId: string | null | undefined): Promise<CheckedRunnerBinary | undefined> {
+  const configured = runnerBinaryPathForEnvironment(environmentId)?.trim();
+  return configured ? checkRunnerBinary(configured) : undefined;
+}
+
 async function probeRemoteNativeCodex(options: {
   context: AdapterEnvironmentTestContext;
+  checkedRunner?: CheckedRunnerBinary;
   model: string | null;
   reasoningEffort?: string;
   environment: Record<string, string>;
@@ -101,6 +110,7 @@ async function probeRemoteNativeCodex(options: {
 }) {
   const target = options.context.executionTarget;
   if (target?.kind !== "remote") throw new Error("Native setup requires the selected remote execution target.");
+  const checkedRunner = options.checkedRunner ?? await checkedRunnerFor(target.environmentId);
   const { createRemoteNativeArtifactPreparation, createRemoteRunnerProcessLauncher, stageRemoteRunnerFile, readRemoteRunnerState } = await import("./native-session-executor.js");
   const runner = target.transport === "ssh" ? createNativeSshCommandRunner({ spec: target.spec, defaultCwd: target.remoteCwd }) : target.runner;
   if (!runner) throw new Error("runner_transport_ineligible: remote process runner is unavailable");
@@ -128,9 +138,9 @@ async function probeRemoteNativeCodex(options: {
   const remoteWorkspace = posix.join(remoteFilesystemRoot, "workspace");
   const remoteCodexNpmSpec = options.piLaunch ? null : process.env.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC?.trim() || null;
   const remoteCodexBinary = options.piLaunch ? null : remoteCodexNpmSpec ? posix.join(remoteRoot, "harnesses", "codex", "node_modules", ".bin", "codex") : posix.join(remoteRoot, "bin", "codex");
-  const explicitRunner = runnerBinaryPathForEnvironment(target.environmentId) ?? null;
+  const explicitRunner = checkedRunner?.path ?? null;
   const controllerRunnerBinary = await resolveRemotePaperclipRunnerBinary({ runner, remoteCwd: target.remoteCwd, configuredPath: explicitRunner });
-  const artifacts = createRemoteNativeArtifactPreparation({ target, runner, remoteBinary, controllerRunnerBinary, remoteRuntimeRoot: remoteRoot, remoteCodexBinary,
+  const artifacts = createRemoteNativeArtifactPreparation({ target, runner, remoteBinary, controllerRunnerBinary, runnerCheck: checkedRunner && Promise.resolve(checkedRunner), remoteRuntimeRoot: remoteRoot, remoteCodexBinary,
     targetPlatformArtifactVerified: true,
     runnerRemoteBinaryPath: explicitRunner, runnerRemoteCodexPath: options.piLaunch ? null : process.env.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH?.trim(), runnerRemoteCodexNpmSpec: remoteCodexNpmSpec, model: options.model });
   const requireSuccess = (result: { timedOut: boolean; exitCode: number | null }, message: string) => {
@@ -147,7 +157,7 @@ async function probeRemoteNativeCodex(options: {
       transportOptions: {
         externallySandboxed: target.transport === "sandbox",
         ...(preconfigured ? { homeMode: "preconfigured" as const } : {}),
-        runnerBinary: controllerRunnerBinary, ...(remoteCodexBinary ? { codexCommand: remoteCodexBinary } : {}), sourceCodexHome,
+        runnerBinary: controllerRunnerBinary, runnerArtifact: checkedRunner?.digest ? { ...readRunnerdArtifactBinding(controllerRunnerBinary), digest: checkedRunner.digest } : undefined, ...(remoteCodexBinary ? { codexCommand: remoteCodexBinary } : {}), sourceCodexHome,
         ...options.piLaunch, ...(options.piLaunch ? { piRuntimeDirectory: remoteStateDirectory } : {}),
         runnerFilesystemRoot: remoteFilesystemRoot,
         prpIdentity: { runnerInstanceId, runId: id, environmentLeaseId: `setup-${id}`, normalizedSessionId: `setup-${id}`, turnId: `turn-${id}`, itemId: `item-${id}` },
@@ -212,13 +222,14 @@ async function probeRemoteNativePi(context: AdapterEnvironmentTestContext, model
     throw new Error("Pi RPC Test requires the selected sandbox command runner; no fallback is used.");
   const provider = resolvePaperclipRunnerNativeProviderInput({ companyId: context.companyId, backend: "pi_rpc", adapterConfig: context.config });
   if (provider.provider !== "pi_rpc") throw new Error("Pi RPC Test requires the Pi RPC driver.");
+  const checkedRunner = await checkedRunnerFor(target.environmentId);
   const { prepareRemoteProviderPackOnTarget, resolveRemoteProviderPackSource } = await import("./native-session-executor.js");
   const selected = resolveRemoteProviderPackSource(providerPackPathForEnvironment(target.environmentId));
   const prepared = await prepareRemoteProviderPackOnTarget({ target, runner: target.runner,
     configuredProviderPackRoot: selected.configuredRoot, manifest: selected.manifest });
   const manifest = selected.manifest;
   const payload = manifest.payload;
-  const receipt = await probeRemoteNativeCodex({ context, model, environment, timeoutMs, sourceCodexHome: "", piLaunch: {
+  const receipt = await probeRemoteNativeCodex({ context, checkedRunner, model, environment, timeoutMs, sourceCodexHome: "", piLaunch: {
     providerNodeCommand: posix.join(prepared.root, payload.artifacts.nodeCommand.path),
     providerNodeCommandSha256: payload.artifacts.nodeCommand.sha256,
     piProxyPath: posix.join(prepared.root, "dist/cli/pi-rpc-command.sh"),
@@ -305,6 +316,8 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
       try { await error.retired; } catch { throw error; }
       error = error.operationError ?? error;
     }
+    const refused = runnerArtifactRefusal(error); // Fork
+    if (refused) return refusedArtifactTestResult("paperclip_runner", refused.code);
     // Merge note (#22042): upstream's setup-probe classification applies to stock providers; Pi keeps its own codes.
     const setupFailure = provider === "pi_rpc" ? null : setupProbeFailure(error);
     const classified = setupFailure !== null && setupFailure.code !== "runner_hello_probe_failed";

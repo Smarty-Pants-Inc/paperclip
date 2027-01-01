@@ -92,7 +92,7 @@ import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorag
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
-import { isRunnerArtifactCode, runnerArtifactRefusal, runnerArtifactWords, runnerWaitRetry } from "../runner-artifact-wait.fork.js";
+import { isRunnerArtifactCode, RUNNER_CHECKSUM_MISMATCH_CODE, runnerArtifactRefusal, runnerArtifactWords, runnerWaitRetry } from "../runner-artifact-wait.fork.js";
 import {
   RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE,
   RUNNER_REVISION_MISMATCH_HELD_MESSAGE,
@@ -2197,7 +2197,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // Fork: the workspace recovery reads this cause, also now that the failure has its own code.
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode)
       || (predecessorRetirementUnproven && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE) ? thrownFailureCause : null;
-    logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
+    // Fork: a program with the wrong checksum has had its error line already, for all the starts that meet it (runner-binary-checksum.fork.ts).
+    logger[failureErrorCode === RUNNER_CHECKSUM_MISMATCH_CODE ? "warn" : "error"]({
+      err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
       errorCode: failureErrorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
 
     let logSummary: {

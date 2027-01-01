@@ -2,8 +2,8 @@ import { isAbsolute } from "node:path";
 
 type Env = Record<string, string | undefined>;
 
-/** The path a `<setting>` map ({"<environment id>": "/absolute/path"}) gives this environment. A broken map fails for every environment. */
-function pathByEnvironment(setting: string, what: string, environmentId: string | null | undefined, env: Env): string | undefined {
+/** A `<setting>` map ({"<environment id>": "/absolute/path"}). A broken map fails for every environment. */
+function readPathMap(setting: string, what: string, env: Env): Record<string, string> | undefined {
   const raw = env[setting]?.trim();
   if (!raw) return undefined;
   let map: unknown;
@@ -12,7 +12,13 @@ function pathByEnvironment(setting: string, what: string, environmentId: string 
     || Object.values(map).some(path => typeof path !== "string" || !path.trim() || !isAbsolute(path.trim()))) {
     throw new Error(`${setting} must map environment ids to absolute ${what} paths`);
   }
-  return environmentId && Object.hasOwn(map, environmentId) ? (map as Record<string, string>)[environmentId]!.trim() : undefined;
+  return map as Record<string, string>;
+}
+
+/** The path such a map gives this environment. */
+function pathByEnvironment(setting: string, what: string, environmentId: string | null | undefined, env: Env): string | undefined {
+  const map = readPathMap(setting, what, env);
+  return map && environmentId && Object.hasOwn(map, environmentId) ? map[environmentId]!.trim() : undefined;
 }
 
 /**
@@ -42,4 +48,13 @@ export function runnerBinaryPathForEnvironment(
 ): string | undefined {
   return pathByEnvironment("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH_BY_ENVIRONMENT", "Runner program", environmentId, env)
     ?? (env.PAPERCLIP_RUNNER_REMOTE_BINARY_PATH?.trim() || undefined);
+}
+
+/** Every Runner program these settings name: the server's own first, without an environment. A broken map names none. */
+export function configuredRunnerBinaries(env: Env = process.env): { environmentId: string | null; path: string }[] {
+  const general = env.PAPERCLIP_RUNNER_REMOTE_BINARY_PATH?.trim();
+  let map: Record<string, string> | undefined;
+  try { map = readPathMap("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH_BY_ENVIRONMENT", "Runner program", env); } catch { /* Every start says so. */ }
+  return [...general ? [{ environmentId: null, path: general }] : [],
+    ...Object.entries(map ?? {}).map(([environmentId, path]) => ({ environmentId, path: path.trim() }))];
 }

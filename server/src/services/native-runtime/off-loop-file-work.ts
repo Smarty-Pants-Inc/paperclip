@@ -40,6 +40,9 @@ export async function cachedFileSha256(path: string): Promise<string> {
   return digest;
 }
 
+/** Fork: the next look at this file reads it again. For bytes that turned out to differ although nothing about the file says so. */
+export function forgetFileSha256(path: string): void { digestCache.delete(path); }
+
 /** Test seam: forget every cached digest. */
 export function clearCachedFileSha256(): void {
   digestCache.clear();
