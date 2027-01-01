@@ -545,6 +545,30 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     expect((await s.turns()).filter(([name]) => name === "second")).toEqual([["second"]]);
   }, 120_000);
 
+  it("a channel's pool that takes two tasks at once doesn't meet a Resume head-on: that one locks the waiting requests of all tasks by their id", async () => {
+    const s = await scene(), ids = [randomUUID(), randomUUID()].sort();
+    const [channel] = await s.db.insert(channels).values({ companyId: s.company, path: "north", createdByUserId: BEN, queueConfig: { managedPool: { agentId: s.colleague, maxConcurrency: 2 } } }).returning();
+    // The pool takes the more urgent task first, and that one's request has the later id.
+    for (const [at, priority] of ["low", "high"].entries()) {
+      const [task] = await s.db.insert(issues).values({ companyId: s.company, title: priority, status: "todo", priority, channelId: channel!.id, responsibleUserId: MARA, createdByUserId: MARA }).returning();
+      const [comment] = await s.db.insert(issueComments).values({ companyId: s.company, issueId: task!.id, authorType: "user", authorUserId: CLEO, body: "Please add May." }).returning();
+      await s.db.insert(agentWakeupRequests).values({ id: ids[at]!, companyId: s.company, agentId: s.clerk, source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: CLEO,
+        payload: { issueId: task!.id, mutation: "comment", commentId: comment!.id, _paperclipWakeContext: { issueId: task!.id, wakeCommentIds: [comment!.id] } } });
+    }
+    const lock = (tx: Pick<Scene["db"], "select">, id: string) => tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)).for("update");
+    let pool: ReturnType<typeof dispatchManagedChannelPool> | undefined;
+    await s.db.transaction(async tx => {
+      await lock(tx, ids[0]!);
+      pool = dispatchManagedChannelPool(s.db, s.company, channel!.id, {});
+      pool.catch(() => undefined);
+      await expect.poll(async () => (await s.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%agent_wakeup_requests%'`)).length, { timeout: 15_000 }).toBe(1);
+      await lock(tx, ids[1]!);
+    });
+    expect((await pool!).dispatchedIssueIds).toHaveLength(2);
+    const saved = await s.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, s.colleague));
+    expect(saved.map(wake => [wake.status, wake.requestedByActorId])).toEqual([["deferred_issue_execution", CLEO], ["deferred_issue_execution", CLEO]]);
+  }, 60_000);
+
   it("the colleague checks a task out by himself, in a turn of his own: he hears Cleo once, on her own access, after that turn", async () => {
     const s = await scene(WORKS, 2), hers = await s.write("Please add May.", CLEO);
     await s.page({ assigneeAgentId: null, status: "todo" });
