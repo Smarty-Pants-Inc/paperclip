@@ -20,6 +20,8 @@
 # The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
 # next serving build, so it takes only a fix that build's daily use needs; the label is set
 # by the line's merger after reading the PR's "Necessary for:" line. Other work targets future-line.
+#
+# Every rule takes only a branch of this repository (-from-fork).
 queue_rules:
   # checks_timeout is set, not left at `auto`: with no merge_conditions, `auto` sizes the timeout from this queue's
   # own near-zero CI runtime (60 s), and a label event that re-runs a checked job (Migration snapshots kept)
@@ -33,6 +35,7 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      - -from-fork
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -55,6 +58,7 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base ~= ^(future-line|channels|build-[0-9]+[a-z]?)$
+      - -from-fork
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -71,6 +75,7 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      - -from-fork
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - &passed_review
@@ -134,6 +139,7 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      - -from-fork
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
@@ -189,6 +195,7 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      - -from-fork
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
@@ -240,6 +247,7 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base ~= ^(future-line|channels|build-[0-9]+[a-z]?)$
+      - -from-fork
       # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
       # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
       - *passed_review
