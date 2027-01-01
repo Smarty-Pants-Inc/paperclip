@@ -84,10 +84,11 @@ export class SmartStore {
   /** The right to write (write-right.ts). Every save proves it in its own transaction. */
   readonly right: WriteRight;
 
-  constructor(connectionString: string) {
+  /** `listenUrl`: for the one connection that hears the database's messages. It may not lead through a pooler. */
+  constructor(connectionString: string, listenUrl: string) {
     // Each document's save holds one connection until it is on disk.
     this.pool = new pg.Pool({ connectionString, max: CONNECTIONS, application_name: "paperclip-smarts" });
-    this.right = new WriteRight(this.pool);
+    this.right = new WriteRight(this.pool, listenUrl);
     // An idle client whose server went away emits here; without a listener the
     // process would exit. The next query opens a new connection.
     this.pool.on("error", (err) => console.error("[smarts] idle database client error:", kindOf(err)));

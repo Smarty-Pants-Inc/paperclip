@@ -9,7 +9,7 @@
 // It listens on 127.0.0.1 only and answers nobody but the server that started it
 // (SECRET_HEADER). For the first three, that server has asked about the person.
 // For a live connection this program asks Paperclip itself, as the person: at the
-// opening, while it is open, and for each edit (access.ts).
+// opening, for each edit, and when somebody's rights may have changed (access.ts).
 import { timingSafeEqual } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -20,7 +20,7 @@ import { WebSocketServer } from "ws";
 
 import { type FromService, SECRET_HEADER, type ToService } from "../messages.ts";
 import { Access } from "./access.ts";
-import { Door, type SignIn } from "./door.ts";
+import { type Answer, Door, type SignIn } from "./door.ts";
 import { Finisher, type Outcome } from "./finish.ts";
 import { History } from "./history.ts";
 import { kindOf } from "./kind-of.ts";
@@ -29,7 +29,7 @@ import { metrics } from "./metrics.ts";
 import * as own from "./own.ts";
 import { type Conn, newConn, Room } from "./room.ts";
 import { SmartStore, STORAGE_VERSION } from "./store.ts";
-import { CLOSE, type May } from "./words.ts";
+import { CLOSE } from "./words.ts";
 
 /** The Yjs document that holds the page; the other one in a Smart holds its comments. */
 const PAGE = "page";
@@ -84,8 +84,8 @@ process.on("message", (msg: ToService) => {
 process.on("disconnect", () => (stop ? void stop(CLOSE.restarting) : process.exit(0)));
 process.on("SIGTERM", () => (stop ? void stop(CLOSE.restarting) : process.exit(0)));
 
-async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, { t: "start" }>) {
-  const store = new SmartStore(databaseUrl);
+async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<ToService, { t: "start" }>) {
+  const store = new SmartStore(databaseUrl, listenUrl);
   const door = new Door(paperclipUrl);
   const access = new Access(async (documentId, signIn) => {
     const answer = await door.ask(documentId, signIn);
@@ -103,6 +103,10 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
 
   // What is in memory here may be older than what another process has saved by now: begin anew.
   store.right.onLost = (why) => fail(`starting again: ${why}`, 75);
+  const { line } = store.right;
+  line.onChange = () => access.changed();
+  line.onUp = () => access.line(true);
+  line.onDown = () => access.line(false);
   memory.start(() => wss.clients.size);
   own.start();
   watchMemory(() => wss.clients.size);
@@ -113,9 +117,10 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
       if (rooms.size === 0 && opening === 0 && !stopping) void store.right.giveBack().catch((err) => console.error("[smarts] the right to write wasn't given back:", kindOf(err)));
     }, LINGER_MS);
   };
-  /** It may come only when whoever waited for it has been turned away: then it's given back like any other. */
+  /** With it comes the line that says when somebody's rights change. It may come only when whoever waited for it has been turned away: then it's given back like any other. */
   const takeRight = async () => {
     await store.right.take();
+    await line.open();
     if (rooms.size === 0) letGoOfRight();
     return true;
   };
@@ -226,18 +231,19 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
     if (first.is === "unknown") return refuse(503, "Paperclip didn't say who may open it");
     if (first.is === "no") return refuse(first.why === "signed-out" ? 401 : first.why === "off" ? 409 : 404);
     // After a crash the right to write runs out within 15 seconds. What was asked before that is asked again.
-    if (!store.right.held && !(await Promise.race([takeRight(), new Promise<false>((go) => setTimeout(() => go(false), RIGHT_MS))]))) {
-      return refuse(503, "another process has the right to write");
+    if (!(store.right.held && line.up) && !(await Promise.race([takeRight(), new Promise<false>((go) => setTimeout(() => go(false), RIGHT_MS))]))) {
+      return refuse(503, store.right.held ? "a change of rights wouldn't be heard of" : "another process has the right to write");
     }
     const known = await store.pool.query<{ version: number }>("select storage_version as version from smart_documents where document_id = $1", [documentId]);
     if (known.rows[0]?.version !== STORAGE_VERSION) return refuse(known.rows[0] ? 503 : 404, known.rows[0] && `it is stored in version ${known.rows[0].version}, which isn't known here`);
     const askedAt = Date.now();
     const answer = await door.ask(documentId, signIn);
     if (answer.is !== "yes") return refuse(503, "Paperclip's answer changed while it opened"); // the page asks why, and comes again
-    if (!socket.destroyed && !stopping) enter(req, socket, head, documentId, signIn, answer.you, answer.may, askedAt);
+    if (!socket.destroyed && !stopping) enter(req, socket, head, documentId, signIn, answer, askedAt);
   }
 
-  function enter(req: http.IncomingMessage, socket: Duplex, head: Buffer, documentId: string, signIn: SignIn, you: { id: string; name: string }, may: May, askedAt: number) {
+  function enter(req: http.IncomingMessage, socket: Duplex, head: Buffer, documentId: string, signIn: SignIn, yes: Extract<Answer, { is: "yes" }>, askedAt: number) {
+    const { you, may } = yes;
     wss.handleUpgrade(req, socket, head, (ws) => {
       metrics.connectionsOpened += 1;
       alive.add(ws);
@@ -246,7 +252,7 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
       const conn: Conn = newConn(ws, you);
       conn.send({ t: "welcome", connection: conn.id, user: conn.user, wall: { id: documentId }, may });
       room.join(conn);
-      access.watch(room, conn, signIn, may, askedAt);
+      access.watch(room, conn, signIn, yes, askedAt);
       ws.on("message", (raw, isBinary) => {
         let msg: Record<string, unknown> | null = null;
         try {
@@ -300,9 +306,10 @@ async function start({ databaseUrl, paperclipUrl, secret }: Extract<ToService, {
 
   await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   tell({ t: "listening", port: (server.address() as AddressInfo).port });
-  // "Ready" says that it can write, and read what is there: tried now, not when the first person comes.
+  // "Ready" says that it can write, hear of changed rights, and read what is there: tried now, not when the first person comes.
   opening += 1;
   await store.right.take();
+  await line.open();
   const newest = await store.pool.query<{ id: string }>("select document_id as id from smart_updates order by seq desc limit 1");
   if (newest.rows[0]) await store.load(newest.rows[0].id, PAGE);
   opening -= 1;
