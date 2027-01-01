@@ -484,6 +484,7 @@ import {
 } from "../services/issue-hierarchy.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-read.fork.js";
+import { assertAgentDeletesOnlyAgentsFile } from "../services/task-record-delete.fork.js";
 import {
   authorizationDeniedDetails,
   authorizationService,
@@ -9939,7 +9940,7 @@ export function issueRoutes(
         : timePhase("interactions", () =>
             issueThreadInteractionService(db)
               // An agent's read withholds an answer the person's Stop held, as its prompt does.
-              .listForIssue(issue.id, issue, ...(req.actor.type === "agent" ? [{ withholdHeldAnswers: true }] : []))
+              .listForIssue(issue.id, { ...issue, skipUnreadable: true }, ...(req.actor.type === "agent" ? [{ withholdHeldAnswers: true }] : []))
               .then((rows) => withoutGoogleReviewsForSupportSession(req, issue.companyId, rows)),
           ),
       preloaded?.attachments !== undefined
@@ -21385,8 +21386,8 @@ export function issueRoutes(
       ? new Map<string, string>() : undefined;
     // An agent's read withholds an answer the person's Stop held, as its prompt does; a person reads their answer.
     const stored = req.actor.type === "agent"
-      ? await issueThreadInteractionsSvc.listForIssue(issue.id, issue, { withholdHeldAnswers: true }, resultRevisions)
-      : await issueThreadInteractionsSvc.listForIssue(issue.id, issue);
+      ? await issueThreadInteractionsSvc.listForIssue(issue.id, { ...issue, skipUnreadable: true }, { withholdHeldAnswers: true }, resultRevisions)
+      : await issueThreadInteractionsSvc.listForIssue(issue.id, { ...issue, skipUnreadable: true });
     // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
     // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
     const visible = await interactionsVisibleToActor(req, issue, stored);
@@ -25163,6 +25164,7 @@ export function issueRoutes(
     await assertMayWriteConversation(db, req, issue);
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+    if (req.actor.type === "agent") assertAgentDeletesOnlyAgentsFile(attachment);
 
     // The trigger from migration 0587 records withdrawal with the unlink, so a refusal rolls both back.
     const removed = await svc.removeAttachment(attachmentId, { actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null });

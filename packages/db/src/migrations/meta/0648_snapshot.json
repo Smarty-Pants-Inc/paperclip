@@ -1,6 +1,6 @@
 {
-  "id": "e5addfb2-1068-4c85-b2c9-745888431161",
-  "prevId": "0598e20b-a0ab-543b-b887-75c13f92b54d",
+  "id": "141b55dd-4456-4150-aa6c-a0a73742f747",
+  "prevId": "6a52782f-4ed1-4a15-b991-47cddadf5254",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -84326,6 +84326,31 @@
           "primaryKey": false,
           "notNull": false
         },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'muse'"
+        },
+        "api_key_id": {
+          "name": "api_key_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_by_user_id": {
+          "name": "paid_usage_allowed_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "paid_usage_allowed_at": {
+          "name": "paid_usage_allowed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "generation": {
           "name": "generation",
           "type": "integer",
@@ -84565,6 +84590,19 @@
           "tableTo": "mcp_oauth_grants",
           "columnsFrom": [
             "grant_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "muse_agent_bindings_api_key_id_agent_api_keys_id_fk": {
+          "name": "muse_agent_bindings_api_key_id_agent_api_keys_id_fk",
+          "tableFrom": "muse_agent_bindings",
+          "tableTo": "agent_api_keys",
+          "columnsFrom": [
+            "api_key_id"
           ],
           "columnsTo": [
             "id"
