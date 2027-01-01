@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 const SELF = /^Count of own reds/;
-const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native)?$/;
+const JOURNEYS = /(?:^| \/ )fork journeys \(own server\)(?: \/ e2e native(?: \(\d+\/\d+\))?)?$/;
 const JOURNEY_CONFIGS = JSON.parse(readFileSync(new URL('../../tests/e2e/native-configs.json', import.meta.url), 'utf8'))
   .configs.filter(entry => entry.journeys).map(entry => entry.config);
 const GATE = /^(?:suite \/ )?Full-suite plan$/;
@@ -65,8 +65,28 @@ function confirmedPlan(jobs, pr) {
   return plan && lines[0] === PLAN + JSON.stringify(plan) ? plan : null;
 }
 
+// A whole run has no file inventory. Read the hosted fallback matrices beside the trusted reader,
+// not the workflow under test, the unscaled task matrix or the denominators of the jobs that survived.
+function fullServerLanes() {
+  const workflow = readFileSync(new URL('../../.github/workflows/fix-line-ci.yml', import.meta.url), 'utf8');
+  const blocks = workflow.split(/^  (?=\w+:$)/m);
+  const ids = ['general_tests', 'verify_paperclip_runner', 'verify_serialized_server', 'verify_runner_e2e_support', 'sandbox_provider_tests'];
+  return ids.flatMap(id => {
+    const block = blocks.find(text => text.startsWith(id + ':'));
+    const name = /^    name: (.+)$/m.exec(block)?.[1];
+    if (!name) throw new Error(`Missing job ${id}`);
+    if (id === 'sandbox_provider_tests') return [name];
+    const label = /\$\{\{ matrix\.(\w+) \}\}/.exec(name);
+    const hosted = /^      matrix: .*?needs\.gate\.outputs\.runner == 'ubuntu-latest' && '([^']+)'/m.exec(block);
+    if (!label || !hosted) throw new Error(`Missing hosted matrix for ${id}`);
+    const { include } = JSON.parse(hosted[1]);
+    if (!include?.length || include.some(row => !row[label[1]])) throw new Error(`Missing lanes for ${id}`);
+    return include.map(row => name.replace(label[0], row[label[1]]));
+  });
+}
+
 // A selected file needs a result, not just a mention, an all-skipped row or another file in the same shard.
-function countServer(jobs, didRun, skipped, changed, verdict, pr, off) {
+function countServer(jobs, didRun, skipped, changed, verdict, pr, off, full) {
   const gate = jobs.find(job => GATE.test(job.name) && job.conclusion === 'success');
   const log = strip(gate?.log ?? '');
   const lines = [...log.matchAll(/^ci-count: server plan (.+)$/gm)];
@@ -74,6 +94,15 @@ function countServer(jobs, didRun, skipped, changed, verdict, pr, off) {
   const whole = /^The whole suite runs: .+/m.test(log);
   if (!lines.length) {
     if (announced || (pr && !whole)) verdict.unread.push('Missing server test inventory');
+    if (full) {
+      // The job loop already reports cancelled and unfinished jobs. Only absent or skipped lanes are silent.
+      const present = new Set(jobs.filter(job => job.conclusion !== 'skipped').map(job => job.name.replace(/^suite \/ /, '')));
+      try {
+        for (const lane of fullServerLanes()) if (!present.has(lane)) verdict.unread.push(`${lane}: no finished job`);
+      } catch (error) {
+        verdict.unread.push(`Unreadable full server plan: ${error.message}`);
+      }
+    }
     return;
   }
   if (whole || pr?.fullCi || pr?.files.some(changesGate)) {
@@ -120,7 +149,7 @@ const MADE_UP = /[0-9a-f]{8}-[0-9a-f-]{27}|\b[0-9a-f]{12,}\b|\d{4}-\d\d-\d\dT[\d
  */
 export const errorShape = (error) => {
   const text = error.replace(/\/tmp\/[^\s'"`]+/g, tempPath).replace(/\s+/g, ' ').trim();
-  const [, seen, wanted] = /^(.*?Error: expected .*?)( (?:not )?to (?:be|have|deeply|equal|match|contain|include)\b.*)$/.exec(text) ?? [null, text, ''];
+  const [, seen, wanted] = /^(.*?Error: expected\b.*?)( (?:not )?to (?:be|have|deeply|equal|match|contain|include)\b.*)$/.exec(text) ?? [null, text, ''];
   return seen.replace(MADE_UP, '#') + wanted
     .replace(/( to have a length of (\d+) but got )\+?(\d+)/, (_, words, want, got) => `${words}${Number(got) < Number(want) ? 'fewer' : 'more'}`)
     .replace(MADE_UP, (found) => (/^\d{1,4}$/.test(found) ? found : '#'));
@@ -310,8 +339,12 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       verdict.unread.push('Missing or inconsistent browser shards');
     } else {
       if (shards.every(s => s.ended.has('specs'))) finished.add('playwright.config.ts');
-      if (shards.every(s => s.ended.has('journeys') && (s.index !== s.count || s.ended.has('serial-journeys')))) {
-        finished.add('fork-journeys.playwright.config.ts');
+      // The serial run can move to any shard. It does not replace that shard's regular journeys.
+      const config = 'fork-journeys.playwright.config.ts';
+      if (shards.every(s => s.ended.has('journeys')) && shards.some(s => s.ended.has('serial-journeys'))) {
+        finished.add(config);
+      } else if (changed.includes('tests/e2e/' + config) || ownTests.includes('tests/e2e/' + config)) {
+        verdict.unread.push(config + ': incomplete journey results');
       }
     }
   }
@@ -326,12 +359,6 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       // A known red only accounts for its own exit. A killed script may never reach the remaining configs.
       if (job.conclusion === 'success' || job.conclusion === 'failure') {
         for (const mark of strip(job.log ?? '').matchAll(ENDED)) finished.add(mark[1]);
-        if (!plan) for (const config of JOURNEY_CONFIGS) {
-          if (finished.has(config)) continue;
-          verdict.notRun.push(config);
-          // A reported failure to start is already red. Silence about a config gives no verdict.
-          if (!job.log?.includes(`##[error]${config} failed:`)) verdict.unread.push(`${job.name}: no end for ${config}`);
-        }
       }
     }
     if (job.log) for (const file of filesRun(job.log, dirs, skipped)) ran.add(file);
@@ -353,9 +380,19 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
       // Every error of the part has to be a known one: a second, new error must not hide behind the first.
       const fresh = errors.filter((line) => !row?.errors.some((text) => covers(errorShape(text), line)));
       if (row && errors.length && !fresh.length) continue;
-      const shown = fresh[0] ?? errors[0] ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
+      // The Node policy script prints a list of violations, but only the exit code is annotated.
+      const violation = /^Node version policy check failed:\r?\n- (.+)$/m.exec(part.text)?.[1];
+      const shown = fresh[0] ?? errors[0] ?? violation ?? part.text.split('\n').find((line) => /^\s*\w*Error\b/.test(line))?.trim() ?? 'red without a test title';
       verdict.own.push({ title: `job ${job.name}${part.name ? `: ${part.name}` : ''}`, error: shown.slice(0, 300), job: job.name });
     }
+  }
+  // The configs are spread over the parts, so ask only when every part is read.
+  const parts = jobs.filter(job => JOURNEYS.test(job.name) && (job.conclusion === 'success' || job.conclusion === 'failure'));
+  if (full && !plan && parts.length) for (const config of JOURNEY_CONFIGS) {
+    if (finished.has(config)) continue;
+    verdict.notRun.push(config);
+    // A reported failure to start is already red. Silence about a config gives no verdict.
+    if (!parts.some(job => job.log?.includes(`##[error]${config} failed:`))) verdict.unread.push(`${parts.map(job => job.name).join(', ')}: no end for ${config}`);
   }
   verdict.titles = seen.size;
   // A Vitest FAIL heading can mean that the file failed to load before it ran even one case.
@@ -384,7 +421,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
     const config = BROWSER.test(file) && file.endsWith('.config.ts');
     if (!(config ? finished.has(file.slice('tests/e2e/'.length)) : didRun(file))) verdict.notRun.push(file);
   }
-  countServer(jobs, file => ran.has(file), skipped, new Set([...ownTests, ...(pr?.files ?? [])]), verdict, pr, off);
+  countServer(jobs, file => ran.has(file), skipped, new Set([...ownTests, ...(pr?.files ?? [])]), verdict, pr, off, full);
   verdict.state = verdict.unread.length ? 'pending' : verdict.own.length || verdict.notRun.length ? 'failure' : 'success';
   return verdict;
 }

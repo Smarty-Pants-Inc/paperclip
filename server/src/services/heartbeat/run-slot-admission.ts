@@ -336,7 +336,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   tx: ExternalAdmissionTransaction,
   run: ClaimingRun,
   atWork?: number,
-): Promise<void> {
+): Promise<{ guaranteed: boolean }> {
   // Without server or model admission the combined read is already the last check.
   const localOnly = serverRunLimit() === null && runSlotShare() === null;
   const rows = await tx.execute<{
@@ -381,8 +381,9 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   const limit = Number(row.agentLimit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
   // The combined read cannot see claims committed while waiting for the server lock.
-  if (!localOnly) await assertServerRunSlotFree(tx, run, row.checkModels);
+  const place = localOnly ? { guaranteed: false } : await assertServerRunSlotFree(tx, run, row.checkModels);
   if (atWork !== undefined && serverRunLimit() !== null) await assertStillItsTurn(tx, run, atWork);
+  return place;
 }
 
 /** Fork: the line gave the place to an agent with this many runs at work. Under the lock of the server limit no other server starts one meanwhile. */
@@ -396,8 +397,9 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">,
   if (agent) await assertServerRunSlotFree(tx, run, agent.checkModels);
 }
 
+/** Fork: `guaranteed` says that no ordinary place was left and the run takes one of its agent's reserved ones. */
 export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id" | "agentId">,
-  checkModels = runSlotShare() !== null) {
+  checkModels = runSlotShare() !== null): Promise<{ guaranteed: boolean }> {
   const limit = serverRunLimit();
   // Reserved and unlimited claims skip the server lock, not a waiting change to their agent.
   const limited = (limit !== null || checkModels) && !(await readReservedRunIds(tx, [run.id])).has(run.id);
@@ -406,13 +408,16 @@ export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">
   // for one agent under the lock shared by every server's claims.
   // Fork: a full server still has room for a run with a reserved place; its agent's running runs are counted in this
   // statement, under the lock.
-  const room = limited && limit !== null ? sql`(${serverRunHasRoomSql(limit)} or exists (select 1 from ${heartbeatRuns}
-    where ${heartbeatRuns.id} = ${run.id} and ${reservedPlaceFreeSql()}))` : sql`true`;
-  const [slot] = await tx.execute<{ at_capacity: boolean; agent_id: string | null }>(sql`select not ${room} as at_capacity,
-    (select ${agents.id} from ${agents} where ${agents.id} = ${run.agentId} ${claimAgentSql(run.agentId)}) as agent_id`);
+  const bounded = limited && limit !== null;
+  const [slot] = await tx.execute<{ at_capacity: boolean; ordinary: boolean; agent_id: string | null }>(sql`select ordinary,
+    ${bounded ? sql`not (ordinary or exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${run.id} and ${reservedPlaceFreeSql()}))`
+      : sql`false`} as at_capacity,
+    (select ${agents.id} from ${agents} where ${agents.id} = ${run.agentId} ${claimAgentSql(run.agentId)}) as agent_id
+    from (select ${bounded ? serverRunHasRoomSql(limit) : sql`true`} as ordinary offset 0) places`);
   if (slot.at_capacity) throw new ServerRunSlotsFull("The server has no free run slots.");
   if (!slot.agent_id) throw new AgentRowHeld(run.agentId);
-  if (!limited || !checkModels) return;
+  const place = { guaranteed: !slot.ordinary };
+  if (!limited || !checkModels) return place;
   const r = heartbeatRuns;
   const [held] = await tx.execute(sql`select 1 from (
       select ${runModelMakerSql()} as maker, ${engineerRoleSql} as engineer from ${r} ${modelJoins()} where ${r.id} = ${run.id}
@@ -421,4 +426,5 @@ export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">
     where (room ->> wanted.maker)::bigint <= 0
       or (wanted.maker = 'claude' and wanted.engineer and (room ->> 'claudeHelpers')::bigint <= 0)`);
   if (held) throw new ModelRunSlotsFull("This model has no free run slots.");
+  return place;
 }

@@ -5255,6 +5255,9 @@ export function issueRoutes(
       status: "cancelled",
       outcome: "cancelled",
       resolutionNote,
+      // Fork: the change of the task stands, and its next start waits until the files are saved, another agent's as well. Not when a person
+      // has the task now: nobody would close the hold for them once the rescue is over.
+      unlessRescued: !input.issue.assigneeUserId,
     }, dbOrTx);
     if (!resolved) return activeRecoveryAction;
 
@@ -10030,7 +10033,7 @@ export function issueRoutes(
         : timePhase("interactions", () =>
             issueThreadInteractionService(db)
               // An agent's read withholds an answer the person's Stop held, as its prompt does.
-              .listForIssue(issue.id, issue, ...(req.actor.type === "agent" ? [{ withholdHeldAnswers: true }] : []))
+              .listForIssue(issue.id, { ...issue, skipUnreadable: true }, ...(req.actor.type === "agent" ? [{ withholdHeldAnswers: true }] : []))
               .then((rows) => withoutGoogleReviewsForSupportSession(req, issue.companyId, rows)),
           ),
       preloaded?.attachments !== undefined
@@ -21726,8 +21729,8 @@ export function issueRoutes(
       ? new Map<string, string>() : undefined;
     // An agent's read withholds an answer the person's Stop held, as its prompt does; a person reads their answer.
     const stored = req.actor.type === "agent"
-      ? await issueThreadInteractionsSvc.listForIssue(issue.id, issue, { withholdHeldAnswers: true }, resultRevisions)
-      : await issueThreadInteractionsSvc.listForIssue(issue.id, issue);
+      ? await issueThreadInteractionsSvc.listForIssue(issue.id, { ...issue, skipUnreadable: true }, { withholdHeldAnswers: true }, resultRevisions)
+      : await issueThreadInteractionsSvc.listForIssue(issue.id, { ...issue, skipUnreadable: true });
     // Ours: projected once. A run's read receipts name only the cards it is given, each in its stored revision (the
     // consumption check compares that): a card left out stays owed, so a later run withholds it and tells the person.
     const visible = await interactionsVisibleToActor(req, issue, stored);

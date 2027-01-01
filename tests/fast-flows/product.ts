@@ -30,10 +30,14 @@ export interface X extends World, Stage {
   out(path: string, as?: 'nobody'): Promise<void>;
   // the text stands in the main part of the page
   see(text: string | RegExp): Promise<void>;
+  // the server's administrator, for what somebody else does meanwhile
+  admin: Api;
   // what the server has stored, read as its administrator, whoever sits in front of the screen
   stored(path: string): Promise<any>;
   // what the server gives this person
   mine(path: string): Promise<any>;
+  // this person asks the server directly, past the page: the status it answers with
+  tries(method: string, path: string, data?: unknown): Promise<number>;
 }
 export type Steps = (x: X) => Promise<void>;
 export type PaperclipFlow = Flow<X>;
@@ -41,7 +45,7 @@ export const visible = { visible: true };
 export const button = (on: { getByRole: Locator['getByRole'] }, name: string | RegExp) => on.getByRole('button', { name, exact: typeof name === 'string', ...visible });
 export const dialog = (x: X) => x.screen.getByRole('dialog', visible).first();
 // Where a role may not do something, the person reads why.
-export const readsWhy = (x: X) => expect(x.screen.getByText(x.role === 'viewer' ? /Viewer access is read-only/ : /Only its owner or an instance admin can/, visible).first()).toBeVisible();
+export const readsWhy = (x: X) => expect(x.screen.getByText(x.role === 'viewer' ? /Viewer access is read-only/ : /main agent\. You cannot/, visible).first()).toBeVisible();
 
 // What was copied, pasted into another field. The search page writes the words into the address a moment later; the flow leaves after that.
 export const pasted = async (x: X) => { await x.go('/search'); const field = x.main.getByRole('textbox', visible).first(); await field.fill(''); await field.press('Control+v'); await expect(field).not.toHaveValue(''); const words = await field.inputValue(); await x.browser.waitForURL(/[?&]q=/); return words; };
@@ -95,8 +99,8 @@ export class Elsewhere {
   address = `127.${[...randomBytes(3)].map((b) => 1 + (b % 253)).join('.')}`;
   send(method: string, to: string, data?: unknown, token?: string): Promise<{ status: number; location: string; body: any }> {
     return new Promise((done, failed) => {
-      const r = request(base + to, { method, localAddress: this.address, headers: { ...(data === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}) } }, (answer) => {
-        let text = ''; answer.setEncoding('utf8').on('data', (t) => { text += t; }).on('end', () => { let body: any; try { body = JSON.parse(text); } catch { body = null; } done({ status: answer.statusCode!, location: answer.headers.location ?? '', body }); });
+      const r = request(base + to, { method, localAddress: this.address, headers: { accept: 'application/json, text/event-stream', ...(data === undefined ? {} : { 'content-type': 'application/json' }), ...(token ? { authorization: `Bearer ${token}` } : {}) } }, (answer) => {
+        let text = ''; answer.setEncoding('utf8').on('data', (t) => { text += t; }).on('end', () => { let body: any; try { body = JSON.parse(/^data: (.*)$/m.exec(text)?.[1] ?? text); } catch { body = null; } done({ status: answer.statusCode!, location: answer.headers.location ?? '', body }); });
       });
       r.on('error', failed).end(data === undefined ? undefined : JSON.stringify(data));
     });
@@ -127,31 +131,65 @@ function slack(asked: IncomingMessage, text: string, answer: ServerResponse) {
 }
 
 export const SLACK = { secret: '0123456789abcdef0123456789abcdef', key: (w: World) => `xoxb-press-${w.company.issuePrefix}`, user: 'U0PAULA001' };
+type SlackBlock = { type: string; text?: string | { text: string }; fields?: SlackBlock[]; elements?: SlackBlock[]; accessory?: SlackBlock };
+type SlackMessage = { method: string; channel?: string; user?: string; text?: string; markdown_text?: string; blocks?: SlackBlock[] | string };
+const hers = (s: SlackMessage) => s.method === 'chat.postEphemeral' && s.user === SLACK.user;
+
+// Read text, not block IDs, button values or other data sent along with it.
+function blockWords(block: SlackBlock): string {
+  const text = typeof block.text === 'string' ? block.text : block.text?.text;
+  const children = [...(block.fields ?? []), ...(block.elements ?? [])];
+  if (block.accessory) children.push(block.accessory);
+  return [text, ...children.map(blockWords)].filter(Boolean).join(block.type === 'rich_text_section' ? '' : '\n');
+}
+function messageWords(s: SlackMessage): string {
+  // Slack's form requests encode blocks as JSON. When there are blocks, text is only a notification fallback.
+  const blocks: SlackBlock[] | undefined = typeof s.blocks === 'string' ? JSON.parse(s.blocks) : s.blocks;
+  return blocks?.length ? blocks.map(blockWords).filter(Boolean).join('\n') : s.markdown_text ?? s.text ?? '';
+}
+
 // Paula in that Slack: what she types reaches the server as Slack would send it, signed and by the name of the server that Slack knows.
 export class Paula {
   hook: string; command: string; team: string;
   constructor(hook: string, command: string, team: string) { this.hook = hook; this.command = command; this.team = team; }
   private async sends(type: string, text: string) {
     const t = String(Math.floor(Date.now() / 1000)), signature = `v0=${createHmac('sha256', SLACK.secret).update(`v0:${t}:${text}`).digest('hex')}`;
-    const status = await new Promise<number>((done, failed) => request(base + new URL(this.hook).pathname, { method: 'POST', headers: { host: DOOR, 'content-type': type, 'x-slack-request-timestamp': t, 'x-slack-signature': signature } }, (a) => a.resume().on('end', () => done(a.statusCode!))).on('error', failed).end(text));
+    const { status, words } = await new Promise<{ status: number; words: string }>((done, failed) => request(base + new URL(this.hook).pathname, { method: 'POST', headers: { host: DOOR, 'content-type': type, 'x-slack-request-timestamp': t, 'x-slack-signature': signature } }, (a) => { let words = ''; a.setEncoding('utf8').on('data', (w) => { words += w; }).on('end', () => done({ status: a.statusCode!, words })); }).on('error', failed).end(text));
     if (status !== 200) throw new Error(`the server answered Slack with ${status}`);
+    return words;
   }
-  // Slack itself asks whether the address is right
-  knocks = () => this.sends('application/json', JSON.stringify({ type: 'url_verification', token: 'x', challenge: 'press' }));
+  // Slack itself asks whether the address is right, and takes it only from a server that says the word back
+  knocks = async () => { const words = await this.sends('application/json', JSON.stringify({ type: 'url_verification', token: 'x', challenge: 'press' })); if (words !== 'press' && !/^\{\s*"challenge"\s*:\s*"press"\s*\}$/.test(words)) throw new Error(`Slack would refuse this address: the server did not say "press" back, but ${words.slice(0, 200)}`); };
   connects = () => this.sends('application/x-www-form-urlencoded', new URLSearchParams({ command: this.command, text: 'connect', team_id: this.team, team_domain: 'press', channel_id: 'D0PRESS001', channel_name: 'directmessage', user_id: SLACK.user, user_name: 'paula', trigger_id: `1.${randomBytes(4).readUInt32BE()}`, api_app_id: 'A0PRESS001' }).toString());
   writes = (text: string, channel = 'D0PRESS001') => {
     const now = Date.now();
     return this.sends('application/json', JSON.stringify({ type: 'event_callback', token: 'x', team_id: this.team, api_app_id: 'A0PRESS001', event_id: `Ev${randomBytes(5).toString('hex')}`, event_time: Math.floor(now / 1000), authorizations: [{ team_id: this.team, user_id: 'U0PRESS001', is_bot: true }], event: { type: 'message', channel, channel_type: 'im', user: SLACK.user, text, ts: `${Math.floor(now / 1000)}.${String(now % 1000).padStart(3, '0')}100`, team: this.team } }));
   };
   clearsTheJam = () => fetch(`${PRESS}/slack/clear?team=${this.team}`);
-  reads = async (): Promise<string[]> => (await (await fetch(`${PRESS}/slack/said?team=${this.team}`)).json()).map((s: any) => JSON.stringify(s));
-  // the private link that the server sends her after `connects`
-  link = async () => { for (const t0 = Date.now(); ; await pause(100)) { const url = (await this.reads()).join(' ').match(/chat-identity\/confirm\?token=[\w%-]+/g)?.at(-1); if (url) return `/${url}`; if (Date.now() - t0 > 30_000) throw new Error('Slack got no private link'); } };
+  private told = async (): Promise<SlackMessage[]> => (await fetch(`${PRESS}/slack/said?team=${this.team}`)).json();
+  // the words she sees in the channel where she writes, and nothing else of what the server sends along
+  reads = async (): Promise<string[]> => (await this.told())
+    .filter((s) => s.channel === 'D0PRESS001' && (s.method === 'chat.postMessage' || s.method === 'chat.update' || hers(s)))
+    .map(messageWords);
+  // the private link that the server sends her after `connects`. Whoever opens it can take her account, so nobody else may see it.
+  link = async () => {
+    const found = (s: object) => /chat-identity\/confirm\?token=[\w%-]+/.exec(JSON.stringify(s))?.[0];
+    for (const t0 = Date.now(); ; await pause(100)) {
+      const all = await this.told(), open = all.find((s) => found(s) && !hers(s));
+      if (open) throw new Error(`the private link went out for others to read, too: ${open.method} to ${open.channel}`);
+      const url = all.filter(hers).map(found).filter(Boolean).at(-1);
+      if (url) return `/${url}`;
+      if (Date.now() - t0 > 30_000) throw new Error('Slack got no private link');
+    }
+  };
 }
 const teamOf = (w: World) => `T${w.company.issuePrefix}`;
 export const paula = (w: World, endpoint: any) => new Paula(endpoint.setup.webhookUrl, endpoint.setup.command, teamOf(w));
+// A new agent is tried out by the server first; until then it can't be connected to anything.
+export const ready = async (by: Api, agent: { id: string }) => { for (const t0 = Date.now(); (await by.get(`/api/agents/${agent.id}`)).lifecycleState !== 'ready'; await pause(100)) if (Date.now() - t0 > 60_000) throw new Error('the agent does not come up'); };
 // A company whose agent answers in Slack. `linked` is the person to whom Paula's account belongs.
 export async function connectSlack({ maker, world }: Make, linked?: Api): Promise<any> {
+  await ready(maker, world.agent);
   const made = await maker.post(`/api/companies/${world.company.id}/chat-endpoints`, { provider: 'slack', assignedAgentId: world.agent.id, slackSetupMethod: 'existing', slackApp: { appName: 'alpha-paperclip', botName: 'alpha', command: '/alpha' } }), at = `/api/chat-endpoints/${made.id}`;
   const set = await maker.post(`${at}/setup`, { action: 'configure', credentials: { botToken: SLACK.key(world), signingSecret: SLACK.secret } }), her = paula(world, set);
   await her.knocks(); await maker.post(`${at}/setup`, { action: 'verify' });
@@ -160,9 +198,12 @@ export async function connectSlack({ maker, world }: Make, linked?: Api): Promis
   return maker.get(at);
 }
 
-// ---- an app outside Paperclip: a printer's, with four actions. It runs as long as the server does, and counts what it was asked to do.
+// ---- an app outside Paperclip: a printer's, with four actions. It runs as long as the server does, and each company has an address of its
+// own there, so that it knows what whose agents asked it to do.
 export const PRESS = `http://127.0.0.1:${port + 1}`;
 export const ACTIONS = { list: 'List leaflets', read: 'Read a leaflet', print: 'Print a leaflet', remove: 'Delete a leaflet' };
+const did = new Map<string, string[]>();
+export const didFor = async (w: World): Promise<string[]> => (await fetch(`${PRESS}/did/${w.company.id}`)).json();
 async function press() {
   const tools = [['list_leaflets', ACTIONS.list, 'Shows all leaflets.'], ['read_leaflet', ACTIONS.read, 'Shows one leaflet.'], ['print_leaflet', ACTIONS.print, 'Prints one leaflet.'], ['delete_leaflet', ACTIONS.remove, 'Deletes one leaflet for good.']]
     .map(([name, title, description]) => ({ name, title, description, inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: /^(list|read)/.test(name), destructiveHint: /^delete/.test(name) } }));
@@ -173,16 +214,20 @@ async function press() {
   const server = createServer(async (asked, answer) => {
     let text = ''; for await (const part of asked) text += part;
     if (asked.url!.startsWith('/slack/')) return slack(asked, text, answer);
+    const [, what, whose] = asked.url!.split('/');
+    if (what === 'did') return answer.end(JSON.stringify(did.get(whose) ?? []));
     let call: any = {}; try { call = JSON.parse(text); } catch { /* asked for nothing */ }
+    if (call.method === 'tools/call') did.set(what, [...(did.get(what) ?? []), call.params.name]);
     answer.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: call.id ?? null, result: does[call.method]?.(call.params) ?? {} }));
   });
   await new Promise<void>((up, failed) => { server.on('error', failed).listen(port + 1, '127.0.0.1', up); });
   return () => { server.closeAllConnections(); server.close(); };
 }
-// Connects a company to it. `askFirst` are the actions that wait for a person's yes, `agents` who may use it (everybody when left out).
-export async function connectApp(by: Api, companyId: string, how: { askFirst?: string[]; agents?: string[] } = {}): Promise<{ id: string; applicationId: string }> {
-  const made = await by.post(`/api/companies/${companyId}/tools/apps/connect`, { link: PRESS, name: 'Leaflet press' }), actions: any[] = [...made.actions.readOnly, ...made.actions.canMakeChanges];
-  await by.post(`/api/companies/${companyId}/tools/apps/${made.connectionId}/finish`, { enabledCatalogEntryIds: actions.map((a) => a.catalogEntryId), askFirstCatalogEntryIds: actions.filter((a) => how.askFirst?.includes(a.title)).map((a) => a.catalogEntryId), access: how.agents ? { agentIds: how.agents } : 'all_agents' });
+// Connects a company to it. `askFirst` are the actions that wait for a person's yes, `agents` who may use it (everybody when left out),
+// `gives` the actions that come with the app itself (all when left out); a profile can add others.
+export async function connectApp(by: Api, companyId: string, how: { askFirst?: string[]; agents?: string[]; gives?: string[] } = {}): Promise<{ id: string; applicationId: string }> {
+  const made = await by.post(`/api/companies/${companyId}/tools/apps/connect`, { link: `${PRESS}/${companyId}`, name: 'Leaflet press' }), actions: any[] = [...made.actions.readOnly, ...made.actions.canMakeChanges];
+  await by.post(`/api/companies/${companyId}/tools/apps/${made.connectionId}/finish`, { enabledCatalogEntryIds: actions.filter((a) => how.gives?.includes(a.title) ?? true).map((a) => a.catalogEntryId), askFirstCatalogEntryIds: actions.filter((a) => how.askFirst?.includes(a.title)).map((a) => a.catalogEntryId), access: how.agents ? { agentIds: how.agents } : 'all_agents' });
   return { id: made.connectionId, applicationId: made.application.id };
 }
 
@@ -394,6 +439,6 @@ export const product: Product<World, X> = {
   other: otherLook,
   stage: (made, world, kit) => {
     const main = kit.screen.getByRole('main'), admin = new Api(made.people.admin), prefix = world.company.issuePrefix;
-    return { ...world, ...kit, prefix, main, go: (to) => kit.go(`/${prefix}${to}`), out: kit.go, see: (text) => expect(main.getByText(text, visible).first()).toBeVisible(), stored: (to) => admin.get(to), mine: (to) => new Api(made.people[kit.person]).get(to) };
+    return { ...world, ...kit, prefix, main, admin, go: (to) => kit.go(`/${prefix}${to}`), out: kit.go, see: (text) => expect(main.getByText(text, visible).first()).toBeVisible(), stored: (to) => admin.get(to), mine: (to) => new Api(made.people[kit.person]).get(to), tries: async (method, to, data) => (await new Api(made.people[kit.person]).send(method, to, data)).status };
   },
 };
