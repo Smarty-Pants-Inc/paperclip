@@ -93,7 +93,7 @@ PATCH /api/routines/{routineId}
 }
 ```
 
-All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Agents can only update routines assigned to themselves and cannot reassign a routine to another agent.**
+All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Agents can only update routines assigned to themselves, or routines the person who directed their run is responsible for. They can hand a routine to another agent only when that person is responsible for it and may assign work.**
 
 When `env` contains a variable that an active plugin environment sets on its
 own tasks (`protectedEnvironmentKeys`), create and update still save it. The
@@ -169,7 +169,7 @@ Three trigger kinds:
 }
 ```
 
-Signing modes: `bearer` (default), `hmac_sha256`, `github_hmac`, and `none`.
+Signing modes: `bearer` (default), `app_webhook`, `hmac_sha256`, `github_hmac`, and `none`.
 The replay window applies to `hmac_sha256` only: 30–86400 seconds (default 300).
 Creating a webhook returns `trigger` and one-time `secretMaterial` containing
 `webhookUrl` and `webhookSecret`. Save the secret before closing the dialog.
@@ -345,17 +345,18 @@ Returns recent run history for the routine. Defaults to 50 most recent runs.
 
 ## Agent Access Rules
 
-Agents can read all routines in their company but can only create and manage routines assigned to themselves:
+Agents can read all routines in their company. They can create routines assigned to themselves, and manage those and the routines that the person who directed their run is responsible for ("the person's" below). When that person is a viewer, the agent can only read.
 
 | Operation | Agent | User |
 |-----------|-------|-------|
 | List / Get | ✅ any routine | ✅ |
-| Create | ✅ own only | ✅ |
-| Update / activate | ✅ own only | ✅ |
-| Add / update / delete triggers | ✅ own only | ✅ |
-| Rotate trigger secret | ✅ own only | ✅ |
-| Manual run | ✅ own only | ✅ |
-| Reassign to another agent | ❌ | ✅ |
+| Create | ✅ own only; hand it to another agent afterwards | ✅ |
+| Update | ✅ own, or the person's | ✅ |
+| Activate, or change the schedule | ✅ own, or the person's if they may assign work | ✅ |
+| Add / update / delete triggers | ✅ own, or the person's if they may assign work | ✅ |
+| Rotate trigger secret | ✅ own, or the person's | ✅ |
+| Manual run | ✅ own, or the person's if they may assign work | ✅ |
+| Reassign to another agent | ✅ only the person's, if they may assign work | ✅ |
 
 ## Routine Lifecycle
 
@@ -373,7 +374,7 @@ The routine detail page keeps **Runs** and **Activity** in the routine sidebar. 
 
 ## Webhook setup and connection checks
 
-Create a webhook trigger with `setupPending: true` to configure it safely. While setup is pending, authenticated deliveries return `202` with `{ "status": "test_received", "test": true, "routineStarted": false, "linkedIssueId": null }`. They never create a routine run, task, or agent wakeup. This state survives refreshes and server restarts, and connection checks also work while the routine is paused. Invalid authentication still returns `401`.
+Create a webhook trigger with `setupPending: true` to configure it. While setup is pending, authenticated deliveries return `202` with `{ "status": "test_received", "test": true, "routineStarted": false, "linkedIssueId": null }`. They never create a routine run, task, or agent wakeup. This state survives refreshes and server restarts, and connection checks also work while the routine is paused. Invalid authentication still returns `401`. When a person closes the webhook's window in the app, setup ends, and the webhook is live unless it is switched off.
 
 Routine detail exposes `setupPending` and `lastWebhookDelivery` (`status`, `receivedAt`, and `test`) so the wizard can show live connection feedback. The secret is only returned at creation or rotation; it is never stored in browser draft storage or included in routine detail.
 

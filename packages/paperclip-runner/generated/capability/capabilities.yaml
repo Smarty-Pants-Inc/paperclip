@@ -1370,45 +1370,45 @@
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:169",
+      "id": "skill:skills/paperclip/references/routines.md:172",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L169:api-manual-only",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L172:api-manual-only",
       "heading": "API (manual only)",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:181",
+      "id": "skill:skills/paperclip/references/routines.md:184",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L181:updating-and-deleting-triggers",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L184:updating-and-deleting-triggers",
       "heading": "Updating and Deleting Triggers",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:198",
+      "id": "skill:skills/paperclip/references/routines.md:201",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L198:manual-run",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L201:manual-run",
       "heading": "Manual Run",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:214",
+      "id": "skill:skills/paperclip/references/routines.md:217",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L214:updating-a-routine",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L217:updating-a-routine",
       "heading": "Updating a Routine",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:225",
+      "id": "skill:skills/paperclip/references/routines.md:228",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L225:reading-routines-and-runs",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L228:reading-routines-and-runs",
       "heading": "Reading Routines and Runs",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
