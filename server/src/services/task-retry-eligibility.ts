@@ -49,6 +49,13 @@ export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | st
 export const GITHUB_REVIEW_REQUESTER_MISMATCH = "Only the person responsible for the original GitHub review can retry it. Ask that person to press Retry.";
 export const GITHUB_REVIEW_SOURCE_UNAVAILABLE = "Retry cannot verify the original review request. Ask for a new review on the pull request in GitHub.";
 
+/** Declined for who asked: this request starts nothing any more, and a new press by somebody who may can. */
+export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied", "github_review_requester_mismatch", "retry_delegation_ended"] as const;
+export const isDeclinedTaskRetryReason = (reason: unknown) => DECLINED_TASK_RETRY_REASONS.some(value => value === reason);
+/** The recheck before an agent's accepted Retry is dispatched found its original basis gone (owner-agent-retry.ts). */
+export const RETRY_DELEGATION_ENDED_MESSAGE =
+  "The agent that pressed this Retry no longer presses it for the person (its switch or grant changed, or the task no longer answers to them). The person can press Retry.";
+
 const REFUSALS_A_CLICK_CANNOT_CHANGE: ReadonlySet<string> = new Set([
   "github_review_source_unavailable", "cancelled_by_operator", "retry_source_changed", "workspace_owner_stop_required", "previous_execution_unverified",
 ]);

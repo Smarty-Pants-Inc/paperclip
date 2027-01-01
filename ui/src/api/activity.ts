@@ -51,8 +51,8 @@ export interface RunForIssue {
     | { kind: "earlier_in_chain"; summary: string }
     | { kind: "automatic"; summary: string }
     | null;
-  /** A Retry pressed on this run that is accepted and has not started a run yet. */
-  pendingRetry?: { kind: "accepted_not_started"; summary: string } | null;
+  /** A Retry pressed on this run that has started no run: it is accepted and waits, or it was declined and starts nothing any more. */
+  pendingRetry?: { kind: "accepted_not_started" | "declined"; summary: string } | null;
   livenessState?: RunLivenessState | null;
   livenessReason?: string | null;
   continuationAttempt?: number;

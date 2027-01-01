@@ -649,7 +649,7 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
   }, 90_000);
 
   /** The builder paused by the board's own Pause: an accepted Retry's dispatch waits until the board resumes it. */
-  async function heldPress(w: World, headers: Record<string, string>, task: { issueId: string; runId: string }) {
+  async function heldPress(w: World, headers: Record<string, string>, task: { issueId: string; runId: string }, key = randomUUID()) {
     const board = await asPerson(w.P);
     const paused = await call("POST", `/agents/${w.B}/pause`, board, {});
     expect(paused.status, JSON.stringify(paused.body)).toBeLessThan(300);
@@ -664,7 +664,7 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
       if (!settledPause) await delay(100);
     }
     expect(settledPause, "the builder's pause settled").toBe(true);
-    const pressed = await press(headers, task.issueId, task.runId);
+    const pressed = await press(headers, task.issueId, task.runId, key);
     expect([200, 202], JSON.stringify(pressed.body)).toContain(pressed.status);
     const [receipt] = (await rows(w, task.issueId)).receipts;
     expect(receipt, "the press was accepted with a receipt").toBeDefined();
@@ -728,6 +728,38 @@ describe("a person's own main agent presses Retry for that person (fork)", () =>
     expect(byX.status, JSON.stringify(byX.body)).toBe(202);
     expect((await rows(off.w, xTask.issueId)).counts[0]).toMatchObject({ actorId: off.w.X, details: { basis: "grant" } });
   }, 240_000);
+
+  it("T8e: a Retry that was declined while it waited reads as declined, and the same key again says no, for his agent's press and for P's own", async () => {
+    const { db } = server;
+    const shown = async (w: World, task: { issueId: string; runId: string }) => ((await call("GET", `/issues/${task.issueId}/runs`, await asPerson(w.K)))
+      .body as unknown as Array<{ runId: string; pendingRetry: unknown }>).find(item => item.runId === task.runId)?.pendingRetry;
+    for (const who of ["SP", "P"] as const) {
+      const w = await world(), key = randomUUID();
+      expect((await switchTo(w, w.P, true)).status).toBe(200);
+      const task = await stoppedTask(w);
+      const headers = who === "SP" ? asAgent(w, w.SP, await w.pressingRun(w.SP, w.P), w.P) : await asPerson(w.P);
+      const membership = (status: string) => db.update(companyMemberships).set({ status, updatedAt: new Date() }).where(and(
+        eq(companyMemberships.companyId, w.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, w.P)));
+      const hold = await heldPress(w, headers, task, key);
+      const first = await press(headers, task.issueId, task.runId, key);
+      expect([first.status, first.body.accepted], "the same key while it waits").toEqual([202, true]);
+      expect(await shown(w, task)).toMatchObject({ kind: "accepted_not_started" });
+      // While it waits, what it was pressed by goes away; then the builder goes on, and the dispatch declines it.
+      if (who === "SP") expect((await switchTo(w, w.P, false)).status).toBe(200); else await membership("suspended");
+      expect((await hold.resume(await asPerson(w.K))).status).toBeLessThan(300);
+      const reason = who === "SP" ? "retry_delegation_ended" : "retry_authority_denied";
+      expect(await settled(w, hold.receipt.id)).toEqual({ run: null, reason });
+      if (who === "SP") expect((await switchTo(w, w.P, true)).status).toBe(200); else await membership("active");
+      expect(await shown(w, task)).toEqual({ kind: "declined", summary: who === "SP"
+        ? "Pat's agent pressed Retry for Pat Example. It was declined and started nothing. The agent that pressed this Retry no longer presses it for the person (its switch or grant changed, or the task no longer answers to them). The person can press Retry."
+        : "Pat Example pressed Retry. It was declined and started nothing. Retry could not start with the requesting user's access. Press Retry to start it with yours." });
+      const again = await press(headers, task.issueId, task.runId, key);
+      expect(again.status, JSON.stringify(again.body)).toBe(200);
+      expect(again.body).toMatchObject({ accepted: false, replayed: true, refused: { reason } });
+      expect((await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, w.companyId),
+        sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${hold.receipt.id}`))), "nothing started").toEqual([]);
+    }
+  }, 180_000);
 
   /** A low-trust review agent whose boundary is a task tree none of these tasks belongs to. */
   const lowTrust = (w: World) => ({ trustPreset: "low_trust_review", authorizationPolicy: {

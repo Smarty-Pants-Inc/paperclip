@@ -196,17 +196,20 @@ test("a person's main agent presses Retry for that person, through the server an
 
     // T8: pressed, accepted and started kept apart, behind a real hold (the builder paused by the board).
     const t8 = await stoppedTask("T8");
-    record("T8 the board pauses the builder", (await read(await request.post(`/api/agents/${B.id}/pause`, { data: {} }))).status);
     // The pause's own stop settles before press 1: while the builder is still "pausing", its lifecycle stop cancels the
     // agent's queued work, a press made meanwhile included, and press 3 would then find no press to join.
-    let pause: Record<string, unknown> | undefined;
-    await expect.poll(async () => {
-      [pause] = await sql`select lifecycle_state, (select count(*)::int from heartbeat_runs
-        where agent_id = ${B.id} and status in ('queued', 'running')) as live_runs from agents where id = ${B.id}`;
-      return { pausing: pause?.lifecycle_state === "pausing", liveRuns: pause?.live_runs };
-    }, { timeout: 30_000, message: "T8: the builder's pause settles (no longer pausing, no queued or running run)" })
-      .toEqual({ pausing: false, liveRuns: 0 });
-    record("T8 the builder's pause settled", 0, pause);
+    const pauseBuilder = async (step: string) => {
+      record(`${step} the board pauses the builder`, (await read(await request.post(`/api/agents/${B.id}/pause`, { data: {} }))).status);
+      let pause: Record<string, unknown> | undefined;
+      await expect.poll(async () => {
+        [pause] = await sql`select lifecycle_state, (select count(*)::int from heartbeat_runs
+          where agent_id = ${B.id} and status in ('queued', 'running')) as live_runs from agents where id = ${B.id}`;
+        return { pausing: pause?.lifecycle_state === "pausing", liveRuns: pause?.live_runs };
+      }, { timeout: 30_000, message: `${step}: the builder's pause settles (no longer pausing, no queued or running run)` })
+        .toEqual({ pausing: false, liveRuns: 0 });
+      record(`${step} the builder's pause settled`, 0, pause);
+    };
+    await pauseBuilder("T8");
     const key = randomUUID();
     const first = await press(sp, t8, key);
     record("T8 press 1", first);
@@ -241,6 +244,24 @@ test("a person's main agent presses Retry for that person, through the server an
       expect.soft(shown?.retriedBy?.summary ?? "").toContain("Pat's agent pressed Retry on the failed run, for");
       if (process.env.MAIN_AGENT_RETRY_FILM === "1") await film(page, t8, "Pat's agent pressed Retry on the failed run, for", "2-agents-press");
     }
+
+    // T8e: P turns the switch off while a press waits. The press is declined, nothing starts, and the page says so.
+    const t8e = await stoppedTask("T8e");
+    await pauseBuilder("T8e");
+    const declinedKey = randomUUID();
+    record("T8e SP presses", await press(sp, t8e, declinedKey));
+    record("T8e the switch off", await switchTo(false));
+    record("T8e the board resumes the builder", (await read(await request.post(`/api/agents/${B.id}/resume`, { data: {} }))).status);
+    const DECLINED = "Pat's agent pressed Retry for";
+    await expect.poll(async () => (await runView(t8e.issueId)).find(item => item.runId === t8e.runId)?.pendingRetry?.summary ?? "",
+      { timeout: 120_000, message: "T8e: the waiting press is declined" }).toMatch(/It was declined and started nothing\. /);
+    record("T8e the run view", 0, (await runView(t8e.issueId)).find(item => item.runId === t8e.runId)?.pendingRetry ?? null);
+    await film(page, t8e, DECLINED, "5-declined");
+    await expect.soft(page.getByText(/It was declined and started nothing\./).first()).toBeVisible();
+    record("T8e the switch on again", await switchTo(true));
+    const repeated = await press(sp, t8e, declinedKey);
+    record("T8e the same key again", repeated, repeated.answer);
+    expect.soft([repeated.status, repeated.answer.accepted]).toEqual([200, false]);
 
     // T17: an automatic retry of the run SP's press started reads "automatic"; a receipt with no presser reads "unknown".
     if (t1Run) {

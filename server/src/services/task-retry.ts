@@ -25,7 +25,7 @@ import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeu
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
-import { liveExecutionOwnerCondition, newestAttemptFirst, taskAttemptCondition } from "./task-retry-eligibility.js";
+import { isDeclinedTaskRetryReason, liveExecutionOwnerCondition, newestAttemptFirst, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { answerCustody } from "./question-response-delivery.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -104,14 +104,9 @@ export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
  * not the task's shared state, prevents it from starting; a click by a user
  * with access replaces it. An edited saved board message
  * (`retry_source_changed`) is terminal: only new input continues. */
-export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied", "github_review_requester_mismatch", "retry_delegation_ended"] as const;
-/** The recheck before an agent's accepted Retry is dispatched found its original basis gone (owner-agent-retry.ts). */
-export const RETRY_DELEGATION_ENDED_MESSAGE =
-  "The agent that pressed this Retry no longer presses it for the person (its switch or grant changed, or the task no longer answers to them). The person can press Retry.";
 export function isDeclinedTaskRetry(payload: Record<string, unknown> | null | undefined) {
   const wait = payload?.executionWait;
-  const reason = wait && typeof wait === "object" && !Array.isArray(wait) ? (wait as Record<string, unknown>).reason : null;
-  return DECLINED_TASK_RETRY_REASONS.some(value => value === reason);
+  return isDeclinedTaskRetryReason(wait && typeof wait === "object" && !Array.isArray(wait) ? (wait as Record<string, unknown>).reason : null);
 }
 export function readTaskRetryIntent(payload: Record<string, unknown> | null | undefined): TaskRetryIntent | null {
   const result = taskRetryIntentSchema.safeParse(payload?.taskRetry);

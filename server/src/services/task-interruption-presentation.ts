@@ -53,7 +53,9 @@ import {
   GITHUB_REVIEW_REQUESTER_MISMATCH,
   GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   heldRetryOffersRetry,
+  isDeclinedTaskRetryReason,
   isSuppressedDispositionRepairRun,
+  RETRY_DELEGATION_ENDED_MESSAGE,
 } from "./task-retry-eligibility.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
@@ -313,6 +315,8 @@ const retryWaitMessages: Record<string, string> = {
   // A new click replaces a Retry declined for its requester's access with a
   // fresh attempt under the clicker's access, so Retry stays available.
   retry_authority_denied: "Retry could not start with the requesting user's access. Press Retry to start it with yours.",
+  // An agent's press whose own basis ended: the person's click is a new press of their own.
+  retry_delegation_ended: RETRY_DELEGATION_ENDED_MESSAGE,
   previous_execution_unverified: "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work. Your message is saved.",
   github_review_requester_mismatch: GITHUB_REVIEW_REQUESTER_MISMATCH,
   github_review_source_unavailable: GITHUB_REVIEW_SOURCE_UNAVAILABLE,
@@ -1548,13 +1552,36 @@ export async function taskInterruptionPresentation(db: Db, issue: ProjectionIssu
 }
 
 /**
+ * Why a saved Retry request starts nothing by itself any more, from the wait that admission recorded on it: another click
+ * can't change it, or admission declined this press and only a new one can start. Null while it can still start.
+ */
+export function declinedTaskRetry(reason: string | null | undefined): { reason: string; message: string } | null {
+  return reason && (isDeclinedTaskRetryReason(reason) || !heldRetryOffersRetry(reason)) ? { reason, message: taskRetryWaitMessage(reason) } : null;
+}
+
+/**
+ * What a repeated Retry key is told of the first press's request: a refusal stays a refusal, also one that came after the
+ * first answer. Null while the request waits, and once it started or joined work.
+ */
+export async function repeatedTaskRetryRefusal(db: Pick<Db, "select">, companyId: string, requestId: string) {
+  const [wake] = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
+    reason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'` })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, requestId)));
+  if (!wake || wake.runId) return null;
+  if (wake.status === "deferred_issue_execution") return declinedTaskRetry(wake.reason);
+  return ["failed", "cancelled", "skipped"].includes(wake.status)
+    ? { reason: "retry_ended_unstarted", message: "This Retry ended before it started any work. Press Retry again if the task still needs it." } : null;
+}
+
+/**
  * The refusal that admission recorded on this Retry request, when another
  * click cannot change it. A Retry answer must name it instead of reporting
  * the request as accepted: such a request starts no run by itself. The task
  * view's projection says whether a quarantined session is still cleaning up.
+ * For an agent's press, a declined request is a refusal too: the agent has no other click to make of it.
  */
 export async function taskRetryRefusal(db: Pick<Db, "select">, companyId: string, requestId: string,
-  presentation?: Pick<TaskInterruptionPresentation, "canRetry" | "retryWait"> | null):
+  presentation?: Pick<TaskInterruptionPresentation, "canRetry" | "retryWait"> | null, byAgent = false):
   Promise<{ reason: string; message: string } | null> {
   const [wake] = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
     reason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'` })
@@ -1564,7 +1591,7 @@ export async function taskRetryRefusal(db: Pick<Db, "select">, companyId: string
   // A quarantined session that is still cleaning up is a refusal only while
   // the task view hides Retry for it; every other reason has a fixed verdict.
   // Decline this person's click without removing Retry for the review owner.
-  if (wake.reason !== "github_review_requester_mismatch" &&
+  if (wake.reason !== "github_review_requester_mismatch" && !(byAgent && isDeclinedTaskRetryReason(wake.reason)) &&
       heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
   return { reason: wake.reason, message: shown?.retryWait?.message ?? taskRetryWaitMessage(wake.reason) };
 }

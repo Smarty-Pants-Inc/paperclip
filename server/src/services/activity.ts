@@ -40,6 +40,7 @@ import {
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { readTaskRetryPresser, type TaskRetryPresser } from "./task-retry-presser.js";
+import { declinedTaskRetry } from "./task-interruption-presentation.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
@@ -163,16 +164,17 @@ export function describeRunRetry(
   return null;
 }
 
-/** A Retry pressed on this run that is accepted and has not started a run yet. */
-export type RunPendingRetry = { kind: "accepted_not_started"; summary: string };
+/** A Retry pressed on this run that has started no run: it is accepted and waits, or it was declined and starts nothing any more. */
+export type RunPendingRetry = { kind: "accepted_not_started" | "declined"; summary: string };
 
 export function describePendingRetry(presser: TaskRetryPresser | null, names: { personName: string | null; agentName: string | null },
-  consistent: boolean): RunPendingRetry {
+  consistent: boolean, declined: { message: string } | null = null): RunPendingRetry {
   const person = names.personName?.trim() || "a board member";
   const who = !consistent || !presser ? `Retry was pressed for ${person} (the record does not show who pressed it)`
     : presser.kind === "agent" ? `${names.agentName?.trim() || "An agent"} pressed Retry for ${person}`
       : `${person} pressed Retry`;
-  return { kind: "accepted_not_started", summary: `${who}. It is accepted, not started yet.` };
+  return declined ? { kind: "declined", summary: `${who}. It was declined and started nothing. ${declined.message}` }
+    : { kind: "accepted_not_started", summary: `${who}. It is accepted, not started yet.` };
 }
 
 export function activityService(db: Db) {
@@ -575,7 +577,8 @@ export function activityService(db: Db) {
       const view = receiptView(row);
       if (typeof sourceRunId !== "string" || view.receipt.automatic || pendingRetryByRunId.has(sourceRunId)) continue;
       pendingRetryByRunId.set(sourceRunId, describePendingRetry(view.receipt.presser,
-        { personName: view.personName, agentName: view.agentName }, view.receipt.consistent));
+        { personName: view.personName, agentName: view.agentName }, view.receipt.consistent,
+        declinedTaskRetry((row.payload?.executionWait as { reason?: string } | null | undefined)?.reason)));
     }
     const retriedBy = (run: ProjectedRunRow) => {
       const wakeId = retryWakeId(run);

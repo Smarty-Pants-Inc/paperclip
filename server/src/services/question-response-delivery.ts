@@ -636,7 +636,8 @@ export async function answersWaitingFor(db: Pick<Store, "select">, scope: Scope,
     return count ? { answersWaiting: { count, message: `${answers} that this person gave on this task before a Stop did not go along with this ` +
       `Retry. The person's own next message on the task, or their own Retry, sends ${them}.` } } : {};
   } catch (err) {
-    logger.warn({ err, issueId: scope.issueId }, "answers that wait for their person could not be counted");
+    // The kind of the error only: a failed query's error carries its statement and values.
+    logger.warn({ errorName: err instanceof Error ? err.name : typeof err, issueId: scope.issueId }, "answers that wait for their person could not be counted");
     return {};
   }
 }

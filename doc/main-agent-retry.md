@@ -71,10 +71,10 @@ The owner pass needs all of these (each refusal has its own code):
 | 6 | P's own read and change of the task, run for P as a member of the company (the route stays the agent's, and a stored instance admin role of P does not count) | the route's own answer |
 | 7 | A plain Retry: a key and an observed run, and no other field: no model choice, no going on without the saved files, no optional mode | `retry_plain_only` |
 | 8 | The cap: 3 counted presses a day on one task | `agent_task_retry_cap_reached` (429) |
-| 9 | Not a person's own chat with an agent. A task from a connected chat (Slack, GitHub) is a task like any other | as before |
+| 9 | Not a person's own chat with an agent. A task from a connected chat (GitHub, Slack, Telegram or any other) is a task like any other | as before |
 | 10 | The task answers to P; P can open it, by P's own access and never by an instance admin's reach; the attempt is the exact eligible one and ran for P; its agent is no other person's main agent | `task_answers_to_another_person`, `task_owner_not_shown`, `retry_person_cannot_open_task`, `retry_attempt_not_eligible`, `retry_target_is_another_persons_agent` |
 | 11 | Not a scheduled retry (the person brings one forward, or an agent with their grant; the switch doesn't) | `retry_scheduled_not_delegable` |
-| 12 | Not work that a person stopped or set to Blocked, unless P's own message, sent after that, started the pressing turn (the same test as for P's cards). A Blocked that names the tasks to wait for doesn't count: the end of those decides | `retry_stopped_by_person`, `retry_blocked_by_person` |
+| 12 | Not work that a person stopped or set to Blocked, unless P's own message, sent after that, started the pressing turn (the same test as for P's cards). `/stop` in a connected chat is the Stop of the person who wrote it. A Blocked that names the tasks to wait for doesn't count: the end of those decides | `retry_stopped_by_person`, `retry_blocked_by_person` |
 
 On the grant path a grant that stopped counting after the press passed the door (the agent became someone's main agent, or
 its person set the switch) is refused with `retry_grant_on_main_agent`. The grant path is plain-only. It brings a
@@ -109,7 +109,9 @@ was accepted. A later message
 of P's, or the end of the pressing turn, doesn't take an accepted Retry back.
 
 A waiting Retry starts only by that dispatch. The end of another run on the task never starts it, and no other request
-is saved inside it. A message that comes before the dispatch gets its own run if the task's queue starts it first; if it still
+is saved inside it. On a task from a connected chat the chat starts the Retry, by a wake of its own, and the same holds: the
+chat reads the basis again first. If the chat can't repeat the request and the Retry would go on from the saved work instead,
+the basis is read before that, too. When it has gone, the Retry ends, and messages that it had taken along wait by themselves again. A message that comes before the dispatch gets its own run if the task's queue starts it first; if it still
 waits at the dispatch, it goes along in the Retry's run. When a newer run has replaced the stopped one, the Retry ends with
 `task_retry_superseded`, at that run's end or at the dispatch, before the other checks.
 
@@ -141,12 +143,15 @@ The three outcomes stay apart:
 
 `issue.retry_press_outcome` records each counted press's outcome (accepted, joined, saved result, stale, refused with its
 code, or error). `issue.retry_requested` names the agent as its actor, for P. A replay answers only the same presser,
-person, key and exact request, before the cap; it never counts, admits, dispatches or brings anything forward again.
+person, key and exact request, before the cap; it never counts, admits, dispatches or brings anything forward again. It
+doesn't call a press accepted that was declined since, or that ended without starting a run: then it answers 200 with
+`accepted: false` and the reason.
 
 ## The readers
 
 Who pressed is read only from the run's own start: the run's own dispatch wake and the receipt it names, for the same
-requester. A context copied from an earlier run is history only. The readers of the Retry records, by what they read:
+requester. A connected chat's own wake carries the author of the message instead, and names the receipt in its payload; the
+receipt names that wake, too. A context copied from an earlier run is history only. The readers of the Retry records, by what they read:
 
 | Class | Readers | What changes |
 |---|---|---|
@@ -185,7 +190,7 @@ make it.
 | 3 | Decider: P's decision (the switch). Principal: P. Executor: the pressing agent and its run. Beneficiary: the task's assignee. Original author: unchanged |
 | 4 | The receipt has P as its requester, and `pressedBy`. The dispatched run's context has `taskRetryPressedBy` (display only). The retried run's person is P, and it has no retry link |
 | 5 | `issue.retry_requested`: actor the agent, for P, with `pressedBy`. The count row and the outcome row |
-| 6 | The run view says "<agent> pressed Retry on the failed run, for <person>", and "accepted, not started yet" while it waits. The task feed shows the agent, for P |
+| 6 | The run view says "<agent> pressed Retry on the failed run, for <person>", and "accepted, not started yet" while it waits, or that it was declined and started nothing, and why. The task feed shows the agent, for P |
 | 7 | The dispatch and the retried run. A later run is not started by the press. Nothing is delivered outside |
 | 8 | The codes above. A refusal at the door writes nothing. A refusal after the count row leaves the count row and the outcome row |
 | 9 | The answer returns the receipt's fields and the task's interruption presentation, as to a person. It returns no task content and sends nothing to a provider. Nothing is redacted from it, because it holds nothing of the task beyond what the pressing agent may already read. The pressing run gets it as a tool result, which stays in that run's own trace and saved output as any tool result does. The retried run starts with the task's ordinary context and keeps its own trace, saved output and artifacts. Nothing of the press is written to any memory |

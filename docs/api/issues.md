@@ -340,7 +340,7 @@ An agent can call this endpoint in two ways. A person's main agent can, when tha
 - use an unscoped key. A skill-test or task-bridge key gives `403`.
 - be on a task that the agent itself can read and that its own trust limits and company policy let it change. Only the rule about the task's assignee does not apply.
 
-The Retry then runs as the user who granted it, with that user's access and Retry checks. An agent's own chat with a person gives `403`. A task from a connected chat (Slack, GitHub) does not. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
+The Retry then runs as the user who granted it, with that user's access and Retry checks. An agent's own chat with a person gives `403`. A task from a connected chat (GitHub, Slack, Telegram or any other) does not. Each agent can save at most 3 Retry requests on one task in a rolling day. A replay of the same `idempotencyKey` counts once; if the press was declined since, or ended without starting a run, the replay answers `200` with `accepted: false` and `refused`. The fourth request gives `429` with `details.code: "agent_task_retry_cap_reached"`. Each request is logged as `issue.retry_requested_by_agent`, with the agent, its run and the granting user.
 
 ## Check Now
 

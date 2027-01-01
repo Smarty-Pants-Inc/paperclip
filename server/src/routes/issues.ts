@@ -45,7 +45,7 @@ import { heartbeatRunJsonKeys } from "../services/heartbeat/run-json-keys.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
-import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { repeatedTaskRetryRefusal, taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
@@ -12403,9 +12403,13 @@ export function issueRoutes(
           throw conflict("This retry request already names a different run.");
         const recorded = await recordedAgentTaskRetryOutcome(db, { companyId: issue.companyId, issueId: issue.id,
           agentId: presser.agentId, forUserId: presser.forUserId, idempotencyKey: req.body.idempotencyKey });
-        const accepted = recorded ? ["accepted", "joined", "saved_result"].includes(recorded.outcome) : false;
-        res.status(accepted ? 202 : 200).json({ replayed: true, accepted, outcome: recorded?.outcome ?? "unknown",
-          requestId: recorded?.requestId ?? null, ...(recorded?.code ? { code: recorded.code } : {}),
+        // A press that was accepted and then declined, or that ended without a run, no longer reads as accepted.
+        const since = recorded?.outcome === "accepted" && recorded.requestId
+          ? await repeatedTaskRetryRefusal(db, issue.companyId, recorded.requestId) : null;
+        const accepted = recorded && !since ? ["accepted", "joined", "saved_result"].includes(recorded.outcome) : false;
+        const code = since?.reason ?? recorded?.code;
+        res.status(accepted ? 202 : 200).json({ replayed: true, accepted, outcome: since ? "refused" : recorded?.outcome ?? "unknown",
+          requestId: recorded?.requestId ?? null, ...(code ? { code } : {}), ...(since ? { refused: since } : {}),
           ...(accepted ? await answersWaitingFor(db, { companyId: issue.companyId, issueId: issue.id }, presser.forUserId) : {}) });
         return;
       }
@@ -12422,7 +12426,8 @@ export function issueRoutes(
       const { recordTaskRetryPressOutcome } = await import("../services/owner-agent-retry.js");
       await recordTaskRetryPressOutcome(db, { companyId: issue.companyId, issueId: issue.id, presser: agentPresser,
         idempotencyKey: req.body.idempotencyKey, outcome, ...extra }).catch(err =>
-        logger.warn({ err, issueId: issue.id }, "Task Retry press outcome could not be recorded"));
+        // The kind of the error only: a failed query's error carries its statement and values.
+        logger.warn({ errorName: err instanceof Error ? err.name : typeof err, issueId: issue.id }, "Task Retry press outcome could not be recorded"));
     };
     const { requestTaskRetry } = await import("../services/task-retry.js");
     let receipt: Awaited<ReturnType<typeof requestTaskRetry>>;
@@ -12491,10 +12496,12 @@ export function issueRoutes(
     }
     const presentation = await taskInterruptionPresentation(db, issue);
     if (admissionSettled) refused = await Promise.resolve()
-      .then(() => taskRetryRefusal(db, issue.companyId, admissionSettled!, presentation)).catch(err => {
+      .then(() => taskRetryRefusal(db, issue.companyId, admissionSettled!, presentation, Boolean(agentPresser))).catch(err => {
         logger.warn({ err, issueId: issue.id }, "Task Retry admission state could not be read");
         return null;
       });
+    // The same key again starts nothing. So it must not call a request accepted that was declined, or that ended unstarted.
+    else if (replayed && receipt.requestId) refused = await repeatedTaskRetryRefusal(db, issue.companyId, receipt.requestId);
     await recordOutcome(!receipt.accepted ? "stale" : refused ? "refused" : finalizeRunId || "savedResult" in receipt ? "saved_result"
       : joinedByAgent ? "joined" : "accepted",
     { code: refused?.reason ?? null, requestId: ("receiptId" in receipt ? receipt.receiptId : null) ?? receipt.requestId ?? null,
