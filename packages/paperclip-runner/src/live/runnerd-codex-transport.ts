@@ -1400,8 +1400,6 @@ function turnStartCommandResultValid(input: {
 
 type ControlPlaneRegistration = Awaited<ReturnType<NonNullable<RunnerExecutionDriver["controlPlaneRegistration"]>>>;
 
-class ControllerJournalDrainTimeout extends Error {}
-
 type CloseCheckpointRetry = {
   checkpoint: () => Promise<void> | void;
   finish: (deadline: number) => Promise<void>;
@@ -2302,11 +2300,6 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    * The session is over, but its last save may be older. A refused stop, a released Runner, and one that is still seen or
    * cannot be probed give none. */
   onRunnerGone?: () => void;
-  /** This exact failure is final: the controller has stopped writing and no
-   * checkpoint can be retried. Says nothing about the Runner's process. Only a
-   * failure other than NativeSessionCloseUnrecoverableError also says that this
-   * controller waits for no start of a Runner any more. */
-  onFailedCloseWriterRetired?: (failure: Error) => void;
   /** Each release, retire_controller and checkpoint wait of a close, in order, with its phase name and milliseconds. Timing only. */
   onCloseWait?: (wait: RunnerCloseWaitTiming) => void;
   /** After an in-run recovery is watched: how the replaced runnerd ended. Never its output, which onDiagnostic carried. */
@@ -6840,13 +6833,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#failedCloseCheckpoint = failed;
       throw error;
     }
-    try {
-      await failed.finish(Date.now() + runnerCloseGraceMs(this.options));
-    } catch (error) {
-      // The checkpoint got through, so nothing is left to try again: from now on every close gives this failure back.
-      this.#retireWriterOfFailedClose(error);
-      throw error;
-    }
+    await failed.finish(Date.now() + runnerCloseGraceMs(this.options));
     void this.#reportRunnerGone();
   }
 
@@ -6927,7 +6914,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await Promise.race([
         core.drainPendingConnectionProcessing(),
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new ControllerJournalDrainTimeout(
+          timer = setTimeout(() => reject(new Error(
             "Controller journal drain timed out; preserve the session before replacing its writer.",
           )), Math.max(0, deadline - Date.now()));
         }),
@@ -7029,37 +7016,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
-      let controllerRetired = true, drainTimedOut = false;
+      let controllerRetired = true;
       try { await this.#retireControllerForRecovery(deadline); }
       catch (retirementError) {
         controllerRetired = false;
-        drainTimedOut = retirementError instanceof ControllerJournalDrainTimeout;
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
       this.#failedCloseCheckpoint = this.#pendingCloseCheckpointRetry;
       this.#pendingCloseCheckpointRetry = null;
       // Fork: a controller that may still write this session's journal keeps the next one waiting, also without a Runner.
       if (controllerRetired) void this.#reportRunnerGone();
-      if (controllerRetired || drainTimedOut) this.#retireWriterOfFailedClose(error);
       throw error;
     }
-  }
-
-  /** Fork: for onFailedCloseWriterRetired, once per failure that every later close gives back. A close that can still try its
-   * checkpoint again is not over, so its failure gives no receipt. The close does not wait: a drain that ran out of time, or a
-   * tool that is still at work, is joined here, and a later close can use the receipt. */
-  #retireWriterOfFailedClose(failure: unknown): void {
-    const core = this.#core, report = this.options.onFailedCloseWriterRetired;
-    if (!core || !report || !(failure instanceof Error)
-      || this.#failedCloseCheckpoint || this.#runnerStopRefused || this.#releaseEpisode) return;
-    // A close can fail while a start of the Runner is still on its way, whatever it failed on. That Runner could come up after any look
-    // at the sandbox, so the receipt waits until the start has come to its end here. A start that was answered with an error has: should
-    // its command reach the sandbox later all the same, no receipt can tell.
-    const handle = this.#handle;
-    const starting = handle && handle.child.pid === undefined ? handle.completion.then(() => {}, () => {}) : undefined;
-    void core.retireFailedCloseWriter().then(() => starting).then(() => report(failure)).catch(() => {
-      try { this.#diagnostic("failed close: journal retirement unconfirmed"); } catch { /* no receipt */ }
-    });
   }
 
   /** Fork: for onRunnerGone. The close does not wait for the probe, and nothing here changes it. */

@@ -460,14 +460,13 @@ export async function inspectSandboxSessionRunner(input: {
   runnerInstanceId?: string;
   /** Fork: ids of this session's Runners, for a sandbox in which the files that name them can be gone. */
   runnerIds?: readonly string[];
-  timeoutMs?: number;
 }): Promise<SandboxSessionRunnerInspection | null> {
   const result = await input.runner.execute({
     command: "sh",
     args: ["-c", 'exec node -e "$1" "$2" "$3"', "paperclip-runner-session-inspect", SANDBOX_SESSION_RUNNER_INSPECT_SCRIPT,
       input.stateDirectory, [input.runnerInstanceId, ...input.runnerIds ?? []].filter(Boolean).join(",")],
     bypassSession: true,
-    timeoutMs: input.timeoutMs ?? 5_000,
+    timeoutMs: 5_000,
   }).catch(() => null);
   if (!result || result.timedOut || result.exitCode !== 0) return null;
   try {
