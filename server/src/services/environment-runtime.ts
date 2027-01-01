@@ -47,7 +47,7 @@ import {
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
-import { clonePredecessors, sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
+import { clonePredecessors, onlyPreparationsRan, retireFailedCloneSandboxes, sandboxWasUsed, type ClonePredecessor } from "./unused-sandbox.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -2220,8 +2220,11 @@ function createSandboxEnvironmentDriver(
       const passedOver: ClonePredecessor[] = [];
       const clonePredecessorsOf = (reused: Pick<EnvironmentLease, "metadata"> | null | undefined) => {
         const refs = [...passedOver, ...(reused ? clonePredecessors(reused) : [])];
-        return refs.length ? refs : undefined;
+        // An empty list still says that this sandbox was made for a clone (retireFailedCloneSandboxes).
+        return refs.length || input.unusedSandboxOnly ? refs : undefined;
       };
+      if (input.unusedSandboxOnly) await retireFailedCloneSandboxes(db, { companyId: input.companyId, environmentId: input.environment.id,
+        executionWorkspaceId: input.executionWorkspaceId, agentId: input.agentId, runId: input.heartbeatRunId });
       const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
         if (candidates.length === 0) return [];
         const checked = await measureRunPhase("environment.acquire.guards", () => Promise.all(
@@ -2240,7 +2243,10 @@ function createSandboxEnvironmentDriver(
             if (used) {
               if (storedParsed.driver === "sandbox" && lease.provider === storedParsed.config.provider
                 && lease.providerLeaseId && lease.status !== "active") {
-                passedOver.push({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId });
+                // One in which earlier tries got no further than their clone has nothing to go back to.
+                if (await onlyPreparationsRan(db, lease)) await retireReplacedReusableSandboxLease({ db, lease,
+                  companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, turnsSaved: true });
+                else passedOver.push({ leaseId: lease.id, providerLeaseId: lease.providerLeaseId });
               }
               return null;
             }

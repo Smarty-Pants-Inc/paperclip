@@ -9,7 +9,7 @@ import tls from "node:tls";
 import { promisify } from "node:util";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, companySecretVersions, connectionGrants, createDb, environmentLeases, environments, executionWorkspaceSnapshots,
-  heartbeatRunEvents, heartbeatRuns, issues, plugins, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections,
+  heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, plugins, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { LOW_TRUST_REVIEW_PRESET, readRemoteWorkspaceAuthority, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -516,9 +516,25 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers }), workspaces = executionWorkspaceService(db);
     const orchestrator = environmentRunOrchestrator(db, { pluginWorkerManager: workers, environmentRuntime: runtime });
     const boundTo = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0]!.executionWorkspaceId;
+    /** A save that this server can read, as the Runner's own save leaves it: its folder, its row, and the stamp for the lease. */
+    const saveSession = async (runId: string, issueId: string, providerLeaseId: string, normalizedSessionId: string) => {
+      const completedAt = new Date(Date.now() + 1).toISOString(), runnerInstanceId = randomUUID();
+      const sessionScopeSha256 = createHash("sha256").update(normalizedSessionId).digest("hex"), content = "a saved session\n";
+      const backup = path.join(root, "runner-state", sessionScopeSha256, "failover-backups", "current");
+      await mkdir(path.join(backup, "runner"), { recursive: true });
+      await writeFile(path.join(backup, "runner", "state"), content, { mode: 0o600 });
+      const manifest = JSON.stringify({ schema: "paperclip.native-harness-backup.v1", normalizedSessionId, runnerInstanceId, sourceProviderLeaseId: providerLeaseId,
+        directories: [{ name: "runner", bytes: content.length, sha256: `sha256:${createHash("sha256").update(`file:state:${0o600}:${content.length}\0${content}`).digest("hex")}` }] });
+      await writeFile(path.join(backup, "manifest.json"), manifest);
+      const manifestSha256 = `sha256:${createHash("sha256").update(manifest).digest("hex")}`;
+      // The row says whose save it is. It stays pending, because the object is not in the store: the server opens its own copy.
+      await db.insert(nativeHarnessBackups).values({ companyId, issueId, runId, scopeDigest: sessionScopeSha256, manifestSha256, reference: {} });
+      return { nativeHarnessBackup: { schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId, runnerInstanceId, sessionScopeSha256,
+        sourceProviderLeaseId: providerLeaseId, authorizedProviderLeaseId: providerLeaseId, manifestSha256, completedAt } };
+    };
     const turn = async (input: { agent?: string; further?: string[]; late?: string; keepSandbox?: true; stopBeforeSave?: "sandbox lost" | "sandbox kept";
       /** The turn runs in a Runner. Its session is never saved, or only before the run's last turn, or only an earlier session is. */
-      leavesSession?: "never saved" | "saved midway" | "an earlier one saved" | "saved whole"; endsWhilePreparing?: true;
+      leavesSession?: "never saved" | "saved midway" | "an earlier one saved" | "saved whole"; endsWhilePreparing?: true; stoppedWhenItFails?: boolean;
       /** The session that the turn goes on in, another task in the same folder, another agent, another environment. */
       session?: string; task?: string; agentId?: string; environmentId?: string; /** The only events that the turn's Runner recorded. */ events?: string[] }) => {
       const environmentId = input.environmentId ?? home, issueId = input.task ?? taskId, agentId = input.agentId ?? seeded.agentId, runId = randomUUID(), end = (status: "succeeded" | "failed") =>
@@ -526,6 +542,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(),
         responsibleUserId: seeded.userId, contextSnapshot: { issueId } });
       await initializeRunIdentity(db, { companyId, runId, responsibleUserId: seeded.userId, cause: "instruction" });
+      let failed = false;
       const source = { kind: "git" as const, repoUrl: `https://github.com/${PRIVATE}`, ref: "main", repositories: (input.further ?? []).map((name, index) => ({
         id: `further-${index}`, relativePath: `.paperclip-repositories/further-${index}`, repoUrl: `https://github.com/${name}`, ref: "main" })) };
       try {
@@ -546,20 +563,9 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
             { companyId, runId, agentId, seq: 2, eventType: "turn.started", createdAt: new Date(Date.now() + (input.leavesSession === "saved whole" ? 0 : 1_000)) }]);
         }
         if (input.leavesSession && input.leavesSession !== "never saved") {
-          // A save that this server can read, as the Runner's own save leaves it.
-          const normalizedSessionId = input.session ?? randomUUID(), completedAt = new Date(Date.now() + 1).toISOString(), runnerInstanceId = randomUUID();
-          const sessionScopeSha256 = createHash("sha256").update(normalizedSessionId).digest("hex"), content = "a saved session\n";
-          const backup = path.join(root, "runner-state", sessionScopeSha256, "failover-backups", "current");
-          await mkdir(path.join(backup, "runner"), { recursive: true });
-          await writeFile(path.join(backup, "runner", "state"), content, { mode: 0o600 });
-          const manifest = JSON.stringify({ schema: "paperclip.native-harness-backup.v1", normalizedSessionId, runnerInstanceId, sourceProviderLeaseId: lease.providerLeaseId,
-            directories: [{ name: "runner", bytes: content.length, sha256: `sha256:${createHash("sha256").update(`file:state:${0o600}:${content.length}\0${content}`).digest("hex")}` }] });
-          await writeFile(path.join(backup, "manifest.json"), manifest);
+          const normalizedSessionId = input.session ?? randomUUID(), saved = await saveSession(runId, issueId, lease.providerLeaseId!, normalizedSessionId);
           if (input.leavesSession !== "an earlier one saved") await db.update(heartbeatRuns).set({ nativeSessionId: normalizedSessionId }).where(eq(heartbeatRuns.id, runId));
-          await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ nativeHarnessBackup: {
-            schema: "paperclip.native-harness-backup-stamp.v2", normalizedSessionId, runnerInstanceId, sessionScopeSha256,
-            sourceProviderLeaseId: lease.providerLeaseId, authorizedProviderLeaseId: lease.providerLeaseId, manifestSha256: `sha256:${createHash("sha256").update(manifest).digest("hex")}`,
-            completedAt } })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
+          await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(saved)}::jsonb` }).where(eq(environmentLeases.id, lease.id));
         }
         const ready = await orchestrator.realizeForRun({ ...run, environment, lease, executionWorkspace: { cwd: reserved.cwd } as never, deferInitialSave: input.stopBeforeSave !== undefined,
           effectiveExecutionWorkspaceMode: "isolated_workspace", persistedExecutionWorkspace: await workspaces.getStoredById(companyId, reserved.id) });
@@ -586,10 +592,14 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
         await saveRemoteWorkspace({ ...saving, assertOwned: async () => undefined });
         await end("succeeded");
       } catch (error) {
+        // As the heartbeat leaves it: a run counts as legacy until its preparation is through, and the sandbox of a failed one is
+        // released as failed, that of a stopped one as released.
+        failed = !input.stoppedWhenItFails;
+        await db.update(heartbeatRuns).set({ runtimeMode: "legacy" }).where(eq(heartbeatRuns.id, runId));
         await end("failed");
         throw error;
       } finally {
-        await runtime.releaseRunLeases(runId);
+        await runtime.releaseRunLeases(runId, failed ? "failed" : "released");
       }
     };
     /** A second task of the project that works in the first one's folder. */
@@ -603,7 +613,9 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       const [first] = await db.select().from(environments).where(eq(environments.id, home));
       return (await db.insert(environments).values({ ...first!, id: randomUUID(), name: `other-${randomUUID()}` }).returning())[0]!.id;
     };
-    return { turn, taskId, secondTask, anotherAgent, anotherEnvironment, addToProject: (name: string) => db.insert(projectWorkspaces).values({ companyId, projectId, name, sourceType: "git_repo", repoUrl: `https://github.com/${name}` }),
+    /** While it is set, the provider rejects each command that has this text in an argument. */
+    const reject = (text: string) => writeFile(path.join(directory, "reject"), text);
+    return { turn, taskId, saveSession, reject, secondTask, anotherAgent, anotherEnvironment, addToProject: (name: string) => db.insert(projectWorkspaces).values({ companyId, projectId, name, sourceType: "git_repo", repoUrl: `https://github.com/${name}` }),
       commands,
       /** The object of the task's last save goes from the store, as when somebody deletes it there. */
       loseLastSave: async () => {
@@ -810,11 +822,11 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     const [used] = await clones(), task = await secondTask(), session = randomUUID();
     await turn({ task, agent: "true", leavesSession: "saved whole", session });
     await addToProject(SECOND);
-    const needsClone = { task, agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND], leavesSession: "saved whole" as const, session };
+    const needsClone = { task, agent: "cat .paperclip-repositories/further-0/README.md", further: [SECOND] };
     await expect(turn(needsClone)).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
     expect(await kept()).toEqual([used]);
     await db.update(issues).set({ status: "done" }).where(eq(issues.id, taskId));
-    await turn(needsClone);
+    await turn({ ...needsClone, leavesSession: "saved whole", session });
     const boxes = await clones();
     expect(new Set(boxes).size).toBe(2);
     expect(await kept()).toEqual([boxes[1]]);
@@ -830,7 +842,7 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
     await db.update(issues).set({ status: "done" }).where(and(eq(issues.companyId, seeded.companyId), ne(issues.id, taskId)));
     await addToProject(SECOND);
     // A restore in a new sandbox takes the last save of the old one alone, and that is the other session's.
-    await expect(turn({ ...own, further: [SECOND] })).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
+    await expect(turn({ agent: "true", further: [SECOND] })).rejects.toMatchObject({ status: 422, message: USED_SANDBOX });
     await turn(own);
     await turn({ ...own, further: [SECOND] });
     const boxes = await clones();
@@ -934,18 +946,75 @@ const LEAVE_A_WATCHER = "node watch.mjs < /dev/null > /dev/null 2>&1 & while [ !
       expect(github.cloned()).toEqual([github.made[0]!.token, null]);
     }, 120_000);
 
-  it("takes a new sandbox for each try when an earlier run held the kept one and got no further than its clone, and keeps only the last", async () => {
+  it.each([["fails", false], ["is stopped", true]] as const)("takes a new sandbox for each try when the run before it got no further than its clone and %s, and keeps only the last, also while no try works", async (_label, stoppedWhenItFails) => {
     const seeded = await seedRun({ trust: "low" });
     await addTwoSharedApps(seeded);
     const { turn, clones, kept } = await taskTurns(seeded);
     github.answer.broken = PRIVATE;
-    for (let tries = 0; tries < 2; tries += 1) await expect(turn({ agent: "true" })).rejects.toThrow();
+    for (let tries = 1; tries <= 3; tries += 1) {
+      await expect(turn({ agent: "true", stoppedWhenItFails })).rejects.toThrow();
+      const boxes = [...new Set(await clones())];
+      expect(boxes).toHaveLength(tries);
+      expect(await kept()).toEqual([boxes.at(-1)]);
+    }
     github.reset();
     await turn({ agent: "cat README.md" });
     const boxes = [...new Set(await clones())];
-    expect(boxes).toHaveLength(3);
-    expect(await kept()).toEqual([boxes[2]]);
+    expect(boxes).toHaveLength(4);
+    expect(await kept()).toEqual([boxes[3]]);
     expect(github.live.size).toBe(0);
+  }, 120_000);
+
+  it("keeps the sandbox with the task's session and only one more while the clone of a further repository fails, and goes on from that session", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    await turn({ agent: "echo work > work.txt", leavesSession: "saved whole", session });
+    const [work] = await clones();
+    await addToProject(SECOND);
+    github.answer.broken = SECOND;
+    for (let tries = 1; tries <= 3; tries += 1) {
+      await expect(turn({ agent: "true", further: [SECOND] })).rejects.toThrow();
+      expect((await kept()).sort()).toEqual([work, (await clones()).at(-1)!].sort());
+    }
+    delete github.answer.broken;
+    await turn({ agent: "cat work.txt .paperclip-repositories/further-0/README.md", further: [SECOND], leavesSession: "saved whole", session });
+    expect(await kept()).toEqual([(await clones()).at(-1)]);
+    expect(github.live.size).toBe(0);
+  }, 120_000);
+
+  it("keeps a sandbox that a task left when it saw one more conversation there that no save has, whatever a later save of that session holds", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, clones, kept, addToProject, saveSession, taskId } = await taskTurns(seeded, { oneRunnerPerTurn: true }), session = randomUUID();
+    await turn({ agent: "true", leavesSession: "saved whole", session });
+    await addToProject(SECOND);
+    await turn({ agent: "true", further: [SECOND], leavesSession: "saved whole", session });
+    const [used, next] = await clones(), providerLeaseId = path.basename(used!), { companyId, agentId } = seeded;
+    const [left] = await db.select().from(environmentLeases).where(eq(environmentLeases.providerLeaseId, providerLeaseId));
+    expect(left).toMatchObject({ status: "pending_cleanup" });
+    // Before the clean-up comes, a run of the same session opens two conversations there, and only the second one is saved.
+    const runId = randomUUID(), opened = (seq: number, driverSessionId: string) => ({ companyId, runId, agentId, seq, eventType: "session.started", sourceEventId: `opened-${seq}`,
+      payload: { prpEvent: { payload: { driverSessionId } } }, createdAt: new Date(Date.now() + seq) }), done = (seq: number) => ({ companyId, runId, agentId, seq, eventType: "turn.completed", createdAt: new Date(Date.now() + seq) });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: taskId, nativeSessionId: session,
+      startedAt: new Date(), finishedAt: new Date(), responsibleUserId: seeded.userId, contextSnapshot: { issueId: taskId } });
+    await db.insert(heartbeatRunEvents).values([opened(1, "one"), done(2), opened(3, "two"), done(4)]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await db.insert(environmentLeases).values({ ...left!, id: randomUUID(), heartbeatRunId: runId, status: "expired", cleanupStatus: null, acquiredAt: new Date(),
+      metadata: await saveSession(runId, taskId, providerLeaseId, session) });
+    expect((await kept()).sort()).toEqual([used, next].sort());
+  }, 120_000);
+
+  it("logs no provider error in full when the folder of the side-by-side clones can't be removed", async () => {
+    const seeded = await seedRun({ trust: "low" });
+    await addTwoSharedApps(seeded);
+    const { turn, addToProject, reject } = await taskTurns(seeded), setting = `made-up-setting-${randomUUID()}`;
+    await db.update(environments).set({ config: sql`${environments.config} || ${JSON.stringify({ note: setting })}::jsonb` });
+    await addToProject(SECOND);
+    await reject("remote_workspace_repository_staging_cleanup_failed");
+    await turn({ agent: "cat README.md .paperclip-repositories/further-0/README.md", further: [SECOND] });
+    expect(logged.filter(line => line.includes("Repository staging folder could not be removed"))).toHaveLength(1);
+    expect(await recordsWith([setting])).not.toContain("log");
   }, 120_000);
 
   it("makes a workspace again in a new sandbox when its first turn stopped before the first save", async () => {

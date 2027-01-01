@@ -542,7 +542,7 @@ export async function retireReplacedReusableSandboxLease(input: {
   destroyUnconfirmed?: boolean;
   /** No save of its conversation opens, whatever its lease says of one: the cleanup only ever stops it (replacedSandboxUnsaved). */
   onlyCopy?: boolean;
-  /** A clone checked the provider turns before moving. Recheck them at cleanup. */
+  /** A task left it for a clone, or got no further than its clone there, and no turn is only in it. The cleanup asks that again. */
   turnsSaved?: boolean;
 }): Promise<boolean> {
   const { db, lease } = input;
@@ -568,7 +568,8 @@ export async function retireReplacedReusableSandboxLease(input: {
   }).where(and(
     predecessor(lease, input.companyId),
     reusableSandboxFreeForSql(input.heartbeatRunId),
-    inArray(environmentLeases.status, input.destroyUnconfirmed ? ["expired", "pending_cleanup"] : ["released", "retained"]),
+    // Fork: a run that failed in its clone leaves its sandbox as `failed`, which no later run takes.
+    inArray(environmentLeases.status, input.destroyUnconfirmed ? ["expired", "pending_cleanup"] : input.turnsSaved ? ["released", "retained", "failed"] : ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
       SELECT 1 FROM ${heartbeatRuns}

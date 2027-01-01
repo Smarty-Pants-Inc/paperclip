@@ -20,6 +20,42 @@ export async function sandboxWasUsed(db: Db, lease: Pick<EnvironmentLease, "comp
   return used !== undefined;
 }
 
+/** Whether every run that held this sandbox ended before it published a workspace or started anything there. Only a folder that
+ * the next start makes again is in it, so the next run of the task gives it to the clean-up. Otherwise each try would leave one
+ * more sandbox. */
+export async function onlyPreparationsRan(db: Db, { companyId, provider, providerLeaseId }: Sandbox): Promise<boolean> {
+  if (!provider || !providerLeaseId) return false;
+  const rows = await db.select({ runId: heartbeatRuns.id, status: heartbeatRuns.status,
+    published: sql<boolean>`coalesce(${environmentLeases.metadata} ?| array['remoteWorkspaceId', 'nativeHarnessBackup'], false)
+      or coalesce(${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,providerLeaseId}' = ${environmentLeases.providerLeaseId}, false)` }).from(environmentLeases)
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.provider, provider), eq(environmentLeases.providerLeaseId, providerLeaseId)));
+  if (!rows.length) return false;
+  const { nativeRunNeverLaunchedRunner } = await import("./environment-lease-release-deferral.js");
+  for (const { runId, status, published } of rows) {
+    if (!runId || published || !["failed", "cancelled", "timed_out", "interrupted"].includes(status!)
+      || !await nativeRunNeverLaunchedRunner(db, runId, companyId)) return false;
+  }
+  return true;
+}
+
+/** Gives the sandboxes of earlier tries that failed in their clone to the clean-up. Their runs left them stopped as `failed`: no run
+ * takes such a sandbox, and the search for orphans leaves it alone while the task has an open recovery action. The failed run can't
+ * do this itself, because the next run of a task does not start while a sandbox of the run before it is due for the clean-up. */
+export async function retireFailedCloneSandboxes(db: Db, scope: { companyId: string; environmentId: string; executionWorkspaceId: string | null;
+  agentId: string | null; runId: string | null }) {
+  const { companyId, environmentId, executionWorkspaceId, agentId, runId } = scope;
+  if (!executionWorkspaceId || !agentId || !runId) return;
+  const failed = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.environmentId, environmentId),
+    eq(environmentLeases.executionWorkspaceId, executionWorkspaceId), eq(environmentLeases.leasePolicy, "reuse_by_environment"), eq(environmentLeases.status, "failed"),
+    ne(environmentLeases.heartbeatRunId, runId), sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`,
+    sql`jsonb_typeof(${environmentLeases.metadata}->'lowTrustClonePredecessors') = 'array'`));
+  const { retireReplacedReusableSandboxLease } = await import("./reusable-sandbox-resume-replacement.js");
+  for (const lease of failed) {
+    if (await onlyPreparationsRan(db, lease)) await retireReplacedReusableSandboxLease({ db, lease: lease as EnvironmentLease, companyId, heartbeatRunId: runId, turnsSaved: true });
+  }
+}
+
 /** A run can take over and fail before publishing the folder. Use the location's
  * lease to identify the provider, but the latest holder to read the save. */
 export async function currentSandboxHolder(db: Db, companyId: string, location: Omit<NonNullable<RemoteWorkspaceAuthority["location"]>, "remoteCwd">) {
@@ -85,11 +121,11 @@ export async function sandboxHasUnsavedTurns(db: Db, sandbox: Sandbox) {
 
 /** Another open task's session goes on only here: a restore elsewhere accepts the save of a sandbox's last session alone.
  * A finished task's conversation is over, and its sandbox goes with the task anyway. */
-async function anotherTaskGoesOn(db: Db, sessions: SandboxSession[], issueId: string | null) {
+async function anotherTaskGoesOn(db: Db, companyId: string, sessions: SandboxSession[], issueId: string | null) {
   const others = sessions.filter(session => session.save && session.issueId !== issueId).map(session => session.issueId);
   if (!others.length) return false;
-  const finished = await db.select({ id: issues.id }).from(issues).where(and(inArray(issues.id, others.filter(id => id !== null)),
-    inArray(issues.status, ["done", "cancelled"])));
+  const finished = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+    inArray(issues.id, others.filter(id => id !== null)), inArray(issues.status, ["done", "cancelled"])));
   return others.some(id => !finished.some(issue => issue.id === id));
 }
 
@@ -116,7 +152,7 @@ export async function sandboxMustStay(db: Db, lease: typeof environmentLeases.$i
   if (!lease.provider || !providerLeaseId) return unsaved;
   const sessions = await sessionsInSandbox(db, lease);
   if (await anyTurnUnsaved(db, companyId, sessions)) return unsaved;
-  if (await anotherTaskGoesOn(db, sessions, run.issueId)) return "another open task works in it";
+  if (await anotherTaskGoesOn(db, companyId, sessions, run.issueId)) return "another open task works in it";
   const own = sessions.find(session => session.save && session.issueId === run.issueId);
   if (!own?.save) return null;
   const last = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, providerLeaseId)?.manifestSha256 === own.save.manifestSha256;
@@ -145,12 +181,13 @@ export async function retireClonePredecessors(db: Db, lease: EnvironmentLease, w
   if (!refs.length || !lease.provider || !lease.providerLeaseId || !lease.environmentId
     || lease.executionWorkspaceId !== workspaceId || lease.heartbeatRunId !== runId) return;
   const { retireReplacedReusableSandboxLease } = await import("./reusable-sandbox-resume-replacement.js");
+  const { leftSandboxUnsaved } = await import("./replaced-sandbox-cleanup.js");
   let here: SandboxSession[] | undefined;
   /** Whether a sandbox can go, asked once for each: a sandbox has a lease row for each run that used it. */
   const free = new Map<string, boolean>();
-  const canGo = async (prior: Sandbox) => {
+  const canGo = async (prior: typeof environmentLeases.$inferSelect) => {
     const sessions = await sessionsInSandbox(db, prior);
-    if (await anyTurnUnsaved(db, lease.companyId, sessions) || await anotherTaskGoesOn(db, sessions, lease.issueId)) return false;
+    if (await leftSandboxUnsaved(db, prior) || await anotherTaskGoesOn(db, lease.companyId, sessions, lease.issueId)) return false;
     // The saved folder alone does not show that the session arrived: a run can end before its Runner took it over, or a
     // new session can have begun instead. Only a turn of the same session here shows it.
     const own = sessions.find(session => session.save && session.issueId === lease.issueId);
