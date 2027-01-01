@@ -243,8 +243,7 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
     const before = await f.snapshot();
     await expect(f.authority.execute({ tool: "create_task", callId: randomUUID(), arguments: {
       title: "Approved child", idempotencyKey: "equivalent-parent", status: "todo", blockedByTaskIds: [sourceId],
-    // A number without its hyphens, or in braces, is no number of a task for the tools: refused before anybody asks whose it is.
-    } })).rejects.toMatchObject(variant === "uppercase" ? { status: 400, details: { code: "onboarding_first_task_parent_blocker" } } : { status: 422 });
+    } })).rejects.toMatchObject({ status: 400, details: { code: "onboarding_first_task_parent_blocker" } });
     const after = await f.snapshot();
     expect(after.issues).toEqual(before.issues);
     expect(after.issueRelations).toEqual(before.issueRelations);
