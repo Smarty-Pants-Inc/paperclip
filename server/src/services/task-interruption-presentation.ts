@@ -1,5 +1,6 @@
 import { lookedForSaveAgain, savedFilesMissing } from "./remote-workspace-missing-save-reason.fork.js";
 import { setupWaitCards } from "./setup-wait.fork.js";
+import { runsWithSavedNextTry } from "./native-runtime/native-status-retry-supersession.js";
 import { crashStartWaitShown } from "./native-runtime/crash-start-owed.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
@@ -213,6 +214,8 @@ type ProjectionState = {
    * not yet started) or will check it again at `nextCheckAt`. */
   freshContinuation?: { state: "continuing"; pendingSince?: number } | { state: "scheduled"; nextCheckAt: number; backoff?: boolean };
   automaticDispositionAt?: number;
+  /** Fork: the next try of this failed run is saved and not sent yet. */
+  nextTrySaved?: boolean;
   waitingContinuation?: { queuedAt: number; personRequested: boolean };
   recoveryHandedToPerson?: boolean;
   agentBlockerNeedsPerson?: boolean;
@@ -612,6 +615,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (input.freshContinuation?.state === "scheduled" && input.freshContinuation.nextCheckAt > now)
     return { ...base, state: "retry_scheduled", nextRetryAt: new Date(input.freshContinuation.nextCheckAt).toISOString(), canRetry: false,
       ...(input.freshContinuation.backoff ? { retryScheduledReason: "hourly_backoff" } : {}) };
+  // Fork: the server waits with its next try until its next sweep. It is coming: no failure and no Retry yet.
+  if (input.nextTrySaved && run.status === "failed")
+    return { ...base, providerFailure: undefined, state: "working", canRetry: false, nextTry: true };
   if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
@@ -1216,6 +1222,7 @@ export async function taskInterruptionPresentations(
     { "paperclip.issue_list.issue_count": restoreHoldIssueIds.length },
   );
 
+  const nextTrySaved = await runsWithSavedNextTry(db, companyId, activeRuns.filter(run => run.status === "failed").map(run => run.id));
   const retryWaitSourceRunByIssue = new Map(
     [...retryWaitMap].map(([issueId, wait]) => [issueId, wait.sourceRunId]),
   );
@@ -1389,6 +1396,7 @@ export async function taskInterruptionPresentations(
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
       freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),
+      nextTrySaved: nextTrySaved.has(facts.run?.id ?? ""),
       waitingContinuation: waitingContinuationFor(facts.run),
       recoveryHandedToPerson: handedToPerson.has(issue.id),
       agentBlockerNeedsPerson: agentBlockerHandoffRunIds.has(facts.run?.id ?? ""),

@@ -57,6 +57,13 @@ export interface TaskChatLineState {
   working: boolean;
 }
 
+const RETRY_CAUSES: Readonly<Record<string, string>> = {
+  overloaded: "the AI provider is busy", rate_limit: "the AI provider is limiting requests", timeout: "the AI provider took too long",
+};
+/** The line for a next try that has nothing to show yet: why the last one fell, never a code. */
+export const retryingLabel = (providerFailureCategory: unknown) =>
+  `Retrying: ${RETRY_CAUSES[String(providerFailureCategory)] ?? "the last reply broke off"}`;
+
 /** A taken run slot in plain words: no queue arithmetic and no settings link in the chat. */
 function slotWaitLabel(queue: ExecutionAgentQueue): string {
   const others = queue.position > 1 || queue.runningCount > 1;
@@ -65,7 +72,7 @@ function slotWaitLabel(queue: ExecutionAgentQueue): string {
 
 /** Wording only. The caller uses the existing Stop signal for visibility;
  * this component neither infers a retry nor changes execution authority. */
-export function taskChatLineState({ status, execution, activityLabel, items, stopping, reconnecting, startupLabel }: {
+export function taskChatLineState({ status, execution, activityLabel, items, stopping, reconnecting, startupLabel, retrying }: {
   status: string;
   execution?: ExecutionProjection | null;
   activityLabel?: string;
@@ -74,12 +81,17 @@ export function taskChatLineState({ status, execution, activityLabel, items, sto
   reconnecting: boolean;
   /** The run's startup step in words (run-startup-stage.ts), given only before the agent's turn starts. */
   startupLabel?: string | null;
+  /** Fork: retryingLabel(), given only while the run is a next try with no step of its own yet. */
+  retrying?: string;
 }): TaskChatLineState {
   const clean = (label: string) => label.replace(/[.…]+$/, "");
   const normalize = (label: string) => activityLabels[clean(label)] ?? clean(label);
   if (stopping) return { label: "Stopping", working: true };
   const agentQueue = status === "queued" ? agentQueueWaitOf(execution) : null;
   if (agentQueue) return { label: slotWaitLabel(agentQueue), working: false };
+  // A next try keeps the cause of the fall on its projection while it works. A named wait still speaks for itself.
+  if (retrying && !reconnecting && (!execution || execution.phase === "working" || execution.phase === "reconnecting" ||
+      (execution.phase === "queued" && !execution.cause))) return { label: retrying, working: true };
   if (execution && (execution.cause || ["waiting_for_answer", "waiting_for_access", "waiting_for_provider"].includes(execution.phase))) {
     return { label: normalize(execution.label), working: false };
   }

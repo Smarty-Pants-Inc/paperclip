@@ -149,6 +149,8 @@ export interface ExecutionReconciliation {
 /** A task-level view of one interruption. Diagnostics keep the underlying runs
  * and recovery records; ordinary product surfaces render this projection. */
 export interface TaskInterruptionPresentation {
+  /** Fork: the next try of the observed failed run is saved, and the server sends it by itself. */
+  nextTry?: true;
   /** Current-session saved person input with no committed delivery owner. */
   unansweredCommentId?: string;
   /** Latest failed attempt at the unanswered input. Stable classified copy only;

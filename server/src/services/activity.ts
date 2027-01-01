@@ -4,6 +4,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { isReadableEventHint } from "./public-mcp/event-hints.js";
 import { skillAccessService } from "./skill-access.js";
 import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
+import { runsWithSavedNextTry } from "./native-runtime/native-status-retry-supersession.js";
 import {
   activityRunProjectionRestColumns,
   buildPreloadedExecutionRunFromProjected,
@@ -461,8 +462,15 @@ export function activityService(db: Db) {
           preloadedRuns: runIds.map((id) => preloadedByRunId.get(id)!),
         });
 
-    const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes, workPreviewsByRunId] = await Promise.all([
-      exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery, workPreviewsQuery,
+    // Fork: the same read that says "failed" says that the next try is saved, so the page never draws an ending between.
+    // A next try that waits or works is named here too: this read may hold only the fallen run, and be drawn first.
+    const failedRunIds = allRuns.filter((run) => run.status === "failed").map((run) => run.runId);
+    const nextTryQuery = Promise.all([runsWithSavedNextTry(db, companyId, failedRunIds),
+      failedRunIds.length ? db.selectDistinct({ runId: heartbeatRuns.retryOfRunId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        inArray(heartbeatRuns.retryOfRunId, failedRunIds), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]))) : [],
+    ]).then(([saved, rows]) => new Set([...saved, ...rows.map((row) => row.runId)]));
+    const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes, workPreviewsByRunId, nextTrySaved] = await Promise.all([
+      exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery, workPreviewsQuery, nextTryQuery,
     ]);
     const savedPlanByIssueId = new Map(savedPlans.map((plan) => [plan.issueId, plan]));
     const retryWakeById = new Map(retryWakes.map((wake) => [wake.id, wake]));
@@ -540,6 +548,7 @@ export function activityService(db: Db) {
         } : null,
         retryExhaustedReason: retryExhaustedReasonByRunId.get(run.runId) ?? null,
         retriedBy: retriedBy(run),
+        ...(nextTrySaved.has(run.runId) ? { nextTrySaved: true } : {}),
       };
     }
     return new Map([...runsByIssue.entries()].map(([issueId, issueRuns]) => [issueId, issueRuns.map((run) => formatRun(issueId, run))]));

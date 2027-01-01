@@ -16,7 +16,7 @@ import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
-import { TaskChatStatusContext, TaskChatStatusLine, taskChatActivityLabel, taskChatLineState } from "@/components/task-chat/TaskChatStatusLine";
+import { TaskChatStatusContext, TaskChatStatusLine, retryingLabel, taskChatActivityLabel, taskChatLineState } from "@/components/task-chat/TaskChatStatusLine";
 import { taskChatAnswerClock } from "@/components/task-chat/answer-clock";
 import { TaskChatSessionLogContext, taskChatRunHasContent } from "@/components/task-chat/TaskChatSessionLog";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
@@ -29,7 +29,7 @@ import {
   useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
-import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { aiConnectionRouterBindingSchema, FALLEN_TURN_SENTENCE, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { usePaperclipRunnerTaskCommentPresentation } from "@/adapters/paperclip-runner/task-comment-presentation";
 import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
@@ -787,6 +787,18 @@ function acceptedSemanticResult(
     return result;
   }
   return null;
+}
+
+/** Fork: without the provider's error and retry rows. What the agent wrote and did stays. */
+const quietTranscripts = new WeakMap<readonly TranscriptEntry[], TranscriptEntry[]>();
+function withoutFallNotices(entries: TranscriptEntry[]): TranscriptEntry[] {
+  let quiet = quietTranscripts.get(entries);
+  if (!quiet) {
+    const shown = entries.filter(entry => !(entry.kind === "provider_activity" && entry.family === "provider_notice" &&
+      ["error", "provider_retry"].includes(String(entry.payload.category))));
+    quietTranscripts.set(entries, quiet = shown.length === entries.length ? entries : shown);
+  }
+  return quiet;
 }
 
 function acceptedSemanticResultSummary(value: unknown): string | null {
@@ -1848,6 +1860,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, userId: currentUserId, submit: onSubmitInteractionAnswers }),
     [seenByMessageId, seenHiddenIds, currentUserId, onSubmitInteractionAnswers],
   );
+  // Fork: the fallen runs the server tries again. A compact read can hold only one side of a try, so both are asked:
+  // the fallen run names its successor, the next one what it retries. Before there is a next run, the task says it.
+  const triedAgain = useRef(new Set<string>());
+  if (props.interruption?.nextTry && props.interruption.observedRunId) triedAgain.current.add(props.interruption.observedRunId);
+  for (const run of linkedRuns ?? []) {
+    if (run.retryOfRunId && run.retryOfFailure) triedAgain.current.add(run.retryOfRunId);
+    if (run.nextTrySaved || run.execution?.successorRunId && ["failed", "timed_out", "interrupted"].includes(run.status))
+      triedAgain.current.add(run.runId);
+  }
   const projectedComments = useMemo(
     () => {
       return comments.flatMap((comment) => {
@@ -1862,6 +1883,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         if (statusRelevance.isHistoricalNotice(comment) && !nativeFailureNoticeRunId(comment)) return [];
         if (isRedundantAiRecoveryNotice(comment, interactions)) return [];
         const runId = replyRunId(comment);
+        // Fork: the Runner's sentence, saved by an earlier server for a try that was tried again, stays saved and unshown.
+        if (runId && FALLEN_TURN_SENTENCE.test(comment.body) && triedAgain.current.has(runId)) return [];
         if (comment.body !== LEGACY_WITHHELD_RUN_COMMENT || !runId)
           return [comment];
         const resultJson = linkedRunMetaById.get(runId)?.resultJson;
@@ -2651,9 +2674,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     waitSummary: heldRunnerWaitSummary,
   });
   // Keep replayed presentation separate from the source of delivery receipts.
-  const transcriptByRun = useMemo(() => heldPaperclipRunnerRunId && replayEntries
-    ? new Map(rawTranscriptByRun).set(heldPaperclipRunnerRunId, replayEntries)
-    : rawTranscriptByRun, [rawTranscriptByRun, heldPaperclipRunnerRunId, replayEntries]);
+  const transcriptByRun = useMemo(() => {
+    const read = heldPaperclipRunnerRunId && replayEntries
+      ? new Map(rawTranscriptByRun).set(heldPaperclipRunnerRunId, replayEntries) : rawTranscriptByRun;
+    // A run that still runs can fall before anybody knows whether it is tried again: its error waits for its end.
+    // The last try's error rows would say a second time what the task's failure notice already says, and with a code.
+    const named = props.interruption?.state === "failed" && props.interruption.providerFailure ? props.interruption.observedRunId : null;
+    const quiet = [...triedAgain.current, ...(named ? [named] : []), ...runs.filter(run => !isTerminalRunStatus(run.status)).map(run => run.id)]
+      .flatMap(id => { const all = read.get(id), shown = all && withoutFallNotices(all); return shown !== all ? [[id, shown!] as const] : []; });
+    return quiet.length ? new Map([...read, ...quiet]) : read;
+  }, [rawTranscriptByRun, heldPaperclipRunnerRunId, replayEntries, linkedRuns, props.interruption, runs]);
   const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
   const requireMatchingFinalText = matchRunnerFinal && Boolean(liveRun || tailHasTranscript);
   const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {
@@ -2680,8 +2710,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Recovery owns status, never a predecessor's saved activity or reply.
   // The attempts whose ending belongs to the recovery or to the retry that followed, whatever of
   // their history is loaded (opening an attempt's work never adds a second ending to its request).
+  // Fork: a tried-again run's ending is the next try's, also before the run list shows which run that is.
   const endingOwnedElsewhereIds = useMemo(() => {
-    const covered = new Set([...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1)));
+    const covered = new Set([...triedAgain.current, ...[...runChainIdsById.values()].flatMap(ids => ids.slice(0, -1))]);
     if (props.interruption?.responsibility === "system" &&
       ["working", "retry_scheduled", "failed"].includes(props.interruption.state)) {
       for (const id of props.interruption.sourceRunIds) covered.add(id);
@@ -5484,7 +5515,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // The run list the page polls carries the freshest execution projection;
   // the live-run record can hold its first value for the whole run.
   const liveExecution = (liveRun ? linkedRunMetaById.get(liveRun.id)?.execution : undefined) ?? liveRun?.execution ?? null;
-  const tailEnded = tailEntries.some((entry) => entry.kind === "run_terminal") || liveExecution?.phase === "finishing";
+  // Fork: a fallen turn isn't the run's end until the run's row says so: only then is a next try decided.
+  const endsTail = (entry: (typeof tailEntries)[number]) => entry.kind === "run_terminal" && entry.runState !== "failed";
+  const tailEnded = tailEntries.some(endsTail) || liveExecution?.phase === "finishing";
   // A slot reserved at send time for one of this run's own opening inputs is not a steer.
   const tailBeforeTurn = !!liveRun && (!paperclipRunnerTail || !steeringSlotsByRun.get(tailRunId ?? "")?.some(slot =>
     !openingInputsByRun.get(tailRunId ?? "")?.questionIds.has(slot.id))) && !tailEnded && !isTerminalRunStatus(liveRun.status) &&
@@ -5713,7 +5746,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   };
   const tailIsStopMarker = !tailFinalStreaming && tailFinalRef.current.isStopMarker === true && isUserStop(tailRunId ?? "");
   const tailHasFinalResponse = Boolean(tailFinalRef.current.item) && !tailFinalStreaming;
-  const tailTerminal = tailEntries.findLast((entry) => entry.kind === "run_terminal");
+  const tailTerminal = tailEntries.findLast(endsTail) as Extract<(typeof tailEntries)[number], { kind: "run_terminal" }> | undefined;
   const tailEndStatus = isTerminalRunStatus(tailRunStatus) ? tailRunStatus :
     tailTerminal?.runState ?? (tailHasFinalResponse ? "succeeded" : tailRunStatus);
   const tailStatus = tailEndStatus === "succeeded" && isUserStop(tailRunId ?? "") ? "cancelled" : tailEndStatus;
@@ -5934,6 +5967,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Fork: the agent has taken a message in and begun nothing on it. "Writing the answer" would still speak of the answer before.
   const statusLineNoWordsYet = Boolean(conversationMode && statusLineHeard && statusLineItems.length === 0 &&
     ["Writing an answer", "Responding"].includes(nativeActivityLabelByRun?.get(statusLineRun?.id ?? "")?.replace(/[.…]+$/, "") ?? ""));
+  // Fork: a next try says so, and why, until it has a step of its own. One with a known time has its own notice.
+  // The new run can arrive before the run list knows it: until then the fallen run it follows speaks.
+  const statusLineMeta = statusLineRun && linkedRunMetaById.get(statusLineRun.id);
+  const statusLineFallen = statusLineMeta ? statusLineMeta.retryOfFailure
+    : statusLineRun && newestLinkedRun && triedAgain.current.has(newestLinkedRun.runId)
+      ? String(newestLinkedRun.resultJson?.providerFailureCategory ?? "unknown") : undefined;
+  const statusLineRetrying = statusLineFallen && !statusLineGoesOn &&
+    (statusLineNativeLabel === undefined || statusLineNativeLabel === "Working" || NATIVE_PRE_TURN_ACTIVITY_LABELS.has(statusLineNativeLabel)) &&
+    !statusLineTranscript.some(entry => ["assistant", "thinking", "tool_call", "tool_result"].includes(entry.kind))
+    ? retryingLabel(statusLineFallen) : undefined;
+  // The server says when the next try is saved and has no run yet.
+  const nextTryOf = !liveRun && !composerPause && props.interruption?.nextTry ? props.interruption.observedRunId : undefined;
+  const retryComing = nextTryOf
+    ? retryingLabel(linkedRunMetaById.get(nextTryOf)?.resultJson?.providerFailureCategory) : undefined;
   const runStatusLine = statusLineRun && (statusLineGoesOn || !statusLineFinished) ? <TaskChatStatusLine
     agent={statusAgent}
     waitAction={showGrokConnection && statusAgent ? (
@@ -5966,6 +6013,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       reconnecting: Boolean(companyId && openedStatusSocket.current === companyId && !statusSocketConnected),
       // A run sent back to the queue names no step, not even one still held for reading.
       startupLabel: !statusLineGoesOn && statusLineBeforeTurn && statusLineRun.status === "running" ? statusLineStartupWords : null,
+      retrying: statusLineRetrying,
     })}
   /> : null;
 
@@ -6507,6 +6555,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
     state={{ label: waitingAfterStop && liveRun ? "Waiting for the previous run to stop"
       : queuedMessageQueue?.state === "deferred" ? "Message on its way" : "Starting", working: true }}
+  /> : retryComing ? <TaskChatStatusLine
+    clockKey={`retry:${props.interruption?.observedRunId}`}
+    startedAtMs={null}
+    agent={requestAgent ?? (requestAgentId ? { id: requestAgentId } : undefined)}
+    state={{ label: retryComing, working: true }}
   /> : runlessRequestPending ? <TaskChatStatusLine
     clockKey={retryStartup ? `retry:${retryStartRef.current?.atMs ?? null}` : `send:${submissionStartedAtMs ?? latestUserComment?.id ?? "pending"}`}
     startedAtMs={null}

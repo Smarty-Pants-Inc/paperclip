@@ -65,6 +65,13 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-falling-turn.config.ts",
+      "mode": "strict",
+      "native": true,
+      "journeys": true,
+      "seconds": 1080
+    },
+    {
       "config": "playwright-steer-placement.config.ts",
       "mode": "strict",
       "native": true,

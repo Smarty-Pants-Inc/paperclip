@@ -1,5 +1,5 @@
 import { PROVIDER_ACTIVITY_PRESENTATIONS, type ProviderActivityEventType } from "@paperclipai/shared/provider-activity-presentations";
-import type { HeartbeatRunEvent } from "@paperclipai/shared";
+import { isFallenTurnFiller, type HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 
 type TranscriptToolDetail = NonNullable<Extract<TranscriptEntry, { kind: "tool_call" }>["detail"]>;
@@ -328,7 +328,7 @@ function runResultEntry(
     kind: "run_result",
     ts,
     disposition,
-    summary: text(payload.summary) ?? "Run completed",
+    summary: isFallenTurnFiller(payload.summary, payload) ? "" : text(payload.summary) ?? "Run completed",
     objectiveSatisfied: typeof completion.objectiveSatisfied === "boolean"
       ? completion.objectiveSatisfied
       : null,

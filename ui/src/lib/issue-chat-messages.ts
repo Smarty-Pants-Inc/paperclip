@@ -61,6 +61,8 @@ export interface IssueChatLinkedRun {
   wakeCommentId?: string | null;
   contextCommentId?: string | null;
   retryOfRunId?: string | null;
+  retryOfFailure?: string | null;
+  nextTrySaved?: boolean;
   workPreview?: import("@/api/activity").RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;

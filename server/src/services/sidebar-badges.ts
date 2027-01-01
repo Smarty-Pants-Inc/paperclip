@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
+import { runsWithSavedNextTry } from "./native-runtime/native-status-retry-supersession.js";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
@@ -157,8 +158,9 @@ export function sidebarBadgeService(db: Db) {
         (row) => !isSidebarBadgeItemDismissed(dismissals, `approval:${row.id}`, row.updatedAt),
       ).length;
 
+      const nextTrySaved = await runsWithSavedNextTry(db, companyId, candidates.map((row) => row.id));
       const failures = candidates.filter(
-        (row) => !isSidebarBadgeItemDismissed(dismissals, `run:${row.id}`, row.createdAt),
+        (row) => !nextTrySaved.has(row.id) && !isSidebarBadgeItemDismissed(dismissals, `run:${row.id}`, row.createdAt),
       );
       const failedRuns =
         failures.length === 0
