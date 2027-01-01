@@ -501,6 +501,7 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
+import { deletedTaskForActivity, type DeletedTask } from "../services/deleted-task-activity.js";
 import { privateRequestActor } from "./private-request-actor.js";
 import { assertMoveAllowed, assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
@@ -20187,7 +20188,10 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
 
-    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
+    // Read with the delete: afterwards nobody can tell any more who could see the task.
+    const deletion: { task: DeletedTask | null } = { task: null };
+    const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null,
+      async (tx, task) => { deletion.task = await deletedTaskForActivity(tx as Db, task); });
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });
       return;
@@ -20216,7 +20220,7 @@ export function issueRoutes(
       action: "issue.deleted",
       entityType: "issue",
       entityId: issue.id,
-      details: { parentId: issue.parentId },
+      details: { parentId: issue.parentId, ...deletion.task },
     });
 
     // The removed child can no longer pass live read authorization. Notify

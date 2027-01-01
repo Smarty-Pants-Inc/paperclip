@@ -16,7 +16,8 @@ import { api } from "./client";
 
 /** Render-ready entity snippets attached to each row at read time (no N+1). */
 export interface AuditEntitySnippet {
-  issue: { id: string; identifier: string | null; title: string | null } | null;
+  /** `deleted`: the number comes from the record of the task's deletion, and the task has no page. */
+  issue: { id: string; identifier: string | null; title: string | null; deleted?: true } | null;
   comment: { id: string; excerpt: string } | null;
   document: { id: string; key: string } | null;
 }

@@ -302,6 +302,8 @@ function resolveContent(
         ? userLabels?.get(event.actorId) ?? "User"
         : event.actorId || "Unknown");
 
+  // A deleted task has no page and is in no list: its entry brings its number.
+  const isDeletedTask = event.action === "issue.deleted";
   const entityTitle = entityTitleMap?.get(`${event.entityType}:${event.entityId}`) ?? null;
 
   const isHeartbeatEvent = event.entityType === "heartbeat_run";
@@ -312,7 +314,8 @@ function resolveContent(
     ? heartbeatAgentId
       ? entityNameMap.get(`agent:${heartbeatAgentId}`) ?? null
       : null
-    : entityNameMap.get(`${event.entityType}:${event.entityId}`) ?? null;
+    : entityNameMap.get(`${event.entityType}:${event.entityId}`)
+      ?? (isDeletedTask ? (details?.issueIdentifier as string | undefined) : null) ?? null;
 
   const docKey = details?.key as string | undefined;
   const isDocEvent =
@@ -323,7 +326,7 @@ function resolveContent(
   const approvalAgentName = approvalAgentId ? agentMap.get(approvalAgentId)?.name ?? null : null;
   const approvalType = details?.type as string | undefined;
 
-  const link = isHeartbeatEvent && heartbeatAgentId
+  const link = isDeletedTask ? null : isHeartbeatEvent && heartbeatAgentId
     ? `/agents/${heartbeatAgentId}/runs/${event.entityId}`
     : event.entityType === "issue"
       ? isDocEvent && docKey

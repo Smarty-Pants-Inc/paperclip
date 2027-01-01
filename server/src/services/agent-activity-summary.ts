@@ -4,6 +4,7 @@ import { activityLog, issues, type Db } from "@paperclipai/db";
 import { sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js";
+import { deletedTaskActivityCondition } from "./deleted-task-activity.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
 import { skillAccessService } from "./skill-access.js";
 
@@ -46,7 +47,7 @@ export function normalizeAgentActivitySummaryCap(cap: number | undefined): numbe
  * Visibility predicates match `activityService(db).list` for company activity reads:
  * company scope, agent filter, skill access, personal dashboard ownership,
  * personal conversation visibility (issues/comments/documents), exclusion of `case`
- * entities, and visible + readable issue checks.
+ * entities, and visible + readable issue checks. A deletion that the list shows counts too.
  */
 export async function countAgentActivitySince(
   db: Db,
@@ -70,7 +71,7 @@ export async function countAgentActivitySince(
   // non-matching entity types, and stops scanning as soon as `cap + 1`
   // visible rows are found.
   const entityVisibilityCondition = sql<boolean>`case ${activityLog.entityType}
-    when 'issue' then ${issueVisibility}
+    when 'issue' then (${issueVisibility} or ${deletedTaskActivityCondition})
     when 'scheduled_board_post' then ${scheduledActivityVisibility(input.readCondition)}
     when 'issue_comment' then ${conversationVisibility}
     when 'issue_document' then ${conversationVisibility}
