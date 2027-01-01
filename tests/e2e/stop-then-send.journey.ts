@@ -7,6 +7,11 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test, type APIRequestContext, type Browser, type Page, type TestInfo } from "@playwright/test";
+import { createLocalAgentJwt } from "../../server/src/agent-auth-jwt";
+
+// The server's key and name for agent tokens, so that a case can speak as the agent from its own reply.
+const AGENT_KEY = randomUUID();
+const INSTANCE = "stop-then-send";
 
 // User: the signed-in owner of a company with one agent, in that agent's chat.
 // Starting state of each case: a new company and agent, no messages.
@@ -80,7 +85,7 @@ async function start(browser: Browser, log: string): Promise<Server> {
       PAPERCLIP_API_URL: origin, PAPERCLIP_BIND: "loopback", PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
       PAPERCLIP_DEPLOYMENT_EXPOSURE: "private", PAPERCLIP_E2E_BUILD_UI: "0", PAPERCLIP_OPEN_ON_LISTEN: "false",
       PAPERCLIP_UI_DEV_MIDDLEWARE: "false", HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000", BETTER_AUTH_SECRET: randomUUID(),
-      PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: randomUUID(),
+      PAPERCLIP_AGENT_JWT_SECRET: AGENT_KEY, PAPERCLIP_INSTANCE_ID: INSTANCE, PAPERCLIP_DECISION_SIGNING_SECRET: randomUUID(),
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(),
       PAPERCLIP_STOP_CODEX_COMMAND: command, CODEX_HOME: path.join(home, "codex-home"), OPENAI_API_KEY: "stop-then-send-fixture-key",
     },
@@ -159,7 +164,22 @@ async function open(browser: Browser, size: "computer" | "phone", testInfo: Test
     if (size === "phone") await send.click();
     else await editor.press("Enter");
   };
-  return { page, context, runs, run, picture, sendMessage };
+  /** A question card in this chat, asked by the agent from its running reply, as it does for real. */
+  const askLunch = async (runId: string) => {
+    const live = await (await api.get(`${origin}/api/companies/${company.id}/live-runs`)).json() as Array<{ issueId: string }>;
+    Object.assign(process.env, { PAPERCLIP_AGENT_JWT_SECRET: AGENT_KEY, PAPERCLIP_INSTANCE_ID: INSTANCE });
+    const asked = await fetch(`${origin}/api/issues/${live[0]!.issueId}/interactions`, { method: "POST", headers: {
+      "Content-Type": "application/json", "X-Paperclip-Run-Id": runId,
+      Authorization: `Bearer ${createLocalAgentJwt(agent.id, company.id, "paperclip_runner", runId)}`,
+    }, body: JSON.stringify({ kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+        id: "lunch", prompt: "Which lunch?", required: true, answerMode: "single_select",
+        options: [{ id: "soup", label: "Soup" }, { id: "salad", label: "Salad" }],
+      }] } } }) });
+    expect(asked.ok, `the agent's card: ${asked.status}`).toBe(true);
+    return live[0]!.issueId;
+  };
+  return { page, context, runs, run, picture, sendMessage, askLunch };
 }
 
 const replies = async () => (await readFile(path.join(server.gate, "turns.log"), "utf8").catch(() => "")).split("\n").filter(Boolean).length;
@@ -185,6 +205,37 @@ for (const size of ["computer", "phone"] as const) {
         stopped.push(id);
       }
       expect(new Set(stopped).size).toBe(2);
+    } finally {
+      await picture("end").catch(() => undefined);
+      await context.close();
+      await testInfo.attach("film", { path: await page.video()!.path(), contentType: "video/webm" });
+    }
+  });
+
+  test(`${size}: stop a reply while a card answer waits, and no Stop button is left behind`, async ({ browser }, testInfo) => {
+    const { page, context, runs, run, picture, sendMessage, askLunch } = await open(browser, size, testInfo);
+    const { stopping, stop, send } = composer(page);
+    try {
+      const before = await replies();
+      await sendMessage("Please start the long job.");
+      await expect.poll(replies, { message: "the reply is being written" }).toBe(before + 1);
+      const id = (await runs()).find(candidate => candidate.status === "running")!.id;
+      const chat = await askLunch(id);
+      const card = page.getByTestId("task-chat-composer-takeover");
+      await card.getByText("Soup").click();
+      await card.getByRole("button", { name: /submit|send|answer/i }).last().click();
+      await expect.poll(async () => (await (await server.api.get(`${server.origin}/api/issues/${chat}/queued-comments`)).json()).entries.length,
+        { message: "the answer waits" }).toBe(1);
+      await expect(stop).toBeEnabled();
+      await stop.click();
+      await expect.poll(async () => (await run(id)).status, { message: "the reply has stopped" }).toBe("cancelled");
+      // Nothing runs and nothing is on its way: the round button offers to send, not to stop. The answer's own send being
+      // open shows that the page has read what waits.
+      await expect(stopping, "the button comes back once the reply has stopped").toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Send queued messages" })).toBeEnabled();
+      await expect(send).toBeVisible();
+      await expect(stop, "no Stop button without a reply").toHaveCount(0);
+      await picture("stopped-with-answer");
     } finally {
       await picture("end").catch(() => undefined);
       await context.close();
