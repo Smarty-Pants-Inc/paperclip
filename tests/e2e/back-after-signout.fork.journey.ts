@@ -216,11 +216,15 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       await route.fulfill({ response, json: { ...await response.json(), cloud: { managed: true, stackSlug: "example", managedBy: "paperclip-cloud", cloudBaseUrl: origin } } });
     });
     await context.route(`${origin}/cloud/logout`, route => route.fulfill({ contentType: "text/html", body: "<h1>Signed out</h1>" }));
+    await context.route(`${origin}/v1/stacks/example/entry-redirect?**`, route =>
+      route.fulfill({ contentType: "text/html", body: "<h1>Cloud sign-in</h1>" }));
     const managed = await openTask(page);
     await signOut(page);
     await expect(page.getByRole("heading", { name: "Signed out" })).toBeVisible({ timeout: 30_000 });
     await context.clearCookies();
     await nothingShown(managed, "signed out on the page itself, then left");
+    // The report precedes the reload's sign-in redirect. Let it finish before reusing this tab.
+    await expect(page.getByRole("heading", { name: "Cloud sign-in" })).toBeVisible();
     await context.unroute(`${origin}/api/health*`);
 
     // Keep the original task before changing accounts, so the live app cannot navigate it away.
