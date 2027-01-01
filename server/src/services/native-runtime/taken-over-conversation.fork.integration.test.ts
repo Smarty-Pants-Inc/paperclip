@@ -431,6 +431,7 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
     "lacks its conversation": async copy => { for (const file of (await readdir(copy, { recursive: true })).filter(path => path.endsWith("/session.jsonl"))) await rm(join(copy, file)); },
     "has only the beginning of its conversation": async copy => { for (const file of (await readdir(copy, { recursive: true })).filter(path => path.endsWith("/session.jsonl"))) await truncate(join(copy, file), 40); },
     "lacks a file of the home": async copy => { const files = (await readdir(copy, { recursive: true })).filter(path => path.endsWith("/pi-home/notes.txt")); expect(files).toHaveLength(1); await rm(join(copy, files[0]!)); },
+    "has a file of the home with other words of the same length": async copy => { const files = (await readdir(copy, { recursive: true })).filter(path => path.endsWith("/pi-home/notes.txt")); expect(files).toHaveLength(1); await writeFile(join(copy, files[0]!), "April"); },
     "lost its conversation after it was looked at": async () => undefined,
   };
   boxIt.each(Object.keys(INCOMPLETE))("an uploaded copy that %s never takes the place of the files, and the next start goes on in the conversation", async what => {

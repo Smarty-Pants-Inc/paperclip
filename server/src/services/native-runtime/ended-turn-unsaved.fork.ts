@@ -184,15 +184,15 @@ export async function saveUploadsThatFell(db: Pick<Db, "select">, start: Start, 
 export const SAVE_INTO_PLACE = 'const fs=require("node:fs"),[live,save,aside]=process.argv.slice(1);fs.renameSync(live,aside);try{fs.renameSync(save,live)}catch(error){fs.renameSync(aside,live);throw error}';
 
 /**
- * Fork: one sum over everything in these folders: the name and the size of each file, the target of each link, and the content of each file outside
- * the home. The very same program reads the save on this server and its copy in the sandbox, so equal sums say that the copy is whole.
+ * Fork: one sum over everything in these folders: the name and the content of each file and the target of each link. The very same program reads the save
+ * on this server and its copy in the sandbox, so equal sums say that the copy is whole. The sandbox provider's upload leaves out names that begin with "._".
  */
 export const COPY_SUM = 'const fs=require("node:fs"),path=require("node:path"),{createHash}=require("node:crypto"),[root,...folders]=process.argv.slice(1),lines=[];'
   + 'const read=file=>{const sum=createHash("sha256"),from=fs.openSync(file,"r"),part=Buffer.alloc(1<<20);try{for(let n;(n=fs.readSync(from,part))>0;)sum.update(part.subarray(0,n))}finally{fs.closeSync(from)}return sum.digest("hex")};'
-  + 'const walk=(at,name,home)=>{for(const entry of fs.readdirSync(at)){const file=path.join(at,entry),as=name+"/"+entry,seen=fs.lstatSync(file);'
-  + 'if(seen.isDirectory())walk(file,as,home||entry==="pi-home");else if(seen.isSymbolicLink())lines.push("l "+as+" "+fs.readlinkSync(file));'
-  + 'else if(seen.isFile())lines.push("f "+as+" "+seen.size+(home?"":" "+read(file)));else throw Error("odd entry")}};'
-  + 'for(const folder of folders){if(!fs.lstatSync(path.join(root,folder)).isDirectory())throw Error("no folder");walk(path.join(root,folder),folder,false)}'
+  + 'const walk=(at,name)=>{for(const entry of fs.readdirSync(at)){if(entry.startsWith("._"))continue;const file=path.join(at,entry),as=name+"/"+entry,seen=fs.lstatSync(file);'
+  + 'if(seen.isDirectory())walk(file,as);else if(seen.isSymbolicLink())lines.push("l "+as+" "+fs.readlinkSync(file));'
+  + 'else if(seen.isFile())lines.push("f "+as+" "+read(file));else throw Error("odd entry")}};'
+  + 'for(const folder of folders){if(!fs.lstatSync(path.join(root,folder)).isDirectory())throw Error("no folder");walk(path.join(root,folder),folder)}'
   + 'const sum=createHash("sha256");for(const line of lines.sort())sum.update(JSON.stringify(line)+"\\n");process.stdout.write(sum.digest("hex"))';
 
 /**

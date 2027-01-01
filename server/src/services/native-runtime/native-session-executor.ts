@@ -28447,7 +28447,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const folders = persistenceProfile.directories.map(directory => directory.name), stateFolder = posix.basename(remoteStateDirectory!);
     const [saved, copied] = await Promise.all([
       execFileBuffered(process.execPath, ["-e", COPY_SUM, backup.root, ...folders], { maxBuffer: 1024 }).then(out => out.toString().trim()),
-      remoteCommandRunner!.execute({ command: "sh", args: ["-c", `exec node -e '${COPY_SUM}' "$@"`, "paperclip-runner-copy-of-save", beside, ...folders], bypassSession: true, timeoutMs: 60_000 }),
+      remoteCommandRunner!.execute({ command: "sh", args: ["-c", `exec node -e '${COPY_SUM}' "$@"`, "paperclip-runner-copy-of-save", beside, ...folders], bypassSession: true, timeoutMs: 180_000 }),
     ]);
     if (copied.exitCode !== 0 || copied.timedOut || !/^[0-9a-f]{64}$/.test(saved) || copied.stdout.trim() !== saved) throw new Error("runner_harness_state_mismatch: restored_copy_differs_from_the_save");
     // What the moving command asks once more of the copy: its Runner's file, its provider's file and its conversations.
