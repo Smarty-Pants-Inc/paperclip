@@ -20189,13 +20189,7 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
     const attachments = await svc.listAttachments(id, existing.companyId);
     const byPerson = await isPersonsOwnClick(db, req.actor, existing.companyId);
-    // A person's delete also stops the agent at work on the task. Without its task it would go on until its own end.
-    if (byPerson) {
-      const atWork = await resolveActiveIssueRun(existing);
-      if (atWork) {
-        await heartbeat.cancelRun(atWork.id, "Its task was deleted", operatorInterruptCancelOptions({ issueId: existing.id, actor: getActorInfo(req) }));
-      }
-    }
+    const atWork = byPerson ? await resolveActiveIssueRun(existing) : null;
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null, { byPerson });
     if (!issue) {
@@ -20203,6 +20197,11 @@ export function issueRoutes(
       return;
     }
     if (byPerson) await forgetDeletedText(db, { companyId: existing.companyId, issueId: existing.id });
+    // Without its task an agent would go on until its own end. It's stopped only now: a refused delete leaves it at work.
+    if (atWork) {
+      await heartbeat.cancelRun(atWork.id, "Its task was deleted", operatorInterruptCancelOptions({ issueId: existing.id, actor: getActorInfo(req) }))
+        .catch((err: unknown) => logger.error({ err, issueId: id, runId: atWork.id }, "failed to stop the agent at work on a deleted task"));
+    }
 
     for (const attachment of attachments) {
       try {
@@ -25192,6 +25191,9 @@ export function issueRoutes(
       logger.warn({ attachmentId }, "attachment cleanup left to the stored-object worker");
     }
 
+    if (await isPersonsOwnClick(db, req.actor, removed.companyId)) {
+      await forgetDeletedText(db, { companyId: removed.companyId, issueId: removed.issueId, attachmentId: removed.id });
+    }
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: removed.companyId,
