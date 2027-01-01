@@ -70,6 +70,7 @@ import { listPluginConnectionTools, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "..
 import { findPluginWorkerUnavailableError } from "../../plugin-worker-unavailable-error.js";
 import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
 import { googleWorkspaceServicesUnavailable, unsupportedToolConnectionTransport } from "./failures.js";
+import { withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 
 const URL_CREDENTIAL_PARAMETER = /token|secret|passw|api[-_]?key|^key$|auth|signature|^sig$|session|credential/i;
 
@@ -580,7 +581,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     // of an OAuth token alone never enables the additional capability surface.
     if (connection.config.railwayApiStatus !== apiStatus || connection.config.railwayApiMessage !== apiMessage) {
       const nextConfig = { ...connection.config, railwayApiStatus: apiStatus, railwayApiMessage: apiMessage };
-      await db.update(toolConnections).set({ config: nextConfig, transportConfig: nextConfig, updatedAt: now() }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
+      await db.update(toolConnections).set({ config: withStoredRepeatableWrites(nextConfig), transportConfig: withStoredRepeatableWrites(nextConfig), updatedAt: now() }).where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)));
       connection.config = nextConfig;
       connection.transportConfig = nextConfig;
     }

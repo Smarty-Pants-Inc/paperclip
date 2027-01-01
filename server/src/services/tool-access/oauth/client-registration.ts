@@ -17,6 +17,7 @@ import { singleFlight } from "../single-flight.js";
 import { configuredOAuthClientForConnection, manualOAuthClientRequiredError, oauthSecretRef, refusedDeploymentClientError } from "./client-settings.js";
 import { addOAuthProviderFailureConnector } from "./provider-failure-diagnostics.js";
 import { getConnectableAppDefinition, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
+import { withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 const oauthRegistrationFlights = new Map<string, Promise<unknown>>();
 
 export function oauthProviderFailureConnector(sourceTemplateKey: unknown): string {
@@ -142,8 +143,8 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
         .update(toolConnections)
         .set({
           ownership: "dcr",
-          config: nextConfig,
-          transportConfig: nextConfig,
+          config: withStoredRepeatableWrites(nextConfig),
+          transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           updatedAt: now(),
@@ -216,8 +217,8 @@ async function adoptClientIdMetadataDocument(input: {
         .update(toolConnections)
         .set({
           authKind: "oauth",
-          config: nextConfig,
-          transportConfig: nextConfig,
+          config: withStoredRepeatableWrites(nextConfig),
+          transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           updatedAt: now(),

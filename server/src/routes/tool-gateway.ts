@@ -215,6 +215,8 @@ async function handleMcpGatewayProtocol(
         gatewayPublicId: locator.gatewayPublicId ?? null,
         tool: name,
         parameters: params.arguments ?? {},
+        // Fork: MCP lets a client use an id once in a session, so a call that comes with it again is the same request.
+        ...(typeof id === "string" || typeof id === "number" ? { requestId: `json-rpc:${typeof id}:${id}` } : {}),
         callerHeaders: req.headers,
       }));
       const resultRecord = result.result && typeof result.result === "object" && !Array.isArray(result.result)

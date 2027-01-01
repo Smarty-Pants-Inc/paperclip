@@ -20,6 +20,7 @@ import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { singleFlight } from "../single-flight.js";
 import { usesClientCredentials } from "./client-credentials.js";
 import { requireClientCredentials, type ClientCredentialsService } from "./client-credentials-service.js";
+import { withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -79,8 +80,8 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         healthMessage:
           "Access to this app ended. Reconnect to continue.",
         lastError: "oauth_reauthorization_required",
-        config: nextConfig,
-        transportConfig: nextConfig,
+        config: withStoredRepeatableWrites(nextConfig),
+        transportConfig: withStoredRepeatableWrites(nextConfig),
         credentialSecretRefs: nextCredentialSecretRefs,
         credentialRefs: nextCredentialRefs,
         updatedAt: now(),
@@ -327,8 +328,8 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
       db
         .update(toolConnections)
         .set({
-          config: nextConfig,
-          transportConfig: nextConfig,
+          config: withStoredRepeatableWrites(nextConfig),
+          transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           credentialRefs: [
             ...connection.credentialRefs.filter(

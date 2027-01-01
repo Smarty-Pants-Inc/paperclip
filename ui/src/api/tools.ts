@@ -195,6 +195,7 @@ export interface UpdateToolConnectionInput {
   transportConfig?: Record<string, unknown>;
   credentialRefs?: ToolConnection["credentialRefs"];
   enabled?: boolean;
+  repeatableWrites?: boolean;
 }
 
 export interface ToolProfileEntryInput {

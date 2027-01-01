@@ -16,6 +16,7 @@ import type { OAuthCredentialStore } from "./credential-store.js";
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { connectionRemovedOrSignInCancelled, lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { takeRepeatableWritesAway } from "../repeatable-writes.fork.js";
 
 type Dependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
@@ -334,7 +335,7 @@ async function finalizeOAuthAccess(
             })
             .where(eq(connectionGrants.id, personalGrant.id));
           await notifyToolConnectionHealth(tx, connection);
-          [connection] = await tx
+          const [shared] = await tx
             .update(toolConnections)
             .set({
               credentialPolicy: "shared",
@@ -360,6 +361,7 @@ async function finalizeOAuthAccess(
               ),
             )
             .returning();
+          connection = await takeRepeatableWritesAway(tx, shared!, "new_sign_in", actor);
         });
       } catch (error) {
         await Promise.all(

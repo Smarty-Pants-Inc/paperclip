@@ -20,6 +20,7 @@ import type { ConnectionGrantKind, ConnectToolAppResult } from "@paperclipai/sha
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { takeRepeatableWritesAway, withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 import { secretService } from "../../secrets.js";
 import { isPaperclipCloudConnectorStrategy, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
@@ -395,14 +396,14 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           connectedAt: now().toISOString(),
         },
       };
-      const [updatedConnection] = await tx
+      const [signedIn] = await tx
         .update(toolConnections)
         .set({
           status: shouldFinalizeManagedDefaults ? "draft" : "active",
           enabled: shouldFinalizeManagedDefaults ? false : true,
           authKind: "oauth",
-          config: nextConfig,
-          transportConfig: nextConfig,
+          config: withStoredRepeatableWrites(nextConfig),
+          transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialRefs:
             personalCredential || agentCredential
               ? connection.credentialRefs.filter(
@@ -433,6 +434,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
+      const updatedConnection = personalCredential ? signedIn : await takeRepeatableWritesAway(tx, signedIn, "new_sign_in", input.actor);
       if (!updatedConnection)
         throw new Error("OAuth connection was not found");
       await tx

@@ -19,6 +19,7 @@ import type { ConnectToolAppResult } from "@paperclipai/shared";
 import { getConnectableAppDefinition, recommendedDefaultsForApp } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, unprocessable } from "../../../errors.js";
 import { lockConnectionForSignIn } from "../connections/first-sign-in.js";
+import { takeRepeatableWritesAway, withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 import { secretService } from "../../secrets.js";
 
 import { type OAuthStateStore } from "./state.js";
@@ -404,8 +405,8 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             enabled: true,
             authKind: "oauth",
             credentialPolicy: connection.credentialPolicy,
-            config: nextConfig,
-            transportConfig: nextConfig,
+            config: withStoredRepeatableWrites(nextConfig),
+            transportConfig: withStoredRepeatableWrites(nextConfig),
             credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
             // A personal-only connection keeps tokens exclusively on its user
             // grant. Adding a personal identity to an existing shared/fallback
@@ -678,14 +679,14 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         },
       };
       await notifyToolConnectionHealth(tx, connection);
-      const [updatedConnection] = await tx
+      const [signedIn] = await tx
         .update(toolConnections)
         .set({
           status: "active",
           enabled: true,
           authKind: "oauth",
-          config: nextConfig,
-          transportConfig: nextConfig,
+          config: withStoredRepeatableWrites(nextConfig),
+          transportConfig: withStoredRepeatableWrites(nextConfig),
           credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           credentialRefs: [
@@ -705,6 +706,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
+      const updatedConnection = await takeRepeatableWritesAway(tx, signedIn, "new_sign_in", input.actor);
       if (!updatedConnection)
         throw new Error("OAuth connection was not found");
       await tx

@@ -41,6 +41,7 @@ import {
   earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
   REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnLimit, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
+import { claimRepeatedWrite, withAgentRequest } from "./repeatable-writes-mark.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
 import { notifyToolReviewChange, writeToolReviewChange } from "./tool-review-work-notifications.js";
@@ -715,6 +716,8 @@ type ExecuteGatewayToolInput = (
   timeoutMs?: number;
   approvedActionRequestId?: string | null;
   idempotencyKey?: string | null;
+  /** Fork: the id that the agent's request came with. The same request delivered again has the same one; a new request has its own. */
+  requestId?: string;
   callerHeaders?: Record<string, string | string[] | undefined>;
   /**
    * Set only by server code reading on a run's behalf (a GitHub review's opening reads), never from a request. A call
@@ -16493,6 +16496,10 @@ export function createToolGatewayService(
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
           providerType: tool.providerType, upstreamToolName: tool.upstreamToolName,
+          // Fork: on a connection marked as repeatable. An earlier release saved other hashes of the same arguments.
+          argumentsHashes: [toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret),
+            summarizeToolValue(effectiveParameters).sha256, ...historicalToolRequestIdentities(effectiveParameters, null)]
+            .filter((hash): hash is string => typeof hash === "string"),
         });
         if (unresolved) throw new ToolGatewayHttpError(409,
           "A previous operation has an unconfirmed outcome. Reconcile it before repeating this operation; reads and independent work remain available.",
@@ -17038,16 +17045,27 @@ export function createToolGatewayService(
           // to reach the app.
           && await elicitationRetryMatches(session.companyId, recorded.invocation.id, tool.name, effectiveParameters);
         const retryingMcpTask = Boolean(retryingMcpTaskRecordId) || retryingElicitation;
-        // Fork: the same write again after a try that surely never ran. The claim lets one of two repeats at the same moment run.
-        const retryingUnsentCall = retryCandidate && accessDecision.allowed && !retryingSlackRateLimit && !gitHubPublicationReplay && !retryingMcpTask
+        // Fork: the same write again after a first try that did not succeed.
+        const repeatsEarlierCall = retryCandidate && accessDecision.allowed && !retryingSlackRateLimit && !gitHubPublicationReplay && !retryingMcpTask
           && recorded.invocation.agentId === session.agentId && recorded.invocation.runId === session.runId
           // An explicit key may name a different request: only the same tool and arguments run.
           && recorded.invocation.toolName === tool.name
-          && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret)
+          && recorded.invocation.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret);
+        // That try surely never ran. The claim lets one of two repeats at the same moment run.
+        const retryingUnsentCall = repeatsEarlierCall
           && earlierCallNeverRan(recorded.invocation)
           && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
             .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status)))
             .returning({ id: toolInvocations.id })).length > 0;
+        // Or a person lets this connection's writes be repeated, and the agent asks anew. Slack's own record says more than the mark.
+        let repeatingWrite = false;
+        if (repeatsEarlierCall && !retryingUnsentCall && session.runId && !input.idempotencyKey && tool.risk === "write" && tool.providerType !== "paperclip_slack_chat"
+          // The app still works on it, or waits for a person's answer: that is a call that runs, whatever its row says.
+          && !MCP_TASK_RETRY_CODES.has(recorded.invocation.errorCode ?? "")) {
+          const repeat = await claimRepeatedWrite(db, recorded.invocation, input.requestId, accessDecision.decision);
+          repeatingWrite = repeat.claimed;
+          recorded.invocation = repeat.call;
+        }
         resumesSentCall = recorded.replayed && !retryingUnsentCall;
         if (retryingGitHubPublication) {
           // Invocation hashes describe shortened audit previews. The durable
@@ -17073,7 +17091,7 @@ export function createToolGatewayService(
               throw new ToolGatewayHttpError(409, "The saved GitHub publication is not available yet", "github_publication_unavailable");
           }
         }
-        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask && !retryingUnsentCall) {
+        if (recorded.replayed && !retryingSlackRateLimit && !retryingGitHubPublication && !retryingMcpTask && !retryingUnsentCall && !repeatingWrite) {
           if (gitHubPublicationReplay && !gitHubReplayPolicyAllowed)
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           // Fork: a failed call has no result to replay. Say so, never hand back an empty one.
@@ -17183,6 +17201,7 @@ export function createToolGatewayService(
             status: "executing",
             ...(retryingGitHubPublication || retryingMcpTask ? { errorCode: null, errorMessage: null, completedAt: null } : {}),
             executionRunId: session.runId ?? null,
+            ...(input.requestId && tool.risk === "write" ? { policyExplanation: withAgentRequest(input.requestId) } : {}),
             startedAt: new Date(),
             updatedAt: new Date(),
           })

@@ -25,6 +25,7 @@ import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { singleFlight } from "../single-flight.js";
 import { usesClientCredentials } from "./client-credentials.js";
 import { requireClientCredentials, type ClientCredentialsService } from "./client-credentials-service.js";
+import { withStoredRepeatableWrites } from "../repeatable-writes.fork.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -751,8 +752,8 @@ export function createOAuthGrantRefresh(db: Db, { now, store, leases, currentClo
             db
               .update(toolConnections)
               .set({
-                config: nextConfig,
-                transportConfig: nextConfig,
+                config: withStoredRepeatableWrites(nextConfig),
+                transportConfig: withStoredRepeatableWrites(nextConfig),
                 updatedAt: now(),
               })
               .where(

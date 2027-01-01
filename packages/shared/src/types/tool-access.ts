@@ -388,6 +388,8 @@ export interface ConnectionGrantsResponse {
   members: ConnectionAudienceMember[];
   dedicatedAgentIds?: string[];
   canShareDedicatedIdentity?: boolean;
+  /** Fork: does the mark `config.repeatableWrites` count (a person has set it), and may the reader set it or take it away? */
+  repeatableWrites?: { on: boolean; canSet: boolean };
 }
 
 /** A company member that can appear in an organization grant's audience. */
