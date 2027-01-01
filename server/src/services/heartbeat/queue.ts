@@ -7265,6 +7265,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(waitingPersonReceipt(issue.companyId, issue.id)).limit(1);
             if (waiting) enrichedContextSnapshot.forceFreshSession = true;
           }
+          // The cancelled run can release the task just before its file hold becomes
+          // visible. Keep the new comment on the ordinary deferred queue during that
+          // gap: it is still returnable by Stop, not yet a new turn to cancel.
+          if (!executionWaitRequestId && !durableRequest && wakeCommentId && reason === "issue_commented"
+              && opts.requestedByActorType === "user" && !opts.queuedCommentInterruptId
+              && !opts.taskRetryRequestId && agent.adapterType === "paperclip_runner") {
+            // A late wake of a comment already returned by Stop isn't fresh input.
+            // Look by comment ID, not by wake time or the newest run's identity.
+            const [returned] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
+              eq(heartbeatRuns.agentId, agentId), sql`${heartbeatRuns.resultJson}#>'{personStop,returned}' ? ${wakeCommentId}::text
+                and ${heartbeatRuns.resultJson}->'treeHoldTurnStop' is null`)).limit(1);
+            if (returned) {
+              await tx.insert(agentWakeupRequests).values({
+                ...durableReceiptFields, companyId: issue.companyId, agentId, source, triggerDetail, reason, payload,
+                status: "cancelled", finishedAt: new Date(), requestedByActorType: "user",
+                requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null,
+              });
+              return skippedWake("message_returned_by_stop");
+            }
+            if (!executionBlocker) {
+              const [ending] = await tx.execute<{ id: string }>(sql`select last_run.id from (
+                select id, status, result_json from heartbeat_runs where company_id = ${issue.companyId}
+                  and native_issue_id = ${issue.id} and agent_id = ${agentId}
+                order by created_at desc, id desc limit 1
+              ) last_run join native_run_finalizations f on f.run_id = last_run.id
+                where last_run.status in ('running','cancelled') and last_run.result_json#>>'{personStop,lastPressedAt}' is not null
+                  and last_run.result_json->'firstTurnDispatchCommitted' is null and last_run.result_json->'startupCancellation' is not null
+                  and f.phase = 'observed' and f.lease_owner is not null and f.result_id is null`);
+              if (ending) return deferBlockedExecution(continuationHold());
+            }
+          }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {

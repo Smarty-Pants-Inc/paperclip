@@ -21,14 +21,18 @@ export async function historyExclusions(db: Pick<Db, "select">, input: {
   if (!input.leavesWaitingMessages) return new Set<string>();
   const { companyId, issueId, agentId, runId } = input;
   const returned = sql`${heartbeatRuns.resultJson}#>'{personStop,returned}'`;
-  const ids = db.select({ id: sql<string>`jsonb_array_elements_text(case when jsonb_typeof(${returned}) = 'array' then ${returned} end)` })
+  const ids = db.select({ id: sql<string>`jsonb_array_elements_text(case when jsonb_typeof(${returned}) = 'array' then ${returned} end)`,
+    last: sql<string>`case when ${heartbeatRuns.resultJson}->'treeHoldTurnStop' is null then ${heartbeatRuns.resultJson}#>>'{personStop,lastPressedAt}' end` })
     .from(heartbeatRuns).where(runOfTaskSql(companyId, issueId));
   const givenBack = db.select({ id: sql<string | null>`${issueComments.id}::text`, payload: sql<unknown>`null::jsonb` }).from(issueComments).where(and(
     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
-    sql`${issueComments.id} = any(array(select ${canonicalExecutionUuid(sql`stopped.comment_id`)} from (${ids.getSQL()}) as stopped(comment_id)))`,
-    sql`not exists (select 1 from heartbeat_runs current_run where current_run.company_id = ${companyId}
-      and current_run.agent_id = ${agentId} and current_run.id = ${runId}
-      and current_run.responsible_user_id = ${issueComments.authorUserId})`));
+    // A second Stop can return a message to this very person. Then it waits no longer, either. An edit after Stop is new input.
+    sql`exists (select 1 from (${ids.getSQL()}) as stopped(comment_id, pressed_at)
+      where ${issueComments.id} = ${canonicalExecutionUuid(sql`stopped.comment_id`)}
+        and (${issueComments.updatedAt} <= stopped.pressed_at::timestamptz
+          or not exists (select 1 from heartbeat_runs current_run where current_run.company_id = ${companyId}
+            and current_run.agent_id = ${agentId} and current_run.id = ${runId}
+            and current_run.responsible_user_id = ${issueComments.authorUserId})))`));
   const rows = await givenBack.unionAll(db.select({ id: sql<string | null>`null::text`, payload: sql<unknown>`${agentWakeupRequests.payload}` })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
       eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "deferred_issue_execution"),

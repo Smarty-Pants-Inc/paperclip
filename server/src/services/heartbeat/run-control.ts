@@ -1,3 +1,4 @@
+import { stopPress } from "../person-stop-clock.js";
 import { retryWithinWarmCloseHold } from "../warm-close-owed.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, pauseKeepsPersonMessageSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
@@ -826,6 +827,8 @@ export type CancelRunOptions = {
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;
     cancellationRequestedByUserId?: string | null;
+    /** Board time, before waiting for the turn to acknowledge the interrupt. */
+    personStopPressedAt?: string;
     errorCode?: string;
     resultJson?: Record<string, unknown>;
     eventMessage?: string;
@@ -1550,13 +1553,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } else if ((legacyContinuation || stoppedNativeContinuation) && !returned && !ownStop) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
-        const boundary = await lastPersonStopPressAt(db, run) ?? userStopBoundaryAt(run);
+        const boundary = stopPress(run.resultJson, false) ?? await lastPersonStopPressAt(db, run) ?? userStopBoundaryAt(run)?.toISOString();
         const [comment] = await db.select().from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           sql`${issueComments.id}::text = ${commentId}`, eq(issueComments.authorType, "user"),
           eq(issueComments.authorUserId, requestedByActorId), isNull(issueComments.deletedAt),
           isNull(issueComments.createdByRunId),
-          sql`${issueComments.createdAt} > ${boundary?.toISOString() ?? null}::timestamptz`,
+          sql`${issueComments.createdAt} > ${boundary ?? null}::timestamptz`,
         ));
         if (!comment?.body.trim()) continue;
       } else if (!stoppedNativeContinuation && !ownStop && !(commentId && requestedByActorId && wake.requestedByActorType === "user"
@@ -2502,6 +2505,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       : [];
     let cancellation = ((options.expectedStatus || committedBudgetCancellation) && run.resultJson?.startupCancellation
       ? readRunCancellation(run.resultJson) : null) ?? requestedRunCancellation(options.resultJson ?? issueCancelRunActor(savedIssueCancelActor), reason);
+    // Recovery compares a saved comment with cancellation.recordedAt. A press can precede
+    // the fallback cancellation by the entire interrupt wait. Never move a retry's fence.
+    if (options.personStopPressedAt && run.status === "running" && run.runtimeMode === "native"
+        && cancellation.source === "operator" && !options.expectedStatus && !committedBudgetCancellation
+        && Number.isFinite(Date.parse(options.personStopPressedAt))) {
+      cancellation = { ...cancellation, recordedAt: options.personStopPressedAt };
+    }
 
     const pendingProcessCancellation = processRunCancellationSettlements.get(
       run.id,

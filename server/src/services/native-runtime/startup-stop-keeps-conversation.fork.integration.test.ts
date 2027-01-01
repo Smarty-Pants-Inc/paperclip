@@ -173,8 +173,9 @@ child.on('exit', code => process.exit(code ?? 0));
       return runs();
     }
     /** A person's message on the task, with the wake the comment route gives the assignee. */
-    async function comment(userId: string, body: string) {
+    async function comment(userId: string, body: string, afterSave?: (id: string) => Promise<void>) {
       const [written] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId, body }).returning();
+      await afterSave?.(written!.id);
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: userId, payload: { issueId, commentId: written!.id, mutation: "comment" },
         contextSnapshot: { issueId, taskId: issueId, commentId: written!.id, wakeCommentId: written!.id, source: "issue.comment",
@@ -204,7 +205,14 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(stopped).toMatchObject({ status: "cancelled", resultJson: {
         startupCancellation: expect.any(Object), cancelledByActorType: "user", cancelledByUserId: stopper,
         nativeCancellation: { scope: "run", reasonCode: "cancellation_run_only", dispatchState: "acknowledged", dispatched: false } } });
-      return (await runs()).find(run => run.id === stopped!.id)!;
+      const saved = (await runs()).find(run => run.id === stopped!.id)!;
+      // A comment can be posted while Stop is still in flight. Recovery must order it
+      // against the board press, not the later cancellation write.
+      const press = (saved.resultJson?.personStop as { requestedAt?: string } | undefined)?.requestedAt;
+      expect(press).toMatch(/\.\d{6}Z$/);
+      expect(saved.resultJson?.personStop).toMatchObject({ lastPressedAt: press });
+      expect(saved.resultJson?.cancellation).toMatchObject({ source: "operator", recordedAt: press });
+      return saved;
     }
     /** The next run is stopped by its person after its executor has claimed it and before it asks for a Runner. The start goes on as soon
      * as the Stop is on record, so its last check refuses it while the press is still on its way. Returns the run and its claim. */
@@ -263,6 +271,22 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(next.nativeSessionId).not.toBe(t.first.nativeSessionId);
     expect(await t.newSessionLine(next.id)).toBe(true);
   }
+
+  realProcessIt("a second Stop returns a saved comment even before its wake arrives", async () => {
+    const t = await task();
+    const stopped = await t.commentThenStopWhileStarting(t.avery, t.avery);
+    // The comment route commits before posting its wake. Put the second press in that gap.
+    await t.comment(t.avery, "Leave April out.", async id => {
+      expect((await t.stop(stopped.id, t.avery)).status).toBe(200);
+      const current = (await t.runs()).find(run => run.id === stopped.id)!;
+      expect(current.resultJson?.personStop).toMatchObject({ returned: expect.arrayContaining([id]) });
+    });
+    expect(await t.drain()).toHaveLength(2);
+    await t.comment(t.avery, "Only May, please.");
+    const runs = await t.drain();
+    expect(runs).toHaveLength(3);
+    expect(runs.at(-1)?.status).toBe("succeeded");
+  }, 120_000);
 
   realProcessIt.each(["per_turn", "warm"] as const)(
     "(a) after a person's Stop while the run was starting, that person's next message continues the same conversation (%s Runner)",

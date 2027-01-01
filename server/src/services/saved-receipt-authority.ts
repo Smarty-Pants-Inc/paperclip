@@ -1,4 +1,5 @@
 import { and, eq, gte, inArray, isNull, or, sql, type SQL, type SQLWrapper, ne } from "drizzle-orm";
+import { latestPress, micros, stopPress } from "./person-stop-clock.js";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db, agents, statusDecisions } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
@@ -211,7 +212,7 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
         && !await stoppersWordsAmong(tx, { id: run.id, companyId: task.companyId }, task.id, by, commentIds)) continue;
     if (recordedUserStop(run) && (!run.finishedAt || cutoff <= userStopBoundaryAt(run)!)) return false;
     if (!personStopOutcome(run.resultJson)) continue;
-    const pressed = parseObject(run.resultJson.personStop).requestedAt;
+    const pressed = stopPress(run.resultJson);
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
   return true;
@@ -228,7 +229,7 @@ export function personStopPressedAt(run: Pick<typeof heartbeatRuns.$inferSelect,
   if (presses.length) return Math.max(...presses);
   const mark = parseObject(run.resultJson?.personStop);
   if (others(mark as { userId?: string | null })) return null;
-  return personStopOutcome(run.resultJson) && parseObject(mark.interrupt).state !== "no_turn" ? Date.parse(String(mark.requestedAt ?? "")) : null;
+  return personStopOutcome(run.resultJson) && parseObject(mark.interrupt).state !== "no_turn" ? Date.parse(stopPress(run.resultJson) ?? "") : null;
 }
 
 /** Fork: whether words that somebody else said before their own Stop of this run stand among these messages. Input of several people goes as a
@@ -253,13 +254,16 @@ export async function stoppersWordsAmong(db: Db, run: { id: string; companyId: s
  * The run is read here: a caller can hold a shortened row without the presses. */
 export async function ownStopOnMessage(db: Db, run: { id: string; companyId: string }, issueId: string, userId: string, commentId: string, commentIds: string[] = []): Promise<"free" | "held" | null> {
   const marks = sql.join(["personStop", "personStopHeld", "personStopPresses", "personStopAttempts", "cancelledByUserId"].map(key => sql`${key}::text, ${heartbeatRuns.resultJson}->${key}`), sql`, `);
-  const [found] = await db.select({ at: issueComments.createdAt, body: issueComments.body, result: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${marks}))` })
+  const [found] = await db.select({ at: issueComments.createdAt, precise: sql<string>`(extract(epoch from ${issueComments.createdAt}) * 1000000)::bigint::text`, body: issueComments.body, result: sql<Record<string, unknown>>`jsonb_strip_nulls(jsonb_build_object(${marks}))` })
     .from(issueComments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).where(and(
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`,
       eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId)));
   if (!found?.body.trim()) return null;
   const stop = { id: run.id, resultJson: found.result }, own = personStopPressedAt(stop, userId);
-  if (own !== null) return found.at.getTime() > own ? "free" : "held";
+  if (own !== null) {
+    const at = latestPress(...effectivePersonStopPresses(stop).filter(p => !p.userId || p.userId === userId).map(p => p.pressedAt));
+    return Number(found.precise) > (at && Date.parse(at) === own ? micros(at) : own * 1000) ? "free" : "held";
+  }
   const stopper = found.result.cancelledByUserId;
   if (stopper === userId || personStopPressedAt(stop) === null && !stopper) return null;
   return await stoppersWordsAmong(db, run, issueId, userId, commentIds) ? null : "free";
