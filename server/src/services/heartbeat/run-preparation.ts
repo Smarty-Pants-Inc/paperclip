@@ -955,8 +955,11 @@ export interface WakeupOptions {
     monitorWakeRequestedAt?: string;
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;
-    /** Skip when the task already has a run or a queued wake: this wake may only start its first run. */
-    firstRunOnly?: boolean;
+    /** The task's newest run when the caller looked; null: it had none. Skip when another run or a queued wake came since:
+     * this wake may only start what nobody else has started. */
+    newestRunId?: string | null;
+    /** Internal diagnostic only: told under the task lock that `newestRunId` no longer holds, so another wake was first. */
+    onOvertaken?: () => void;
     workspaceWait?: StrandedWorkspaceRetry;
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;

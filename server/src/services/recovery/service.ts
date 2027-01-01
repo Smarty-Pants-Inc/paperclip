@@ -66,8 +66,9 @@ import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { ASSIGNER_WAKE_GRACE_MS, continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
+import { continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
+import { assignerWakeDueBy } from "./task-first-run.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
   decideLegacyContinuation, legacyDispositionEpisode, legacyDispositionFingerprint,
@@ -616,7 +617,7 @@ type RecoveryWakeupOptions = {
     statuses: string[];
     assigneeAgentId: string | null;
     withoutSuccessorOfRunId?: string;
-    firstRunOnly?: boolean;
+    newestRunId?: string | null;
     workspaceWait?: StrandedWorkspaceRetry;
   };
   allowRunCoalescing?: boolean;
@@ -2674,6 +2675,8 @@ export function recoveryService(
     workspaceWait?: StrandedWorkspaceRetry;
     reviewAssigneeId?: string | null;
     latestRunSeenId?: string;
+    /** Fork: the task's newest run, another agent's: this wake may only start the new assignee's first run. */
+    handedOverAfterRunId?: string;
     extraContext?: Record<string, unknown>;
     /**
      * Out-parameter: set `retryExhausted` when no successor was queued
@@ -2788,6 +2791,8 @@ export function recoveryService(
                 workspaceWait: input.workspaceWait,
               },
             }
+          : input.handedOverAfterRunId
+            ? { issueStateGuard: { statuses: ["todo", "in_progress"], assigneeAgentId: input.agentId, newestRunId: input.handedOverAfterRunId } }
           : {}),
       payload: withRecoveryContext(
         {
@@ -2843,7 +2848,7 @@ export function recoveryService(
       triggerDetail: "system",
       reason: "issue_assigned",
       // A new wait can commit after the sweep selected this todo.
-      issueStateGuard: { statuses: ["todo"], assigneeAgentId: agentId, firstRunOnly: true },
+      issueStateGuard: { statuses: ["todo"], assigneeAgentId: agentId, newestRunId: null },
       payload: withRecoveryContext(
         {
           issueId: issue.id,
@@ -5960,14 +5965,15 @@ export function recoveryService(
       // Start the task here only when that wake had its time and was lost.
       // A pass that cannot look again starts it now, or nobody would.
       const leftToAssigner = () => {
-        const wakeDueBy = issue.updatedAt.getTime() + ASSIGNER_WAKE_GRACE_MS;
+        const wakeDueBy = assignerWakeDueBy(db, issue);
         if (!opts?.onDeferredDeadline || Date.now() >= wakeDueBy) return false;
         opts.onDeferredDeadline(wakeDueBy);
         result.skipped += 1;
         return true;
       };
       // Handed over: the last run was another agent's.
-      if (issue.status !== "in_review" && latestRun && latestRun.agentId !== agentId && leftToAssigner()) continue;
+      const handedOverAfterRunId = issue.status !== "in_review" && latestRunSeen && latestRunSeen.agentId !== agentId ? latestRunSeen.id : undefined;
+      if (handedOverAfterRunId && leftToAssigner()) continue;
 
       if (await hasPendingWakeInteraction(db, issue.companyId, issue.id)) {
         result.skipped += 1;
@@ -6730,6 +6736,7 @@ export function recoveryService(
           reason: "issue_assignment_recovery",
           retryReason: "assignment_recovery",
           source: "issue.assignment_recovery",
+          handedOverAfterRunId,
           workspaceWait: withheld,
           retryOfRunId: latestRun.id,
           outcome: dispatchOutcome,
@@ -7233,6 +7240,7 @@ export function recoveryService(
         reason: "issue_continuation_needed",
         retryReason: "issue_continuation_needed",
         source: "issue.continuation_recovery",
+        handedOverAfterRunId,
         workspaceWait: withheld,
         retryOfRunId: latestRun?.id ?? issue.checkoutRunId ?? null,
         outcome: recoveryOutcome,

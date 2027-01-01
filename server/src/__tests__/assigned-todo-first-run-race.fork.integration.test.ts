@@ -3,6 +3,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterEach, expect, it } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, heartbeatRuns, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
@@ -73,11 +74,13 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
       return { dispatched: result.assignmentDispatched, deadlines };
     };
     /** The other sweep, which continues any assigned task that has no run and no wake. */
-    const assignedWork = async (beforeWake?: () => Promise<unknown>) => {
+    const assignedWork = async (beforeWake?: () => Promise<unknown>, afterWake?: () => void) => {
       const deadlines: number[] = [];
       const check = await assignedWorkSweep(h.db, { enqueueWakeup: async (agentId, opts) => {
         await beforeWake?.();
-        return heartbeat.wakeup(agentId, opts);
+        const run = await heartbeat.wakeup(agentId, opts);
+        afterWake?.();
+        return run;
       } }).checkIssue({ companyId, issueId, onDeferredDeadline: at => deadlines.push(at) });
       await settled();
       return { check, deadlines };
@@ -85,10 +88,10 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
     /** What the task's history says about being continued without a person. */
     const continuedLines = () => h.db.select({ details: activityLog.details }).from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId), eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION)));
-    /** The task was made long ago. Its assignment is its last change. */
+    /** The task was made long ago. Its assignment is its last change, and counts up its version as the database does. */
     const assignedAgo = async (ms: number) => {
       const at = new Date(Date.now() - ms);
-      await h.db.update(issues).set({ updatedAt: at }).where(eq(issues.id, issueId));
+      await h.db.update(issues).set({ updatedAt: at, statusVersion: sql`${issues.statusVersion} + 1` }).where(eq(issues.id, issueId));
       return at;
     };
     /** The assigner worked on the task before, half an hour ago, and then handed it over. */
@@ -123,8 +126,7 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
     expect(await f.runs()).toHaveLength(0);
     // The deadline the sweep asked for arrives with no wake.
     const waited = deadlines[0]! - f.assignedAt.getTime();
-    const past = new Date(Date.now() - waited);
-    await h.db.update(issues).set({ createdAt: past, updatedAt: past }).where(eq(issues.id, f.issueId));
+    await f.assignedAgo(waited);
     expect((await f.sweep()).dispatched).toBe(1);
     expect((await f.sweep()).dispatched).toBe(0);
     expect(await f.runs()).toHaveLength(1);
@@ -190,6 +192,52 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
     await f.assignedWork();
     await f.sweep();
     expect(await f.runs()).toHaveLength(1);
+    // Nothing was interrupted: this is the task's first start.
+    expect((await f.continuedLines()).map(line => line.details)).toMatchObject([{ outcome: "queued",
+      message: "Started automatically. Nothing was running or scheduled, so Paperclip queued the task for its agent." }]);
+  }, 120_000);
+
+  it.each(["stranded", "assigned-work"])("starts a task whose wake was lost also while a person keeps editing it (%s sweep)", async which => {
+    const f = await seed(60 * 60_000);
+    const assignedAt = await f.assignedAgo(0);
+    const look = () => which === "stranded" ? f.sweep() : f.assignedWork();
+    await look();
+    while ((await f.runs()).length === 0 && Date.now() - assignedAt.getTime() < 40_000) {
+      await issueService(h.db).update(f.issueId, { title: `Delegated task, edited at ${Date.now()}` });
+      await look();
+      await new Promise(resolve => setTimeout(resolve, 1_000));
+    }
+    expect(await f.runs()).toHaveLength(1);
+    expect(Date.now() - assignedAt.getTime()).toBeLessThan(25_000);
+  }, 120_000);
+
+  it("keeps the line of a sweep's own start when an error follows it", async () => {
+    const f = await seed(10 * 60_000);
+    const { check } = await f.assignedWork(undefined, () => { throw new Error("the dispatch after the saved wake failed"); });
+    expect(check?.outcome).toBe("enqueue_refused");
+    expect(await f.runs()).toHaveLength(1);
+    expect(await f.continuedLines()).toHaveLength(1);
+  }, 120_000);
+
+  it.each(["todo", "in_progress"])("gives one run when five servers sweep a handed-over %s task whose last run failed", async status => {
+    const f = await seed(60 * 60_000);
+    await f.ranForAssigner("failed");
+    await h.db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+    const sweeps = Array.from({ length: 5 }, () => f.heldSweep());
+    await Promise.all(sweeps.map(sweep => sweep.hasRead));
+    await sweeps[0]!.finish();
+    await Promise.all(sweeps.slice(1).map(sweep => sweep.finish()));
+    expect(await f.assigneeRuns()).toHaveLength(1);
+  }, 120_000);
+
+  it("gives a handed-over task one run when the assigner's wake lands after a sweep's last read", async () => {
+    const f = await seed(60 * 60_000);
+    await f.ranForAssigner("failed");
+    const sweep = f.heldSweep();
+    await sweep.hasRead;
+    await f.assignerWake();
+    await sweep.finish();
+    expect(await f.assigneeRuns()).toHaveLength(1);
   }, 120_000);
 
   it.each([["todo", "succeeded"], ["todo", "failed"], ["in_progress", "succeeded"], ["in_progress", "failed"]])(
@@ -220,5 +268,6 @@ describeAttentionEmbeddedPostgres("first run of an assigned todo (fork)", () => 
     await f.assignedWork();
     await f.sweep();
     expect(await f.assigneeRuns()).toHaveLength(1);
+    expect(JSON.stringify(await f.continuedLines())).not.toContain("interruption");
   }, 120_000);
 });
