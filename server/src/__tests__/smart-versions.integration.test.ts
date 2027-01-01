@@ -267,6 +267,45 @@ describe("a document is locked, and what was typed last can't be finished just t
     await server.smartsAre("ready");
   }, 90_000);
 
+  it("somebody goes on typing: it is locked, with every word that was confirmed, and without any that wasn't", async () => {
+    for (let round = 1; round <= 4; round++) {
+      const { id, key } = await newSmart(`Keeps typing ${round}`), a = await ada.open(id);
+      const confirmed: string[] = [], refused: string[] = [];
+      let typing = true;
+      const typist = (async () => {
+        for (let n = 1; typing; n++) {
+          const text = `Line ${n}.`, piece = randomUUID();
+          void a.request(a.edit((page) => {
+            block(page, piece, "affine:paragraph", { "prop:type": "text", "prop:text": new Y.Text(text) });
+            prop(a, "note", "sys:children").push([piece]);
+          })).then((m) => (m.t === "ack" ? confirmed : refused).push(text));
+          await new Promise((go) => setTimeout(go, 15));
+        }
+      })();
+      await until("some lines are saved", () => confirmed.length > 10);
+      expect((await lock(key)).status).toBe(200);
+      await until("a line is refused", () => refused.length);
+      typing = false;
+      await typist;
+      const lines = (await agentReads(key)).body.split("\n").filter(Boolean);
+      expect(confirmed.filter((text) => !lines.includes(text))).toEqual([]);
+      expect(refused.filter((text) => lines.includes(text))).toEqual([]);
+    }
+  }, 90_000);
+
+  it("somebody opens it and types at the last moment: it isn't locked", async () => {
+    const { id, key } = await newSmart("Last moment"); // nobody has it open now
+    const db = await holding("select 1 from documents where id = $1 for share", [id]); // the lock waits for this, a save doesn't
+    const locked = lock(key);
+    await db.waiting(1);
+    const a = await ada.open(id);
+    await line(a, "Just in time");
+    await db.release();
+    expect((await locked).status).toBe(503);
+    expect((await lock(key)).status).toBe(200);
+    expect((await agentReads(key)).body).toBe("Just in time\n");
+  }, 60_000);
+
   it("it takes too long: it isn't locked", async () => {
     const { id, key } = await newSmart("Takes long");
     const a = await ada.open(id);
@@ -290,11 +329,14 @@ describe("a document is locked, and what was typed last can't be finished just t
       const said = await until("the log says so", () => readFileSync(server.log, "utf8").split("\n").find((l) => l.includes("made_up_refusal")));
       expect(said).toContain("a finished version of a Smart was not saved");
       expect(readFileSync(server.log, "utf8")).not.toContain("Words for nobody");
+      const from = Date.now();
+      await line(a, "She goes on at once");
+      expect(Date.now() - from).toBeLessThan(2_000);
     } finally {
       await sql("alter table documents drop constraint made_up_refusal");
     }
     expect((await lock(key)).status).toBe(200);
-    expect((await agentReads(key)).body).toBe("Words for nobody's log\n");
+    expect((await agentReads(key)).body).toBe("Words for nobody's log\n\nShe goes on at once\n");
   }, 60_000);
 
   it("it is asked of a server that doesn't run the process: it isn't locked as long as something is unfinished", async () => {
