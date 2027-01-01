@@ -39,7 +39,7 @@ import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
 import {
   earlierCallNeverRan, FAILED_CALL_NOT_REPEATED, failedCallNotRepeatedMessage, REMOTE_CALL_NOT_SENT_MESSAGE, REMOTE_NOT_FOUND_IN_SESSION_MESSAGE,
-  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnLimit, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
+  REMOTE_SESSION_EXPIRED_MESSAGE, remoteCallNeverSent, refusedByOwnRule, saysSessionEnded, slackWriteNotRepeated, type RemoteCallPhase,
 } from "./tool-failed-replay.fork.js";
 import { claimRepeatedWrite, withAgentRequest } from "./repeatable-writes-mark.fork.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
@@ -17055,7 +17055,10 @@ export function createToolGatewayService(
         const retryingUnsentCall = repeatsEarlierCall
           && earlierCallNeverRan(recorded.invocation)
           && (await db.update(toolInvocations).set({ status: "authorized", policyDecision: accessDecision.decision, errorCode: null, errorMessage: null, completedAt: null, updatedAt: new Date() })
-            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status)))
+            .where(and(eq(toolInvocations.id, recorded.invocation.id), eq(toolInvocations.status, recorded.invocation.status),
+              // A competing retry may already have failed again, this time after sending the write.
+              sql`${toolInvocations.errorCode} is not distinct from ${recorded.invocation.errorCode}`,
+              sql`${toolInvocations.errorMessage} is not distinct from ${recorded.invocation.errorMessage}`))
             .returning({ id: toolInvocations.id })).length > 0;
         // Or a person lets this connection's writes be repeated, and the agent asks anew. Slack's own record says more than the mark.
         let repeatingWrite = false;
@@ -17098,7 +17101,7 @@ export function createToolGatewayService(
           const slackAnswer = tool.providerType === "paperclip_slack_chat"
             ? await slackWriteNotRepeated(db, session.companyId, recorded.invocation) : null;
           const notRepeated = slackAnswer ? null
-            : failedCallNotRepeatedMessage(recorded.invocation, accessDecision.decision === "require_approval" ? accessDecision.explanation : null);
+            : failedCallNotRepeatedMessage(recorded.invocation, accessDecision);
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -17115,12 +17118,12 @@ export function createToolGatewayService(
               replayed: true,
             },
           });
-          // The limit that refused it is gone, but the call is forbidden by now: that is what the agent has to know.
-          if (refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "deny") {
+          // Paperclip itself had refused it, and a rule forbids it now: that is what the agent has to know.
+          if (refusedByOwnRule(recorded.invocation) && accessDecision.decision === "deny") {
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           }
           if (notRepeated) {
-            throw new ToolGatewayHttpError(refusedByOwnLimit(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
+            throw new ToolGatewayHttpError(refusedByOwnRule(recorded.invocation) && accessDecision.decision === "rate_limited" ? 429 : 409, notRepeated, FAILED_CALL_NOT_REPEATED, {
               invocationId, tool: tool.name, earlierStatus: recorded.invocation.status, earlierReasonCode: recorded.invocation.errorCode,
             });
           }

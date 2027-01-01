@@ -71,7 +71,24 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
       await db.update(connectionGrants).set({ externalCredential: { provider: "vercel_connect", subjectType: "app" } })
         .where(eq(connectionGrants.connectionId, connection.id));
     }
-    const gateway = createTestToolGatewayService(db, {
+    // Holds the next claim of a repeat after the repeat has read the earlier try, until it is let go.
+    const held: { next: (() => void) | null; letGo: Promise<void> | null } = { next: null, letGo: null };
+    const heldDb = new Proxy(db, { get(target, key) {
+      const real = Reflect.get(target, key) as unknown;
+      if (key !== "update") return typeof real === "function" ? real.bind(target) : real;
+      return (table: typeof toolInvocations) => ({ set: (values: Partial<typeof toolInvocations.$inferInsert>) => {
+        const update = target.update(table).set(values);
+        const reached = held.next;
+        if (!reached || table !== toolInvocations || values.status !== "authorized") return update;
+        held.next = null;
+        return { where: (row: Parameters<typeof update.where>[0]) => ({ returning: async (columns: { id: typeof toolInvocations.id }) => {
+          reached();
+          await held.letGo;
+          return update.where(row).returning(columns);
+        } }) };
+      } });
+    } }) as typeof db;
+    const gateway = createTestToolGatewayService(heldDb, {
       vercelConnectClient,
       remoteHttpRequest: async (url, init) => {
         const call = JSON.parse(String(init.body ?? "{}")) as Call;
@@ -87,7 +104,7 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
       gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: { content }, ...(idempotencyKey ? { idempotencyKey } : {}) });
     const rows = () => db.select({ status: toolInvocations.status, errorCode: toolInvocations.errorCode }).from(toolInvocations)
       .where(eq(toolInvocations.companyId, company.id));
-    return { server, save, rows, companyId: company.id };
+    return { server, save, rows, held, companyId: company.id };
   }
   const notRepeated = { status: 409, reasonCode: "failed_call_not_repeated", message: expect.stringMatching(/NOT sent again.*may have gone through.*changed arguments/s) };
 
@@ -171,6 +188,25 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     expect(f.server.state.saved).toEqual(["first note"]);
   }, 40_000);
 
+  it("runs once more when a rule of Paperclip's own had forbidden it and allows it by now, and names the rule while it still forbids it", async () => {
+    const f = await fixture();
+    const [rule] = await db.insert(toolPolicies).values({ companyId: f.companyId, name: "No saving", policyType: "block", priority: 0,
+      selectors: { riskLevel: "write" } }).returning();
+    const forbidden = await f.save("a note").catch((error: unknown) => error as { status: number; message: string; reasonCode: string });
+    expect(forbidden).toMatchObject({ status: 403 });
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 403, message: (forbidden as { message: string }).message });
+    await db.update(toolPolicies).set({ name: "Ask first", policyType: "require_approval" }).where(eq(toolPolicies.id, rule!.id));
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/was NOT sent\. Now it needs an approval.*changed arguments/s) });
+    await db.update(toolPolicies).set({ name: "Five an hour", policyType: "rate_limit", config: { rateLimit: { limit: 1, windowSeconds: 3600 } } }).where(eq(toolPolicies.id, rule!.id));
+    await f.save("another note");
+    await expect(f.save("a note")).rejects.toMatchObject({ status: 429, message: expect.stringMatching(/was NOT sent.*same call again later/s) });
+    expect(f.server.state.saved).toEqual(["another note"]);
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, rule!.id));
+    await expect(f.save("a note")).resolves.toMatchObject({ status: "completed" });
+    await expect(f.save("a note")).resolves.toMatchObject({ status: "replayed" });
+    expect(f.server.state.saved).toEqual(["another note", "a note"]);
+  }, 40_000);
+
   it("never takes the other side's 'too many requests' for Paperclip's own limit, not even after that limit had refused it", async () => {
     const f = await fixture();
     await f.save("a note");
@@ -245,6 +281,25 @@ describeToolGatewayEmbeddedPostgres("the same write again after it failed", () =
     await expect(f.save("second note")).rejects.toMatchObject({ message: expect.stringContaining("session expired") });
     await Promise.allSettled([f.save("second note"), f.save("second note")]);
     expect(f.server.state.saved).toEqual(["first note", "second note"]);
+  }, 40_000);
+
+  it.each(["breaks off after saving", "bad gateway"] as const)("does not send it a second time when a repeat was held up while another one sent it (%s)", async (trouble) => {
+    const f = await fixture();
+    await f.save("first note");
+    f.server.state.trouble = "refused";
+    await expect(f.save("second note")).rejects.toMatchObject({ message: expect.stringContaining("before it was sent") });
+    const calls = f.server.state.calls;
+    let letGo!: () => void;
+    f.held.letGo = new Promise((resolve) => { letGo = resolve; });
+    const reached = new Promise<void>((resolve) => { f.held.next = resolve; });
+    const slow = f.save("second note").catch((error: unknown) => error);
+    await reached;
+    f.server.state.trouble = trouble;
+    await expect(f.save("second note")).rejects.toMatchObject({ status: 502 });
+    f.server.state.trouble = "none";
+    letGo();
+    await slow;
+    expect(f.server.state.calls - calls).toBe(1);
   }, 40_000);
 
   it("does not run other contents under the key of a call that was never sent", async () => {
