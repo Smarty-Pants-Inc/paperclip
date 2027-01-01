@@ -2,7 +2,7 @@ import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { HANDED_ON_FOR, KEPT_FOR_NEXT_HOLDER, queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { currentControllerBootId } from "./controller-process-identity.js";
-import { agentClosedAgainSql, inSavedOrder, ownClosedCardId, unansweredHandedInputs, unansweredSteeredOpening, runnableChatWake } from "./conversation-owed-input.js";
+import { closedAgainSql, inSavedOrder, ownClosedCardId, unansweredHandedInputs, unansweredSteeredOpening, runnableChatWake } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { beganWithMoreSql, noteSteeredWakeRelease } from "./pending-steered-wake-release.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
@@ -232,7 +232,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
   if (!scope.issueId && !scope.cardId) return [];
   const now = scope.now ?? new Date();
   const closed = await tx.execute(sql`select card.id::text as card_id, card.source_run_id::text as run_id, card.kind, card.status,
-      ${agentClosedAgainSql} as repeated,
+      ${closedAgainSql} as repeated,
       card.result->>'outcome' as outcome, card.resolved_by_user_id is not null as by_user, card.source_comment_id::text as source_comment_id
     from issue_thread_interactions card
     where card.company_id = ${scope.companyId}::uuid

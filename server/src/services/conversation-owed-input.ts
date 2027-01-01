@@ -224,9 +224,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
-/** The agent itself closed this card of its own: it took the card back, or put a newer one in its place. Every other close is a person's or the system's. */
-const closedByItsAgent = (card: ReturnType<typeof sql>) => sql`(${card}.status <> 'pending' and ${card}.dismissed_at is null
-  and ${card}.resolved_by_user_id is null and ${card}.resolved_by_agent_id = ${card}.created_by_agent_id) is true`;
+/** No person closed this card: the agent took it back or put a newer one in its place, or the system closed it. */
+const closedByNoPerson = (card: ReturnType<typeof sql>) => sql`(${card}.status <> 'pending' and ${card}.dismissed_at is null and ${card}.resolved_by_user_id is null)`;
 
 /** What a person did in the card's chat since then: wrote, changed or sent on what waits, or pressed something on a card. */
 const personActedSince = (at: ReturnType<typeof sql>) => sql`(exists (select 1 from issue_comments said
@@ -237,19 +236,20 @@ const personActedSince = (at: ReturnType<typeof sql>) => sql`(exists (select 1 f
   or exists (select 1 from issue_thread_interactions pressed where pressed.company_id = card.company_id and pressed.issue_id = card.issue_id
     and ((pressed.resolved_by_user_id is not null and pressed.resolved_at > ${at}) or pressed.dismissed_at > ${at})))`;
 
-/** The brake: messages came back because the agent closed its card, the turn they came back to put up another one, and the agent closed that one, too.
- * If no person did anything since that return, they don't come back again, or the two could go on for ever. It follows the request that opened this
- * turn, not the newest card in the chat. A message that joined the turn, or went with the returned ones, still has its own first return. */
-export const agentClosedAgainSql = sql<boolean>`(${closedByItsAgent(sql`card`)} and exists (
+/** The brake: messages came back because their card was closed, the turn they came back to put up another one, and that was closed, too, both by no
+ * person. If no person did anything since that return, they don't come back again, or the two could go on for ever. It follows the request that opened
+ * this turn, not the newest card in the chat. A message that joined the turn, or went with the returned ones, still has its own first return. */
+export const closedAgainSql = sql<boolean>`(${closedByNoPerson(sql`card`)} and exists (
     select 1 from heartbeat_runs current_turn
     join agent_wakeup_requests wake on wake.id = current_turn.wakeup_request_id
       and wake.company_id = current_turn.company_id and wake.agent_id = current_turn.agent_id
     join issue_thread_interactions prior on prior.id = ${textAsUuid(sql`wake.payload->>'restoredFromCard'`)}
       and prior.company_id = wake.company_id and prior.issue_id = card.issue_id
-      and prior.source_run_id::text = wake.payload->>'steeredWakeReleasedFromRun' and ${closedByItsAgent(sql`prior`)}
+      and prior.source_run_id::text = wake.payload->>'steeredWakeReleasedFromRun' and ${closedByNoPerson(sql`prior`)}
     join heartbeat_runs source on source.id = prior.source_run_id and source.company_id = wake.company_id
       and source.agent_id = wake.agent_id
-    cross join lateral (select max((given.value->>'at')::timestamptz) as at from jsonb_each(source.result_json->'steeredWakeReleases') given
+    cross join lateral (select max((given.value->>'at')::timestamptz) as at from jsonb_each(case when jsonb_typeof(source.result_json->'steeredWakeReleases') = 'object'
+      then source.result_json->'steeredWakeReleases' else '{}'::jsonb end) given
       where given.value->>'wakeId' = wake.id::text) last_return
     where current_turn.company_id = card.company_id and current_turn.id = card.source_run_id
       and not coalesce(jsonb_path_exists(current_turn.result_json, '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")'), false)
@@ -260,14 +260,14 @@ export const agentClosedAgainSql = sql<boolean>`(${closedByItsAgent(sql`card`)} 
         where opening.id is not null and source.result_json->'steeredWakeReleases'->opening.id->>'wakeId' is distinct from wake.id::text)
       and not ${personActedSince(sql`last_return.at`)}))`;
 
-/** A card of this turn that is closed, whatever closed it. Only one that still waits holds anything. A close by a person counts before one by the agent. */
+/** A card of this turn that is closed, whatever closed it. Only one that still waits holds anything. A close by a person counts first. */
 const closedOpeningCard = sql<string | null>`(select card.id from issue_thread_interactions card
   where card.company_id = ${heartbeatRuns.companyId} and card.source_run_id = ${heartbeatRuns.id}
     and card.issue_id::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')
     and card.kind in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation')
     and (card.status <> 'pending' or card.dismissed_at is not null)
-    and not ${agentClosedAgainSql}
-  order by ${closedByItsAgent(sql`card`)}, card.created_at desc, card.id limit 1)`;
+    and not ${closedAgainSql}
+  order by ${closedByNoPerson(sql`card`)}, card.created_at desc, card.id limit 1)`;
 
 /** Check again after waiting for the card lock: the close may just have committed. */
 export async function ownClosedCardId(db: Pick<Db, "execute">, companyId: string, runId: string) {
@@ -314,7 +314,7 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
   const commentId = candidates.find(id => commentIds.includes(id));
   // All of them, also what a card's answer carried into this turn beside its own message: nothing else owns those.
   // Nothing joined the turn: what a card's answer had carried into it still comes back, once, as the next turn carries nothing. A turn that broke has its
-  // own retry. A card holds the whole opening while it waits. Once it's closed, whatever closed it, the opening comes back (agentClosedAgainSql is the brake).
+  // own retry. A card holds the whole opening while it waits. Once it's closed, whatever closed it, the opening comes back (closedAgainSql is the brake).
   const comesBack = row.joined || (!row.broke && (row.closedCardId !== null || (Array.isArray(row.carried) && row.carried.length > 0)));
   return commentId ? { issueId: row.issueId, userId: row.userId, inbound: row.inbound, commentId, commentIds, comesBack, closedCardId: row.closedCardId, broke: row.broke } : null;
 }
