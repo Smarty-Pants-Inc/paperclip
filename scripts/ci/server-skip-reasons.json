@@ -5,7 +5,5 @@
   "server/src/services/native-runtime/refused-task-retry.live.test.ts": "Requires an opt-in live Codex retry after refusal.",
   "server/src/services/native-runtime/runner-tool-results.live.test.ts": "Requires an opt-in live Codex turn through the Runner.",
   "server/src/services/native-runtime/workspace-discovery.live.test.ts": "Requires live Codex workspace discovery and a second turn.",
-  "server/src/services/native-runtime/native-warm-transition-restart.integration.test.ts": "Requires the warm-transition fixture directory and an external test database.",
-  "server/src/services/provider-trace-cancellation.integration.test.ts": "Requires a configured S3 test endpoint.",
-  "server/src/services/provider-trace-retention.integration.test.ts": "Requires an external evidence-migration test database."
+  "server/src/services/native-runtime/native-warm-transition-restart.integration.test.ts": "Requires the warm-transition fixture directory and an external test database."
 }

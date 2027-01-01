@@ -38,7 +38,7 @@ const files = JSON.parse(process.env.FILES || '[]');
 const base = '${base}', head = '${head}';
 const path = process.argv.find(arg => arg.startsWith('repos/'));
 if (path.includes('/jobs?')) jobs.forEach(({ name, conclusion }, id) => console.log(JSON.stringify({ id, name, conclusion })));
-else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2)].log);
+else if (path.endsWith('/logs')) process.stdout.write(jobs[path.split('/').at(-2)].log ?? '');
 else if (path.includes('/files?')) files.forEach(file => console.log(file));
 else if (path.endsWith('/pulls/1')) console.log(JSON.stringify({ head: { sha: head }, labels: process.env.FULL ? [{name:'full-ci'}] : [] }));
 else if (path.endsWith('/runs/42') && process.argv.includes('.head_sha')) console.log(head);
@@ -109,6 +109,27 @@ test('compare the gate inventory to distinct server files with results, not skip
   assert.ok(run(jobs, {}, []).notRun.includes(live), 'even a live file must give a result row');
   jobs[0].log = jobs[0].log.replace('"chosen":5', '"chosen":6');
   assert.equal(run(jobs, {}, []).state, 'pending');
+});
+
+test('a dedicated job can supply trace results; a skip without that result is red', () => {
+  const files = ['retention', 'cancellation'].map(name => `server/src/services/provider-trace-${name}.integration.test.ts`);
+  const rows = [
+    { ...gate(), log: gate().log + 'ci-count: server plan ' + JSON.stringify({ chosen: 2, held: 0, files }) + '\n' },
+    { name: job, conclusion: 'skipped' },
+    { name: 'suite / General tests (server (1/1))', conclusion: 'success',
+      log: files.map(file => ' ↓ ' + file + ' (1 test | 1 skipped)').join('\n') },
+  ];
+  const dedicated = { name: 'suite / Sandbox provider tests', conclusion: 'success', log: [
+    ' RUN  v5.0.3 /home/runner/work/paperclip/paperclip/server',
+    ' ✓ src/services/provider-trace-retention.integration.test.ts (6 tests) 865ms',
+    ' ✓ src/services/provider-trace-cancellation.integration.test.ts (5 tests) 544ms',
+  ].join('\n') };
+  const complete = run([...rows, dedicated], {}, []);
+  assert.equal(complete.server.reallyRun, 2);
+  assert.equal(complete.state, 'success');
+  const incomplete = run(rows, {}, []);
+  assert.deepEqual(incomplete.notRun, files);
+  assert.equal(incomplete.state, 'failure');
 });
 
 test('a skipped own-server job is not a result', () => {

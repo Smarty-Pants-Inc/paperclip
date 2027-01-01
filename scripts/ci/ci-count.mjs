@@ -403,11 +403,8 @@ async function main() {
         fullCi: live.changed_files >= 3000 || live.labels.some(label => label.name === 'full-ci') };
     }
   }
-  // Read successful server lanes too: a green exit alone does not show which selected files ran.
-  const serverLane = /General tests \((?:server|chat) |vitest native server |Verify serialized server suites/;
-  const wanted = listed.filter((job) => job.conclusion === 'failure' ||
-    (job.conclusion === 'success' && (JOURNEYS.test(job.name) ||
-      (pr && (GATE.test(job.name) || serverLane.test(job.name))) || ownTests.length || known.byDesign?.length)));
+  // A file skipped by a general lane can have a real result in a dedicated job, even when that job is green.
+  const wanted = listed.filter(job => job.conclusion === 'failure' || job.conclusion === 'success');
   for (let index = 0; index < wanted.length; index += 6) {
     await Promise.all(wanted.slice(index, index + 6).map(async (job) => {
       job.log = await jobLog(`repos/${repo}/actions/jobs/${job.id}/logs`).catch((error) => { job.logError = String(error.stderr || error.message).trim().slice(0, 120); return ''; });
