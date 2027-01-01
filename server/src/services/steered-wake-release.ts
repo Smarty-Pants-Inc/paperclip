@@ -156,7 +156,12 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
   const live = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, input.companyId),
     inArray(issueComments.id, wanted), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
   if (!live.some(row => row.id === input.commentId)) return null;
-  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), steeredWakeReleasedFromRun: input.runId, ...input.extra,
+  // The mark that this run was being sent the message goes with it. Left here, the message would count as on its way for good: nobody could discard it.
+  const marks = { ...record(record(wake.payload).queuedSteeringReservations) };
+  const sent = record(marks[input.commentId]).targetRunId === input.runId;
+  if (sent) delete marks[input.commentId];
+  const payload = withQueuedCommentIdsInWakePayload({ ...record(wake.payload), ...(sent ? { queuedSteeringReservations: marks } : {}),
+    steeredWakeReleasedFromRun: input.runId, ...input.extra,
     ...(input.executionWait && !wake.idempotencyKey?.startsWith("chat-inbound:") ? { executionWait: input.executionWait } : {}) }, live.map(row => row.id));
   await tx.update(agentWakeupRequests).set({
     status: "deferred_issue_execution", finishedAt: null, error: null, updatedAt: input.now, payload,
