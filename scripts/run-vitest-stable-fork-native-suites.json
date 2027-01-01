@@ -110,6 +110,7 @@
   "server/src/services/native-runtime/native-ended-run-sandbox-two-servers.fork.integration.test.ts",
   "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
   "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-github-bridge-start.fork.integration.test.ts",
   "server/src/services/native-runtime/github-review-opening-restart.fork.integration.test.ts",
   "server/src/services/native-runtime/native-github-review-opening-turn.fork.integration.test.ts",
   "server/src/__tests__/review-text-secret-cut-opening.fork.integration.test.ts",

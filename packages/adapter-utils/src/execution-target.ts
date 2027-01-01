@@ -44,6 +44,7 @@ import {
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_MAX_BODY_BYTES,
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
   parseCanonicalSandboxBridgePath,
+  removeSandboxCallbackBridgeStarts,
   runSandboxBridgeControlCommand,
   SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT,
   SANDBOX_CALLBACK_BRIDGE_HTTP2_MODE,
@@ -53,6 +54,7 @@ import {
   syncRemoteTextFileWithHashSkip,
   syncRemoteTextFilesWithHashSkip,
   syncSandboxCallbackBridgeEntrypoint,
+  type SandboxCallbackBridgeStartStep,
 } from "./sandbox-callback-bridge.js";
 import {
   createHttp2BridgeServer,
@@ -787,7 +789,31 @@ type AdapterCommandCapableExecutionTarget = AdapterSshExecutionTarget | AdapterS
 // bridge limit change never resizes this buffer as a side effect.
 const SSH_COMMAND_MAX_BUFFER_BYTES = 1024 * 1024;
 
+const callFence = Symbol("adapterExecutionTargetCallFence");
+const callFenceOf = (target: AdapterExecutionTarget) => (target as { [callFence]?: () => boolean })[callFence];
+
+/** Fork: the same target, but while `refused()` is true each command sent to it through the command runner is refused
+ * before it leaves the host. A command that is already under way ends by itself. */
+export function fenceAdapterExecutionTarget<T extends AdapterExecutionTarget | null | undefined>(target: T, refused: () => boolean): T {
+  return target?.kind === "remote" ? { ...target, [callFence]: refused } : target;
+}
+
 function adapterExecutionTargetCommandRunner(target: AdapterCommandCapableExecutionTarget): CommandManagedRuntimeRunner {
+  const runner = unfencedCommandRunner(target), refused = callFenceOf(target);
+  if (!refused) return runner;
+  const allowed = async <R>(call: () => Promise<R>) => {
+    if (refused()) throw new Error("No command may be sent to this environment now.");
+    return await call();
+  };
+  const openDuplexChannel = runner.openDuplexChannel?.bind(runner);
+  return {
+    ...runner,
+    execute: (command) => allowed(() => runner.execute(command)),
+    ...(openDuplexChannel ? { openDuplexChannel: (command) => allowed(() => openDuplexChannel(command)) } : {}),
+  };
+}
+
+function unfencedCommandRunner(target: AdapterCommandCapableExecutionTarget): CommandManagedRuntimeRunner {
   if (target.transport === "ssh") {
     return createSshCommandManagedRuntimeRunner({
       spec: target.spec,
@@ -4978,6 +5004,23 @@ async function closeDuplexChannelWithinBudget(
   }
 }
 
+/** Fork: remove what starts of the bridge below that failed can have left in the box. `numbered`: see `removeSandboxCallbackBridgeStarts`. */
+export async function removeFailedPaperclipBridgeStarts(input: {
+  target: AdapterExecutionTarget | null | undefined;
+  runtimeRootDir: string;
+  numbered: boolean;
+}): Promise<void> {
+  if (input.target?.kind !== "remote") return;
+  await removeSandboxCallbackBridgeStarts({
+    runner: adapterExecutionTargetCommandRunner(input.target),
+    remoteCwd: input.target.remoteCwd,
+    rootDir: input.runtimeRootDir,
+    numbered: input.numbered,
+    bridgeDirName: "paperclip-bridge",
+    shellCommand: adapterExecutionTargetShellCommand(input.target),
+  });
+}
+
 export async function startAdapterExecutionTargetPaperclipBridge(input: {
   runId: string;
   target: AdapterExecutionTarget | null | undefined;
@@ -5020,6 +5063,8 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
   // default is a no-op recorder, so the surface stays inert until the host injects
   // a real recorder.
   duplexObservabilityRecorder?: DuplexObservabilityRecorder | null;
+  /** Fork: called before each step of a file bridge's start, so a caller can name the step that failed. */
+  beforeStep?: (step: SandboxCallbackBridgeStartStep) => void;
 }): Promise<AdapterExecutionTargetPaperclipBridgeHandle | null> {
   if (!adapterExecutionTargetUsesPaperclipBridge(input.target)) {
     return null;
@@ -5507,6 +5552,12 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
               logsDir: duplexLogsDir,
               shellCommand,
               timeoutMs: bridgeTimeoutMs,
+            }).catch(async (error) => {
+              // Fork: this start has failed, so nobody else can close what it opened.
+              await http2Server.close();
+              await closeDuplexChannelWithinBudget(openedChannel, DEFAULT_DUPLEX_CLEANUP_BUDGET_MS);
+              await bridgeAsset.cleanup();
+              throw error;
             });
             duplexRunLogTail = createSandboxRunLogTailFactory({
               runner,
@@ -5547,9 +5598,13 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
 
   // Fork: see `abandon` on the handle.
   let abandoned = false, paused = false;
+  // Fork: a caller that fences the target wants no call beyond the start's own ones. Nobody knows the bridge before it has
+  // started, so its worker asks for requests only from then on, and after a failed start there is nothing to look for.
+  const startRefused = callFenceOf(target);
   let server: Awaited<ReturnType<typeof startSandboxCallbackBridgeServer>> | null = null;
   let worker: Awaited<ReturnType<typeof startSandboxCallbackBridgeWorker>> | null = null;
   try {
+    input.beforeStep?.("create the queue folders");
     const client = createCommandManagedSandboxCallbackBridgeQueueClient({
       runner: {
         ...runner,
@@ -5570,6 +5625,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     worker = await startSandboxCallbackBridgeWorker({
       client,
       queueDir,
+      startPaused: startRefused !== undefined,
       pollIntervalMs: Number.isInteger(configuredPollIntervalMs)
         ? Math.min(5000, Math.max(25, configuredPollIntervalMs))
         : undefined,
@@ -5594,11 +5650,12 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       timeoutMs: bridgeTimeoutMs,
       maxBodyBytes,
       shellCommand,
+      beforeStep: input.beforeStep,
     });
   } catch (error) {
     await Promise.allSettled([
       server?.stop(),
-      worker?.stop(),
+      worker?.stop({ drain: startRefused === undefined }), // Fork
       bridgeAsset.cleanup(),
     ]);
     throw error;
@@ -5613,6 +5670,10 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       shellCommand,
     });
     await onLog("stdout", "[paperclip] Sandbox run log streaming enabled for this run.\n");
+  }
+  if (startRefused) {
+    paused = startRefused();
+    if (!paused) void worker?.resume?.();
   }
 
   return {

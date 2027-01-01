@@ -1028,6 +1028,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // time, the watchdog runs `failPendingRequests` and surfaces a run-level error
   // through `runtimeSpan`. Defaults to DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS.
   watchdogTimeoutMs?: number | null;
+  /** Fork: make no call until `resume()`, as after a `pause()`. */
+  startPaused?: boolean;
   // Grace the recovery path gives an aborted in-flight handler to finalize its
   // own response before the recovery path writes a non-retryable 504 backstop.
   // Defaults to DEFAULT_BRIDGE_ABORTED_HANDLER_GRACE_MS.
@@ -1115,7 +1117,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   let endIdleWait: (() => void) | null = null;
   // Fork: see `pause` on the handle.
-  let paused = false;
+  let paused = input.startPaused === true;
   let drain = true;
   let refuseQueuedSince: number | null = null;
   let queuedRefused: (() => void) | null = null;
@@ -2031,6 +2033,42 @@ export async function syncSandboxCallbackBridgeEntrypoint(input: {
   };
 }
 
+/** Fork: the box commands of a file bridge's start, in their order. */
+export type SandboxCallbackBridgeStartStep =
+  | "create the queue folders"
+  | "copy the bridge program"
+  | "start the bridge process"
+  | "wait for the bridge process";
+
+/** Fork: remove what failed starts can have left in the box: their processes and their files. A start command may still
+ * run after the host stopped waiting for it; without its program it starts nothing. Each directory holds one start;
+ * `numbered` adds those with the same name and `-1`, `-2`, ... behind it. Throws when the box does not answer or when
+ * something is still there, so a caller can do it again before the next start. */
+export async function removeSandboxCallbackBridgeStarts(input: {
+  runner: CommandManagedRuntimeRunner;
+  remoteCwd: string;
+  rootDir: string;
+  numbered: boolean;
+  bridgeDirName: string;
+  shellCommand?: "bash" | "sh" | null;
+}): Promise<void> {
+  const pidFile = path.posix.relative("/bridge", sandboxCallbackBridgeDirectories("/bridge/queue").pidFile);
+  const result = await runShell(input.runner, input.remoteCwd, [
+    "left=0",
+    `for root in ${shellQuote(input.rootDir)}${input.numbered ? ` ${shellQuote(input.rootDir)}-*` : ""}; do`,
+    `  bridge="$root/"${shellQuote(input.bridgeDirName)}`,
+    "  [ -e \"$bridge\" ] || continue",
+    `  pid="$(cat "$bridge/"${shellQuote(pidFile)} 2>/dev/null)"`,
+    "  rm -rf -- \"$bridge\" 2>/dev/null",
+    "  [ -z \"$pid\" ] || kill \"$pid\" 2>/dev/null",
+    "  rmdir -- \"$root\" 2>/dev/null",
+    "  [ ! -e \"$bridge\" ] || left=1",
+    "done",
+    "exit \"$left\"",
+  ].join("\n"), MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS, preferredShellForSandbox(input.shellCommand));
+  requireSuccessfulResult("remove failed sandbox callback bridge starts", result);
+}
+
 export async function startSandboxCallbackBridgeServer(input: {
   runner: CommandManagedRuntimeRunner;
   remoteCwd: string;
@@ -2047,12 +2085,15 @@ export async function startSandboxCallbackBridgeServer(input: {
   shellCommand?: "bash" | "sh" | null;
   maxQueueDepth?: number | null;
   maxBodyBytes?: number | null;
+  /** Fork: see `startAdapterExecutionTargetPaperclipBridge`. */
+  beforeStep?: (step: SandboxCallbackBridgeStartStep) => void;
 }): Promise<StartedSandboxCallbackBridgeServer> {
   const timeoutMs = normalizeTimeoutMs(input.timeoutMs, DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS);
   const shellCommand = preferredShellForSandbox(input.shellCommand);
   const directories = sandboxCallbackBridgeDirectories(input.queueDir);
   let remoteEntrypoint = path.posix.join(input.assetRemoteDir, SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT);
   if (input.bridgeAsset) {
+    input.beforeStep?.("copy the bridge program");
     const assetSync = await syncSandboxCallbackBridgeEntrypoint({
       runner: input.runner,
       remoteCwd: input.remoteCwd,
@@ -2074,6 +2115,7 @@ export async function startSandboxCallbackBridgeServer(input: {
     maxBodyBytes: input.maxBodyBytes,
   });
   const nodeCommand = input.nodeCommand?.trim() || "node";
+  input.beforeStep?.("start the bridge process");
   const startResult = await runSandboxBridgeControlCommand(input.runner, {
     command: shellCommand,
     args: shellCommandArgs(
@@ -2096,6 +2138,7 @@ export async function startSandboxCallbackBridgeServer(input: {
   });
   requireSuccessfulResult("start sandbox callback bridge", startResult);
 
+  input.beforeStep?.("wait for the bridge process");
   const readyResult = await runShell(
     input.runner,
     input.remoteCwd,

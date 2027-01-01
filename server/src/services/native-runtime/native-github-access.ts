@@ -5,8 +5,10 @@ import {
   cleanupGitHubOperationLaunchers,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
   adapterExecutionTargetDuplexObservabilityRecorder,
+  fenceAdapterExecutionTarget,
   githubOperationLauncherDirectory,
   prepareGitHubOperationLaunchers,
+  removeFailedPaperclipBridgeStarts,
   runAdapterExecutionTargetProcess,
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
@@ -28,13 +30,21 @@ const launcherOwners = new Map<string, symbol>();
 // to a box is slow: the file bridge's round trip can pass the first check's
 // 10 s. Repeated checks wait longer. Until a check passes, launchers wait (503);
 // after RECHECKS_BEFORE_ANONYMOUS failed checks they run without managed access
-// until one passes, and then the broker is published again.
+// until one passes, and then the broker is published again. A bridge that does
+// not start is started again with the same delays; until then launchers run
+// without managed access.
 const RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 60_000];
 const RECHECKS_BEFORE_ANONYMOUS = 3;
 const FIRST_CHECK_TIMEOUT_MS = 10_000;
 const RECHECK_TIMEOUT_MS = 25_000;
 /** Fork: how long a run's start waits for the queue its session's last run left. A request in it is given up by then. */
 const QUEUE_CLEAR_MAX_MS = 35_000;
+
+/** One bounded line of an error for the run log, without a word long enough to be a token. */
+function errorLine(error: unknown): string {
+  const text = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().replace(/[A-Za-z0-9_-]{32,}/g, "[…]");
+  return text.length > 400 ? `${text.slice(0, 200)} … ${text.slice(-200)}` : text;
+}
 
 /** A process-lifetime transport, with authority only while its controller owns a run.
  * No run token or GitHub credential is stored in the provider's environment/files.
@@ -52,8 +62,9 @@ export async function createNativeGitHubAccess(input: {
   time?: <T>(step: NativeGitHubAccessStep, work: () => Promise<T>) => Promise<T>;
   /** Return once the bridge has started and the launchers are staged, and check
    * the bridge behind the caller. Until that check passes, the listener serves
-   * no credential: a launcher is told to retry (503). A failed check ends as it
-   * does when awaited: the launchers are published without a broker. */
+   * no credential: a launcher is told to retry (503). A bridge that does not
+   * start or does not pass is tried again until the session stops; meanwhile the
+   * launchers are published without a broker. */
   deferTransportCheck?: boolean;
 }, startBridge = startAdapterExecutionTargetPaperclipBridge, deps: {
   prepareLaunchers?: typeof prepareGitHubOperationLaunchers;
@@ -85,6 +96,13 @@ export async function createNativeGitHubAccess(input: {
   // its stop. Nothing is torn down, so the session's next run takes the same bridge up again.
   let paused = false;
   let endPause: (() => void) | undefined;
+  const pauseEnds = async () => {
+    while (paused && !stopped) await new Promise<void>(resolve => { endPause = resolve; });
+  };
+  // What works on the bridge behind the session sends the sandbox nothing while the session is paused, closed or lost to
+  // another controller. A bridge that has started has its own pause and stop.
+  const quiet = () => paused || stopped;
+  const fencedTarget = fenceAdapterExecutionTarget(input.target, quiet);
   const pause = () => { paused = true; bridge?.pause?.(); };
   const resume = async (options?: { refuseQueued?: boolean }) => {
     paused = false;
@@ -94,6 +112,13 @@ export async function createNativeGitHubAccess(input: {
   // What the run before left in the queue after its end was asked for that run's person. It is refused before the next run begins.
   let queueCleared: Promise<void> = Promise.resolve();
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
+  // Each start after a failed one has its own directory in the box, numbered: a command of
+  // the failed start can still run there after the host stopped waiting for it.
+  let failedStarts = 0;
+  let startFailure = "";
+  /** No bridge of this session may be in use. */
+  const removeFailedStarts = (target: typeof input.target) =>
+    removeFailedPaperclipBridgeStarts({ target, runtimeRootDir: githubOperationLauncherDirectory(location), numbered: true });
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
     await bridge?.stop();
@@ -172,12 +197,17 @@ export async function createNativeGitHubAccess(input: {
       ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
       ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
     ]);
-    if (results.some(result => result.status === "rejected")) {
+    // Fork: with the bridge stopped, its own numbered directory goes too, and what a failed start's command wrote late.
+    const startsRemoved = failedStarts === 0 || await removeFailedStarts(input.target).then(() => true, () => false);
+    if (!startsRemoved || results.some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
     }
   })();
+  let abandoned = false;
+  const abandonBridge = () => bridge?.abandon ? bridge.abandon() : stopBridge();
   /** Another controller has the run, and with it the sandbox: end on this side only. A later `stop` adds nothing. */
   const abandon = () => stopping ??= (async () => {
+    abandoned = true;
     stopped = true;
     active = null;
     stopWaits.abort();
@@ -185,7 +215,7 @@ export async function createNativeGitHubAccess(input: {
     server.closeAllConnections();
     if (launcherOwners.get(launcherDirectory) === launcherOwner) launcherOwners.delete(launcherDirectory);
     await Promise.allSettled([
-      bridge?.abandon ? bridge.abandon() : stopBridge(),
+      abandonBridge(),
       new Promise<void>(resolve => server.close(() => resolve())),
     ]);
   })();
@@ -198,25 +228,44 @@ export async function createNativeGitHubAccess(input: {
     if (!address || typeof address === "string") throw new Error("GitHub broker did not listen");
     const url = `http://127.0.0.1:${address.port}`;
     const startTransport = async (enableSandboxDuplexBridge: boolean) => {
-      bridge = await time("github_access_bridge", () => startBridge({
-        ...location,
-        runtimeRootDir: input.target?.kind === "remote"
-          ? githubOperationLauncherDirectory(location)
-          : null,
-        adapterKey: "native-github",
-        hostApiToken: token,
-        hostApiUrl: url,
-        enableSandboxDuplexBridge,
-        duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(input.target),
-        onLog: input.onLog,
-      }));
+      const startedAt = Date.now();
+      const bridgeRunId = failedStarts === 0 ? location.runId : `${location.runId}-${failedStarts}`;
+      let step = "prepare the start", started = false;
+      try {
+        bridge = await time("github_access_bridge", () => startBridge({
+          runId: bridgeRunId,
+          target: fenceAdapterExecutionTarget(input.target, () => !started && quiet()),
+          runtimeRootDir: input.target?.kind === "remote"
+            ? githubOperationLauncherDirectory({ runId: bridgeRunId, target: input.target })
+            : null,
+          adapterKey: "native-github",
+          hostApiToken: token,
+          hostApiUrl: url,
+          enableSandboxDuplexBridge,
+          duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(input.target),
+          onLog: input.onLog,
+          beforeStep: next => { step = next; },
+        }));
+        started = true;
+      } catch (error) {
+        if (input.target?.kind === "remote") failedStarts += 1;
+        // Name the cause once: nothing else records why a start failed.
+        const failure = `"${step}": ${errorLine(error)}`;
+        if (!quiet() && failure !== startFailure) {
+          startFailure = failure;
+          await input.onLog?.("stderr", `[paperclip] GitHub bridge did not start, after ${Date.now() - startedAt} ms at ${failure}\n`).catch(() => undefined);
+        }
+        throw error;
+      }
       if (input.target?.kind === "remote" && !bridge) {
         throw new Error("GitHub session requires a remote callback bridge");
       }
       if (paused) bridge?.pause?.();
+      if (abandoned) await abandonBridge();
       return bridge;
     };
     const checkTransport = async (started: NonNullable<typeof bridge>, timeoutMs = FIRST_CHECK_TIMEOUT_MS) => {
+      if (quiet()) throw new Error("GitHub session is paused or closed");
       // A gateway greeting does not prove that HTTP/2 can carry a request.
       // Probe from the execution target before publishing its endpoint. No run
       // is active yet, so this checks transport/authentication without acquiring
@@ -243,7 +292,7 @@ export async function createNativeGitHubAccess(input: {
     const stageLaunchers = (broker: { url: string; token: string }) => {
       launcherOwners.set(launcherDirectory, launcherOwner);
       return time("github_access_launchers", () => prepareLaunchers({
-        ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
+        ...launcherLocation, target: fencedTarget, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
         env: {
           ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
           // Never retain an old run's bridge authentication override.
@@ -351,47 +400,36 @@ export async function createNativeGitHubAccess(input: {
       if (started) await checkTransport(started);
       return started;
     };
-    // One attempt, then the file bridge for a failed HTTP/2 one, then no managed access.
-    const settleTransport = async (attempt: () => Promise<unknown>) => {
-      try {
-        try {
-          await attempt();
-        } catch (error) {
-          if (stopped || !duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
-          // Only the inactive readiness probe can have crossed this bridge.
-          // Replacing it cannot replay an agent command or change its identity.
-          await stopBridge();
-          await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 startup check failed; retrying with the file bridge.\n").catch(() => undefined);
-          bridge = await startCheckedBridge(false);
-        }
-      } catch {
-        await giveUpTransport();
-      }
-    };
-    const deferred: { check?: () => Promise<void> } = {};
-    await settleTransport(async () => {
-      const started = await startTransport(duplexRequested);
-      if (started) deferred.check = () => checkTransport(started);
-    });
+    let startFailed = false;
+    try {
+      await startTransport(duplexRequested);
+    } catch {
+      // GitHub remains optional: the session starts now, and the bridge is started again behind it.
+      startFailed = true;
+      ready = false;
+      await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access until the bridge starts.\n").catch(() => undefined);
+    }
     const broker = currentBroker();
-    const check = deferred.check;
+    const first = bridge;
     // Refuse credentials before the launchers can name this unchecked bridge.
-    if (check) verified = false;
+    if (first || startFailed) verified = false;
     const staging = stageLaunchers(broker);
+    let duplexFailed = false;
     // One check of the current bridge. A failed HTTP/2 check moves to the file
     // bridge, which is checked at once; any other failure keeps the bridge for
-    // the next check. False when the check failed or no bridge is left.
+    // the next check. False when the check failed.
     const checkPasses = async (attempt: () => Promise<void>) => {
       try {
         await attempt();
         return true;
       } catch {
-        if (stopped || !duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") return false;
+        if (quiet() || !duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") return false;
         // Only the inactive readiness probe can have crossed this bridge.
         // Replacing it cannot replay an agent command or change its identity.
-        await stopBridge();
-        await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 startup check failed; retrying with the file bridge.\n").catch(() => undefined);
+        duplexFailed = true;
         try {
+          await stopBridge();
+          await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 startup check failed; retrying with the file bridge.\n").catch(() => undefined);
           await startCheckedBridge(false);
           return bridge !== null;
         } catch {
@@ -399,45 +437,58 @@ export async function createNativeGitHubAccess(input: {
         }
       }
     };
-    if (check) {
+    // A later attempt: start a bridge when none is left, then check it.
+    const transportPasses = async () => {
+      if (!bridge) {
+        try {
+          if (failedStarts > 0) await removeFailedStarts(fencedTarget);
+          await startTransport(duplexRequested && !duplexFailed);
+        } catch {
+          return false;
+        }
+      }
+      const current = bridge;
+      if (!current || stopped) return false;
+      return await checkPasses(() => checkTransport(current, RECHECK_TIMEOUT_MS));
+    };
+    if (first || startFailed) {
       verification = (async () => {
-        let passed = await checkPasses(check);
+        let passed = first !== null && await checkPasses(() => checkTransport(first));
         // Never publish a settled broker under the first staging.
         await staging.catch(() => undefined);
-        let published = broker;
-        const owned = () => launcherOwners.get(launcherDirectory) === launcherOwner;
-        let anonymous = false;
-        for (let failed = 1; !passed; failed++) {
+        let published: typeof broker | null = broker;
+        // Remote launchers read broker.json on every request, so a replacement bridge, or a broker withheld while
+        // unchecked, is published before it serves. False when the sandbox did not take it: what it has then is unknown.
+        const publish = async () => {
+          const next = currentBroker();
+          if (launcherOwners.get(launcherDirectory) !== launcherOwner) return true;
+          if (published?.url === next.url && published.token === next.token) return true;
+          published = null;
+          try { await stageLaunchers(next); } catch { return false; }
+          published = next;
+          return true;
+        };
+        let anonymous = startFailed;
+        for (let failed = 1; ; failed++) {
           // Fork: a paused bridge answers no check, and a check is a call too.
-          while (paused && !stopped) await new Promise<void>(resolve => { endPause = resolve; });
+          await pauseEnds();
           if (stopped) return;
-          if (!bridge) {
-            // No bridge is left to check: the session has no managed access.
-            await giveUpTransport();
-            if (owned()) await stageLaunchers(currentBroker());
-            return;
+          if (passed) {
+            ready = true;
+            if (await publish()) break;
           }
-          if (failed === RECHECKS_BEFORE_ANONYMOUS && !anonymous) {
+          if ((failed >= RECHECKS_BEFORE_ANONYMOUS || !bridge) && !anonymous) {
             // Let commands run without managed access instead of waiting, and keep checking.
-            anonymous = true;
             ready = false;
-            published = currentBroker();
-            if (owned()) await stageLaunchers(published);
-            await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access until a new check passes.\n").catch(() => undefined);
+            anonymous = await publish();
+            if (anonymous) await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access until a new check passes.\n").catch(() => undefined);
           }
+          if (anonymous) ready = false;
           const waited = await delay(RECHECK_DELAYS_MS[Math.min(failed - 1, RECHECK_DELAYS_MS.length - 1)], true, { signal: stopWaits.signal })
             .catch(() => false);
-          if (!waited || stopped || !bridge) continue;
-          const current = bridge;
-          passed = await checkPasses(() => checkTransport(current, RECHECK_TIMEOUT_MS));
-        }
-        if (stopped) return;
-        ready = true;
-        const settled = currentBroker();
-        // A replacement bridge, or a broker withheld while unchecked: remote launchers
-        // read broker.json on every request, so publish the settled broker before serving.
-        if ((settled.url !== published.url || settled.token !== published.token) && owned()) {
-          await stageLaunchers(settled);
+          await pauseEnds();
+          if (!waited || stopped) continue;
+          passed = await transportPasses();
         }
         if (stopped) return;
         verified = true;
