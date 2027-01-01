@@ -33,6 +33,7 @@ import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { unansweredHandedInputs } from "./conversation-owed-input.js";
 import { reopenForAnswer } from "./question-answer-reopens.fork.js";
+import { toldToLeaveAnswer } from "./answers-not-brought.fork.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -101,6 +102,7 @@ const heldByStop = sql`${agentWakeupRequests.status} = 'cancelled' and ${agentWa
  * (takeHeldAnswers). Another person's answer, one given after the press, one in a connected chat and one on its way into the turn are left as
  * they are; one the turn has read is not kept. The caller holds the task, these wakes and the run, and no turn was given the wakes.
  * Ours: the turn that asked goes on after its question, so it can look at its card. That says nothing about whether it has taken the answer up: it's kept.
+ * So is one that the stopped turn was told to leave to the next.
  */
 export async function holdStoppedAnswers(tx: Pick<Db, "update">, wakes: WakeRow[],
   stop: { runId: string; userId: string; pressedAt: string; received: string[] }) {
@@ -113,7 +115,8 @@ export async function holdStoppedAnswers(tx: Pick<Db, "update">, wakes: WakeRow[
     payload: sql`case when exists (select 1 from heartbeat_run_events seen where seen.company_id = ${companyId} and seen.run_id = ${stop.runId}
         and seen.event_type = 'interaction.response_read' and seen.payload->>'interactionId' = ${payload}->>'interactionId'
         and seen.payload->>'status' = 'answered' and not exists (select 1 from issue_thread_interactions asked where asked.company_id = ${companyId}
-          and asked.id::text = ${payload}->>'interactionId' and asked.source_run_id = ${stop.runId}::uuid)) then ${payload}
+          and asked.id::text = ${payload}->>'interactionId' and (asked.source_run_id = ${stop.runId}::uuid
+            or ${toldToLeaveAnswer(own[0]!.companyId, sql`${stop.runId}::uuid`, sql`asked.resolved_at`)}))) then ${payload}
       else ${payload} || ${JSON.stringify({ heldByPersonStop: stop.runId })}::jsonb end`,
   }).where(and(inArray(agentWakeupRequests.id, own.map(wake => wake.id)), sql`exists (select 1 from issue_thread_interactions card
     where card.company_id = ${companyId} and card.id::text = ${payload}->>'interactionId' and card.resolved_at <= ${stop.pressedAt}::timestamptz)`));
