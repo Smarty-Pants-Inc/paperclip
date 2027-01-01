@@ -324,10 +324,12 @@ export function openSmart(root: HTMLElement, id: string, view: View, around: Aro
       measure();
       return name;
     };
+    // Words the browser hasn't given back yet belong to a line that is here now. In a part that has moved they would find none.
+    const mayMove$ = computed(() => (words.unread$.value || words.waits$.value ? null : long$.value));
     const splitLater = () => { notNow.set(smart.id, lengthOf(doc.spaceDoc)); long$.value = null; };
 
     shell = new Shell(root, around, now);
-    const live = await shell.open({ user, editor, comments, people$, save$, unsaved$, help$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore, long$, split: splitHere, splitLater });
+    const live = await shell.open({ user, editor, comments, people$, save$, unsaved$, help$, may$: conn.may$, title$, history: () => smartsApi.history(smart.id), openVersion, restore, long$: mayMove$, split: splitHere, splitLater });
     if (closed) return;
     offs.push(effect(() => { if (conn.full$.value) shell.say(conn.full$.value, 60_000); }));
     // Not for a line that is gone for a moment, or a save that is on its way. Later a tap on the state says it again.

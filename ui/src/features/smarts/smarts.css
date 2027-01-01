@@ -124,7 +124,7 @@ database-datasource-note-renderer { display: none; }
 @media (min-width: 768px) { .smarts:is([data-panel='history'], [data-panel='comments'], [data-panel='people']) .oldbar { left: calc((100% - 348px) / 2); } }
 :where(.smarts) .oldbar b { font-weight: 600; }
 /* At the bottom, away from the title. Its words may take two lines, so that they can be read whole beside a conversation and on a phone. */
-.smarts .longbar { top: auto; bottom: 24px; width: max-content; max-width: calc(100% - 20px); white-space: normal; line-height: 1.35; } .smarts .longbar ~ .toast { bottom: 88px; }
+.smarts .longbar { top: auto; bottom: 24px; width: max-content; max-width: calc(100% - 20px); white-space: normal; line-height: 1.35; }
 [data-smarts-keyboard] .smarts .longbar { display: none; }
 :where(.smarts) .longbar > span { min-width: 0; overflow-wrap: anywhere; } :where(.smarts) .longbar > button { flex: none; } :where(.smarts) .longbar > button:disabled { opacity: 0.5; cursor: default; }
 :where(.smarts) .primary { background: var(--sm-accent); color: var(--sm-on-accent); border-radius: 16px; height: 32px; padding: 0 15px; font-weight: 500; }
@@ -173,6 +173,8 @@ database-datasource-note-renderer { display: none; }
   [data-smarts-tight] affine-keyboard-toolbar { display: none; }
   /* Once iOS's check mark has put the keyboard away, nothing is being edited; the editor would leave its bar standing. In the title it is empty. */
   body:not(:has(.smarts .live :focus:not(doc-title *))) affine-keyboard-toolbar { display: none; }
+  /* While somebody writes, that bar is where the notice about a long document would be. */
+  body:has(.smarts .live :focus:not(doc-title *)) .smarts .longbar { display: none; }
   [data-smarts-menu-first] .keyboard-toolbar { visibility: hidden; }
 }
 @media (max-width: 767px) {

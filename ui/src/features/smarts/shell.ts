@@ -227,7 +227,8 @@ export class Shell {
     const count = comments.open$.value.length;
     const save = save$.value;
     const why = unsaved$.value ?? (save === "reading" ? may.why?.say : undefined);
-    const long = may.write && !old ? long$.value : null;
+    // At the bottom there is room for one thing. What the page says comes first.
+    const long = may.write && !old && !this.note$.value ? long$.value : null;
     const splitting = this.splitting$.value;
     return html`
         <header class="bar docbar" data-scrolled=${this.scrolled$.value || !!old}>
