@@ -88,7 +88,7 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
         const triggerRefresh = () =>
           singleFlight(catalogRefreshFlights, connection.id, () =>
             trackIdleWork(
-              refreshCatalog(connection.id, nativeRest && actor ? actor : {
+              refreshCatalog(connection, nativeRest && actor ? actor : {
                 actorType: "system",
                 actorId: "tool_catalog_cache",
               }),
