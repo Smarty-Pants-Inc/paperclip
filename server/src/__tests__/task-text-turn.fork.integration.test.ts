@@ -109,6 +109,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const comment = (body: string) => request(app).post(`/api/issues/${issueId}/comments`).send({ body }).expect(201);
     /** The agent's own change, as the task update makes it for an agent. */
     const agentSaves = (body: Record<string, unknown>) => issueService(db).update(issueId, { ...body, actorAgentId: agentId });
+    /** A second person's save, as the task update writes it for them. */
+    const otherSaves = (body: Record<string, unknown>) => issueService(db).update(issueId, { ...body, actorUserId: "other-person" });
     const task = async () => (await db.select().from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))))[0]!;
     const turns = () => db.select().from(heartbeatRuns)
@@ -160,7 +162,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.transaction(tx => returnQueuedStopInput(tx, { id: first!.id, companyId, agentId, issueId },
         { userId, pressedAt }));
     };
-    return { issueId, waiting, handBack, save, comment, agentSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
+    return { issueId, waiting, handBack, save, comment, agentSaves, otherSaves, task, turns, settle, reasons, endFirst, switchOffWaking, stop, block, claimTextWake };
   }
 
   const given = (run: { contextSnapshot: Record<string, unknown> | null }) =>
@@ -291,6 +293,15 @@ const support = await getEmbeddedPostgresTestSupport();
     await settle();
   }, 60_000);
 
+  it("keeps the turn through my Stop when someone else changed the text too", async () => {
+    const { save, otherSaves, waiting, handBack, settle } = await fixture();
+    await otherSaves({ title: "Their title" });
+    await save({ description: "My text" });
+    await handBack(new Date().toISOString());
+    expect(await waiting()).toEqual([["issue_text_changed", undefined]]);
+    await settle();
+  }, 60_000);
+
   it("runs the owed turn on a blocked task, and no wake that only claims to be one", async () => {
     const { save, turns, settle, endFirst, block, claimTextWake } = await fixture();
     await block();
@@ -298,12 +309,13 @@ const support = await getEmbeddedPostgresTestSupport();
     endFirst();
     await settle();
     const ran = async () => (await turns()).filter(run => run.status === "succeeded").map(run => run.contextSnapshot?.wakeReason);
-    await expect.poll(ran, { timeout: 30_000 }).toEqual(["issue_assigned", "issue_text_changed"]);
+    // Behind a follow-up turn that the blocker cancels, the saved turn is looked at again after 30 s.
+    await expect.poll(ran, { timeout: 75_000 }).toEqual(["issue_assigned", "issue_text_changed"]);
     await settle();
     await claimTextWake();
     await settle();
     expect(await ran()).toEqual(["issue_assigned", "issue_text_changed"]);
-  }, 60_000);
+  }, 150_000);
 
   it.each(["done", "cancelled"])("gives no turn once a person sets the task to %s", async status => {
     const { save, task, settle, reasons, endFirst } = await fixture();

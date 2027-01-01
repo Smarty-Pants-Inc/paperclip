@@ -109,12 +109,14 @@ export async function saveTaskTextTurn(tx: Db, input: {
     ? { requestedByActorType: "user", requestedByActorId: actorUserId }
     : { requestedByActorType: actorAgentId ? "agent" : "system", requestedByActorId: actorAgentId ?? null };
   // One owed turn however many saves; a person's change outranks an agent's for Stop and Pause.
-  // The time of the last save tells a Stop whether the change came before or after the press.
+  // The time of the last save and everyone who saved tell a Stop whether the turn is the presser's alone.
   const savedAt = new Date();
+  const savedBy = JSON.stringify({ [actor.requestedByActorId ?? "system"]: true });
   const [saved] = await tx.update(agentWakeupRequests)
     .set({
       ...(actorUserId ? actor : {}), updatedAt: savedAt,
-      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{textSavedAt}', to_jsonb(${savedAt.toISOString()}::text))`,
+      payload: sql`${agentWakeupRequests.payload} || jsonb_build_object('textSavedAt', ${savedAt.toISOString()}::text,
+        'textSavedBy', coalesce(${agentWakeupRequests.payload}->'textSavedBy', '{}'::jsonb) || ${savedBy}::jsonb)`,
     })
     .where(savedTurns(scope)).returning({ id: agentWakeupRequests.id });
   if (saved) return notifyDeferredExecutionWork(tx, { companyId: after.companyId, requestId: saved.id });
@@ -140,6 +142,7 @@ export async function saveTaskTextTurn(tx: Db, input: {
       issueId: after.id,
       mutation: MUTATION,
       textSavedAt: savedAt.toISOString(),
+      textSavedBy: JSON.parse(savedBy),
       [DEFERRED_WAKE_CONTEXT_KEY]: {
         issueId: after.id, taskId: after.id, source: "issue.text_change", wakeReason: WAKE_REASON,
       },
@@ -151,12 +154,13 @@ export async function saveTaskTextTurn(tx: Db, input: {
 
 /**
  * A person's Stop holds their own change as it holds their waiting comment: what they saved up to
- * the press starts no turn. A change saved after the press is new input.
+ * the press starts no turn. A change saved after the press is new input. Where anyone else changed
+ * the text too, the turn stays owed, as their comment would stay.
  */
 export async function dropStoppedTaskTextTurn(tx: Db, scope: Scope, userId: string, pressedAt: string) {
   await tx.update(agentWakeupRequests)
     .set({ status: "cancelled", finishedAt: new Date(), updatedAt: new Date(), error: "A person pressed Stop" })
-    .where(and(savedTurns(scope), eq(agentWakeupRequests.requestedByActorId, userId),
+    .where(and(savedTurns(scope), sql`(${agentWakeupRequests.payload}->'textSavedBy') - ${userId}::text = '{}'::jsonb`,
       sql`(${agentWakeupRequests.payload}->>'textSavedAt')::timestamptz <= ${pressedAt}::timestamptz`));
 }
 
