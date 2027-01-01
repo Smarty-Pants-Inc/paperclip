@@ -260,8 +260,16 @@ describeEmbeddedPostgres("a start that takes a new box", () => {
   }, 280_000);
 
   // The Runner of the new box starts, but its provider falls while it opens the saved conversation. No turn was sent there.
-  boxIt("puts a new box away at the task's end when its start fell before any turn", async () => {
+  boxIt.each(["is still warm", "was put away before"])("puts a new box away at the task's end when its start fell before any turn and the old one %s", async how => {
     await firstTurn();
+    if (how === "was put away before") {
+      // Its session was saved and closed before the next start, so that save is older than the start.
+      await t.db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 60 * 60_000) }).where(eq(environmentLeases.issueId, t.issueId));
+      await expect.poll(async () => {
+        await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        return (await t.db.select().from(environmentLeases).where(eq(environmentLeases.issueId, t.issueId)))[0];
+      }, { timeout: 60_000, interval: 1_000 }).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+    }
     t.provider.reopenRecordedFolder = true;
     const [old] = t.boxes.keys();
     await changeEnvironment();
