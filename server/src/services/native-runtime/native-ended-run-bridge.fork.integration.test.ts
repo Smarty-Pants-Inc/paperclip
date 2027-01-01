@@ -1,9 +1,8 @@
 // Fork: a run that has ended does not go on asking its box for GitHub requests. Each such call wakes the box and undoes its
 // stop, so the task's next run waits. Real queue, worker, PostgreSQL, executor, Runner and bridge; the provider is a stand-in
-// at its plug-in's RPC edge, and every command it runs in a box is seen here as the process it is.
-import { execFile, type ChildProcess } from "node:child_process";
+// at its plug-in's RPC edge, and every command it runs in a box is observed when dispatched to its router.
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -33,16 +32,10 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
   /** Every command of a bridge or its launchers in a box: looks, answers, set-up and tear-down. */
   const commands: { at: number; line: string }[] = [];
   const isLook = (line: string) => line.includes("queue/requests") && line.includes("basename");
-  const onCommand = (message: unknown) => {
-    const { process: child } = message as { process: ChildProcess };
-    process.nextTick(() => {
-      const line = (child.spawnargs ?? []).join(" "), bridge = /native-session-[0-9a-f-]{36}/.exec(line)?.[0];
-      if (child.spawnfile !== "nsenter") return;
-      if (line.includes("paperclip-runner/github/")) commands.push({ at: Date.now(), line });
-      if (bridge && isLook(line)) {
-        looks.set(bridge, [...looks.get(bridge) ?? [], Date.now()]);
-      }
-    });
+  const onCommand = (command: string, args: string[]) => {
+    const line = [command, ...args].join(" "), bridge = /native-session-[0-9a-f-]{36}/.exec(line)?.[0];
+    if (line.includes("paperclip-runner/github/")) commands.push({ at: Date.now(), line });
+    if (bridge && isLook(line)) looks.set(bridge, [...looks.get(bridge) ?? [], Date.now()]);
   };
   const allLooks = () => [...looks.values()].flat().sort((a, b) => a - b);
   let t: Task;
@@ -51,9 +44,9 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
   async function begin() {
     looks.clear();
     commands.length = 0;
-    subscribe("child_process", onCommand);
     vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", String(LOOK_MS));
     t = await refusingSandboxTask(fixture);
+    t.provider.onBoxCommand = onCommand;
     // The company has GitHub connected, so each session gets a bridge. No account answers for this run; the bridge says so.
     const applicationId = randomUUID(), connectionId = randomUUID();
     await t.db.insert(toolApplications).values({ id: applicationId, companyId: t.companyId, name: applicationId, type: "mcp_http" });
@@ -65,7 +58,6 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     signal("SIGCONT");
     Object.assign(warmIdleCloseRetryTiming, timing);
     await t?.close();
-    unsubscribe("child_process", onCommand);
   });
 
   async function configure(changes: Record<string, unknown>) {
@@ -277,6 +269,7 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     await firstTurn();
     // A server that begins in this mode waits for the plug-in's own worker process, which the stand-in does not have.
     vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", String(crossProcess));
+    expect(allLooks().length, "the bridge asked before the stop").toBeGreaterThan(0);
     const stops = watchStops();
     const run = await silentWork("Check April too.");
     await t.heartbeat.cancelRun(run.id, "A newer change replaced this run");
