@@ -1,7 +1,7 @@
 /** AFFiNE's editor (BlockSuite, MIT) as a page: our services, our keyboard on phones, our comments. No canvas. */
 import {
   ColorScheme, CommentProviderExtension, DataViewRootUILogic, type EditorElement, effects, type ExtensionType, FeatureFlagService, getInternalStoreExtensions,
-  getInternalViewExtensions, InlineCommentViewExtension, IS_MOBILE, nothing, signal, type Store, StoreExtensionManager, ThemeExtensionIdentifier, ViewExtensionManager, VirtualKeyboardProvider,
+  getInternalViewExtensions, html, InlineCommentViewExtension, IS_MOBILE, nothing, signal, type Store, StoreExtensionManager, ThemeExtensionIdentifier, ViewExtensionManager, VirtualKeyboardProvider,
 } from "smarts-editor";
 
 import type { Comments } from "./comments";
@@ -34,8 +34,10 @@ function tablesLeaveCursorsAlone() {
 /**
  * A picture on another site would be fetched by the browser of everybody who opens the document, and tell that site, or
  * AFFiNE's own server in between, who reads it. No menu here puts one in, but a document brought over from AFFiNE may
- * hold some. A card stays without its picture, and a table's cell shows the address in words.
- * (At our pinned commit: affine/shared/src/adapters/middlewares/proxy.ts, affine/data-view/src/property-presets/image.)
+ * hold some. A card stays without its picture, a table's cell shows the address in words, and a piece of HTML says that it
+ * isn't shown. Our security rules stop its styles and scripts anyway.
+ * (At our pinned commit: affine/shared/src/adapters/middlewares/proxy.ts, affine/data-view/src/property-presets/image,
+ * affine/blocks/embed/src/embed-html-block/embed-html-block.ts.)
  */
 const NO_PICTURE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E";
 function cardsAskNobody(store: Store) {
@@ -45,6 +47,13 @@ function cellsAskNobody() {
   // The editor makes its cells known when it draws its first page, and this comes right after, before a cell is drawn.
   void customElements.whenDefined("affine-database-image-cell").then(({ prototype }) => {
     (prototype as { value?: string | null; render(): unknown }).render = function () { return this.value ?? nothing; };
+  });
+}
+
+function htmlAsksNobody() {
+  void customElements.whenDefined("affine-embed-html-block").then(({ prototype }) => {
+    const block = prototype as { renderEmbed(inside: () => unknown): unknown; renderBlock(): unknown };
+    block.renderBlock = function () { return this.renderEmbed(() => html`<div class="affine-html-empty">A piece of HTML. It isn’t shown here.</div>`); };
   });
 }
 
@@ -91,6 +100,7 @@ export function editorManagers() {
     effects();
     tablesLeaveCursorsAlone();
     cellsAskNobody();
+    htmlAsksNobody();
     managers = { store: new StoreExtensionManager(getInternalStoreExtensions()), view: new ViewExtensionManager(partsHere(getInternalViewExtensions())) };
     managers.view.configure(InlineCommentViewExtension, { enabled: true }); // without this, commented words are not marked
     if (IS_MOBILE) void fitSlashMenu();
