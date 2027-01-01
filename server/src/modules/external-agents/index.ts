@@ -2,6 +2,7 @@ import type { RequestHandler, Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
+export { matchesMuseWakeDigest } from "./muse-receipts.js";
 export { museExternalAgents } from "./muse.js";
 export {
   withExternalAdmissionGuard,

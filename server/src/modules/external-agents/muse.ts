@@ -10,6 +10,7 @@ import { agents, companies, projects, activityLog, heartbeatRuns, issues, issueC
   museReceiverContactBuckets, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
 import { MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
   type MuseQuery, type MusePairing, type MuseStopBoundary, type MuseQualificationEvidence, type MuseQualificationBeginResult, museDetectorCleanupAttestationSchema, type MuseDetectorCleanupEvidence, type MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
+import { matchesMuseWakeDigest, museReceiptDigests } from "./muse-receipts.js";
 import { externalOperationDigest, parsePaperclipQuestionSet, type MuseBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
 import { conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { museIdentity, museCredentialHash, assertMuseCurrentAuthority, assertMuseSubjectCredential, inspectMuseConnectionCredential, assertMuseCleanupCredential, museCleanupBoundaryIds, assertMuseDisabledStopControlCredential, museStopControlBoundaryIds } from "../../services/muse-identity.js";
@@ -343,10 +344,10 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if(actor.type!=="board"||actor.userId!==operatorId)throw forbidden("A current User is required.");
         const decision=await authorizationService(tx).decide({actor,action:"agent_config:update",resource:{type:"agent",companyId,agentId},scope:{requiresChangeGrant:true}});
         if(!decision.allowed)throw forbidden(decision.explanation);
-        const digest=externalOperationDigest("tool",{input,operatorId});
+        const { tagged: digest, legacy } = museReceiptDigests({ input, operatorId });
         const prior=await detectorEvidence(tx,b);
         if(prior&&!staleWorkerDetectorEvidence(b,prior)) {
-          const [same]=await tx.select({id:activityLog.id}).from(activityLog).where(and(eq(activityLog.companyId,companyId),eq(activityLog.entityType,"agent"),eq(activityLog.entityId,agentId),eq(activityLog.agentId,agentId),eq(activityLog.action,"muse.detector_cleanup_attested"),eq(activityLog.actorType,"user"),eq(activityLog.actorId,operatorId),eq(activityLog.responsibleUserId,operatorId),sql`${activityLog.details}->>'inputDigest' = ${digest}`,sql`${activityLog.details}->>'bindingId' = ${b.id}`,sql`${activityLog.details}->>'generation' = ${String(b.generation)}`)).limit(1);
+          const [same]=await tx.select({id:activityLog.id}).from(activityLog).where(and(eq(activityLog.companyId,companyId),eq(activityLog.entityType,"agent"),eq(activityLog.entityId,agentId),eq(activityLog.agentId,agentId),eq(activityLog.action,"muse.detector_cleanup_attested"),eq(activityLog.actorType,"user"),eq(activityLog.actorId,operatorId),eq(activityLog.responsibleUserId,operatorId),sql`${activityLog.details}->>'inputDigest' in (${digest}, ${legacy})`,sql`${activityLog.details}->>'bindingId' = ${b.id}`,sql`${activityLog.details}->>'generation' = ${String(b.generation)}`)).limit(1);
           if(same&&b.revision===input.expectedRevision+1&&prior.source==="operator_runtime_attestation")return {revision:b.revision,evidence:prior};
           throw conflict("Detector cleanup was already recorded or the connection changed.");
         }
@@ -473,7 +474,13 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       }
       if(c.command==="task.create"||c.command==="task.comment")return idleMutation(s,c);
       if(c.command==="work.request"||c.command==="turn.request")return requestWork(s,c);
-      const input=c.command==="accept"?{}:c.command==="tool"?{name:c.name,arguments:c.arguments}:c.command==="progress"?{text:c.text}:c.command==="finish"?{result:c.result}:c.command==="renew"?{expiresAtUnixMs:c.expiresAtUnixMs}:c.command==="request_user_input"?{requestId:c.nativeRequestId,questionSet:c.questionSet}:{requestId:c.nativeRequestId,inputDigest:c.inputDigest};
+      const input = c.command === "accept" ? {}
+        : c.command === "tool" ? { name: c.name, arguments: c.arguments }
+        : c.command === "progress" ? { text: c.text }
+        : c.command === "finish" ? { result: c.result, ...(c.answer === undefined ? {} : { answer: c.answer }) }
+        : c.command === "renew" ? { expiresAtUnixMs: c.expiresAtUnixMs }
+        : c.command === "request_user_input" ? { requestId: c.nativeRequestId, questionSet: c.questionSet }
+        : { requestId: c.nativeRequestId, inputDigest: c.inputDigest };
       return operation(s,c.assignmentId,c.requestId,c.command,input,c.command==="consume_input"?{continuationReceiptId:c.continuationReceiptId,continuationPersisted:c.continuationPersisted}:undefined);
     },
     async inspect(s:AgentConnectionSubject,q:MuseQuery):Promise<Record<string,unknown>> {
@@ -582,7 +589,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   };
   async function idleMutation(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"task.create"|"task.comment"}>,assignToSelf=false) {
     await subjectBinding(s);
-    const digest=externalOperationDigest("tool",assignToSelf?{command:c,assigneeAgentId:s.agentId}:{command:c});
+    const { tagged: digest, legacy } = museReceiptDigests(assignToSelf ? { command: c, assigneeAgentId: s.agentId } : { command: c });
     return db.transaction(async tx=>{
       // Task lock precedes admission and binding. Parent creation locks its
       // existing parent first; new issue rows cannot be owned by another tx.
@@ -594,7 +601,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if(!b)throw forbidden("Muse binding was fenced.");await assertMuseSubjectCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);await assertMuseCurrentAuthority(tx,b);if((await inspectMuseConnectionCredential(tx,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");
         const [old]=await tx.select().from(idleReceipts).where(and(eq(idleReceipts.bindingId,b.id),eq(idleReceipts.bindingGeneration,b.generation),eq(idleReceipts.requestId,c.requestId)));
         if(old){
-          if(old.digest!==digest)throw conflict("Request ID reused with changed input.");
+          if (old.digest !== digest && old.digest !== legacy) throw conflict("Request ID reused with changed input.");
           if(typeof old.outcome.issueId==="string"){
             if(c.command==="task.create"){
               const [replayed]=await tx.select().from(issues).where(and(eq(issues.companyId,s.companyId),eq(issues.id,old.outcome.issueId),isNull(issues.hiddenAt),isNull(issues.harnessKind)));
@@ -658,7 +665,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   async function requestWork(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"work.request"|"turn.request"}>) {
     const b=await subjectBinding(s);
     const requestKey=`muse-work:${b.id}:${b.generation}:${c.requestId}`;
-    const requestDigest=externalOperationDigest("tool",{command:c});
+    const { exact: requestDigest, legacy: legacyRequestDigest } = museReceiptDigests({ command: c });
     let issueId:string;
     if(c.command==="turn.request") {
       // Reserve and assign ordinary intake in the same task transaction, with
@@ -668,7 +675,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     } else issueId=c.issueId;
     const receipt=async()=>(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId,s.companyId),eq(agentWakeupRequests.agentId,s.agentId),eq(agentWakeupRequests.idempotencyKey,requestKey))).limit(1))[0];
     const replay=async(row:typeof agentWakeupRequests.$inferSelect)=>{
-      if(row.source!=="assignment"||row.requestedByActorType!=="agent"||row.requestedByActorId!==s.agentId||row.payload?.issueId!==issueId||row.payload?.museRequestId!==c.requestId||row.payload?.museBindingId!==b.id||row.payload?.museBindingGeneration!==b.generation||row.payload?.museRequestDigest!==requestDigest)throw conflict("Request ID reused with changed input.");
+      if(row.source!=="assignment"||row.requestedByActorType!=="agent"||row.requestedByActorId!==s.agentId||row.payload?.issueId!==issueId||row.payload?.museRequestId!==c.requestId||row.payload?.museBindingId!==b.id||row.payload?.museBindingGeneration!==b.generation||!matchesMuseWakeDigest(row.payload,{requestDigest,legacyRequestDigest}))throw conflict("Request ID reused with changed input.");
       await assertIssue(s,issueId);
       const [run]=row.runId?await db.select({status:heartbeatRuns.status}).from(heartbeatRuns).where(and(eq(heartbeatRuns.id,row.runId),eq(heartbeatRuns.companyId,s.companyId),eq(heartbeatRuns.agentId,s.agentId))):[];
       if(run&&["failed","cancelled","timed_out"].includes(run.status))return {status:"admission_failed",issueId,runId:row.runId,admissionStatus:run.status};
@@ -684,8 +691,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     try {
       // The existing wake receipt PK reserves identity in the same transaction
       // as its queued run, including requests competing under different issues.
-      const run=await(await heartbeat()).wakeup(s.agentId,{source:"assignment",triggerDetail:"system",reason:"issue_assigned",payload:{issueId,museRequestId:c.requestId,museBindingId:b.id,museBindingGeneration:b.generation,museRequestDigest:requestDigest},contextSnapshot:{issueId},idempotencyKey:requestKey,requestedByActorType:"agent",requestedByActorId:s.agentId,allowRunCoalescing:false,
-        durableMuseRequest:{id:receiptId,companyId:s.companyId,agentId:s.agentId,issueId,requestId:c.requestId,idempotencyKey:requestKey,requestedAt:new Date(),bindingId:b.id,bindingGeneration:b.generation,requestDigest}});
+      const run=await(await heartbeat()).wakeup(s.agentId,{source:"assignment",triggerDetail:"system",reason:"issue_assigned",payload:{issueId,museRequestId:c.requestId,museBindingId:b.id,museBindingGeneration:b.generation,museRequestDigest:requestDigest,museRequestDigestVersion:2},contextSnapshot:{issueId},idempotencyKey:requestKey,requestedByActorType:"agent",requestedByActorId:s.agentId,allowRunCoalescing:false,
+        durableMuseRequest:{id:receiptId,companyId:s.companyId,agentId:s.agentId,issueId,requestId:c.requestId,idempotencyKey:requestKey,requestedAt:new Date(),bindingId:b.id,bindingGeneration:b.generation,requestDigest,legacyRequestDigest}});
       const reserved=await receipt();return reserved?replay(reserved):{status:"requested",issueId,runId:run?.id??null};
     } catch(error) {
       // Replay only this reservation's unique-key race, never an unrelated DB

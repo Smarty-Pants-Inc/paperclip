@@ -1,4 +1,5 @@
-import { digestPaperclipSemanticContent } from "../semantic-tools/receipts.js";
+import { createHash } from "node:crypto";
+import { canonicalJson } from "../semantic-tools/receipts.js";
 
 export type ExternalBotProviderKind = "openai_dot" | "grok_bot";
 export const GROK_BRIDGE_REVISION = "grok-bot-mcp-v1" as const;
@@ -45,6 +46,12 @@ export interface ExternalProviderPort {
     isRunnerConnected?: () => boolean,
   ): Promise<() => Promise<void>>;
 }
+/**
+ * The Runner compares this with its own hash of the operation as it receives it, so nothing is
+ * redacted or shortened here: a changed copy refuses every long or secret-looking operation.
+ */
 export function externalOperationDigest(action: ExternalProviderOperation["action"], input: Record<string, unknown>): string {
-  return digestPaperclipSemanticContent({ action, input });
+  // As it goes over the wire, so without `undefined` members.
+  const sent: unknown = JSON.parse(JSON.stringify({ action, input }));
+  return `sha256:${createHash("sha256").update(canonicalJson(sent)).digest("hex")}`;
 }

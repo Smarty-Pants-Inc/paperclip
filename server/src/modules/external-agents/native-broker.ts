@@ -46,6 +46,22 @@ interface Identity<S> {
 type Execution={binding:{companyId:string;agentId:string;runId:string;issueId?:string};provider:{kind?:"openai_dot"|"grok_bot"|"muse";binding:DotBindingSnapshot}};
 const bindingSchema=z.object({bindingId:z.uuid(),bindingGeneration:z.number().int().positive(),companyId:z.uuid(),agentId:z.uuid(),runId:z.uuid(),normalizedSessionId:z.string().min(1),turnId:z.string().min(1),assignmentRevision:z.number().int().positive()});
 const commandSchema=z.object({requestId:z.uuid(),bindingId:z.uuid(),bindingGeneration:z.number().int().positive(),runId:z.uuid(),normalizedSessionId:z.string().min(1),turnId:z.string().min(1),assignmentRevision:z.number().int().positive(),digest:z.string(),action:z.enum(["accept","tool","progress","finish","renew","request_user_input","consume_input"]),input:z.record(z.string(),z.unknown())}).strict();
+
+// The journal retained the full command even when its checksum was lossy.
+// Check the recorded checksum first, then use the complete saved input both
+// for comparison and for dispatching a still-reserved pre-upgrade operation.
+// Never replace a saved digest or accept a change hidden by legacy masking.
+function journalOperation(row: Receipt): ExternalProviderOperation {
+  const saved = commandSchema.safeParse(row.command);
+  if (!saved.success || saved.data.digest !== row.digest) throw conflict("Invalid operation receipt.");
+  const { action, input } = saved.data;
+  const digest = externalOperationDigest(action, input);
+  if (row.digest !== digest && row.digest !== digestPaperclipSemanticContent({ action, input })) {
+    throw conflict("Invalid operation receipt.");
+  }
+  return { ...saved.data, digest };
+}
+
 function isFutureAssignmentTime(value:unknown):boolean {
   const deadline=value instanceof Date?value.getTime():typeof value==="string"?Date.parse(value):NaN;
   return Number.isFinite(deadline)&&deadline>Date.now();
@@ -171,7 +187,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   async function forward(row:Receipt) {
     if(!store.replay.some(status=>status===row.status))return;
     const a=await assignment(db,row.assignmentId),port=a&&ports.get(a.runId);if(!a||!port)return;
-    const command=commandSchema.parse(row.command);
+    const command=journalOperation(row);
     const send=await db.transaction(tx=>withExecutionAdmission(tx,a.companyId,a.agentId,a.runId,async()=>{
       const b=await currentBinding(tx,a.bindingId,a.bindingGeneration);await assertCurrentAuthority(tx,b);
       const [current]=await tx.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable} where id=${a.id}::uuid for update`);
@@ -220,7 +236,12 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
         await identity.assertSubjectCredential(tx,subject);
       }
       const [old]=await tx.execute<Receipt>(sql`select ${receiptColumns} from ${operationTable} where assignment_id=${id}::uuid and request_id=${command.requestId}::uuid`);
-      if(old){if(old.digest!==command.digest||old.continuationReceiptId!==(proof?.continuationReceiptId??null))throw conflict("requestId was reused with different arguments.");return old;}
+      if (old) {
+        if (journalOperation(old).digest !== command.digest || old.continuationReceiptId !== (proof?.continuationReceiptId ?? null)) {
+          throw conflict("requestId was reused with different arguments.");
+        }
+        return old;
+      }
       const [count]=await tx.execute<{count:number}>(sql`select count(*)::int as count from ${operationTable} where assignment_id=${id}::uuid`);if(count&&count.count>=4000)throw conflict("Assignment operation limit reached.");
       if(provider==="muse") {
         if(command.action!=="accept"&&!a.claimedAt)throw conflict("Claim the assignment before running operations.");
@@ -243,7 +264,8 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   }
   async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true}, waitForInlineGrokReport=false) {
     const authority=await identity.authorize(subject,id),{binding:b,assignment:a}=authority;
-    if(!z.uuid().safeParse(requestId).success||Buffer.byteLength(JSON.stringify(input))>256*1024)throw conflict("Use a UUID requestId and bounded arguments.");
+    if(!z.uuid().safeParse(requestId).success)throw conflict("Use a UUID requestId.");
+    if(Buffer.byteLength(JSON.stringify(input))>256*1024)throw conflict("Operation input exceeds 262144 UTF-8 JSON bytes.");
     if(provider==="openai_dot"&&["request_user_input","consume_input"].includes(action))throw forbidden("Dot-family runtime questions remain disabled.");
     if(action==="request_user_input")parsePaperclipQuestionSet(input.questionSet);
     if(action==="renew"&&(!Number.isSafeInteger(input.expiresAtUnixMs)||Number(input.expiresAtUnixMs)<=Date.now()||Number(input.expiresAtUnixMs)>Date.now()+2*60*60_000||Number(input.expiresAtUnixMs)>a.createdAt.getTime()+24*60*60_000))throw conflict("Renewal must stay within the two-hour rolling and 24-hour total lease bounds.");
@@ -259,7 +281,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     try {
       for (;;) {
         const r=await receipt(db,reserved.id);
-        if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
+        if(r?.outcome){await identity.authorize(subject,id,true);if(provider==="openai_dot"&&!reserved.outcome){const [binding]=await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,b.id));if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,r.id));}await consumeHistory(r);return r.outcome;}
         if(r?.status==="unknown"){await identity.authorize(subject,id,true);return {status:"unknown",assignmentId:id,requestId,canReplay:false};}
         const now = performance.now();
         if (now >= deadline || (waitForCommit && !runnerConnected())) break;

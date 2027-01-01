@@ -26,7 +26,15 @@ export function museTransportRoutes(db:Db,publicOrigin?: LiveOrigin<string | und
     if(!MUSE_PUBLIC_ROUTES.some(route=>route.method===req.method&&route.path===rawPath)||(req.originalUrl.includes("?")&&rawPath!=="/api/muse/v1/oauth/authorize"))return res.status(404).json({error:"Muse protocol route not found"});
     res.set("Cache-Control","no-store").set("Referrer-Policy","no-referrer");return next();
   });
-  router.use("/api/muse/v1",express.json({limit:MUSE_MAX_BODY_BYTES,strict:true}));
+  const parseBody = express.json({ limit: MUSE_MAX_BODY_BYTES, strict: true });
+  router.use("/api/muse/v1", (req, res, next) => {
+    parseBody(req, res, (error?: unknown) => {
+      if (error && typeof error === "object" && "type" in error && error.type === "entity.too.large") {
+        return next(payloadTooLarge(`Muse request exceeds ${MUSE_MAX_BODY_BYTES} bytes.`));
+      }
+      next(error);
+    });
+  });
   router.use("/api/muse/v1/oauth",express.urlencoded({extended:false,limit:"16kb"}));
   async function authenticateWorker(req:Request,kind:"access"|"cleanup"|"detector_cleanup"="access",stopControl=false) {
     const value=bearer(req);

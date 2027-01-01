@@ -47,6 +47,7 @@ suite("masked copies of a native run's result", () => {
     finalReply: string | undefined;
     driverKind?: string;
     secret?: string;
+    explicitAnswer?: boolean;
     before?: (ids: { issueId: string; runId: string }) => Promise<void>;
   }) {
     const issueId = randomUUID(), runId = randomUUID(), contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
@@ -77,7 +78,10 @@ suite("masked copies of a native run's result", () => {
       emittedAt: new Date().toISOString(), payload });
     await port.appendEvent(event(1, "run.result.proposed", result as unknown as Record<string, unknown>));
     if (input.finalReply !== undefined) {
-      await port.appendEvent(event(2, "item.completed", { kind: "agentMessage", channel: "final", text: input.finalReply }));
+      await port.appendEvent(event(2, "item.completed", {
+        kind: "agentMessage", channel: "final", text: input.finalReply,
+        ...(input.explicitAnswer ? { truncated: false } : {}),
+      }));
     }
     await port.completeRun({ result, terminal, turnId: "turn-1", callerResultId: `${runId}:result` });
     return { issueId, runId };
@@ -196,9 +200,9 @@ suite("masked copies of a native run's result", () => {
   }, 120_000);
 
   async function boardAnswer(answer: string | undefined, postOwnAnswer: (input: { issueId: string; runId: string }) => Promise<void>,
-    summary = answer, driverKind = "codex_app_server", secret?: string) {
+    summary = answer, driverKind = "codex_app_server", options: { secret?: string; explicitAnswer?: boolean } = {}) {
     const { issueId, runId } = await completedRun({
-      finalReply: answer, driverKind, secret,
+      finalReply: answer, driverKind, ...options,
       result: { reportedWorkDisposition: "yielded", summary,
         continuation: { kind: "response_wake", summary: "Wait for the Board's reply.", idempotencyKey: "masked-copies-board" } },
       // A Board comment woke the run, and the agent posted its answer itself before yielding the same answer.
@@ -253,7 +257,7 @@ suite("masked copies of a native run's result", () => {
       ["across the preview boundary", "a".repeat(4_086)],
     ])("posts the full answer once with a registered value %s masked", async (_where, prefix) => {
       const answer = `${prefix}${secret}. ${long}`;
-      const posted = await boardAnswer(answer, async () => {}, preview(answer), driverKind, secret);
+      const posted = await boardAnswer(answer, async () => {}, preview(answer), driverKind, { secret });
       expect(posted).toHaveLength(1);
       expect(posted[0]!.body).not.toContain(secret.slice(0, 10));
       expect(posted[0]!.body).toBe(answer.replace(secret, "***REDACTED***"));
@@ -269,6 +273,15 @@ suite("masked copies of a native run's result", () => {
       expect(posted.map(comment => comment.body)).toEqual([expected]);
     }, 120_000);
   });
+
+  it.each([
+    ["a report that says something else", long, "The whole answer is beside this report."],
+    ["a report that asks a question", "I checked it.", question],
+    ["an ending that looks like the cut marker", marked, "The whole answer is beside this report."],
+  ])("gives the Board the explicit Muse answer alone, with %s", async (_case, message, summary) => {
+    const posted = await boardAnswer(message, async () => {}, summary, "muse_external", { explicitAnswer: true });
+    expect(posted.map(one => one.body)).toEqual([message]);
+  }, 120_000);
 
   it("posts one comment when the agent already posted the answer it gives the Board", async () => {
     const answer = "The deploy key is set: TOKEN=ab is in place. Tell me when to ship.";
