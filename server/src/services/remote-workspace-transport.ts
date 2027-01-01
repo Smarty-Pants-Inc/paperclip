@@ -478,6 +478,15 @@ const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise
     else if(entry.isFile())bytes+=(await fs.lstat(file)).size;}}
   done(Math.min(bytes,limit));})().catch(()=>done(null));});`;
 
+/**
+ * In a sandbox, starts to write to the disk what its kernel still holds in memory. What a turn wrote stays there for up to 30
+ * seconds. If the kernel restarts in that time, the files come back empty or with zeros in them, although the save read them whole.
+ * It runs on by itself and holds no output open: no save waits for it, and none fails by it. Its time limit is below the five
+ * seconds that `reap-lineage` waits for a program it can't place. A person's own server, reached over SSH, is left alone.
+ */
+const startWriteToDisk = (target: RemoteWorkspaceTarget) => target.transport !== "sandbox" ? "" : String.raw`
+   try{require('node:child_process').spawn('timeout',['-k','1','3','sync'],{cwd:'/',detached:true,stdio:'ignore'}).on('error',()=>{}).unref();}catch{}`;
+
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
   args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
   const execute = () => target.runner!.execute({ command: "node", args, cwd: target.remoteCwd,
@@ -1134,7 +1143,7 @@ async function captureSandboxWorkspaceArchive(input: {
   const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
-  const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
+  const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{${startWriteToDisk(input.target)}
    const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
@@ -1260,7 +1269,7 @@ async function readUnchangedWorkspaceCapture(target: RemoteWorkspaceTarget, remo
    const cache=await readCaptureCache(root);if(!cache)return miss();
    const now=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS});if(!now||now.digest!==cache.fingerprint)return miss();
    const stfs=typeof fs.statfs==='function'?await fs.statfs(root).catch(()=>null):null;
-   const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;
+   const availableBytes=stfs&&Number.isFinite(stfs.bavail)&&Number.isFinite(stfs.bsize)?Math.floor(stfs.bavail*stfs.bsize):undefined;${startWriteToDisk(target)}
    process.stdout.write(JSON.stringify({hit:true,receipt:cache.receipt,manifestBytes:cache.manifestBytes,availableBytes}));
   })().catch(()=>process.stdout.write('{"hit":false}'));`;
   const value = JSON.parse(await command(target, "capture", ["-e", script, remoteCwd], undefined,
