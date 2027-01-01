@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Globe, LoaderCircle } from "lucide-react";
 import { useBrowserViewport } from "@/hooks/useBrowserViewport";
 import { useResilientFetch } from "@/hooks/useResilientFetch";
+import { LiveBrowserFrame } from "./LiveBrowserFrame";
 import { TaskBrowserFooter } from "./TaskBrowserFooter";
 
 /** Revalidate the viewer credential this often, even while the panel is hidden. */
@@ -195,15 +196,11 @@ export function TaskBrowserPanel({
         </div>
       ) : viewable && url ? (
         <div className="relative min-h-0 flex-1">
-          <iframe
+          <LiveBrowserFrame
             ref={frameRef}
             key={refresh}
-            title="Live Browser Use browser"
-            src={url}
-            onLoad={() => setViewerLoad("loaded")}
-            referrerPolicy="no-referrer"
-            allow="autoplay; clipboard-write"
-            className="absolute inset-0 h-full w-full border-0"
+            url={url}
+            onLoaded={() => setViewerLoad("loaded")}
           />
           {viewerLoad !== "loaded" && (
             <div

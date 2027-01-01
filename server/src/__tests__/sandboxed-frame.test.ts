@@ -4,9 +4,10 @@ import request from "supertest";
 import { describe, expect, it } from "vitest";
 import { ADAPTER_PARSER_WORKER_BOOTSTRAP, ADAPTER_PARSER_WORKER_PATH } from "@paperclipai/shared/adapter-parser-worker";
 import { ANNOUNCEMENT_ANIMATION_CSP, buildMcpAppCsp, normalizeSandboxedFramePolicy, sandboxedFrameUrl } from "@paperclipai/shared";
-import { SANDBOXED_FRAME_BOOTSTRAP, sandboxedFrameHostPolicy, sandboxedFrameRoutes } from "../routes/sandboxed-frame.js";
+import { LIVE_BROWSER_FRAME_PATH } from "@paperclipai/shared";
+import { sandboxedFrameBootstrap, sandboxedFrameHostPolicy, sandboxedFrameRoutes } from "../routes/sandboxed-frame.js";
 
-const bootstrapHash = `'sha256-${createHash("sha256").update(SANDBOXED_FRAME_BOOTSTRAP, "utf8").digest("base64")}'`;
+const bootstrapHash = (policy: string) => `'sha256-${createHash("sha256").update(sandboxedFrameBootstrap(policy), "utf8").digest("base64")}'`;
 const app = express().use(sandboxedFrameRoutes());
 
 describe("sandboxed frame host", () => {
@@ -15,24 +16,36 @@ describe("sandboxed frame host", () => {
     const response = await request(app).get(sandboxedFrameUrl(policy));
     expect(response.status).toBe(200);
     expect(response.headers["content-type"]).toContain("text/html");
-    expect(response.headers["content-security-policy"]).toBe(`sandbox allow-scripts; ${policy}; frame-ancestors 'self'`);
+    expect(response.headers["content-security-policy"]).toBe(
+      `sandbox allow-scripts; ${policy}; require-trusted-types-for 'script'; trusted-types default; frame-ancestors 'self'`,
+    );
+    expect(response.headers["connection-allowlist"]).toBe("()");
     expect(response.headers["x-content-type-options"]).toBe("nosniff");
-    expect(response.text).toContain(`<script>${SANDBOXED_FRAME_BOOTSTRAP}</script>`);
+    expect(response.text).toContain(`<script>${sandboxedFrameBootstrap(policy)}</script>`);
   });
 
   it("admits only the bootstrap by hash when the document runs no inline scripts", () => {
     expect(sandboxedFrameHostPolicy(ANNOUNCEMENT_ANIMATION_CSP)).toBe(
-      `sandbox allow-scripts; ${ANNOUNCEMENT_ANIMATION_CSP}; script-src ${bootstrapHash}; frame-ancestors 'self'`,
+      `sandbox allow-scripts; ${ANNOUNCEMENT_ANIMATION_CSP}; script-src ${bootstrapHash(ANNOUNCEMENT_ANIMATION_CSP)}; frame-ancestors 'self'`,
     );
     expect(sandboxedFrameHostPolicy("default-src 'none'; script-src 'none'")).toBe(
-      `sandbox allow-scripts; default-src 'none'; script-src ${bootstrapHash}; frame-ancestors 'self'`,
+      `sandbox allow-scripts; default-src 'none'; script-src ${bootstrapHash("default-src 'none'; script-src 'none'")}; frame-ancestors 'self'`,
     );
   });
 
   it("accepts the policies the board builds for MCP views", async () => {
     const policy = buildMcpAppCsp({ resourceDomains: ["https://cdn.example.com"], connectDomains: ["https://*.api.example.com"] });
     expect(normalizeSandboxedFramePolicy(policy)).toBe(policy);
-    expect((await request(app).get(sandboxedFrameUrl(policy))).status).toBe(200);
+    const response = await request(app).get(sandboxedFrameUrl(policy));
+    expect(response.status).toBe(200);
+    expect(response.headers["connection-allowlist"]).toBe('("https://cdn.example.com" "https://*.api.example.com"); redirects=allow');
+  });
+
+  it("serves the live browser's page, the only one that may embed the viewer", async () => {
+    const response = await request(app).get(LIVE_BROWSER_FRAME_PATH);
+    expect(response.status).toBe(200);
+    expect(response.headers["content-security-policy"]).toContain("frame-src https://live.browser-use.com;");
+    expect(response.headers["content-security-policy"]).toContain("frame-ancestors 'self'");
   });
 
   it("refuses policies that could widen the sandbox, pick embedders, or inject headers", async () => {

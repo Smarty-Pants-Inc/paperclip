@@ -640,7 +640,7 @@
     "packages/shared/src/runtime-exposure/loopback-bind.ts": "696dcbc1fc8f7e64f37314bc574360cf06bbae95",
     "packages/shared/src/runtime-exposure/ports.test.ts": "de27b2c17db88c65f9f4e7240d9fae969dd1551e",
     "packages/shared/src/runtime-exposure/ports.ts": "6566d780a36c4eb37fab5584db19714f596654b7",
-    "packages/shared/src/sandboxed-frame.ts": "9bc6aea1c92222a83ddeab79fde421a1b9259783",
+    "packages/shared/src/sandboxed-frame.ts": "705e854a5b1bac1a9c863db5e0bb72556dcb7132",
     "packages/shared/src/schema-runtime.ts": "d94ccc268571d03a48d58b89e32eda56d389a41a",
     "packages/shared/src/sdk/client.ts": "2abf1033e468ae67bbf89e11b1085ed671cc3ad8",
     "packages/shared/src/sdk/env.ts": "f651aca6f5fcca466deba63cc00257e534ad4d18",
