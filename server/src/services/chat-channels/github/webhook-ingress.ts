@@ -72,6 +72,7 @@ import {
   readGitHubAppWebhookConfig,
   requestGitHubAppWebhookRedelivery,
   getGitHubRecoveryComment,
+  sameGitHubTime,
   type GitHubAppWebhookDelivery,
   type GitHubAppWebhookDeliveryDetail,
 } from "../../chat-github-webhook-config.js";
@@ -1246,6 +1247,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
     let outcome = "scanned";
     let requested = 0;
     let inspected = 0;
+    let leftOut = epochMatches && Array.isArray(previous.leftOut) ? previous.leftOut : [];
     try {
       if (!epochMatches) {
         outcome = "epoch_initialized";
@@ -1321,6 +1323,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         group.push(attempt);
         groups.set(attempt.guid, group);
       }
+      leftOut = leftOut.filter((guid) => groups.has(guid));
       for (const [guid, group] of groups) {
         if (
           inspected >= 5 ||
@@ -1338,7 +1341,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
         )
           continue;
         const originals = group.filter((item) => !item.redelivery);
-        if (originals.length !== 1) continue;
+        if (originals.length !== 1 || leftOut.includes(guid)) continue;
         const original = originals[0]!;
         if (
           Date.parse(original.deliveredAt) < floor ||
@@ -1413,7 +1416,6 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           detail.redelivery ||
           detail.url !== webhookUrl ||
           detail.event !== original.event ||
-          detail.deliveredAt !== original.deliveredAt ||
           detail.statusCode !== original.statusCode ||
           detail.installationId !== original.installationId ||
           detail.repositoryId !== original.repositoryId ||
@@ -1424,7 +1426,6 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           !comment ||
           comment.userType !== "User" ||
           detail.payload.senderId !== comment.userId ||
-          Date.parse(comment.createdAt) < floor ||
           comment.createdAt !== comment.updatedAt ||
           !(await githubRecoveryResource(
             db,
@@ -1450,6 +1451,12 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
             original,
             "source_changed_or_unavailable",
           );
+          continue;
+        }
+        // Times only decide whether to ask. GitHub gives a comment's time in whole seconds and a delivery's with up to nine
+        // places, so a comment of this window can look older than it. No skip is saved: a later delivery still gets in.
+        if (!sameGitHubTime(detail.deliveredAt, original.deliveredAt) || Date.parse(comment.createdAt) < floor) {
+          leftOut.push(guid);
           continue;
         }
         await withCredentialMutationLease(endpoint, async (lease) => {
@@ -1632,6 +1639,7 @@ export function createGitHubWebhookIngress(db: Db, options: GitHubWebhookIngress
           nextScanAt: new Date(Date.now() + nextDelay).toISOString(),
           outcome,
           requested,
+          ...(leftOut.length ? { leftOut } : {}),
         },
         expiresAt: null,
       });

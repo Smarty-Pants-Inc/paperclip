@@ -9,6 +9,8 @@ export type GitHubRecoveryWindow = LifecycleRuntimeFence & {
   webhookUrl: string;
   floor: string;
   nextScanAt: string;
+  /** Deliveries of this window that only a time kept from being asked for. Each was looked at once; none is refused when it comes. */
+  leftOut?: string[];
 };
 
 export function githubRecoveryWindow(value: unknown): GitHubRecoveryWindow | null {
