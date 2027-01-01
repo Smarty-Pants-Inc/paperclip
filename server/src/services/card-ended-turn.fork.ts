@@ -3,6 +3,7 @@ import { heartbeatRunEvents, heartbeatRuns, issueQuestionResponseDeliveries, iss
 import type { PersistedNativeSession, PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { deferredInteractionCondition } from "./issue-question-context.js";
+import { confirmedNativePersonStopSql } from "./stopped-accepted-confirmation.js";
 
 /**
  * Ours: the server ends an agent's turn when its card goes up, on purpose, and writes that turn's report itself. Without these words the report reads
@@ -53,20 +54,29 @@ export async function turnEndedAtCard(db: Pick<Db, "select">, input: { companyId
   const comesNow = typeof input.interactionId === "string" ? input.interactionId : "";
   // Named with its table: in a select's own fields a bare "id" inside a subquery would be that of the subquery's table.
   const ofCard = sql.raw('"issue_thread_interactions"."id"');
-  const cards = await db.select({ id: card.id, title: card.title, open: sql<boolean>`${ofCard}::text <> ${comesNow}
-      and not exists (select 1 from ${issueQuestionResponseDeliveries} comes where comes.company_id = ${input.companyId}
-        and comes.interaction_id = ${ofCard} and comes.target_run_id = ${input.runId}::uuid)
-      and ((${card.status} = 'pending' and not ${deferredInteractionCondition()})
-      or exists (select 1 from ${issueQuestionResponseDeliveries} owed where owed.company_id = ${input.companyId}
-        and owed.interaction_id = ${ofCard} and owed.status not in ('delivered', 'failed'))
-      or exists (select 1 from agent_wakeup_requests waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
-        and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${ofCard}::text))` })
+  // A partial verdict wakes the agent with this card's ID but leaves the card pending.
+  // Only a closed or set-aside card can be over, and not while another turn still owes its answer.
+  const cards = await db.select({ id: card.id, title: card.title, open: sql<boolean>`
+      (${card.status} = 'pending' and not ${deferredInteractionCondition()})
+      or (${ofCard}::text <> ${comesNow}
+        and not exists (select 1 from ${issueQuestionResponseDeliveries} comes where comes.company_id = ${input.companyId}
+          and comes.interaction_id = ${ofCard} and comes.target_run_id = ${input.runId}::uuid)
+        and (exists (select 1 from ${issueQuestionResponseDeliveries} owed where owed.company_id = ${input.companyId}
+          and owed.interaction_id = ${ofCard} and owed.status not in ('delivered', 'failed'))
+        or exists (select 1 from agent_wakeup_requests waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
+          and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${ofCard}::text)))` })
     .from(card).where(and(eq(card.companyId, input.companyId), inArray(card.id, newest.map(({ id }) => id)),
       sql`exists (select 1 from heartbeat_run_events ended where ended.company_id = ${card.companyId} and ended.run_id = ${card.sourceRunId}
         and ended.event_type = ${TURN_ENDED_AT_CARD} and ended.payload->>'interactionId' = ${card.id}::text)`,
+      // Pi can finish an interrupted turn with a successful short reply. A missed Stop isn't an interruption.
       sql`not exists (select 1 from heartbeat_runs told where told.company_id = ${card.companyId} and told.agent_id = ${input.agentId}
         and told.context_snapshot->>'issueId' = ${input.issueId} and told.created_at > ${card.createdAt} and told.status = 'succeeded'
-        and told.context_snapshot->'cardEndedTurnTold' @> jsonb_build_array(${card.id}::text))`)).orderBy(card.createdAt, card.id);
+        and told.context_snapshot->'cardEndedTurnTold' @> jsonb_build_array(${card.id}::text)
+        and told.result_json#>>'{pauseTurnStop,requestedAt}' is null
+        and not ${confirmedNativePersonStopSql({
+          companyId: sql`told.company_id`, runId: sql`told.id`, status: sql`told.status`,
+          runtimeMode: sql`told.runtime_mode`, resultJson: sql`told.result_json`,
+        })})`)).orderBy(card.createdAt, card.id);
   if (!cards.length) return null;
   const names = (rows: typeof cards) => rows.map(row => JSON.stringify((row.title ?? "").trim().slice(0, 200) || "untitled")).join(", ");
   const open = cards.filter(row => row.open), settled = cards.filter(row => !row.open);

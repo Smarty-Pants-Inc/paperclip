@@ -7,6 +7,12 @@ import { expect, it } from "vitest";
 import { agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import type { PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { withdrawIssueThreadInteractionAndNotify } from "../routes/issues.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { contextCompactionService } from "../services/context-compaction.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { registerNativeCancellationDelivery } from "../services/native-runtime/native-cancellation-delivery.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { deliverOwnedPersonStops } from "../services/native-runtime/native-person-stop-delivery.js";
@@ -62,7 +68,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
   };
   /** The agent hands in a report of its own, in which it waits for the person's next words. A short opening doesn't repeat the task's contract. */
   const rests = async (turn: Turn, summary: string, left: string[] = []) => {
-    const contract = t.turns().map(({ opening }) => (JSON.parse(opening) as { completionContract?: { revision: string; criteria: Array<{ id: string }> } }).completionContract).findLast(Boolean)!;
+    const contract = t.turns().filter(({ opening }) => opening).map(({ opening }) => (JSON.parse(opening) as { completionContract?: { revision: string; criteria: Array<{ id: string }> } }).completionContract).findLast(Boolean)!;
     await turn.record("run.result.proposed", { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary, completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false,
       criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [] })), remainingWork: left.map(description => ({ description, blocksCompletion: false })) }, evidence: [], verification: [],
       attentionRequests: [], artifacts: [], continuation: { kind: "response_wake", summary: "Go on when the person writes.", idempotencyKey: `rests:${turn.runId}` } });
@@ -213,6 +219,120 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await turn(f, 2);
     expect(told()[1], await f.dump()).toMatch(/^(open|over)$/);
   }, 120_000);
+
+  it("a partial verdict leaves the card open; only the last decision ends it", async () => {
+    const f = await t.chat(false);
+    t.play(async turn => {
+      if (turn.number === 1) {
+        await turn.card("item_verdicts", "Decide both beds?", { items: [{ id: "north", label: "North" }, { id: "south", label: "South" }] });
+      } else if (turn.number === 2) await turn.final("I read the first decision.");
+      else await rests(turn, "Both beds decided.");
+    });
+    await f.send(ORDER);
+    await f.settled();
+    const { card } = await taskAndCard(f);
+    // As the verdict route does, with one wake per distinct decision window.
+    const approve = async (id: string, window: number) => {
+      const { task } = await taskAndCard(f);
+      const { interaction, newlyResolvedItemIds } = await issueThreadInteractionService(t.db()).submitItemVerdicts(
+        task, card.id, { verdicts: [{ id, verdict: "approve" }] }, { userId: PERSON });
+      const decision = { issueId: f.issueId, interactionId: card.id, interactionKind: card.kind, interactionStatus: interaction.status,
+        sourceRunId: card.sourceRunId, newlyResolvedItemIds, itemVerdicts: { newlyResolvedItemIds, coalesceWindowMs: 2_000 } };
+      await t.heartbeat().wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: PERSON, allowRunCoalescing: true,
+        idempotencyKey: `request_item_verdicts:${f.issueId}:${card.id}:${window}`, payload: { ...decision, mutation: "interaction" },
+        contextSnapshot: { ...decision, taskId: f.issueId, wakeReason: "issue_commented", source: "issue.interaction.verdicts" } });
+    };
+    await approve("north", 1);
+    await turn(f, 2);
+    expect(JSON.parse(t.turns()[1]!.opening).interactionResponses).toMatchObject([
+      { interactionId: card.id, response: { status: "pending", result: { complete: false } } },
+    ]);
+    await approve("south", 2);
+    await turn(f, 3);
+    expect(JSON.parse(t.turns()[2]!.opening).interactionResponses).toMatchObject([
+      { interactionId: card.id, response: { status: "answered", result: { complete: true } } },
+    ]);
+    await f.send("Anything else?");
+    await turn(f, 4);
+    await f.settled();
+    expect(told()).toEqual(["nothing", "open", "over", "nothing"]);
+  }, 120_000);
+
+  it("Compact now submits no opening and leaves the dismissal note for the next message", async () => {
+    const f = await cutOff([async () => {}], taken);
+    const { card } = await taskAndCard(f);
+    await issueThreadInteractionService(t.db()).dismissInteraction({ id: f.issueId, companyId: f.companyId }, card.id, { userId: PERSON });
+    const { runId } = await contextCompactionService(t.db(), { wakeup: t.heartbeat().wakeup }).request({
+      companyId: f.companyId, issue: (await taskAndCard(f)).task, userId: PERSON,
+    });
+    await turn(f, 2);
+    expect(t.turns()[1]).toMatchObject({ runId, opening: "" });
+    const [control] = await t.db().select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    await f.send("Go on without it.");
+    await turn(f, 3);
+    await f.send("Anything else?");
+    await turn(f, 4);
+    await f.settled();
+    expect({ marked: control!.contextSnapshot?.cardEndedTurnTold, told: told() }).toEqual({
+      marked: [], told: ["nothing", "nothing", "over", "nothing"],
+    });
+  }, 120_000);
+
+  it.each(["Stop", "Pause"] as const)("%s interrupts the decision turn even when Pi reports success; the next turn still gets the note", async action => {
+    const f = await t.chat(false), working = Promise.withResolvers<void>();
+    await t.db().update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", lifecycleMode: "warm", idleTimeoutMs: 60_000 } }).where(eq(agents.id, f.agentId));
+    t.play(async turn => {
+      await taken(turn);
+      if (turn.number === 1) await turn.card("confirmation", TITLE);
+      else if (turn.number === 2) { working.resolve(); await turn.read(); }
+      else await rests(turn, "The gardener knows.");
+    });
+    await f.send(ORDER);
+    await f.settled();
+    await press.accept(f);
+    await working.promise;
+    const runId = t.turns()[1]!.runId;
+    // The owning controller handles routed interruptions, including a Pause sent by a different process.
+    const work = createDeliveryWorkCoordinator({ owner: t.db(), canRun: () => true, onError: error => { throw error; } });
+    const delivery = registerNativeCancellationDelivery(t.db(), work, { personStopRunCancellation: t.heartbeat() });
+    try {
+      await delivery.ready;
+      if (action === "Stop") {
+        const response = await t.person().post(`/api/heartbeat-runs/${runId}/cancel`).send({});
+        expect(response.status).toBeLessThan(300);
+      } else {
+        await createAgentLifecycle(t.db()).pauseAgent(f.agentId);
+        await t.heartbeat().cancelActiveForAgent(f.agentId);
+      }
+      await f.settled();
+    } finally {
+      await delivery.stop();
+      await work.stop();
+    }
+    const [stopped] = await t.db().select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(stopped!.status).toBe("succeeded");
+    expect(stopped!.resultJson?.[action === "Stop" ? "personStop" : "pauseTurnStop"]).toBeTruthy();
+    if (action === "Stop") await f.send("Go on.");
+    else {
+      const plugins = createPluginWorkerManager();
+      // Run the ready step's restart through the heartbeat that owns the scripted provider.
+      const worker = configureAgentLifecycle(t.db(), {
+        ...createLifecycleDriver(t.db(), plugins),
+        onReady: agent => t.heartbeat().resumeAgentPauseTurnStops(agent.companyId, agent.id),
+      });
+      try {
+        await worker.process(f.agentId);
+        await createAgentLifecycle(t.db()).resumeAgent(f.agentId);
+        await worker.process(f.agentId);
+      } finally { await worker.stop(); await plugins.stopAll(); }
+    }
+    await turn(f, 3);
+    await f.send("Anything else?");
+    await turn(f, 4);
+    await f.settled();
+    expect(told()).toEqual(["nothing", "over", "over", "nothing"]);
+  }, 180_000);
 
   it("the stored wait report gains only the cutoff line", async () => {
     const f = await cutOff([]);

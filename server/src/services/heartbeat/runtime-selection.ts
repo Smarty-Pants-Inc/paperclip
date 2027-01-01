@@ -1329,8 +1329,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // Ours: as it stands now, not when this run was made: it can have waited long for its machine.
       const onTheWay = await answersOnTheWay(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id });
       if (onTheWay || parseObject(context.paperclipWake).answersOnTheWay) context.paperclipWake = { ...parseObject(context.paperclipWake), answersOnTheWay: onTheWay };
-      // Ours: the last turn was ended at its card, and what came after it may be missing.
-      const endedAtCard = await turnEndedAtCard(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, interactionId: context.interactionId });
+      // A session control (e.g. Compact now) sends no task opening. It cannot retire a card notice.
+      const endedAtCard = submitsNoTaskOpening(context) ? null : await turnEndedAtCard(db, {
+        companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, runId: run.id, interactionId: context.interactionId,
+      });
       if (endedAtCard || parseObject(context.paperclipWake).cardEndedTurn) context.paperclipWake = { ...parseObject(context.paperclipWake), cardEndedTurn: endedAtCard?.notice ?? null };
       cardEndedTurnTold = endedAtCard?.settled ?? [];
       // Ours: a prompt carrying anything that is not this task's own (another task's summary or result, a plug-in's or a
