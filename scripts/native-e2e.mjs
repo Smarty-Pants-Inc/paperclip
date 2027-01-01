@@ -8,9 +8,11 @@
 //                                         tests/e2e/playwright-*.config.ts
 //                                         is listed, every listed one exists
 //   node scripts/native-e2e.mjs           the guard, then every config
-//   node scripts/native-e2e.mjs --journeys   the guard, then the configs marked
+//   node scripts/native-e2e.mjs --journeys --part=1/2   the guard, then the first
+//                                         of two parts of the configs marked
 //                                         "journeys": those Fix-line CI also
-//                                         runs, before a merge
+//                                         runs, before a merge. "seconds" in the
+//                                         list says how long each takes there
 //
 // The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
 // native configs add a NODE_OPTIONS loader that the server's own UI build
@@ -151,9 +153,24 @@ if (process.argv.includes("--check")) {
   process.exit(0);
 }
 
+/** The longest config first, each to the part that has the least so far. Every part gets the same answer. */
+function partOf(entries, [part, parts]) {
+  const shares = Array.from({ length: parts }, () => ({ seconds: 0, entries: [] }));
+  for (const entry of [...entries].sort((a, b) => (b.seconds ?? 60) - (a.seconds ?? 60))) {
+    const share = shares.reduce((least, next) => (next.seconds < least.seconds ? next : least));
+    share.seconds += entry.seconds ?? 60;
+    share.entries.push(entry);
+  }
+  return shares[part - 1].entries;
+}
+
 const changed = process.env.CHANGED_BROWSER_FILES;
-const due = changed ? changedConfigs(configs, JSON.parse(changed))
+const wanted = changed ? changedConfigs(configs, JSON.parse(changed))
   : process.argv.includes("--journeys") ? configs.filter((entry) => entry.journeys) : configs;
+const [, part = "1", parts = "1"] = /^--part=([1-9])\/([1-9])$/.exec(process.argv.find((arg) => arg.startsWith("--part")) ?? "--part=1/1") ?? [null, "0"];
+if (!Number(part) || Number(part) > Number(parts)) throw new Error("--part=N/M required, with N up to M");
+const due = partOf(wanted, [Number(part), Number(parts)]);
+if (!due.length) throw new Error(`part ${part}/${parts} has no config: fewer parts are enough`);
 const ordered = [...due.filter((entry) => entry.mode === "strict"), ...due.filter((entry) => entry.mode === "report")];
 const rows = [];
 let strictFailed = false;
