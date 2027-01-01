@@ -1,0 +1,190 @@
+/*
+ * Living documents. All of it holds inside a document (.smarts) and, where it
+ * says so, for the menus the editor hangs on the body while one is open
+ * ([data-smarts-float], open-smart.ts). Our own names start with --sm-, so
+ * none of them meets a name of the app.
+ */
+
+/*
+ * The app resets every element's margins, borders and type; the editor is
+ * written for a page without that. In here elements are as browsers make them,
+ * and the rules below and the editor's own go on top. A layer, so that any
+ * rule outside a layer wins.
+ *
+ * These are the properties that the app's base layer sets (index.css and
+ * Tailwind's preflight). Never "all": Safari carries out contenteditable as a
+ * style, so taking back everything makes the text impossible to edit there.
+ * Attributes such as fill count as styles too, so drawings are left alone.
+ */
+@layer smarts-reset {
+  :is(.smarts, [data-smarts-float]) :not(svg, svg *), :is(.smarts, [data-smarts-float]) :not(svg, svg *)::before, :is(.smarts, [data-smarts-float]) :not(svg, svg *)::after {
+    appearance: revert; background-color: revert; border: revert; border-collapse: revert; border-radius: revert; box-sizing: revert; color: revert; display: revert;
+    font: revert; height: revert; letter-spacing: revert; line-height: revert; list-style: revert; margin: revert; max-width: revert; opacity: revert; outline: revert;
+    padding: revert; resize: revert; text-decoration: revert; text-indent: revert; text-underline-offset: revert; text-wrap: revert; touch-action: revert; vertical-align: revert;
+  }
+  :is(.smarts, [data-smarts-float]) :is(sub, sup) { position: revert; top: revert; bottom: revert; }
+  :is(.smarts, [data-smarts-float]) svg { display: revert; vertical-align: revert; max-width: revert; }
+}
+
+/* ---- colours and sizes ---- */
+:root {
+  --sm-font: 'Geist Variable', system-ui, sans-serif; --sm-mono: 'Geist Mono Variable', ui-monospace, monospace;
+  --sm-bg: oklch(0.99 0.004 175); --sm-bg-raised: oklch(1 0 0); --sm-bg-hover: oklch(0.23 0.025 215 / 0.05); --sm-bg-on: oklch(0.915 0.035 178);
+  --sm-text: oklch(0.23 0.025 215); --sm-text-2: oklch(0.5 0.025 205); --sm-text-3: oklch(0.66 0.02 205); --sm-line: oklch(0.23 0.025 215 / 0.1);
+  --sm-accent: oklch(0.47 0.078 190); --sm-on-accent: oklch(0.99 0.01 175); --sm-bad: oklch(0.56 0.2 27);
+  --sm-callout: oklch(0.955 0.018 180); --sm-mark: oklch(0.88 0.14 92 / 0.45); --sm-mark-on: oklch(0.86 0.16 90 / 0.85);
+  --sm-frost: oklch(1 0 0 / 0.72); --sm-shadow: inset 0 0 0 1px oklch(0.23 0.025 215 / 0.08), 0 1px 2px oklch(0.23 0.025 215 / 0.06), 0 10px 32px oklch(0.23 0.025 215 / 0.12); --sm-agent: #7c5cd6; --sm-agent-touch: oklch(0.62 0.17 290 / 0.2);
+  --sm-page-width: 756px; --sm-page-side: 24px; --sm-bar: 52px; --sm-ease: 320ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+:root[data-theme='dark'] {
+  --sm-bg: oklch(0.195 0.012 215); --sm-bg-raised: oklch(0.23 0.014 215); --sm-bg-hover: oklch(0.95 0.03 180 / 0.07); --sm-bg-on: oklch(0.32 0.03 200);
+  --sm-text: oklch(0.95 0.008 180); --sm-text-2: oklch(0.73 0.02 195); --sm-text-3: oklch(0.56 0.02 200); --sm-line: oklch(1 0 0 / 0.1);
+  --sm-accent: oklch(0.82 0.1 190); --sm-on-accent: oklch(0.2 0.03 200); --sm-bad: oklch(0.7 0.17 25);
+  --sm-callout: oklch(0.255 0.016 205); --sm-mark: oklch(0.8 0.13 90 / 0.28); --sm-mark-on: oklch(0.8 0.13 90 / 0.5); --sm-agent: #8f72e8; --sm-agent-touch: oklch(0.7 0.16 290 / 0.3);
+  --sm-frost: oklch(0.25 0.014 215 / 0.7); --sm-shadow: inset 0 0 0 1px oklch(1 0 0 / 0.12), 0 1px 2px oklch(0 0 0 / 0.3), 0 12px 36px oklch(0 0 0 / 0.38);
+}
+
+/* The editor's own names, pointed at ours. It sets them again on an element of its own, so this reaches there too. */
+:root:root, :root [data-theme][data-theme] {
+  --affine-font-family: var(--sm-font); --affine-font-sans-family: var(--sm-font); --affine-font-code-family: var(--sm-mono); --affine-font-mono: var(--sm-mono); --affine-font-number-family: var(--sm-font);
+  --affine-editor-width: var(--sm-page-width); --affine-editor-side-padding: var(--sm-page-side); --affine-editor-bottom-padding: 30vh;
+  --affine-font-base: 16px; --affine-line-height: 26px; --affine-paragraph-space: 6px;
+  --affine-font-h-1: 24px; --affine-font-h-2: 20px; --affine-font-h-3: 17px; --affine-list-margin: 3px 0;
+  --affine-text-primary-color: var(--sm-text); --affine-v2-text-primary: var(--sm-text); --affine-v2-text-secondary: var(--sm-text-2);
+  --affine-text-secondary-color: var(--sm-text-2); --affine-placeholder-color: var(--sm-text-3); --affine-v2-text-placeholder: var(--sm-text-3);
+  --affine-background-primary-color: var(--sm-bg); --affine-v2-layer-background-primary: var(--sm-bg);
+  --affine-v2-layer-background-overlayPanel: var(--sm-bg-raised); --affine-background-overlay-panel-color: var(--sm-bg-raised);
+  --affine-primary-color: var(--sm-accent); --affine-blue-700: var(--sm-text-2); --affine-hover-color: var(--sm-bg-hover);
+  --affine-v2-button-primary: var(--sm-accent); --affine-processing-color: var(--sm-accent); --affine-v2-block-callout-background-grey: var(--sm-callout);
+  --affine-v2-block-comment-highlightDefault: var(--sm-mark); --affine-v2-block-comment-highlightActive: var(--sm-mark-on); --affine-v2-block-comment-highlightUnderline: transparent;
+}
+
+/* The text that everything starts from, also in the editor's menus on the body: some of their sizes follow it. */
+.smarts, :where([data-smarts-float]) { color: var(--sm-text); font: 15px/1.45 var(--sm-font); letter-spacing: normal; text-align: start; -webkit-font-smoothing: antialiased; }
+/* On the whole screen the document covers the app (SmartDocument.tsx, z-50). What the editor hangs on the body goes above it. */
+.blocksuite-portal[data-smarts-float] { position: relative; z-index: 60; }
+/* "Click to create a linked doc", in a table's row: see not-here.ts. */
+database-datasource-note-renderer { display: none; }
+.smarts { position: relative; height: 100%; overflow: hidden; background: var(--sm-bg); overscroll-behavior: none; }
+:where(.smarts, [data-smarts-float]) *, :where(.smarts, [data-smarts-float]) *::before, :where(.smarts, [data-smarts-float]) *::after, :where([data-smarts-float]) { box-sizing: border-box; }
+:where(.smarts) [hidden] { display: none !important; }
+:where(.smarts) :is(button, input, textarea) { font: inherit; color: inherit; }
+:where(.smarts) button { border: 0; background: none; padding: 0; cursor: pointer; }
+:where(.smarts) :is(button, input, textarea):focus-visible { outline: 2px solid var(--sm-accent); outline-offset: 2px; }
+
+/* On touch screens the app makes every button and field at least 44px high, outside its layers. Ours have their own sizes. */
+@media (pointer: coarse) {
+  :where(.smarts, [data-smarts-float]) button, :where(.smarts, [data-smarts-float]) input, :where(.smarts, [data-smarts-float]) select, :where(.smarts, [data-smarts-float]) textarea { min-height: 0; }
+  :where(.smarts, [data-smarts-float]) [role='button'] { min-height: 0; }
+}
+:where(.smarts) .bar { height: var(--sm-bar); display: flex; align-items: center; gap: 8px; padding: 0 12px; flex: none; }
+/* ---- the document ---- */
+:where(.smarts) > .doc { position: relative; height: 100%; min-width: 0; overflow: hidden; background: var(--sm-bg); }
+:where(.smarts) .docbar { position: absolute; inset: 0 0 auto; z-index: 5; justify-content: space-between; transition: background 160ms, box-shadow 160ms; }
+:where(.smarts) .docbar[data-scrolled='true'] { background: var(--sm-frost); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 0.5px 0 var(--sm-line); }
+:where(.smarts) .docbar .left, :where(.smarts) .docbar .right { display: flex; align-items: center; gap: 2px; flex: none; }
+:where(.smarts) .docbar .mid { flex: 1; min-width: 0; text-align: center; font-weight: 600; font-size: 14px; opacity: 0; transform: translateY(5px); transition: opacity 160ms, transform 160ms; pointer-events: none; }
+:where(.smarts) .docbar .mid span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:where(.smarts) .docbar[data-scrolled='true'] .mid { opacity: 1; transform: none; }
+:where(.smarts) .ib { position: relative; width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; color: var(--sm-text-2); flex: none; }
+:where(.smarts) .ib:hover, :where(.smarts) .ib[aria-expanded='true'] { background: var(--sm-bg-hover); color: var(--sm-text); }
+:where(.smarts) .ib[aria-pressed='true'] { background: var(--sm-bg-on); color: var(--sm-text); }
+:where(.smarts) .ib i { position: absolute; top: 2px; right: 1px; min-width: 15px; height: 15px; border-radius: 8px; padding: 0 4px; background: var(--sm-accent); color: var(--sm-on-accent); font: 600 10px/15px var(--sm-font); }
+:where(.smarts) .ib.phone { display: none; }
+:where(.smarts) .save { font-size: 12.5px; color: var(--sm-text-3); margin-right: 8px; white-space: nowrap; } :where(.smarts) .save:is([data-state='offline'], [data-state='full'], [data-state='partly']) { color: var(--sm-bad); }
+:where(.smarts) .people { display: flex; margin-right: 8px; border-radius: 14px; }
+:where(.smarts) .avatar { width: 25px; height: 25px; border-radius: 50%; display: grid; place-items: center; background: var(--sm-hue, var(--sm-text-3)); color: #fff; font: 600 11.5px/1 var(--sm-font); box-shadow: 0 0 0 2px var(--sm-bg); flex: none; }
+:where(.smarts) .people .avatar + .avatar { margin-left: -6px; }
+/* An agent is a rounded square and says so; a person is a circle. */
+:where(.smarts) .avatar[data-agent] { border-radius: 8px; }
+:where(.smarts) .badge { margin-left: 6px; padding: 1px 6px; border-radius: 6px; background: color-mix(in oklab, var(--sm-agent) 16%, transparent); color: color-mix(in oklab, var(--sm-agent) 80%, var(--sm-text)); font: 500 11px/16px var(--sm-font); vertical-align: 1px; white-space: nowrap; }
+
+:where(.smarts) :is(.stage, .live, .past) { height: 100%; }
+:where(.smarts) .stage affine-editor-container, :where(.smarts) .stage .affine-page-viewport { display: block; height: 100%; }
+:where(.smarts) .stage .affine-page-viewport { padding-top: var(--sm-bar); scroll-padding-top: calc(var(--sm-bar) + 12px); }
+:where(.smarts) .stage .doc-title-container { font-size: 36px; line-height: 44px; letter-spacing: -0.022em; padding-top: 34px; padding-bottom: 14px; }
+:where(.smarts) .stage .affine-list-block__numbered { color: var(--sm-text-2); }
+:where(.smarts) .stage .affine-list-block__prefix:not(.affine-list-block__todo-prefix) svg { color: var(--sm-text-2); width: 20px; height: 26px; margin-left: -3px; }
+/* A toggle has an arrow of its own; the editor adds a second one on hover. */
+:where(.smarts) .stage .affine-list-rich-text-wrapper:has(> .affine-list-block__prefix:not(.affine-list-block__todo-prefix, .affine-list-block__numbered)) .toggle-icon { display: none; }
+/* The editor paints a ticked box in its own blue, inline. */
+:where(.smarts) .stage .affine-list-block__todo-prefix svg[style] { color: var(--sm-accent) !important; }
+:where(.smarts) .stage .h1 { margin-top: 26px; } :where(.smarts) .stage .h2 { margin-top: 20px; }
+/* A quote is set apart by its size and colour, never by a stripe on its side. */
+:where(.smarts) .stage .quote { padding: 4px 0 4px 20px; font-size: 17px; color: var(--sm-text-2); } :where(.smarts) .stage .quote::after { display: none; }
+:where(.smarts) .stage affine-callout { display: block; margin: 6px 0; }
+/* The page itself never moves sideways. */
+:where(.smarts) .stage .affine-page-viewport { overflow-x: hidden; }
+:where(.smarts) .past affine-drag-handle-widget { display: none; }
+:where(.smarts) .stage .affine-add-block-widget-container { margin-top: -4px; }
+.smarts[data-view='full'] { --sm-page-width: 804px; }
+
+:where(.smarts) .oldbar { position: absolute; z-index: 6; left: 50%; top: calc(var(--sm-bar) + 8px); translate: -50% 0; display: flex; align-items: center; gap: 8px; padding: 7px 7px 7px 16px; border-radius: 22px; background: var(--sm-bg-raised); box-shadow: var(--sm-shadow); font-size: 13.5px; white-space: nowrap; }
+/* Beside an open panel (340px and its margin), in the middle of what is left. */
+@media (min-width: 768px) { .smarts:is([data-panel='history'], [data-panel='comments'], [data-panel='people']) .oldbar { left: calc((100% - 348px) / 2); } }
+:where(.smarts) .oldbar b { font-weight: 600; }
+:where(.smarts) .primary { background: var(--sm-accent); color: var(--sm-on-accent); border-radius: 16px; height: 32px; padding: 0 15px; font-weight: 500; }
+:where(.smarts) .quiet { color: var(--sm-accent); height: 32px; padding: 0 10px; border-radius: 16px; display: inline-flex; align-items: center; gap: 5px; } :where(.smarts) .quiet:hover { background: var(--sm-bg-hover); }
+
+:where(.smarts) .menu { position: absolute; top: calc(var(--sm-bar) - 4px); right: 12px; width: 232px; padding: 6px; border-radius: 14px; background: var(--sm-frost); -webkit-backdrop-filter: saturate(180%) blur(28px); backdrop-filter: saturate(180%) blur(28px); box-shadow: var(--sm-shadow); animation: sm-pop 140ms ease-out; transform-origin: top right; }
+:where(.smarts) .menu > button { width: 100%; height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 9px; } :where(.smarts) .menu > button:hover { background: var(--sm-bg-hover); }
+:where(.smarts) .menu svg { width: 18px; color: var(--sm-text-2); }
+@keyframes sm-pop { from { opacity: 0; transform: scale(0.96); } }
+
+:where(.smarts) .panel { position: absolute; z-index: 7; top: 8px; right: 8px; bottom: 8px; width: min(340px, calc(100% - 16px)); display: flex; flex-direction: column; border-radius: 18px; background: var(--sm-frost); -webkit-backdrop-filter: saturate(180%) blur(30px); backdrop-filter: saturate(180%) blur(30px); box-shadow: var(--sm-shadow); animation: sm-slide var(--sm-ease); }
+:where(.smarts) .panel header { display: flex; align-items: center; justify-content: space-between; padding: 10px 8px 6px 18px; } :where(.smarts) .panel h2 { margin: 0; font-size: 16px; font-weight: 600; }
+:where(.smarts) .panel-body { flex: 1; overflow: auto; padding: 4px 10px 14px; overscroll-behavior: contain; }
+:where(.smarts) .shade { display: none; }
+@keyframes sm-slide { from { opacity: 0; transform: translateX(16px); } }
+:where(.smarts) .empty { color: var(--sm-text-2); margin: 8px; }
+:where(.smarts) .thread { padding: 12px; border-radius: 13px; margin-bottom: 8px; background: var(--sm-bg-raised); box-shadow: 0 0 0 0.5px var(--sm-line); }
+:where(.smarts) .thread[data-active='true'] { box-shadow: 0 0 0 1.5px var(--sm-accent); }
+:where(.smarts) .quoted { margin: 0 0 10px; font-size: 13.5px; color: var(--sm-text-2); } :where(.smarts) .quoted mark { background: var(--sm-mark); color: inherit; border-radius: 4px; padding: 2px 5px; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+:where(.smarts) .reply { display: flex; gap: 9px; margin-bottom: 10px; font-size: 14.5px; } :where(.smarts) .reply p { margin: 1px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; } :where(.smarts) .reply b { font-weight: 600; } :where(.smarts) .reply time { margin-left: 7px; color: var(--sm-text-3); font-size: 12px; } :where(.smarts) .reply .avatar { box-shadow: none; }
+:where(.smarts) .thread form { display: flex; align-items: flex-end; gap: 6px; background: var(--sm-bg-hover); border-radius: 17px; padding: 3px 3px 3px 12px; }
+:where(.smarts) .thread textarea { flex: 1; resize: none; border: 0; background: none; outline: 0; padding: 5px 0; max-height: 140px; line-height: 20px; min-width: 0; }
+:where(.smarts) .send { width: 28px; height: 28px; border-radius: 50%; background: var(--sm-accent); color: var(--sm-on-accent); display: grid; place-items: center; flex: none; } :where(.smarts) .send svg { width: 16px; }
+:where(.smarts) .done { font-size: 13px; margin-top: 4px; padding: 0 6px; height: 28px; } :where(.smarts) .done svg { width: 15px; }
+:where(.smarts) .version { width: 100%; display: flex; align-items: center; justify-content: space-between; text-align: left; padding: 9px 8px 9px 12px; border-radius: 11px; } :where(.smarts) .version:hover { background: var(--sm-bg-hover); } :where(.smarts) .version[aria-current='true'] { background: var(--sm-bg-on); }
+:where(.smarts) .version b { display: block; font-weight: 500; } :where(.smarts) .version small { display: block; color: var(--sm-text-2); font-size: 12.5px; }
+:where(.smarts) .toast { position: absolute; z-index: 9; left: 50%; bottom: 24px; translate: -50% 0; margin: 0; padding: 10px 18px; border-radius: 20px; background: var(--sm-text); color: var(--sm-bg); font-size: 14px; box-shadow: var(--sm-shadow); width: max-content; max-width: calc(100% - 32px); }
+:where(.smarts) .toast p { margin: 0; }
+:where(.smarts) .toast pre { margin: 8px 0 0; padding: 0; max-height: 30vh; overflow: auto; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+:where(.smarts) .toast button { margin: 4px 0 0 -8px; padding: 0 8px; min-height: 32px; border-radius: 8px; color: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; } @media (pointer: coarse) { :where(.smarts) .toast button { min-height: 44px; } }
+
+:where(.smarts) .notice { max-width: 340px; margin: 18vh auto 0; padding: 0 20px; text-align: center; } :where(.smarts) .notice h1 { font-size: 26px; letter-spacing: -0.02em; margin: 0 0 6px; } :where(.smarts) .notice p { color: var(--sm-text-2); }
+:where(.smarts) .notice[data-late] { animation: smarts-late 0s 1s both; } @keyframes smarts-late { from { visibility: hidden; } to { visibility: visible; } }
+:where(.smarts) .notice .primary { height: 44px; border-radius: 11px; }
+
+:where(.smarts) .person { display: flex; align-items: center; gap: 11px; padding: 7px 8px; } :where(.smarts) .person > span:nth-of-type(2) { flex: 1; min-width: 0; } :where(.smarts) .person b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } :where(.smarts) .person small { color: var(--sm-text-2); font-size: 12.5px; } :where(.smarts) .person .avatar { box-shadow: none; width: 30px; height: 30px; } :where(.smarts) .person .quiet { color: var(--sm-text-2); font-size: 13px; }
+
+/* ---- phone ---- */
+/* The page keeps its size. Safari forgets touch-action at every element that scrolls, and each line of text is one, so it's on all of them. */
+@media (pointer: coarse) {
+  .smarts, :where(.smarts) *, [data-smarts-float], [data-smarts-float] * { touch-action: pan-x pan-y; }
+  /* iOS enlarges the page when the field you tap has text under 16px. The page itself is that field; its lines set their own size. */
+  :where(.smarts) .stage affine-page-root { font-size: 16px; }
+  /* Room to bring the last lines above the keyboard and the bars. */
+  [data-smarts-keyboard] :where(.smarts) .stage .affine-page-viewport { --affine-editor-bottom-padding: 70vh; }
+  [data-smarts-tight] affine-keyboard-toolbar { display: none; }
+  /* Once iOS's check mark has put the keyboard away, nothing is being edited; the editor would leave its bar standing. In the title it is empty. */
+  body:not(:has(.smarts .live :focus:not(doc-title *))) affine-keyboard-toolbar { display: none; }
+  [data-smarts-menu-first] .keyboard-toolbar { visibility: hidden; }
+}
+@media (max-width: 767px) {
+  :root { --sm-page-side: 20px; --sm-bar: 50px; }
+  :where(.smarts) > .doc { position: absolute; inset: 0; }
+  :where(.smarts) .bar { padding: 0 6px; } :where(.smarts) .ib { width: 42px; height: 42px; } :where(.smarts) .ib.phone { display: grid; color: var(--sm-accent); } :where(.smarts) .ib.desk { display: none; }
+  :where(.smarts) .save[data-state='saved'] { display: none; } :where(.smarts) button.save { padding: 13px 8px; margin: -13px 0 -13px -8px; }
+  :where(.smarts) .stage .doc-title-container { font-size: 31px; line-height: 38px; padding-top: 14px; }
+  :where(.smarts) .stage :is(.affine-page-root-block-container, .doc-title-container) { padding-left: var(--sm-page-side) !important; padding-right: var(--sm-page-side) !important; }
+  :where(.smarts) .shade { display: block; position: absolute; inset: 0; z-index: 6; background: rgb(0 0 0 / 0.28); animation: sm-fade 200ms; }
+  :where(.smarts) .panel { inset: auto 0 var(--sm-keyboard, 0px); width: 100%; max-height: min(74dvh, calc(var(--sm-visible, 100dvh) - 8px)); min-height: min(40dvh, calc(var(--sm-visible, 100dvh) - 8px)); border-radius: 18px 18px 0 0; padding-bottom: env(safe-area-inset-bottom); animation: sm-rise var(--sm-ease); }
+  :where(.smarts) .panel::before { content: ''; width: 36px; height: 5px; border-radius: 3px; background: var(--sm-text-3); margin: 7px auto 0; opacity: 0.6; flex: none; }
+  :where(.smarts) .oldbar { width: calc(100% - 20px); padding-left: 14px; } :where(.smarts) .oldbar span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  :where(.smarts) .thread textarea { font-size: 16px; }
+}
+@keyframes sm-rise { from { transform: translateY(100%); } }
+@keyframes sm-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { :where(.smarts) *, :where(.smarts) *::before { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-transparency: reduce) { :where(.smarts) :is(.docbar, .menu, .panel) { background: var(--sm-bg-raised) !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; } }

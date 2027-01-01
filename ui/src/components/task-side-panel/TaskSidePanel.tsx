@@ -123,6 +123,7 @@ import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { TaskWorkspaceFilePanel } from "./TaskWorkspaceFilePanel";
 import { TaskRecordPanel } from "./TaskRecordPanel";
 import { TaskSkillPanel } from "./TaskSkillPanel";
+import { SmartInPanel, useSmartOfTab } from "@/features/smarts";
 
 export interface TaskSidePanelProps {
   issue: Issue;
@@ -502,6 +503,11 @@ function TaskSidePanelForScope({
   }, [openBrowserId, controller.activeTabId, onBrowserOpened, accountScope, issue.companyId, issue.id, fileTabsEnabled]);
   const activeTab = controller.tabs.find((tab) => tab.id === controller.activeTabId) ?? null;
   const activeKind = activeTab?.payload.kind;
+  const documentTab = activeTab?.payload.kind === "issue-document" ? activeTab.payload : null;
+  const smart = useSmartOfTab(
+    documentTab && { issueId: documentTab.documentIssueId ?? issue.id, documentKey: documentTab.documentKey, revisionId: documentTab.revisionId },
+    documentTab && (!documentTab.documentIssueId || documentTab.documentIssueId === issue.id) ? documents.find((document) => document.key === documentTab.documentKey) : undefined,
+  );
   const activePluginPanelId = activeKind === "plugin-panel" ? activeTab?.id ?? null : null;
   const mountedPluginPanelId = visible ? activePluginPanelId : null;
   useLayoutEffect(() => {
@@ -1066,6 +1072,11 @@ function TaskSidePanelForScope({
       controller.openTab(taskPanelAttachmentTab(id, title));
       if (viewer.state || viewer.browse) viewer.close();
     }}><IssuePropertiesArtifactsTab issue={issue} documentEditor={documentEditor ?? {}} onOpenDocument={openDocument} uploadState={artifactUploads} /></TextAttachmentContext.Provider>;
+  } else if (smart) {
+    const tabId = activeTab.id;
+    content = <SmartInPanel key={smart.id} id={smart.id} mobile={mobile}
+      onClose={() => { closeTab(tabId); if (mobile) onRequestClose?.(); }}
+      onTitle={(title) => { if (title && title !== activeTab.label) controller.updateTab(tabId, { label: title }); }} />;
   } else if (activeTab.payload.kind === "issue-document") {
     const { documentKey, revisionId, documentIssueId } = activeTab.payload;
     const sourceTask = documentIssueId ?? issue.identifier ?? issue.id;
@@ -1135,7 +1146,7 @@ function TaskSidePanelForScope({
     );
   }
 
-  const contentMode = activeTab?.contentMode ?? "full-bleed";
+  const contentMode = smart ? "full-bleed" : activeTab?.contentMode ?? "full-bleed";
   const header = <>{tabStrip}{hasArtifactUploadSlot ? (
     // Keep the header footprint stable when selection changes. Hidden controls
     // retain their space but cannot receive focus or open the file picker.
