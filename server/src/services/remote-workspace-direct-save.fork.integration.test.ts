@@ -481,7 +481,7 @@ describe.skipIf(process.platform !== "linux")("large folders go from the agent's
     const processes: string[] = [];
     const look = async () => { for (const pid of (await fs.readdir("/proc")).filter(name => /^\d+$/.test(name)))
       processes.push(await fs.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => ""), pid === String(process.pid) ? "" : await fs.readFile(`/proc/${pid}/environ`, "utf8").catch(() => "")); };
-    store.onUpload(async () => { await look(); return "pass"; });
+    store.onUpload(async (): Promise<OnTheWay> => { await look(); return "pass"; });
     await run.save({ boundary: "works" });
     await fs.writeFile(path.join(run.root, "code.txt"), "one more turn\n");
     // Once refused by the store, once cut: both failures have a text of their own.
