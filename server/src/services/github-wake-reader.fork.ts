@@ -7,13 +7,19 @@ import { createConcurrencyLimiter } from "./attention-summary-enrichment.js";
 import { providerRetryAt } from "./provider-retry-after.js";
 import { mapWithConcurrency } from "./tool-access/github-access-discovery.js";
 import { secretService } from "./secrets.js";
+import { checkVersions, RetryVersion, UnavailableVersion } from "./running-github.fork.js";
+import { versionAnswer, type Fleet, type VersionAnswer, type VersionState } from "./running-versions.fork.js";
 import type { Watch } from "./github-wake-name.fork.js";
 
 type Principal = Pick<typeof issues.$inferSelect, "companyId" | "assigneeAgentId" | "responsibleUserId" | "id">;
-export type GitHubWait = { issue: Principal; watch: Watch; booking: string; started?: boolean; seen?: boolean; missingTooLong?: boolean };
+export type GitHubWait = {
+  version?: { fleet: Fleet; previous?: VersionState; initial: boolean };
+  issue: Principal; watch: Watch; booking: string; started?: boolean; seen?: boolean; missingTooLong?: boolean };
 type Login = { token: string; grantId: string; repository: string; connectionId: string; budget: string };
 export type Observation =
-  | { kind: "merged" | "closed" | "open" | "absent" | "running" | "unreadable" }
+  | VersionAnswer
+  | { kind: "merged" | "closed" | "open" | "absent" | "running" }
+  | { kind: "unreadable"; reason?: string }
   | { kind: "done"; conclusion: string }
   | { kind: "retry"; after?: number };
 const retry = { kind: "retry" } as const;
@@ -21,6 +27,7 @@ const unreadable = { kind: "unreadable" } as const;
 
 export function eventLine({ watch, missingTooLong }: GitHubWait, observation: Observation) {
   if (observation.kind === "merged" || observation.kind === "closed") return `${watch.name} was ${observation.kind}`;
+  if (observation.kind === "version") return observation.message ?? null;
   const label = `${watch.check} on ${watch.sha?.slice(0, 7)}`;
   if (observation.kind === "done") return `${label} is done: ${observation.conclusion}`;
   if (observation.kind === "absent" && missingTooLong) return `GitHub doesn't show ${label} after 30 minutes`;
@@ -198,6 +205,22 @@ async function paused(db: Db, companyId: string, counterKey: string, now: number
   return rows.length > 0;
 }
 
+async function recordReserve(db: Db, companyId: string, counterKey: string, response: Response, now: number) {
+  const remaining = response.headers.get("x-ratelimit-remaining");
+  const after = remaining !== null && Number(remaining) < 3_000
+    ? Number(response.headers.get("x-ratelimit-reset")) * 1000 : 0;
+  if (after > now && after - now <= 86_400_000) {
+    await db.insert(counters).values({
+      companyId, counterKey, windowStartAt: new Date(now), windowMs: after - now,
+      limit: 1, count: 1, resetAt: new Date(after),
+    }).onConflictDoUpdate({
+      target: [counters.companyId, counters.counterKey, counters.windowStartAt],
+      set: { resetAt: sql`greatest(${counters.resetAt}, excluded.reset_at)` },
+    });
+  }
+  return after;
+}
+
 async function readCommit(db: Db, q: Question, endpoint: "check-runs" | "status",
   signal: AbortSignal, now: number): Promise<CommitResult> {
   const { login, waits, watch, key } = q;
@@ -216,18 +239,7 @@ async function readCommit(db: Db, q: Question, endpoint: "check-runs" | "status"
     headers: { authorization: `Bearer ${login.token}`, accept: "application/vnd.github+json",
       ...(previous ? { "If-None-Match": previous.etag } : {}) },
   });
-  const remaining = response.headers.get("x-ratelimit-remaining");
-  const after = remaining !== null && Number(remaining) < 3_000
-    ? Number(response.headers.get("x-ratelimit-reset")) * 1000 : 0;
-  if (after > now && after - now <= 86_400_000) {
-    await db.insert(counters).values({
-      companyId, counterKey, windowStartAt: new Date(now), windowMs: after - now,
-      limit: 1, count: 1, resetAt: new Date(after),
-    }).onConflictDoUpdate({
-      target: [counters.companyId, counters.counterKey, counters.windowStartAt],
-      set: { resetAt: sql`greatest(${counters.resetAt}, excluded.reset_at)` },
-    });
-  }
+  const after = await recordReserve(db, companyId, counterKey, response, now);
   if (response.status === 304) return previous?.answer ?? retry;
   if (!response.ok) {
     await response.body?.cancel();
@@ -263,6 +275,46 @@ async function request<T>(outer: AbortSignal, run: (signal: AbortSignal) => Prom
   });
 }
 
+async function readVersion(db: Db, q: Question, signal: AbortSignal, now: number): Promise<Observation> {
+  const { login, watch } = q;
+  const wait = q.waits[0]!;
+  const { companyId } = wait.issue;
+  const { fleet, previous, initial } = wait.version!;
+  const counterKey = "github-monitor:" + login.budget;
+  const get = (path: string) => request(signal, async s => {
+    if (await admit(() => paused(db, companyId, counterKey, now))) throw new RetryVersion();
+    s.throwIfAborted();
+    const response = await fetch(`https://api.github.com/repos/${login.repository}/${path}`, {
+      method: "GET", redirect: "error", signal: s,
+      headers: { authorization: `Bearer ${login.token}`, accept: "application/vnd.github+json" },
+    });
+    const after = await recordReserve(db, companyId, counterKey, response, now);
+    if (!response.ok) {
+      await response.body?.cancel();
+      const retryAt = providerRetryAt(response.headers.get("retry-after"), now);
+      if (retryAt || after > now || response.status === 429 || response.status >= 500) {
+        throw new RetryVersion(retryAt ?? (after > now ? after : undefined));
+      }
+      throw new UnavailableVersion();
+    }
+    return response.json();
+  });
+  try {
+    wait.started = true;
+    const scope = JSON.stringify([companyId, login.connectionId, login.grantId, login.repository]);
+    const state = await checkVersions(db, watch, fleet, previous, scope, get);
+    signal.throwIfAborted();
+    const result = versionAnswer(watch, fleet, state, now, initial);
+    // The individual commit pairs stay immutable, but an open pull can
+    // acquire new commits before the next rollout or the delayed wake.
+    if (state.open) { delete state.open; delete state.contains; }
+    return result;
+  } catch (error) {
+    if (error instanceof UnavailableVersion) return { kind: "unreadable", reason: error.message };
+    return { kind: "retry", after: error instanceof RetryVersion ? error.after : undefined };
+  }
+}
+
 function principalKey({ issue, watch }: GitHubWait) {
   return JSON.stringify([issue.companyId, issue.assigneeAgentId, issue.responsibleUserId, watch.repository]);
 }
@@ -294,7 +346,7 @@ export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, sig
         const write = (tails.get(wait.booking) ?? Promise.resolve()).then(async () => {
           // Recheck before sharing a result or recording a first sighting.
           // Unchanged polls have no effect and need no second login lookup.
-          if (eventLine(wait, answer) || (answer.kind === "running" && !wait.seen)) {
+          if (answer.kind === "version" || (answer.kind === "unreadable" && answer.reason) || eventLine(wait, answer) || (answer.kind === "running" && !wait.seen)) {
             const key = principalKey(wait);
             if (!verified.has(key)) verified.set(key, verify(() => authorized(db, wait.issue, question.login)));
             if (!await verified.get(key)) return deliver(wait, unreadable);
@@ -324,7 +376,8 @@ export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, sig
       const login = logins[i]!;
       if ("kind" in login) { await deliver(wait, login); continue; }
       const { watch } = wait;
-      const key = JSON.stringify([login.grantId, login.repository, watch.number, watch.sha, watch.check]);
+      const key = wait.version ? JSON.stringify([wait.booking, watch.name])
+        : JSON.stringify([login.grantId, login.repository, watch.number, watch.sha, watch.check]);
       const q = groups.get(key) ?? { login, watch, key, waits: [] as GitHubWait[] };
       q.waits.push(wait);
       groups.set(key, q);
@@ -332,7 +385,7 @@ export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, sig
     return [...groups.values()];
   }
 
-  const pulls = await questions(waits.filter(w => w.watch.number));
+  const pulls = await questions(waits.filter(w => !w.version && w.watch.number));
   const byLogin = new Map<string, Question[][]>();
   for (const q of pulls) {
     const batches = byLogin.get(q.login.grantId) ?? [];
@@ -352,7 +405,7 @@ export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, sig
     if (results) await report(batch, results);
   });
   // Attach both handlers immediately, even while resolving check logins.
-  const readingChecks = questions(waits.filter(w => !w.watch.number)).then(checks => {
+  const readingChecks = questions(waits.filter(w => !w.version && !w.watch.number)).then(checks => {
     // Share a single conditional read for the commit, not its conclusion.
     // An empty check page (including a validated 304) alone starts the read.
     const pages = new Map<string, Question & { read?: Promise<CommitResult> }>();
@@ -375,5 +428,9 @@ export async function lookAtGitHub(db: Db, waits: GitHubWait[], now: number, sig
       await report([q], [forName(answer, q.watch)]);
     });
   });
-  await Promise.all([readingPulls, readingChecks]);
+  const versions = questions(waits.filter(w => w.version)).then(groups =>
+    mapWithConcurrency(groups, limit, async q => {
+      if (!signal.aborted) await report([q], [await readVersion(db, q, signal, now)]);
+    }));
+  await Promise.all([readingPulls, readingChecks, versions]);
 }

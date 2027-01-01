@@ -15,8 +15,9 @@ const taskName = /^[A-Z][A-Z0-9]*-[1-9]\d*$/i;
 export function parseWakeWhen(name: string) {
   if (taskName.test(name)) return { kind: "task" as const, name: name.toUpperCase() };
   const watch = parseGitHubWatch(name);
+  if (watch?.hours !== undefined) return { kind: "version" as const, name };
   if (watch) return { kind: watch.number ? "pull" as const : "check" as const, name };
-  throw unprocessable("Expected a task number, repository#number or repository@<40-hex commit>:check name in wakeWhen.");
+  throw unprocessable("Expected a task number, repository#number repository@<40-hex commit>:check name or running:<pull or full commit>[+1h..+168h] in wakeWhen.");
 }
 
 function pullOffer(notes: string) {

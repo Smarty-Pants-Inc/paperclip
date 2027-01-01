@@ -4445,7 +4445,7 @@ export class PaperclipRunnerToolAuthority {
       await notifyIssueAttentionRetentionWork(tx, { companyId: this.binding.companyId, issueId: target.id });
       validateMonitorDates(input.monitor);
       const booking = await bookWakeWhen(tx, actor, target.companyId, input.monitor,
-        names => bookGitHubWatches(this.db, target, names, trusted, look?.signal));
+        names => bookGitHubWatches(this.db, target, names, trusted, look?.signal, tx));
       const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
       attachGitHubWatches(target, patch, booking.github ?? null);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);

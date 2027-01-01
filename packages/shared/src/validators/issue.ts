@@ -589,6 +589,13 @@ export const issueExecutionMonitorStateSchema = z.object({
   github: z.object({
     booking: z.string().uuid(), agentId: z.string().uuid(), responsibleUserId: z.string().nullable(),
     bookedAt: z.number(), nextPollAt: z.number(), seen: z.array(z.string()).max(10),
+    versions: z.object({
+      fleet: z.string(), at: z.number().nullable(), claim: z.string().optional(),
+      names: z.record(z.string(), z.object({
+        since: z.number().optional(), retryAt: z.number().optional(), login: z.string().optional(),
+        contains: z.record(z.string(), z.boolean()).optional(),
+      })),
+    }).optional(),
     deferredSince: z.record(z.string(), z.number()).optional(),
     retryAt: z.record(z.string(), z.number()).optional(),
   }).optional(),

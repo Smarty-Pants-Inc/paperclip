@@ -52,7 +52,7 @@ describe("GitHub events on native one-shot monitors", () => {
   }
 
   beforeAll(async () => {
-    database = await startEmbeddedPostgresTestDatabase("monitor-github-", { localOnly: true });
+    database = await startEmbeddedPostgresTestDatabase("monitor-github-", { localOnly: true, trackPlanning: true });
     db = createDb(database.connectionString);
     peer = createDb(database.connectionString);
   }, 90_000);
@@ -72,7 +72,7 @@ describe("GitHub events on native one-shot monitors", () => {
     await db.update(toolConnections).set({ config: {
       sourceTemplateKey: "github", connectionMethodKey: "app-installation",
       methodConfig: { appId: "1234", installationId: installation,
-        repositories: `${owner}/widget`, permissionProfile: "custom",
+        repositories: `${owner}/widget,${owner}/paperclip`, permissionProfile: "custom",
         customPermissions: JSON.stringify({ contents: "read", checks: "read", statuses: "read", pull_requests: "read" }) },
     } }).where(eq(toolConnections.id, connection.id));
     await db.update(connectionGrants).set({
@@ -166,6 +166,298 @@ describe("GitHub events on native one-shot monitors", () => {
     const { pollGitHubWatches } = await import("../github-wake.fork.js");
     return pollGitHubWatches(client, new Date(now + minutes * minute));
   }
+
+  describe("running versions", () => {
+    const named = "a".repeat(40), old = "b".repeat(40), current = "c".repeat(40), later = "d".repeat(40);
+    const wait = "running:" + named, pull = "running:paperclip#7";
+    const clients: ReturnType<typeof createDb>[] = [];
+    let paths: string[], outage: boolean, beforeCompare: (() => Promise<void>) | undefined;
+    const entry = (id: string, message = "Land change", second = "00", parents = 1) => ({
+      sha: id, commit: { message, author: { date: "2026-10-01T00:00:" + second + "Z" } },
+      parents: Array.from({ length: parents }, () => ({ sha: old })),
+    });
+    // One backend per boot, just like a persistent LISTEN. Each key carries
+    // a different word, even for a build made up of five identical words.
+    async function server(version?: string, started = now) {
+      const boot = randomUUID();
+      const client = createDb(database.connectionString, { applicationName: "paperclip:" + boot, maxConnections: 1 });
+      clients.push(client);
+      await client.execute(sql`insert into controller_instances (boot_id, process_space, pid, started_at, lease_expires_at)
+        values (${boot}, 'fixture', 1, ${new Date(started).toISOString()}, now() - interval '1 hour')`);
+      const announce = (commit: string) => client.execute(sql`select pg_advisory_lock_shared(k, v) from
+        (values ${sql.join(commit.match(/.{8}/g)!.map((word, i) => sql`(${0x52554e30 + i}::int, ${parseInt(word, 16) | 0}::int)`), sql`, `)}) pieces(k,v)`);
+      if (version) await announce(version);
+      return { announce, stop: () => client.execute(sql`update controller_instances set stopped_at = now() where boot_id = ${boot}`),
+        die: () => client.$client.end({ timeout: 0 }) };
+    }
+
+    beforeEach(async () => {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+      paths = []; outage = false; beforeCompare = undefined;
+      const original = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+        const url = new URL(input);
+        if (!url.pathname.startsWith("/repos/acme/paperclip/")) return original(input, init);
+        const path = url.pathname.slice("/repos/acme/paperclip/".length);
+        paths.push(path + url.search);
+        if (url.origin !== "https://api.github.com" || init.method !== "GET"
+          || new Headers(init.headers).get("authorization") !== "Bearer fixture-acme") return new Response(null, { status: 403 });
+        if (outage) return new Response(null, { status: 503 });
+        if (path === "pulls/8") return Response.json({ state: "closed", merged: false });
+        if (path === "pulls/7") return Response.json({ state: "closed", merged: true, merge_commit_sha: sha, commits: 3 });
+        if (path === "pulls/7/commits" && url.searchParams.get("per_page") === "100") {
+          return Response.json([entry(named), entry("e".repeat(40), "Merge", "00", 2), entry("f".repeat(40), "Finish")]);
+        }
+        if (/^commits\/1{36}[0-9a-f]{4}$/.test(path)) return Response.json(entry(path.slice(8), path));
+        if (path === "commits/" + named) return Response.json(entry(named, "Land change\n\nbody"));
+        if (path.startsWith("compare/") && !path.includes("0".repeat(40))) {
+          const [base, head] = path.slice(8).split("...");
+          const hook = beforeCompare; beforeCompare = undefined;
+          await hook?.();
+          return Response.json({ status: head === later || (head === current && base === "f".repeat(40)) ? "ahead" : "diverged",
+            ...(url.searchParams.get("page") === "2" ? {} : { files: [{}] }) });
+        }
+        if (path === "commits" && url.searchParams.get("per_page") === "100") {
+          const page = Number(url.searchParams.get("page"));
+          if (page === 1) return Response.json(url.searchParams.has("since") ? [] : Array(100).fill(entry(sha, "Unrelated")));
+          if (page === 2) return Response.json([entry(later, "Land change", url.searchParams.get("sha") === old ? "01" : "00"),
+            entry(sha, "Land changes")]);
+        }
+        return new Response(null, { status: 404 });
+      });
+    });
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      for (const client of clients.splice(0)) await client.$client.end({ timeout: 0 });
+    });
+
+    it("sleeps between rollouts, shares history, counts draining and unknown boots and rings once after a hard stop", async () => {
+      const { nextGitHubLookAt } = await import("../github-wake.fork.js");
+      await db.update(issues).set({ monitorNextCheckAt: null });
+      const draining = await server(old);
+      const w = await waiter();
+      expect(JSON.stringify(await w.book([wait, pull]))).toContain("Not in the version that runs now (bbbbbbb)");
+      await w.release();
+      expect(await nextGitHubLookAt(db)).toBeNull();
+      const legacy = await server();
+      await Promise.all(Array.from({ length: 8 }, () => server(current)));
+      await Promise.all([tick(1), tick(1, peer)]);
+      expect(event(await w.read())).toBeUndefined();
+      expect(await nextGitHubLookAt(db, now + minute)).toBe(now + 11 * minute);
+      await draining.stop();
+      await tick(2);
+      expect(event(await w.read())).toBeUndefined();
+      await legacy.die();
+      await Promise.all([tick(12), tick(12, peer)]);
+      expect(event(await w.read())).toMatch(/is running on all 8 servers since .* UTC \(version ccccccc\)/);
+      expect(paths.filter(p => p.startsWith("commits?"))).toHaveLength(4);
+      const compares = paths.filter(p => p.startsWith("compare/"));
+      expect(compares.every(p => p.endsWith("?per_page=1&page=2"))).toBe(true);
+      expect(new Set(compares).size).toBe(compares.length);
+      expect(compares.some(p => p.startsWith("compare/" + "e".repeat(40)))).toBe(false);
+      expect(await nextGitHubLookAt(db)).toBeNull();
+    }, 30_000);
+
+    it("uses direct merge ancestry or all non-merges; omits satisfied names and leaves bad references date-only", async () => {
+      const c = await server(current, now - 25 * 60 * minute);
+      const w = await waiter();
+      for (const bad of [wait + "+0h", wait + "+169h", pull + "+1.5h", "running:123", "running:paperclip#0"]) {
+        await expect(w.book([bad])).rejects.toThrow();
+      }
+      expect(JSON.stringify(await w.book([pull, wait + "+24h"]))).toContain("Nothing was booked");
+      expect((await w.read()).monitorNextCheckAt).toBeNull();
+      for (const ref of ["running:paperclip#8", "running:" + "0".repeat(40), "running:private/widget#3"]) {
+        expect(JSON.stringify(await w.book([ref]))).toMatch(/only the date/i);
+        expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+      }
+      await c.stop(); await server(later);
+      expect(JSON.stringify(await w.book(["running:acme/paperclip#7", "widget#1"]))).toContain("running on all");
+      expect((await w.read()).executionPolicy?.monitor).toMatchObject({ wakeWhen: ["widget#1"] });
+      pulls.set(1, "MERGED"); await w.release(); await tick();
+      expect(event(await w.read())).toBe("widget#1 was merged");
+    });
+
+    it("keeps the hour across a starting server and a later build", async () => {
+      await server(current);
+      const w = await waiter(), second = await waiter();
+      await w.book([wait + "+1h"]); await w.release();
+      await second.book([pull + "+1h"]); await second.release();
+      const joining = await server(undefined, now + 59 * minute);
+      await tick(60);
+      expect(event(await w.read())).toBeUndefined();
+      await joining.announce(later); await tick(61);
+      expect(event(await w.read())).toContain("is running on all 2 servers");
+      expect(event(await second.read())).toContain("paperclip#7 is running on all");
+    });
+
+    it("takes back a delayed wake and does not count the time before rollback", async () => {
+      await server(current);
+      const w = await waiter();
+      await w.book([wait + "+1h"]); await w.release();
+      const rollback = await server(old);
+      await tick(10);
+      await rollback.stop(); await tick(15);
+      await tick(61);
+      expect(event(await w.read())).toBeUndefined();
+      await tick(75, peer);
+      expect(event(await w.read())).toContain("is running on all 1 server");
+    });
+
+    it("does not ring on stale GitHub answers or lost access and retries a transient error", async () => {
+      const first = await server(old);
+      const w = await waiter();
+      await w.book([wait]); await w.release();
+      await first.stop(); await server(later);
+      outage = true; await tick(2);
+      expect(event(await w.read())).toBeUndefined();
+      outage = false;
+      let rollback!: Awaited<ReturnType<typeof server>>;
+      beforeCompare = async () => { rollback = await server(old); };
+      await tick(4);
+      expect(rollback).toBeDefined();
+      expect(event(await w.read())).toBeUndefined();
+      await tick(6); await rollback.die();
+      await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, connectionId));
+      await tick(8);
+      expect(event(await w.read())).toBeUndefined();
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+    });
+
+    it("reads one history for 200 distinct bookings and leaves the unchanged server asleep for an hour", async () => {
+      await db.update(issues).set({ monitorNextCheckAt: null });
+      const first = await server(old);
+      const ids: string[] = [];
+      for (let i = 0; i < 200; i++) {
+        const w = await waiter();
+        await w.book(["running:" + "1".repeat(36) + i.toString(16).padStart(4, "0")]);
+        await w.release();
+        ids.push(w.issueId);
+      }
+      const booking = paths.length;
+      paths.length = 0;
+      const loginCalls = calls;
+      await first.stop(); await server(current);
+      await tick(1, peer);
+      const waiting = await db.select().from(issues).where(inArray(issues.id, ids));
+      expect(waiting.filter(event)).toHaveLength(0);
+      const compare = paths.filter(p => p.startsWith("compare/")).length;
+      const history = paths.filter(p => p.startsWith("commits?")).length;
+      expect([compare, history]).toEqual([200, 2]);
+      const wire = paths.length;
+      const errors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => errors.push(err) });
+      try {
+        await registerGitHubWatches(db, coordinator, () => true).ready;
+        expect(coordinator.nextWakeAt()).toBeNull();
+        await db.execute(sql`create extension if not exists pg_stat_statements`);
+        await db.execute(sql`select pg_stat_statements_reset()`);
+        vi.useFakeTimers({ now, toFake: ["Date", "setTimeout", "clearTimeout"] });
+        await vi.advanceTimersByTimeAsync(60 * minute);
+        vi.useRealTimers();
+        const [total] = await db.execute<{ n: number }>(sql`select coalesce(sum(calls),0)::int n from pg_stat_statements
+          where dbid = (select oid from pg_database where datname = current_database())
+            and (query like '%monitor_next_check_at%' or query like '%pg_stat_activity%' or query like '%github-monitor-look%')`);
+        expect(total?.n).toBe(0);
+        expect(errors).toEqual([]);
+        expect(paths.length).toBe(wire);
+        console.info("Version monitors: 200 timers", { booking, newBuild: wire, compare, history, login: calls - loginCalls, idle: total?.n });
+      } finally { await coordinator.stop(); }
+    }, 90_000);
+
+    it("keeps the date if another boot appears during the booking answer", async () => {
+      await server(later);
+      const w = await waiter();
+      beforeCompare = async () => { await server(old); };
+      const result = await w.book([wait]);
+      expect(JSON.stringify(result)).not.toContain("Nothing was booked");
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+    });
+
+    it("does not use the merge title or a partial set of a pull's commits", async () => {
+      await server("2".repeat(40));
+      const w = await waiter();
+      // The first commit is present by title and author second. The second
+      // non-merge isn't, even though the merge itself has the first title.
+      const receipt = await w.book([pull, wait]);
+      expect(JSON.stringify(receipt)).toContain("Not in the version");
+      expect((await w.read()).executionPolicy?.monitor).toMatchObject({ wakeWhen: [pull] });
+      expect(paths.some(p => p.startsWith("compare/" + "f".repeat(40)))).toBe(true);
+    });
+
+    it("checks the grant again after the answer and never spends a revoked booking", async () => {
+      const first = await server(old);
+      const w = await waiter();
+      await w.book([wait]); await w.release();
+      beforeCompare = async () => {
+        await peer.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.connectionId, connectionId));
+      };
+      await first.stop(); await server(current); await tick();
+      expect(beforeCompare).toBeUndefined();
+      expect(event(await w.read())).toBeUndefined();
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+    });
+
+    it("announces on the real listener, including after its backend is replaced", async () => {
+      const { setDatabaseConnectionFence, parseDirectDatabaseEndpoints } = await import("@paperclipai/db");
+      const { startCrossProcessWork } = await import("../cross-process-work.js");
+      const { readFleet } = await import("../running-versions.fork.js");
+      const boot = randomUUID(), url = database.connectionString;
+      const tag = "paperclip:" + boot;
+      const build = "80000000ffffffff0000000100000000fffffffe";
+      setDatabaseConnectionFence({ bootId: boot, buildCommit: build,
+        directEndpoints: parseDirectDatabaseEndpoints(new URL(url).host) });
+      const owner = createDb(url);
+      let stop: (() => Promise<void>) | undefined;
+      const announced = async () => {
+        const [lock] = await db.execute<{ pid: number }>(sql`select a.pid from pg_stat_activity a join pg_locks l using (pid)
+          where a.application_name = ${tag} and l.locktype = 'advisory' and l.classid = ${0x52554e30}
+            and a.query ilike 'listen %'`);
+        return lock?.pid;
+      };
+      try {
+        stop = await startCrossProcessWork(owner, url);
+        const pid = await announced();
+        expect(pid).toBeTruthy();
+        expect((await readFleet(db)).builds).toEqual([build]);
+        await db.execute(sql`select pg_terminate_backend(${pid!})`);
+        await expect.poll(async () => {
+          const next = await announced();
+          return !!next && next !== pid;
+        }, { timeout: 10_000 }).toBe(true);
+        expect((await readFleet(db)).builds).toEqual([build]);
+      } finally {
+        setDatabaseConnectionFence(null);
+        await stop?.();
+        await owner.$client.end({ timeout: 1 });
+      }
+    }, 20_000);
+
+    it("uses the local build without cross-process work and leaves an unknown GitHub revision date-only", async () => {
+      vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "false");
+      vi.stubEnv("PAPERCLIP_BUILD_COMMIT", current);
+      const w = await waiter();
+      expect(JSON.stringify(await w.book([wait]))).toContain("Nothing was booked");
+      vi.stubEnv("PAPERCLIP_BUILD_COMMIT", "0".repeat(40));
+      expect(JSON.stringify(await w.book([wait]))).toMatch(/only the date/i);
+      expect((await w.read()).monitorNextCheckAt).toEqual(w.date);
+    });
+
+    it("keeps a paused, held, closed or handed-over timer out of a rollout", async () => {
+      const first = await server(old);
+      const jobs = await Promise.all(Array.from({ length: 4 }, () => waiter()));
+      for (const w of jobs) { await w.book([wait]); await w.release(); }
+      await db.insert(issueTreeHolds).values({ companyId, rootIssueId: jobs[0]!.issueId, mode: "pause", status: "active" });
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, jobs[1]!.issueId));
+      await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, jobs[2]!.issueId));
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+      await first.stop(); await server(current); await tick(2);
+      for (const w of jobs) expect(event(await w.read())).toBeUndefined();
+      await db.update(agents).set({ status: "active" }).where(eq(agents.id, agentId));
+      await tick(4);
+      for (const w of jobs.slice(0, 3)) expect(event(await w.read())).toBeUndefined();
+      expect(event(await jobs[3]!.read())).toContain("is running");
+    });
+  });
 
   describe("the queue after a GitHub check", () => {
     let worker: Awaited<ReturnType<typeof startMonitorWorker>>;

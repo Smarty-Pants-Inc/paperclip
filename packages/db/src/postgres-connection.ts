@@ -16,6 +16,7 @@ export type DirectDatabaseEndpoint = { host: string; port: number; database: str
  */
 export type DatabaseConnectionFence = {
   bootId: string;
+  buildCommit?: string | null;
   directEndpoints: readonly DirectDatabaseEndpoint[];
   onRefused?: (error: unknown) => void;
 };
@@ -70,9 +71,18 @@ function sqlLiteral(value: string): string {
  * decided to fence ("closing") or fenced. A session admitted before that decision
  * committed already exists, so the fencing server ends it; a later one is refused.
  */
-export function databaseConnectionAdmission(fence: DatabaseConnectionFence) {
+export function databaseConnectionAdmission(fence: DatabaseConnectionFence, announce = false) {
   if (!UUID.test(fence.bootId)) throw new Error("A database connection fence needs the boot's canonical id");
   const tag = sqlLiteral(controllerBootApplicationName(fence.bootId));
+  // postgres.js LISTEN uses a private physical connection, not the query
+  // pool. Admission runs on that connection, including on every reconnect.
+  // Keep the exact fencing tag; share five disjoint 32-bit lock namespaces
+  // ("RUN0".."RUN4") with every other listener of the same version.
+  const commit = announce && fence.buildCommit;
+  const locks = commit && /^[0-9a-f]{40}$/.test(commit)
+    ? commit.match(/.{8}/g)!.map((word, i) =>
+      `perform pg_advisory_lock_shared(${0x52554e30 + i}, (${parseInt(word, 16) | 0})::integer);`).join("\n  ")
+    : "";
   return {
     queries(backendPid: unknown): string[] {
       if (typeof backendPid !== "number" || !Number.isSafeInteger(backendPid) || backendPid <= 0) {
@@ -91,6 +101,7 @@ export function databaseConnectionAdmission(fence: DatabaseConnectionFence) {
       raise exception using errcode = '${DATABASE_CONNECTION_FENCED}', message = 'Paperclip connection admission: another server fenced this server boot';
     end if;
   end if;
+  ${locks}
 end $admit$`];
     },
     onrefused: fence.onRefused,
@@ -113,7 +124,8 @@ function connectFenced(connectionString: string, options: Record<string, unknown
     ...options,
     connection: { ...(options.connection as Record<string, unknown> | undefined),
       application_name: controllerBootApplicationName(fence.bootId) },
-    admission: databaseConnectionAdmission(fence),
+    admission: databaseConnectionAdmission(fence,
+      (options.connection as { application_name?: string } | undefined)?.application_name === "paperclip-cross-process-work"),
   };
   const client = postgres(url.toString(), driverOptions);
   const unlisted = client.options.host

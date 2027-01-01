@@ -3,6 +3,7 @@ import {
   DATABASE_WORK_CHANNEL,
   batchDatabaseWorkOnCommit,
   publishDatabaseWorkBatch,
+  publishDatabaseWorkHint,
   enableRegisteredDatabaseWorkNotifications,
   receiveDatabaseWorkNotification,
   reconcileDatabaseWorkNotifications,
@@ -11,6 +12,7 @@ import {
   shareDatabaseWorkSignals,
 } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { ephemeralServerEnabled } from "./ephemeral-server-mode.js";
 import { RUN_START_HANDOVER_RENEW_MS, readRunControllerReadiness, subscribeRunControllerReadiness } from "./run-start-handover.js";
 
@@ -99,17 +101,24 @@ export async function startCrossProcessWork(db: Db, directDatabaseUrl: string, p
     connectTimeoutSeconds: 5,
     applicationName: "paperclip-cross-process-work",
   }).$client;
+  // Keep publishing through the stop record, after the worker coordinator
+  // itself has already shut down.
+  const unregister = registerCrossProcessWorkTopic(db, DELIVERY_QUEUES.githubMonitors, { roles: ["controller"] });
   let hints: ReturnType<typeof hintsAfterCommit> | undefined;
   async function stop() {
     try {
       // The hints of finished transactions go out first; a database that doesn't answer holds nobody up.
       await Promise.race([hints?.stop(), new Promise(resolve => setTimeout(resolve, 1_000).unref())]);
       await client.end({ timeout: 1 });
-    } finally { disable(); }
+    } finally { unregister(); disable(); }
   }
   try {
     await client.listen(DATABASE_WORK_CHANNEL, payload => receiveDatabaseWorkNotification(db, payload),
-      () => reconcileDatabaseWorkNotifications(db));
+      () => {
+        reconcileDatabaseWorkNotifications(db);
+        void publishDatabaseWorkHint(db, DELIVERY_QUEUES.githubMonitors)
+          .catch(() => logger.warn("Could not announce a server to version monitors"));
+      });
     if (process.env.PAPERCLIP_NOTIFY_AFTER_COMMIT === "1" && processMayOwnRuns()) hints = hintsAfterCommit(db, client);
     return stop;
   } catch (error) {
