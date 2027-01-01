@@ -410,11 +410,16 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
 
     // Reading the wakes first is only an order of work: the same statement on the table itself returns the same rows.
     for (const [name, statement] of Object.entries(statements)) {
-      const direct = statement.sql.replace(/\(\s*select \* from "chat_actions"[\s\S]*? offset 0\) "chat_actions"/, '"chat_actions"');
+      // The candidate IDs feed a materialized read now. Bypass that read
+      // for the control, leaving the outer eligibility predicates intact.
+      const direct = statement.sql.replace(
+        /\(\s*with settled_wakes as materialized \([\s\S]*?\) select \* from settled_wakes\) "chat_actions"/,
+        '"chat_actions"',
+      );
       expect.soft(direct, name).not.toBe(statement.sql);
       const rows = async (text: string) => db.$client.begin(async (tx) => {
         await tx.unsafe("set local enable_nestloop = off");
-        // The narrower inner read repeats the company, so its parameters are written out.
+        // The captured query uses positional parameters; compare both reads with the same values.
         const written = text.replace(/\$(\d+)/g, (_match, position) => literal(statement.params[Number(position) - 1]));
         return (await tx.unsafe(written)).map((row) => JSON.stringify(row)).sort();
       });
