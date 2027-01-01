@@ -342,7 +342,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       return typeof value === "function" ? value.bind(target) : value;
     } });
     const run = await task({ db });
-    const held = [acquireRunnerApiResponseSlot(run.fixture.companyId), acquireRunnerApiResponseSlot(run.fixture.companyId)];
+    const held = Array.from({ length: SAVING }, () => acquireRunnerApiResponseSlot(run.fixture.companyId));
     try {
       const answers = turn(run, [{ tool: run.read, bytes: 314_000, n: 0 }]);
       await vi.waitFor(() => expect(ran).toHaveLength(1), { timeout: ANSWER_DEADLINE_MS });
@@ -500,7 +500,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       } finally { if (how !== "stopped by a person") await moveTo(companyId); }
     });
     const unsaved = answers!.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
-    expect(unsaved).toHaveLength(waiting);
+    // Those that waited, and those whose uploads were under way: on this line they end with the run too.
+    expect(unsaved).toHaveLength(6);
     for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
     expect(otherAnswers!.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true, true, true, true]);
     expect(store.uploads).toHaveLength(12 - waiting);

@@ -180,7 +180,7 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   Promise<Pick<LastSavedTurnPin, "savedRunId" | "missingRunIds" | "openingRunIds" | "rememberedRunIds" | "answers" | "retry"> & { from: "store" | "server" } | null> {
   const runs = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt, heardNothing, fellBeforeTurn, status: heartbeatRuns.status, runtimeMode: heartbeatRuns.runtimeMode, profile: heartbeatRuns.runnerProfileJson, runnerInstanceId: heartbeatRuns.runnerInstanceId,
     phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner,
-    recoveryState: nativeRunFinalizations.recoveryState, journal: nativeRunnerCheckpoints.part, save: nativeHarnessBackups.status })
+    recoveryState: nativeRunFinalizations.recoveryState, journal: nativeRunnerCheckpoints.part, save: nativeHarnessBackups.status, manifest: nativeHarnessBackups.manifestSha256, scope: nativeHarnessBackups.scopeDigest })
     .from(heartbeatRuns)
     .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
     .leftJoin(nativeRunnerCheckpoints, and(eq(nativeRunnerCheckpoints.runId, heartbeatRuns.id), eq(nativeRunnerCheckpoints.companyId, heartbeatRuns.companyId),
@@ -199,13 +199,29 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
   // A start that went back behind this turn and fell while it opened the conversation. Its save holds the conversation as it was, beside the
   // state of its own Runner, and native-controller-recovery.ts opens the two together. The turn to go on from stays the one that it had chosen.
   const opening = session.cut && at >= 0 && at < earlier.indexOf(newest) && !earlier[at]!.heardNothing ? earlier[at]! : undefined;
+  let replaced: string | undefined;
   if (opening) {
     const pin = record(opening.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin | undefined, original = earlier.findIndex(run => run.id === pin?.savedRunId);
     if (pin?.lostRunId !== newest.id || !opensTheSaveInstead(pin) || original <= earlier.indexOf(newest)
-      || !await runFellOpeningConversation(db, { companyId: session.companyId, runId: opening.id })
-      || !await savedFallenStart(db, { companyId: session.companyId, issueId: session.issueId, agentId: session.agentId, normalizedSessionId: session.sessionId,
+      || !await runFellOpeningConversation(db, { companyId: session.companyId, runId: opening.id })) return null;
+    // An earlier version of the server put that start's save in front of the good one. While the good one is still there, it is opened, with its
+    // own journal. Only the save right before it in this scope counts.
+    const [prior, other] = await db.select({ runId: nativeHarnessBackups.runId, manifest: nativeHarnessBackups.manifestSha256, at: nativeHarnessBackups.updatedAt })
+      .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, session.companyId), eq(nativeHarnessBackups.issueId, session.issueId),
+        eq(nativeHarnessBackups.scopeDigest, opening.scope ?? ""), eq(nativeHarnessBackups.status, "superseded")))
+      .orderBy(desc(nativeHarnessBackups.updatedAt)).limit(2);
+    if (prior?.runId === pin.savedRunId && other?.at.getTime() !== prior.at.getTime()) replaced = prior.manifest;
+    else if (!await savedFallenStart(db, { companyId: session.companyId, issueId: session.issueId, agentId: session.agentId, normalizedSessionId: session.sessionId,
         goodRunId: earlier[original]!.id, runnerInstanceId: earlier[original]!.runnerInstanceId })) return null;
     at = original;
+  }
+  // A start that went back and fell leaves the save alone, so the save is still the one it had chosen. The next start opens exactly that one.
+  // One that a person stopped left it alone as well: it is passed over, and the conversation goes on.
+  const fell = session.cut && !opening && at > earlier.indexOf(newest) ? earlier.slice(0, earlier.indexOf(newest)).find(run => !run.heardNothing && run.status !== "cancelled"
+    && record(record(run.profile)[LAST_SAVED_TURN_KEY]).lostRunId === newest.id) : undefined;
+  if (fell) {
+    const pin = record(fell.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin;
+    if (!fell.fellBeforeTurn || !opensTheSaveInstead(pin) || !pin.missingRunIds.includes(newest.id) || earlier[at]!.id !== pin.savedRunId) return null;
   }
   const saved = earlier[at];
   // A start that went back and was refused saves the place that it went back to. What was missing there still is.
@@ -226,12 +242,12 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
     logger.info({ runId: session.currentRunId, lostRunId: newest.id, savedRunId: saved.id }, "a conversation can't go back to its last saved turn: its history store is ahead of it");
     return null;
   }
-  // Only what is fetched back from the history store asks which of them were mere openings (history-from-store.fork.ts).
-  const openings = session.cut && process.env.PAPERCLIP_PI_HISTORY_FROM_STORE === "1" ? missing.filter(run => run !== newest && run.fellBeforeTurn).map(run => run.id) : [];
+  // A mere opening is passed over like the others, but it is no turn that anybody misses.
+  const openings = session.cut ? missing.filter(run => run !== newest && run.fellBeforeTurn).map(run => run.id) : [];
   // A start that failed before it had a turn, or before the agent heard anything, is one of the runs, not one of the answers.
   return { savedRunId: saved.id, missingRunIds: [...missing.map(run => run.id).filter(id => !openings.includes(id)), ...remembered], ...(openings.length ? { openingRunIds: openings } : {}), ...(remembered.length ? { rememberedRunIds: remembered } : {}),
     answers: missing.filter(run => run.resultId && !run.heardNothing && !(session.failed && run === newest)).length,
-    ...(opening ? { retry: { failedRunId: opening.id } } : {}), from: opening || saved.save !== null ? "store" : "server" };
+    ...(opening ? { retry: { failedRunId: opening.id, ...(replaced ? { manifestSha256: replaced } : {}) } } : fell ? { retry: { failedRunId: fell.id, ...(saved.manifest ? { manifestSha256: saved.manifest } : {}) } } : {}), from: opening || saved.save !== null ? "store" : "server" };
 }
 
 /**
