@@ -882,6 +882,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const shouldQuarantineWorkspaceForRetry =
       workspaceValidationRetryPayload !== null &&
       Object.keys(workspaceValidationRetryPayload).length > 0;
+    // The final notice for an expired check is still status-only after a
+    // provider wait or a failed start. Do not turn it into ordinary work.
+    const monitorNotice = contextSnapshot.source === "issue.monitor.recovery" &&
+      contextSnapshot.recoveryIntent === "status_only" && contextSnapshot.allowDeliverableWork === false &&
+      contextSnapshot.allowDocumentUpdates === false && typeof contextSnapshot.monitorWakeupRequestId === "string";
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
         ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
@@ -941,7 +946,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           : {}),
         ...(codexTransientFallbackMode ? { codexTransientFallbackMode } : {}),
       },
-      "normal_model",
+      monitorNotice ? "status_only" : "normal_model",
     );
     // A successor resolves current assignments; the failed run retains its snapshot.
     delete retryContextSnapshot.skillVersions;
@@ -1365,7 +1370,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                   ? { codexTransientFallbackMode }
                   : {}),
               },
-              "normal_model",
+              monitorNotice ? "status_only" : "normal_model",
             ),
             status: "queued",
             requestedByActorType: "system",

@@ -65,7 +65,7 @@ import { resolveTaskToolArguments } from "./task-ref-resolver.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { bookWakeWhen } from "../issue-monitor-wake-when.fork.js";
 import { attachGitHubWatches, bookGitHubWatches, reserveBookingLook } from "../github-wake.fork.js";
-import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor, validateMonitorDates } from "../issue-monitors.js";
+import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, isBlockedMonitorTurn, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor, validateMonitorDates } from "../issue-monitors.js";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { ownCardInstruction } from "../answer-first-cards.fork.js";
 import { maskedProjection } from "../withheld-answers.js";
@@ -554,7 +554,7 @@ function runContextWithoutTaskText(includeChatWake = false) {
 }
 
 /** The columns of the locked run that a mutating tool may read. */
-type LockedMutationRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId"
+type LockedMutationRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "retryOfRunId"
   | "runtimeMode" | "status" | "responsibleUserId" | "contextSnapshot" | "resultJson">;
 
 /** These tools check the chat a file goes to against the run's whole saved wake. */
@@ -4387,15 +4387,18 @@ export class PaperclipRunnerToolAuthority {
         && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary);
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
+      // Only this task's live monitor turn may arrange its next check while
+      // blocked. A different task owned by the same agent gets no exception.
+      const blockedCheck = await isBlockedMonitorTurn(tx, target, context.run);
       if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||
-          !["in_progress", "in_review"].includes(target.status)) {
-        throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
+          (!blockedCheck && !["in_progress", "in_review"].includes(target.status))) {
+        throw forbidden("Monitors require an assigned task in progress or review, or its own blocked check");
       }
-      return { target, actor, trusted: taskTrust.kind === "standard" && runTrust.kind === "standard" };
+      return { target, actor, blockedCheck, trusted: taskTrust.kind === "standard" && runTrust.kind === "standard" };
     };
     const look = receiptOnly ? undefined : reserveBookingLook(this.db, this.binding.agentId, input.monitor?.wakeWhen);
     const result = await this.#withMutationReceipt("set_task_monitor", input.idempotencyKey, input, async (tx, context) => {
-      const { target, actor, trusted } = await authorizeTarget(tx, context);
+      const { target, actor, blockedCheck, trusted } = await authorizeTarget(tx, context);
       // The task lock also serializes retries after a new run resumes the task.
       // Keep the durable receipt in the existing run ledger, without a new table.
       // A connection-data deletion keeps an earlier run's receipt only under the hash of its key, without its input.
@@ -4424,7 +4427,7 @@ export class PaperclipRunnerToolAuthority {
       validateMonitorDates(input.monitor);
       const booking = await bookWakeWhen(tx, actor, target.companyId, input.monitor,
         names => bookGitHubWatches(this.db, target, names, trusted, look?.signal));
-      const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor);
+      const patch = prepareIssueMonitorUpdate(target, booking.monitor, actor, new Date(), { blockedCheck });
       attachGitHubWatches(target, patch, booking.github ?? null);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       if (booking.github) await notifyDeliveryWork(tx, DELIVERY_QUEUES.githubMonitors);
@@ -5164,6 +5167,7 @@ export class PaperclipRunnerToolAuthority {
         companyId: heartbeatRuns.companyId,
         agentId: heartbeatRuns.agentId,
         nativeIssueId: heartbeatRuns.nativeIssueId,
+        retryOfRunId: heartbeatRuns.retryOfRunId,
         runtimeMode: heartbeatRuns.runtimeMode,
         status: heartbeatRuns.status,
         responsibleUserId: heartbeatRuns.responsibleUserId,

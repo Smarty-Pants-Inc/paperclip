@@ -434,7 +434,11 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       expect.soft(await f.task()).toMatchObject({ status: "blocked", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
       expect(await f.decisions()).toMatchObject([{ reasonCode: "durable_dependency_blocker_bound" }]);
       expect(await f.holds()).toHaveLength(0);
-      await checkDispatch(f, false);
+      // A reopened prerequisite is already past the saved deadline. A future
+      // check still waits. Neither delivery may resolve the dependency.
+      if (scenario === "dependency") await checkDispatch(f, false);
+      await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+      expect(await f.task()).toMatchObject({ status: "blocked", monitorNextCheckAt: null, monitorAttemptCount: 1 });
     }, 60_000);
 
   // A chat waits for its person after each answer, so its check doesn't ring there. This repair leaves it as it was.
@@ -492,6 +496,8 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     expect(await f.task()).toMatchObject({ status: "blocked", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
     expect(f.owner.failureCode).toBe("monitor_wait_authority_lost");
     const [notice] = await f.holds();
+    expect(notice).toBeDefined();
+    await checkDispatch(f, false);
     await issueService(f.db).update(f.issueId, { status: "in_progress", actorUserId: f.userId });
     await f.settle();
     expect(await f.holds()).toEqual([notice]);

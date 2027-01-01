@@ -2019,6 +2019,10 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // Only the original turn can carry a monitor receipt. A joining wake may
+  // change which message is shown, not grant or replace the check's identity.
+  if (existing.monitorWakeupRequestId) merged.monitorWakeupRequestId = existing.monitorWakeupRequestId;
+  else delete merged.monitorWakeupRequestId;
   // Fork: a waiting run that was only to answer, because its task was blocked, may work once the blockers are done.
   if (incoming.wakeReason === "issue_blockers_resolved")
     for (const key of ["dependencyBlockedInteraction", "unresolvedBlockerIssueIds", "unresolvedBlockerCount", "unresolvedBlockerSummaries"]) delete merged[key];

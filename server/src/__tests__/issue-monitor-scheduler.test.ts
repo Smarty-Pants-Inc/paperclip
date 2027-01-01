@@ -686,16 +686,20 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     });
   });
 
-  it("retains a blocked task's monitor when a human check is held by a dependency", async () => {
-    const { issueId, agentId, companyId, nextCheckAt } = await seedFixture();
+  it("runs a blocked task's monitor check when a human asks despite a dependency", async () => {
+    const { issueId, agentId, companyId } = await seedFixture();
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
     await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
     const result = await heartbeatService(db).triggerIssueMonitor(issueId, { actorType: "user", actorId: "local-board" });
-    expect(result).toMatchObject({ outcome: "skipped" });
+    expect(result).toMatchObject({ outcome: "triggered" });
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(issue).toMatchObject({ status: "blocked", monitorNextCheckAt: nextCheckAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+    expect(issue).toMatchObject({ monitorNextCheckAt: null, monitorWakeRequestedAt: null, monitorAttemptCount: 1 });
+    await waitForHeartbeatIdle();
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeReason: "issue_monitor_due" } }]);
+    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(after.status).toBe("blocked");
   });
 
   it("does not consume blocked quota recovery when a dependency is unresolved", async () => {
@@ -705,7 +709,10 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
     await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
-    await expect(heartbeatService(db).triggerIssueMonitor(issueId, { actorType: "user", actorId: "local-board" }))
+    const heartbeat = heartbeatService(db);
+    expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
+    expect(await heartbeat.tickIssueMonitors(nextCheckAt)).toEqual({ checked: 0, triggered: 0, skipped: 0 });
+    await expect(heartbeat.triggerIssueMonitor(issueId, { actorType: "user", actorId: "local-board" }))
       .rejects.toThrow("Resume this task before checking provider usage.");
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(issue).toMatchObject({ status: "blocked", monitorNextCheckAt: nextCheckAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
@@ -898,7 +905,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
   });
 
-  it("cancels a queued monitor run if the dependency-blocked task moves to blocked before claim", async () => {
+  it("runs a queued monitor run if the dependency-blocked task moves to blocked before claim", async () => {
     const { issueId, agentId, companyId, nextCheckAt } = await seedFixture();
     await db.update(companies).set({ defaultResponsibleUserId: "local-board" }).where(eq(companies.id, companyId));
     const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
@@ -934,8 +941,8 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await waitForHeartbeatIdle();
 
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRunId));
-    expect(run?.status).toBe("cancelled");
-    expect(run?.startedAt).toBeNull();
+    expect(run?.status).toBe("succeeded");
+    expect(run?.startedAt).not.toBeNull();
   });
 
   it.each(["fresh_continuation", "explicit_user_continuation"] as const)(

@@ -1028,6 +1028,8 @@ export interface Issue {
   monitorAttemptCount?: number;
   monitorNotes?: string | null;
   monitorScheduledBy?: IssueMonitorScheduledBy | null;
+  /** Current hold on a blocked task's existing check (detail only). */
+  monitorHold?: "task" | "agent" | "project" | "company" | "emergency_stop" | "stopped" | "quota" | null;
   workspaceBindingRevision?: number;
   workspaceSelection?: TaskWorkspaceIntent | null;
   workspacePendingSelection?: TaskWorkspacePendingSelection | null;

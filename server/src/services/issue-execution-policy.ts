@@ -53,6 +53,7 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  blockedMonitorFollowup?: boolean;
 };
 
 type TransitionResult = {
@@ -1157,9 +1158,20 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
       ? parseIssueExecutionState(stagePatch.executionState)
       : existingState;
   const booking = input.policy?.monitor?.wakeBooking;
+  // Blocking is not cancellation. Keep an existing check for its owner
+  // without transferring it to a new assignee.
+  if (nextStatus === "blocked" && previousPolicy?.monitor && input.policy?.monitor &&
+      !input.monitorExplicitlyUpdated && assigneeAgentId && !assigneeUserId &&
+      assigneeAgentId === input.issue.assigneeAgentId && (!booking || booking.agentId === assigneeAgentId)) {
+    return patch;
+  }
+  // A follow-up uses the normal bounds, attempt count and state transition.
+  // Only the live owner's monitor tool can request it, never a status PATCH.
+  const followup = input.blockedMonitorFollowup && input.issue.status === "blocked" &&
+    nextStatus === "blocked" && assigneeAgentId && !assigneeUserId && assigneeAgentId === input.actor.agentId;
   const invalidReason = booking && booking.agentId !== assigneeAgentId
     ? "invalid_assignee"
-    : input.policy?.monitor ? monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId) : null;
+    : input.policy?.monitor && !followup ? monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId) : null;
 
   let targetMonitorState = currentMonitorState;
 

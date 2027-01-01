@@ -107,7 +107,7 @@ it("keeps requested reviews, paused checks, board bookings and provider recovery
   });
   const cases: [Issue, string, IssueWorkProduct[]][] = [
     [watching("GitHub"), "Pull request review requested", [review]],
-    [{ ...issue, status: "blocked" }, "Automatic checks paused", []],
+    [{ ...issue, status: "blocked", monitorHold: "task" }, "Automatic checks paused", []],
     [{ ...issue, monitorScheduledBy: "board" }, "You can write any time", []],
     [watching(PROVIDER_QUOTA_MONITOR_SERVICE_NAME), PROVIDER_QUOTA_MONITOR_SERVICE_NAME, []],
   ];

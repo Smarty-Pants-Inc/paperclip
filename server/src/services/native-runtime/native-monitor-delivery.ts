@@ -41,6 +41,9 @@ export async function readNativePreservedMonitorWait(
 ): Promise<NativePreservedMonitorWait | null> {
   if (issue.companyId !== binding.companyId || issue.id !== binding.issueId || issue.workMode !== "standard" ||
       issue.executionRunId !== null || issue.checkoutRunId !== null) return null;
+  // A blocked task may receive a check, but the schedule alone cannot
+  // settle a released result. Only a verified restore can lift its block.
+  if (issue.status === "blocked" && !restore) return null;
   if (restore && (issue.status !== "blocked" || issue.conversationAgentId || issue.unblockDescriptor || issue.monitorWakeRequestedAt)) return null;
   const nextCheckAt = scheduledIssueMonitorWait(restore ? { ...issue, status: restore } : issue, binding.agentId);
   if (!nextCheckAt) return null;
