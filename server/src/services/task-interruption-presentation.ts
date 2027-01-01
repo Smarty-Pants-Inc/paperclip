@@ -177,7 +177,8 @@ type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | nu
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
   /** When the user pressed Interrupt to deliver this queued message now. */
   queuedInterruptRequestedAt?: string | null;
-  queuedComment?: boolean };
+  queuedComment?: boolean;
+  otherTaskWait?: "busy" | "dispatch" | null };
 type ProjectionState = {
   run?: ProjectionRun;
   claudeCodeRetryBlock?: string;
@@ -725,6 +726,14 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       canRetry: heldRetryOffersRetry(reason, input.cleanupSettling), retryWait: { reason,
       message: retryWaitMessages[reason] ?? "Retry is waiting for execution checks. Your message is saved." } };
   }
+  // An edit from another task can take this task's lock without starting a run
+  // here. A comment deferred after our last success is waiting, not a failed turn.
+  if (wait?.queuedComment && wait.otherTaskWait && !wait.executionWaitReason && !input.retryWait
+      && run.status === "succeeded" && !run.nativeFinalizationRetry && system?.state !== "exhausted"
+      && run.finishedAt && wait.requestedAt > run.finishedAt)
+    return { ...base, state: "working", retryWait: wait.otherTaskWait === "busy"
+      ? { reason: "another_task_running", message: "Your message is waiting for your agent to finish another task." }
+      : { reason: "message_dispatch", message: "Your message is waiting to be delivered." } };
   const queuedDuringRun = Boolean(wait && run.status === "succeeded" && (["todo", "in_progress", "in_review"].includes(issue.status)
       || (issue.status === "blocked" && input.waitingOnOpenSubtasks && !wait.sourceRunId && wait.queuedComment)) && run.finishedAt && wait.requestedAt.getTime() <= run.finishedAt.getTime()
     && now - run.finishedAt.getTime() < QUEUED_INPUT_DISPATCH_GRACE_MS);
@@ -1103,6 +1112,22 @@ export async function taskInterruptionPresentations(
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
       preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
       preparationUpdatedAt: chatActions.updatedAt,
+      // Release clears execution_run_id and stamps updated_at before the deferred
+      // queue drains. Give that handoff the same grace as input queued during a run.
+      otherTaskWait: sql<ProjectionWait["otherTaskWait"]>`(
+        select case
+          when r.status in ('queued', 'running') then 'busy'
+          when coalesce(r.finished_at, i.updated_at) >= ${agentWakeupRequests.requestedAt}
+            and coalesce(r.finished_at, i.updated_at) > now() - ${QUEUED_INPUT_DISPATCH_GRACE_MS} * interval '1 millisecond'
+            then 'dispatch'
+        end
+        from ${issues} i left join ${heartbeatRuns} r on r.id = i.execution_run_id and r.company_id = i.company_id
+        where ${agentWakeupRequests.reason} = 'issue_execution_deferred' and ${agentWakeupRequests.runId} is null
+          and i.company_id = ${agentWakeupRequests.companyId} and i.id = ${canonicalExecutionUuid(wakeIssue)}
+          and i.assignee_agent_id = ${agentWakeupRequests.agentId} and i.status = 'in_progress'
+          and (i.execution_run_id is null or (r.agent_id = i.assignee_agent_id
+            and coalesce(r.native_issue_id, r.issue_id, ${canonicalExecutionUuid(sql`r.context_snapshot->>'issueId'`)}) <> i.id))
+      )`,
       queuedComment: sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}->'commentId') = 'string'
         or jsonb_array_length(case when jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
           then ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' end) > 0, false)` })
