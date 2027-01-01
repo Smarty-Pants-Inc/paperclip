@@ -700,7 +700,7 @@ export function ResponsibilityCoordinationView({
                               className="inline-flex min-w-0 items-center gap-2 text-sm font-medium text-foreground hover:underline"
                             >
                               <IssueStatusBadge status={task.status} />
-                              <span className="font-mono text-xs text-muted-foreground">
+                              <span className="shrink-0 font-mono text-xs text-muted-foreground">
                                 {task.identifier ?? task.id.slice(0, 8)}
                               </span>
                               <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
