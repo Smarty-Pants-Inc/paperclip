@@ -15,7 +15,6 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
-import { peerWarmCloseHoldEnds } from "../warm-sandbox-expiry.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
@@ -998,7 +997,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     let neverLaunched: boolean | undefined;
     const runnerNeverLaunched = async () => neverLaunched ??= leaseOwnerRun?.runtimeMode === "native"
       && isHeartbeatRunTerminalStatus(status) && await nativeRunNeverLaunchedRunner(db, input.runId, input.companyId);
-    const defer = (reason: string) => deferEnvironmentLeaseRelease(input, reason, providerResourceDisposition);
+    const waits = new Map<string, number>();
+    const defer = (reason: string) => deferEnvironmentLeaseRelease(input, reason, providerResourceDisposition, waits);
     // Even without a launch, the first remote folder needs the unchanged proof or a save.
     if (cancelledRun?.runtimeMode === "legacy" && status === "cancelled" && !cancelledRun.runtimeModeResolvedAt
       && await firstPreparedSandboxLease(db, cancelledRun)) {
@@ -1109,6 +1109,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         failureReason: input.failureReason ?? undefined,
         providerResourceDisposition,
         ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}),
+        waitsForServer: (leaseId, until) => { waits.set(leaseId, until); },
         nativeLifecycleTelemetry: input.nativeLifecycleTelemetry,
       })
       .catch((err) => {
@@ -1161,8 +1162,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   }
 
   async function deferEnvironmentLeaseRelease(input: { runId: string; companyId: string; trigger?: string }, reason: string,
-    providerResourceDisposition: ProviderResourceDisposition | undefined) {
-    const leases = await Promise.resolve().then(() => db.select()
+    providerResourceDisposition: ProviderResourceDisposition | undefined, waits: ReadonlyMap<string, number> = new Map()) {
+    const leases = await Promise.resolve().then(() => db.select({ id: environmentLeases.id, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
         eq(environmentLeases.heartbeatRunId, input.runId), eq(environmentLeases.status, "active"))))
       .catch(() => {
@@ -1170,23 +1171,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return [];
       });
     for (const lease of leases) {
-      // Fork: waiting for the run's own server is no try: after a few, the next one would come an hour later. The sweep is told.
-      // A wait for another run's session is recorded, within its own limits (heldReleaseRetry): an earlier record can name a later hour.
-      if (!readWarmCloseOwed(lease)?.borrowedCloseBootId && await peerWarmCloseHoldEnds(db, lease).catch(() => null) !== null) {
-        await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.orphanActiveLeases,
-          JSON.stringify({ companyId: input.companyId, runId: input.runId, leaseId: lease.id }))).catch(() => undefined);
-        continue;
-      }
       const previous = readLeaseReleaseDeferral(lease.metadata);
-      const { attempts, retryAt } = heldReleaseRetry(lease, previous?.attempts ?? 0, count => nextLeaseReleaseRetryAt(previous, count));
+      // Fork: waiting for the run's own server is no try: after a few, the next one would come an hour later. It is recorded all the
+      // same, so that the release comes back when that server goes down, and at the end of the wait at the latest. A record that
+      // does that already stays as it is. A wait for another run's session has its own limits (heldReleaseRetry).
+      const waitEnds = readWarmCloseOwed(lease)?.borrowedCloseBootId ? undefined : waits.get(lease.id);
+      const waited = waitEnds !== undefined && previous !== null && Date.parse(previous.retryAt) <= waitEnds;
+      const { attempts, retryAt } = waitEnds === undefined
+        ? heldReleaseRetry(lease, previous?.attempts ?? 0, count => nextLeaseReleaseRetryAt(previous, count))
+        : { attempts: previous?.attempts ?? 0, retryAt: new Date(waitEnds).toISOString() };
       const deferral: LeaseReleaseDeferral = { reason, attempts, retryAt,
         failingSince: previous?.failingSince ?? new Date().toISOString(),
-        triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: nextLeaseReleaseBootIds(previous),
+        triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: waitEnds === undefined ? nextLeaseReleaseBootIds(previous) : previous?.attemptedByBootIds ?? [],
         providerResourceDisposition: providerResourceDisposition ?? null };
       const recorded = await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.orphanActiveLeases,
           JSON.stringify({ companyId: input.companyId, runId: input.runId, leaseId: lease.id }));
-        await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
+        if (!waited) await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
           || ${JSON.stringify({ [LEASE_RELEASE_DEFERRAL_KEY]: deferral })}::jsonb` })
           .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active")));
       }).then(() => true, () => false);
@@ -1194,7 +1195,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         logger.warn({ runId: input.runId, leaseId: lease.id, reason }, "could not record a deferred environment lease release");
         continue;
       }
-      logger.warn({ runId: input.runId, leaseId: lease.id, reason, attempts, retryAt: deferral.retryAt,
+      if (!waited) logger.warn({ runId: input.runId, leaseId: lease.id, reason, attempts, retryAt: deferral.retryAt,
         failingSince: deferral.failingSince }, "deferred environment lease release; a background pass retries it");
     }
   }
