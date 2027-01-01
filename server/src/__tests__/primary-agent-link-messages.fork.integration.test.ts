@@ -1039,7 +1039,7 @@ const support = await getEmbeddedPostgresTestSupport();
   async function turnsOf(agentId: string, program: string, adapter: "process" | "claude_local" = "process") {
     const directory = await mkdtemp(join(tmpdir(), "primary-agent-link-turns-"));
     onTestFinished(() => rm(directory, { recursive: true, force: true }));
-    const turns = join(directory, "turns"), file = join(directory, "turn");
+    const turns = join(directory, "turns"), file = join(directory, "turn.cjs");
     await writeFile(file, `#!${process.execPath}\n${program}`, { mode: 0o755 });
     await s2.db.update(agents).set({ adapterType: adapter, adapterConfig: { command: file, env: { TURNS: turns, TEST_SERVER: s2.origin },
       ...(adapter === "claude_local" ? { engine: "cli", model: "made-up-model" } : {}) } }).where(eq(agents.id, agentId));
