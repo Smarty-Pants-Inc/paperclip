@@ -103,6 +103,10 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
   // alone doesn't mean the answering run ever saw this question.
   const retry = typeof only === "object" ? only : null;
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
+  const onlyCarried = sql`(${runOpenedWith(sql`person.id::text`)}
+    and answer_run.context_snapshot->>'wakeCommentId' is distinct from person.id::text
+    and not coalesce(answer_run.context_snapshot->'wakeCommentIds' ? person.id::text, false)
+    and coalesce(answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))`;
   const reportNames = reportRunNamesSql({ id: sql`answer_run.id`, companyId: sql`answer_run.company_id`, agentId: sql`answer_run.agent_id`,
     status: sql`answer_run.status`, resultJson: sql`answer_run.result_json`, issueId: sql`person.issue_id` }, sql`person.id`);
   const openedRun = runOpenedWith(sql`person.id::text`);
@@ -166,7 +170,8 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 and ${reportNames} then true
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
-              when ${openedRun}
+              -- Not for a message that only came along with a card's answer: a note about a prepared file is no reply to it.
+              when ${openedRun} and not ${onlyCarried}
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
                 and (reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
