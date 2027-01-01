@@ -8,7 +8,7 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
+import { agents, agentWakeupRequests, authUsers, budgetPolicies, budgetRunAttempts, companies, companyMemberships, completionContracts, heartbeatRuns, issueComments, issueRecoveryActions, issues, issueThreadInteractions, runIdentityContexts } from "@paperclipai/db";
 import { completingBackend } from "../__tests__/helpers/completing-native-backend.js";
 import { getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { createIssueQueuedCommentsHarness } from "../__tests__/helpers/issue-queued-comments-harness.js";
@@ -416,11 +416,12 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
     expect((await s.access()).filter(([, ...words]) => words.length)).toEqual([[CLEO, hers]]);
   }, 90_000);
 
-  /** Her start is asked for only now, for the agent who held the task when she wrote. */
-  const late = async (s: Scene, change: object, who = MARA) => {
+  /** Her start is asked for only now, for the agent who held the task when she wrote. `before`: what happens just before that. */
+  const late = async (s: Scene, change: object, who = MARA, before?: () => Promise<unknown>) => {
     const [comment] = await s.db.insert(issueComments).values({ companyId: s.company, issueId: s.task, authorType: "user", authorUserId: who, body: "Please add May." }).returning();
     s.said.add(comment!.id);
     await s.page(change);
+    await before?.();
     await s.beat.wakeup(s.clerk, { source: "automation", triggerDetail: "system", reason: "issue_commented", payload: { issueId: s.task, commentId: comment!.id, mutation: "comment" },
       requestedByActorType: "user", requestedByActorId: who, contextSnapshot: { issueId: s.task, taskId: s.task, commentId: comment!.id, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
     return comment!.id;
@@ -437,6 +438,116 @@ describe.skipIf(!(await getEmbeddedPostgresTestSupport()).supported)("a task is 
       expect(await s.access()).toEqual([[first ? BEN : MARA], [CLEO, hers]]);
       expect((await s.runs()).filter(run => run.agentId === s.clerk)).toEqual([]);
     }, 90_000);
+
+  const clerkIs = (s: Scene, change: Partial<typeof agents.$inferInsert>) => s.db.update(agents).set(change).where(eq(agents.id, s.clerk));
+  const companyIs = (s: Scene, change: "paused" | "active") => s.db.update(companies).set({ status: change }).where(eq(companies.id, s.company));
+  /** Why the clerk can't start anything himself, and how that ends. */
+  const cant: Record<string, [(s: Scene) => Promise<unknown>, ((s: Scene) => Promise<unknown>)?]> = {
+    "the clerk is paused": [s => clerkIs(s, { status: "paused" }), s => clerkIs(s, { status: "idle" })],
+    "the clerk has been let go": [s => clerkIs(s, { status: "terminated" })],
+    "the clerk starts on no message": [s => clerkIs(s, { runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: false } } })],
+    "the clerk has used up his budget": [async s => {
+      await s.db.insert(budgetPolicies).values({ companyId: s.company, scopeType: "agent", scopeId: s.clerk, metric: "attempted_runs", windowKind: "lifetime", amount: 1 });
+      await s.db.insert(budgetRunAttempts).values({ companyId: s.company, agentId: s.clerk, triggerKind: "manual", outcome: "admitted", attemptedAt: new Date() });
+    }],
+    "the company is paused for a while": [s => companyIs(s, "paused"), s => companyIs(s, "active")],
+  };
+  /** The clerk has worked on the task before. Only then is a message to him saved while he is paused. */
+  const workedBefore = (s: Scene) => s.db.insert(heartbeatRuns).values({ companyId: s.company, agentId: s.clerk, issueId: s.task, status: "succeeded", runtimeMode: "legacy", invocationSource: "assignment",
+    responsibleUserId: MARA, startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 50_000), contextSnapshot: { issueId: s.task, taskId: s.task, wakeReason: "issue_assigned" } });
+  it.each(Object.keys(cant).flatMap(why => [true, false].map(before => [why, before] as const)))(
+    "the colleague hears Cleo once, on her access, if %s as her start is asked for after the hand-over (the clerk has worked on it: %s)", async (why, before) => {
+      const s = await scene(WORKS, 2), [begins, ends] = cant[why]!;
+      if (before) await workedBefore(s);
+      await begins(s);
+      const hers = await late(s, { assigneeAgentId: s.colleague }, CLEO);
+      expect(await s.waiting(s.clerk)).toEqual([0, 0]);
+      await ends?.(s);
+      await settled(s);
+      expect((await s.access()).filter(([, ...words]) => words.length)).toEqual([[CLEO, hers]]);
+      expect((await s.runs()).filter(run => run.agentId === s.clerk)).toHaveLength(before ? 1 : 0);
+    }, 90_000);
+
+  it.each(["the clerk could start", "the clerk is paused, too"])("the colleague was paused himself at the hand-over, and nothing has run on the task: he hears Cleo once he is back, and then it goes on (%s)", async clerks => {
+    const s = await scene(WORKS, 2), colleagueIs = (status: string) => s.db.update(agents).set({ status }).where(eq(agents.id, s.colleague));
+    await s.db.update(issues).set({ status: "todo" }).where(eq(issues.id, s.task));
+    await colleagueIs("paused");
+    if (clerks !== "the clerk could start") await clerkIs(s, { status: "paused" });
+    const hers = await late(s, { assigneeAgentId: s.colleague }, CLEO);
+    await s.work();
+    expect([await s.turns(), await s.waiting(s.clerk)]).toEqual([[], [0, 0]]);
+    await colleagueIs("idle");
+    await settled(s);
+    expect((await s.turns()).filter(([, ...words]) => words.length)).toEqual([["colleague", hers]]);
+    expect((await s.access())[0]).toEqual([CLEO, hers]);
+  }, 90_000);
+
+  it("the colleague hears Cleo if the company is paused just as her late start is saved", async () => {
+    const s = await scene();
+    await s.occupy(s.colleague);
+    let locked!: () => void, commit!: () => void, pause!: Promise<unknown>;
+    const isLocked = new Promise<void>(resolve => { locked = resolve; }), mayCommit = new Promise<void>(resolve => { commit = resolve; });
+    const hers = late(s, { assigneeAgentId: s.colleague }, CLEO, async () => {
+      await expect.poll(async () => (await s.waiting(s.colleague))[0], { timeout: 15_000 }).toBe(1); // His own start stands in line.
+      pause = s.db.transaction(async tx => {
+        await tx.select().from(companies).where(eq(companies.id, s.company)).for("update");
+        await tx.update(companies).set({ status: "paused" }).where(eq(companies.id, s.company));
+        locked();
+        await mayCommit;
+      });
+      await isLocked;
+    });
+    await isLocked;
+    // Her start has seen a company at work. Now it waits for the company's row.
+    await expect.poll(async () => (await s.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+      and query like '%from "companies"%for key share%'`)).length, { timeout: 15_000 }).toBeGreaterThan(0).finally(commit);
+    await pause;
+    await hers;
+    await companyIs(s, "active");
+    await s.free(s.colleague);
+    await settled(s);
+    expect((await s.access()).filter(([, ...words]) => words.length)).toEqual([[CLEO, await hers]]);
+  }, 120_000);
+
+  it.each([1, 2, 3, 4, 5])("one agent hears Cleo once if she writes to the paused clerk in the moment of the hand-over (%i)", async nth => {
+    const s = await scene(WORKS, 2);
+    await workedBefore(s);
+    await clerkIs(s, { status: "paused" });
+    const [hers] = await Promise.all([s.say("Please add May.", CLEO), new Promise(resolve => setTimeout(resolve, nth * 8)).then(() => s.page({ assigneeAgentId: s.colleague }))]);
+    await settled(s);
+    expect((await s.turns()).filter(turn => turn.includes(hers))).toEqual([["colleague", hers]]);
+    expect(await s.waiting(s.clerk)).toEqual([0, 0]);
+  }, 90_000);
+
+  it("the colleague hears Cleo's answer once, on her access, if the clerk is paused as its start is asked for after the hand-over", async () => {
+    const s = await scene(WORKS, 2), outbox = questionResponseDeliveryService(s.db, { heartbeat: s.beat }); // The server's own worker for answers.
+    await workedBefore(s);
+    await clerkIs(s, { status: "paused" });
+    const [card] = await s.db.insert(issueThreadInteractions).values({ companyId: s.company, issueId: s.task, kind: "ask_user_questions", status: "answered", createdByAgentId: s.clerk, continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "month", prompt: "Which month?", selectionMode: "single", options: [{ id: "may", label: "May" }, { id: "june", label: "June" }] }] },
+      result: { version: 1, answers: [{ questionId: "month", optionIds: ["may"] }] }, resolvedByUserId: CLEO, resolvedAt: new Date() }).returning();
+    await s.page({ assigneeAgentId: s.colleague });
+    const answer = { interactionId: card!.id, interactionKind: card!.kind, interactionStatus: card!.status, mutation: "interaction" };
+    await s.beat.wakeup(s.clerk, { source: "automation", triggerDetail: "system", reason: "issue_commented", idempotencyKey: `question-response:${card!.id}`, payload: { issueId: s.task, ...answer },
+      requestedByActorType: "user", requestedByActorId: CLEO, contextSnapshot: { issueId: s.task, taskId: s.task, ...answer, source: "issue.interaction.respond", wakeReason: "issue_commented" } });
+    expect(await s.waiting(s.clerk)).toEqual([0, 0]);
+    await settled(s);
+    await outbox.sweepPending();
+    await settled(s);
+    expect((await s.access()).filter(([who]) => who === CLEO)).toEqual([[CLEO, card!.id]]);
+  }, 120_000);
+
+  it("control: what Cleo writes to the paused clerk waits for him if nobody hands the task on", async () => {
+    const s = await scene(WORKS, 2);
+    await workedBefore(s);
+    await clerkIs(s, { status: "paused" });
+    const hers = await s.say("Please add May.", CLEO);
+    await expect.poll(async () => s.waiting(s.clerk), { timeout: 15_000 }).toEqual([0, 1]);
+    await s.free(s.clerk);
+    await clerkIs(s, { status: "idle" });
+    await settled(s);
+    expect((await s.turns()).filter(turn => turn.includes(hers))).toEqual([["clerk", hers]]);
+  }, 90_000);
 
   it("the colleague hears Cleo if her words had joined the clerk's own waiting start", async () => {
     const s = await scene();

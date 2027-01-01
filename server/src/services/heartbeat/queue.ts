@@ -4114,6 +4114,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ));
         }
       }
+      // Fork: words that came along with a task on which nothing has run yet. No turn's end can hand them out, and while they wait, the server doesn't
+      // start the task by itself either. They start it once the hand-over's own start, which goes first, has had its time.
+      if (!latest && wake.payload?.[HANDED_ON_FOR]) {
+        const due = wake.requestedAt.getTime() + 30_000, startsOn = ["todo", "in_progress", "in_review"];
+        const [task] = await db.select({ status: issues.status, holder: agents.status }).from(issues).innerJoin(agents, eq(agents.id, wake.agentId))
+          .where(and(eq(issues.companyId, wake.companyId), eq(issues.id, issueIdStr)));
+        if (!task || !startsOn.includes(task.status) || ["paused", "terminated", "pending_approval"].includes(task.holder)) continue;
+        if (Date.now() < due) scope.onDeferredDeadline?.(due);
+        else await resumeSavedPersonWake(wake, { assigneeAgentId: wake.agentId, statuses: startsOn }).catch(err => {
+          if (err instanceof PersistedExecutionWaitRefusal) return;
+          scope.onError?.(err);
+          logger.warn({ err, requestId: wake.id }, "words that came along with a task could not start it");
+        });
+        continue;
+      }
       if (!latest || !latest.finishedAt || !isHeartbeatRunTerminalStatus(latest.status)) continue;
       if (latest.runtimeMode !== "legacy" && latest.runtimeMode !== "native") continue;
       // Fork: a chat's turn has ended, and its reply is being written down. Its own end releases what waits, once it is known what that reply answers.
@@ -4210,12 +4225,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   /** Sends one saved request of a person through normal admission, with its own context. */
-  function resumeSavedPersonWake(wake: typeof agentWakeupRequests.$inferSelect) {
+  function resumeSavedPersonWake(wake: typeof agentWakeupRequests.$inferSelect, issueStateGuard?: WakeupOptions["issueStateGuard"]) {
     return enqueueWakeup(wake.agentId, {
       source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
       reason: wake.reason ?? undefined, payload: wake.payload ?? undefined, contextSnapshot: parseObject(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]),
       requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
-      allowRunCoalescing: false, idempotencyKey: wake.idempotencyKey ?? undefined,
+      allowRunCoalescing: false, idempotencyKey: wake.idempotencyKey ?? undefined, ...(issueStateGuard ? { issueStateGuard } : {}),
     }, wake.id, wake.payload?.interactionOrigin);
   }
 
@@ -6079,14 +6094,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         idempotencyKey: opts.idempotencyKey ?? null,
       });
     };
+    const isNewForTheHolder = () => isForTheHolder(opts.requestedByActorType, payload) && !durableRequest && !executionWaitRequestId && !taskRetryActorId && !opts.issueStateGuard;
+    /** Fork: a person wrote to this task's holder, and the task was handed on before this start was saved. Whoever holds it now hears them. */
+    const goesToTheHolder = async (tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "assigneeAgentId" | "conversationAgentId" | "conversationUserId">) => {
+      if (issue.assigneeAgentId === agentId || !isNewForTheHolder() || isConversation(issue)) return false;
+      await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason, payload: { ...payload, issueId: issue.id },
+        status: "cancelled", error: KEPT_FOR_NEXT_HOLDER, requestedByActorType: "user", requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
+      if (issue.assigneeAgentId) await handOverWaitingStarts(tx, { companyId: agent.companyId, issueId: issue.id, fromAgentId: null, toAgentId: issue.assigneeAgentId });
+      return true;
+    };
+    /** Fork: the same before a start is refused for the former holder's sake: that he is paused, say, is no reason not to tell the new one. `otherwise`
+     * saves what the refusal leaves, under the same lock: a hand-over that comes after it finds it. */
+    const wentToTheHolder = async (otherwise?: (tx: Db) => Promise<void>) => {
+      if (!issueId || !isUuidLike(issueId) || (!otherwise && !isNewForTheHolder())) return false;
+      const taskId = issueId;
+      const went = await db.transaction(async tx => {
+        const [task] = await tx.select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId, conversationAgentId: issues.conversationAgentId,
+          conversationUserId: issues.conversationUserId }).from(issues).where(and(eq(issues.id, taskId), eq(issues.companyId, agent.companyId))).for("update");
+        // As in admission: a note alone doesn't start a cancelled task.
+        if (task && task.status !== "cancelled" && await goesToTheHolder(tx as unknown as Db, task)) return true;
+        await otherwise?.(tx as unknown as Db);
+        return false;
+      });
+      if (went) publishQueuedCommentsUpdated(taskId);
+      return went;
+    };
     const saveDeferredMessage = async (refusal: string, message: string, details: Record<string, unknown> = {}) => {
       const savedIssueId = issueId!;
-      await db.transaction(async tx => {
-        await tx.execute(sql`select id from issues where id = ${savedIssueId} and company_id = ${agent.companyId} for update`);
-        await insertDeferredMessage(tx, savedIssueId, refusal, message, details);
-      });
+      if (await wentToTheHolder(tx => insertDeferredMessage(tx, savedIssueId, refusal, message, details))) return null;
       publishQueuedCommentsUpdated(savedIssueId);
-      return new PersistedExecutionWaitRefusal(message, details);
+      throw new PersistedExecutionWaitRefusal(message, details);
     };
 
     const [
@@ -6133,7 +6170,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (opts.requestedByActorType === "user") {
         // A paused company is a temporary hold; an archived one is not.
         if (companyStatus === "paused" && (await canSaveDeferredMessage()))
-          throw await saveDeferredMessage("company.inactive", "Company is not active", { status: companyStatus });
+          return saveDeferredMessage("company.inactive", "Company is not active", { status: companyStatus });
+        if (companyStatus === "paused" && await wentToTheHolder()) return null; // Fork
         throw conflict("Company is not active", { status: companyStatus });
       }
       await writeSkippedRequest("company.inactive", {
@@ -6357,8 +6395,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (budgetBlock.cause === "company_paused" && admission?.onCompanyPaused) { admission.onCompanyPaused(); return null; }
       // A budget block that is not a reached hard stop is an explicit pause.
       if ((await canSaveDeferredMessage()) && !(await isBoardOwnedBudgetBlock(db, agent.companyId, budgetBlock)))
-        throw await saveDeferredMessage("budget.blocked", budgetBlock.reason,
+        return saveDeferredMessage("budget.blocked", budgetBlock.reason,
           { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId });
+      if (await wentToTheHolder()) return null; // Fork
       const wait = await writeSkippedRequest("budget.blocked", { error: budgetBlock.reason }, {
         scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
       });
@@ -6373,8 +6412,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.
       if (invokability.reason === "paused" && (await canSaveDeferredMessage()))
-        throw await saveDeferredMessage("agent.not_invokable", invokability.message,
+        return saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
+      if (await wentToTheHolder()) return null; // Fork
       let waitSaved = false;
       let refusalRequestId: string | undefined;
       if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
@@ -6398,6 +6438,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
     if (source !== "timer" && !policy.wakeOnDemand) {
+      if (await wentToTheHolder()) return null; // Fork
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
       return null;
     }
@@ -6525,6 +6566,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           async deferWhilePaused(tx, issue) {
             // This wake already passed preflight. Even the first message needs
             // a receipt: stranded-work recovery skips backlog and review tasks.
+            if (await goesToTheHolder(tx as unknown as Db, issue)) return true; // Fork
             if (receiptRequest || issue.assigneeAgentId !== agentId || !isNewUserMessage()) return false;
             await insertDeferredMessage(tx, issue.id, "company.inactive", "Company is not active", { status: "paused" });
             return true;
@@ -6947,14 +6989,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // The route's decision can predate a cancellation. A note alone doesn't start a cancelled task; Resume does.
           if (issue.status === "cancelled" && !receiptRequest && isNewUserMessage()) return skippedWake("issue_cancelled");
 
-          // Fork: a person wrote to this task's holder, and the task was handed on before this start was saved. Whoever holds it now hears them.
-          if (issue.assigneeAgentId !== agentId && isForTheHolder(opts.requestedByActorType, payload) && !isConversation(issue) &&
-              !durableRequest && !executionWaitRequestId && !taskRetryActorId && !opts.issueStateGuard) {
-            await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail, reason, payload: { ...payload, issueId: issue.id },
-              status: "cancelled", error: KEPT_FOR_NEXT_HOLDER, requestedByActorType: "user", requestedByActorId: opts.requestedByActorId ?? null, idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
-            if (issue.assigneeAgentId) await handOverWaitingStarts(tx as unknown as Db, { companyId: agent.companyId, issueId: issue.id, fromAgentId: null, toAgentId: issue.assigneeAgentId });
-            return { kind: "deferred" as const };
-          }
+          if (await goesToTheHolder(tx as unknown as Db, issue)) return { kind: "deferred" as const }; // Fork
           // Fork: after a refusal the end of a blocker doesn't start the task, nor does the server's own repair of a review that nobody
           // has. The task is held again, before the next rule saves other starts: nothing else would show the person that it waits for them.
           const reviewPathLost = reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON;

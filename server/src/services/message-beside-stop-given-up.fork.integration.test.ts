@@ -377,20 +377,21 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
       messages: ["after"], beforeLook: async (f, write) => {
         expect((await readFacts(f)).hold.evidence).toHaveProperty("stoppedRunInputWaits", true);
         await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: "Editor", adapterType: "paperclip_runner", status: "paused" });
-        // Reassignment cancels the old receipts. A comment already written can still have its wake in flight.
-        await expect(write("And the appendix.", "board-user", async () => {
+        // A comment already written can still have its start in flight while the task changes hands and the former agent is paused.
+        await write("And the appendix.", "board-user", async () => {
           await issueService(db).update(f.issueId, { assigneeAgentId: agentId, actorUserId: "board-user" });
           await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
-        })).rejects.toMatchObject({ status: 409 });
+        });
         const old = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
-        expect(old.map(wake => wake.status).sort()).toEqual(["cancelled", "deferred_issue_execution"]);
+        expect(old.map(wake => wake.status), "nothing stays with the former agent").toEqual(["cancelled", "cancelled"]);
         await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
         next = await boardMessage(f, agentId);
         const saved = await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) }).where(eq(agentWakeupRequests.agentId, agentId)).returning();
-        const [earlier] = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)).orderBy(issueComments.createdAt).limit(1);
-        // The message from before the hand-over has gone along with the task. It waits for a turn of its own.
+        const [earlier, late] = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)).orderBy(issueComments.createdAt).limit(2);
+        // Both messages from before the hand-over have gone along with the task. Each waits for a turn of its own.
         expect(saved.sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime())).toMatchObject([
           { status: "deferred_issue_execution", runId: null, payload: { commentId: earlier!.id, handedOnFor: "board-user" } },
+          { status: "deferred_issue_execution", runId: null, payload: { commentId: late!.id, handedOnFor: "board-user" } },
           { status: "deferred_issue_execution", runId: null, payload: { commentId: next, executionWait: { reason: "agent.not_invokable" } } }]);
         await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
       } });
@@ -398,13 +399,15 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
     expect(after.hold.evidence).not.toHaveProperty("stoppedRunInputWaits");
     const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(heartbeatRuns.createdAt);
     expect((await runs()).map(words)).toEqual([[next]]);
-    // Once that turn is over, the new assignee hears the earlier message as well, once.
-    const [first] = await runs();
-    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
-    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, first!.id));
-    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
-    await look();
-    expect((await runs()).map(words)).toEqual([[next], [comments[0]]]);
+    // Once that turn is over, the new assignee hears the two earlier messages as well, each once.
+    for (const heard of [[[next], [comments[0]]], [[next], [comments[0]], [comments[1]]], [[next], [comments[0]], [comments[1]]]]) {
+      const last = (await runs()).at(-1)!;
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, last.id));
+      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, last.id));
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
+      await look();
+      expect((await runs()).map(words)).toEqual(heard);
+    }
     expect(await starts()).toEqual([]);
   }, 60_000);
 
