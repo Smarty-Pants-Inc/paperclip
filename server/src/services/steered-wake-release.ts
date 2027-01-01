@@ -621,12 +621,14 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       released[ack.commentId] = { wakeId, at: now.toISOString() };
       done.push(ack.commentId);
     }
-    // The opening goes last, onto the steered messages' wake: that wake keeps its place in the queue.
+    // The opening goes last, onto the steered messages' wake: that wake keeps its place in the queue. Several openings came in one
+    // turn: without such a wake they share the first one's, since requests of their own made at one instant have no order.
     if (opening) for (const openingId of goBack) {
       const shared = turnWakeId && !opening.inbound ? await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId: turnWakeId, commentId: openingId, now }) : null;
       const requestId = shared ?? await releaseOpening(tx, { issueId: opening.issueId, userId: opening.userId, commentId: openingId, companyId: input.companyId,
         agentId: run.agentId, runId: run.id, now, ...(executionWait ? { extra: { executionWait } } : {}) });
       released[openingId] = { wakeId: requestId, at: now.toISOString() };
+      if (!opening.inbound) turnWakeId ??= requestId;
     }
     done.unshift(...goBack);
     if (done.length > 0 || held || warned) {
