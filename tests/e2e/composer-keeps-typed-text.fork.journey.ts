@@ -417,8 +417,19 @@ for (const [size, viewport] of SIZES) {
         await waitingMessage(page, f, "Book the small room.");
         await box(page).click();
         await page.keyboard.type("Ask about parking.");
+        // The editor hears of a moved caret by this event. Shift+Enter before it would break the line at the end.
+        const caret = await page.evaluateHandle(() => ({ atStart: new Promise<void>(resolve => {
+          const moved = () => {
+            if (document.getSelection()?.anchorOffset !== 0) return;
+            document.removeEventListener("selectionchange", moved);
+            resolve();
+          };
+          document.addEventListener("selectionchange", moved);
+        }) }));
         await page.keyboard.press("Home");
+        await caret.evaluate(({ atStart }) => atStart);
         await page.keyboard.press("Shift+Enter");
+        await expect.poll(async () => (await box(page).innerText()).replaceAll("\u200b", ""), { message: "the older draft" }).toMatch(/^\s*\n\s*Ask about parking\.$/);
         await edit(page, "Book the small room.", "Book the large room.");
         const saving = await saveSlowly(page);
         await page.keyboard.type("order lunch");
