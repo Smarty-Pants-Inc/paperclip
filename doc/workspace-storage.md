@@ -701,6 +701,26 @@ so a restarted server keeps the exclusion. A version without a record, such as
 one saved before this change, is examined once. Wakes coalesce for up to one
 second.
 
+**A save that is wanted and not in the store leaves a line in the server log.** A store
+that keeps versions can hide a save before it is deleted for good, and not every store
+records who asks for it. So look here before you delete hidden saves: each line is a
+warning with the code `workspace_save_not_there`. It has `companyId`, `workspaceId`,
+`snapshotId`, `generation` and `objectKey`, and no file name. `wantedFor` says why:
+
+| `wantedFor` | who asked |
+|---|---|
+| `archive` | a start, a recovery, or a view that needs the whole folder |
+| `file` | somebody opened or listed files of the save |
+| `asked_again` | that start asked again for the newest save before it gave it up |
+| `older_save` | and then looked for an older save |
+| `unchanged_check` | the save after a turn compared itself with the last one; it then saves the whole folder |
+| `size_check` | the cleanup of replaced saves, or an upload whose size was checked |
+| `readback` | an upload that was read back |
+
+Each answer "not there" for a wanted save has its own line, so count by `snapshotId`.
+A start writes one more warning, with its `runId`. A save that the server reads from its own cache asks the
+store for nothing and leaves no line.
+
 Database backups contain snapshot receipts, not S3 payloads or encryption keys.
 Disaster recovery requires the database, object store, and original master key.
 Unsaved live sandbox edits remain outside that saved-version guarantee. See
