@@ -727,6 +727,17 @@ jobs:
           pnpm exec vitest run --project @paperclipai/server server/src/__tests__/cli-invocation-safety.test.ts
           pnpm run test:release-registry
 
+      # What the compiler knows of unchanged files, 4 MB. A landing saves it, and the next pull requests and landings
+      # start from it. Upstream saves it on master in release-verify.yml, which never runs for a line.
+      - name: Save incremental typecheck cache
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/future-line' || github.ref == 'refs/heads/fix-line')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            server/node_modules/.cache/paperclip-typecheck
+            ui/node_modules/.cache/paperclip-ui.tsbuildinfo
+          key: typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-${{ github.sha }}
+
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
