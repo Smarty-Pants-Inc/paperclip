@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +40,7 @@ interface FakeDriverConfig {
 
 interface FakeLeaseState {
   providerLeaseId: string;
+  companyId: string;
   rootDir: string;
   remoteCwd: string;
   image: string;
@@ -71,6 +72,12 @@ const leases = new Map<string, FakeLeaseState>();
 const setupSessions = new Map<string, FakeSetupState>();
 const templates = new Map<string, FakeTemplateState>();
 const ROOT_DIR_PREFIX = "paperclip-fake-sandbox-";
+/** In each sandbox's root, beside the workspace: the lease and company it belongs to, and whether it was destroyed. */
+const LEASE_FILE = "lease.json";
+const RUNNER_DIRECTORY = ["workspace", ".paperclip-runtime", "paperclip-runner"];
+// Session files and logs can be the only record of an agent's run. The plugin never deletes them, and nobody should
+// before they are saved outside this computer and that save is checked.
+const RECORD_DIRECTORIES = ["sessions", "diagnostics"];
 // What Paperclip stages again on the next run. Everything else in the sandbox may be the only copy.
 const RESTAGED_RUNTIME_FILES = ["provider-pack", "bin/paperclip-runnerd", "disk-reserve", "disk-reserve.partial"];
 const DEFAULT_FAKE_SANDBOX_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -86,23 +93,18 @@ function parseConfig(raw: Record<string, unknown>): FakeDriverConfig {
   };
 }
 
-async function createLeaseState(input: {
-  providerLeaseId: string;
-  image: string;
-  reuseLease: boolean;
-}): Promise<FakeLeaseState> {
+async function createLeaseState(input: Omit<FakeLeaseState, "rootDir" | "remoteCwd">): Promise<FakeLeaseState> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), ROOT_DIR_PREFIX));
-  const remoteCwd = path.join(rootDir, "workspace");
-  await mkdir(remoteCwd, { recursive: true });
-  const state = {
-    providerLeaseId: input.providerLeaseId,
-    rootDir,
-    remoteCwd,
-    image: input.image,
-    reuseLease: input.reuseLease,
-  };
-  leases.set(input.providerLeaseId, state);
+  const state = { ...input, rootDir, remoteCwd: path.join(rootDir, "workspace") };
+  await mkdir(state.remoteCwd, { recursive: true });
+  writeLeaseFile(state, false);
+  leases.set(state.providerLeaseId, state);
   return state;
+}
+
+function writeLeaseFile(state: FakeLeaseState, destroyed: boolean): void {
+  const { providerLeaseId, companyId } = state;
+  writeFileSync(path.join(state.rootDir, LEASE_FILE), `${JSON.stringify({ providerLeaseId, companyId, destroyed })}\n`);
 }
 
 function leaseMetadata(state: FakeLeaseState) {
@@ -194,26 +196,48 @@ function recordedRootDir(metadata: Record<string, unknown> | undefined): string 
   return lstatSync(rootDir, { throwIfNoEntry: false })?.isDirectory() ? rootDir : null;
 }
 
-/** A restarted worker has an empty `leases`; the lease's own metadata still names its folder. */
-function findLease(params: {
+interface LeaseRequest {
   providerLeaseId: string | null;
+  companyId: string;
   leaseMetadata?: Record<string, unknown>;
   config: Record<string, unknown>;
-}): FakeLeaseState | null {
+}
+
+function assertOwner(owner: { providerLeaseId?: unknown; companyId?: unknown }, params: LeaseRequest): void {
+  if (owner.companyId !== params.companyId || owner.providerLeaseId !== params.providerLeaseId) {
+    throw new Error("This fake sandbox belongs to another lease.");
+  }
+}
+
+/**
+ * The sandbox that a lease names, or null when it is gone or destroyed. Only looks: it changes nothing for a later call.
+ * A restarted worker has an empty `leases`; the lease's own metadata still names the folder, and the folder its owner.
+ */
+function findLease(params: LeaseRequest): FakeLeaseState | null {
   if (!params.providerLeaseId) return null;
+  const named = params.leaseMetadata?.fakeRootDir;
   const known = leases.get(params.providerLeaseId);
-  if (known) return known;
+  if (known && (named === undefined || named === known.rootDir)) {
+    assertOwner(known, params);
+    return known;
+  }
   const rootDir = recordedRootDir(params.leaseMetadata);
-  if (!rootDir) return null;
-  const config = parseConfig(params.config);
-  const state = {
-    providerLeaseId: params.providerLeaseId,
-    rootDir,
-    remoteCwd: path.join(rootDir, "workspace"),
-    image: config.image,
-    reuseLease: config.reuseLease,
-  };
-  leases.set(params.providerLeaseId, state);
+  const leaseFile = rootDir && path.join(rootDir, LEASE_FILE);
+  // A folder without the file is from an older version of this plugin: nothing says whose it is, so it is left alone.
+  if (!leaseFile || !lstatSync(leaseFile, { throwIfNoEntry: false })?.isFile()) return null;
+  const recorded = JSON.parse(readFileSync(leaseFile, "utf8")) as Record<string, unknown>;
+  assertOwner(recorded, params);
+  if (recorded.destroyed) return null;
+  const { image, reuseLease } = parseConfig(params.config);
+  const { providerLeaseId, companyId } = params;
+  return { providerLeaseId, companyId, rootDir, remoteCwd: path.join(rootDir, "workspace"), image, reuseLease };
+}
+
+/** Takes up a sandbox again. Its workspace has to be a real folder inside it. */
+function adoptLease(state: FakeLeaseState): FakeLeaseState {
+  if (!lstatSync(state.remoteCwd, { throwIfNoEntry: false })) mkdirSync(state.remoteCwd);
+  if (!lstatSync(state.remoteCwd).isDirectory()) throw new Error("The workspace of this fake sandbox is not a folder.");
+  leases.set(state.providerLeaseId, state);
   return state;
 }
 
@@ -230,10 +254,32 @@ function removeTree(target: string): void {
   rmSync(target, { recursive: true, force: true });
 }
 
+function holdsFile(directory: string): boolean {
+  return readdirSync(directory, { withFileTypes: true })
+    .some((entry) => !entry.isDirectory() || holdsFile(path.join(directory, entry.name)));
+}
+
+/** Empties `directory` but for the records at the end of `way`, and says whether there are any. Follows no link. */
+function removeAllButRecords(directory: string, way: string[]): boolean {
+  chmodSync(directory, 0o700);
+  let recordsLeft = false;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const target = path.join(directory, entry.name);
+    const holdsRecords = entry.isDirectory() && (way.length === 0
+      ? RECORD_DIRECTORIES.includes(entry.name) && holdsFile(target)
+      : entry.name === way[0] && removeAllButRecords(target, way.slice(1)));
+    if (holdsRecords) recordsLeft = true;
+    else if (way !== RUNNER_DIRECTORY || entry.name !== LEASE_FILE) removeTree(target);
+  }
+  return recordsLeft;
+}
+
 function removeLease(state: FakeLeaseState | null | undefined): void {
   if (!state) return;
-  removeTree(state.rootDir);
-  leases.delete(state.providerLeaseId);
+  // The lease file goes last or stays, so that a removal that failed half way can be tried again.
+  if (removeAllButRecords(state.rootDir, RUNNER_DIRECTORY)) writeLeaseFile(state, true);
+  else removeTree(state.rootDir);
+  if (leases.get(state.providerLeaseId)?.rootDir === state.rootDir) leases.delete(state.providerLeaseId);
 }
 
 /** The program path of every process. The Runner is started by its absolute path inside the sandbox. */
@@ -386,11 +432,12 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentLease> {
     const config = parseConfig(params.config);
     const providerLeaseId = config.reuseLease
-      ? `fake-plugin://${params.environmentId}`
+      ? `fake-plugin://${params.companyId}/${params.environmentId}`
       : `fake-plugin://${params.runId}/${randomUUID()}`;
     const existing = leases.get(providerLeaseId);
     const state = existing ?? await createLeaseState({
       providerLeaseId,
+      companyId: params.companyId,
       image: config.image,
       reuseLease: config.reuseLease,
     });
@@ -408,8 +455,11 @@ const plugin = definePlugin({
     params: PluginEnvironmentResumeLeaseParams,
   ): Promise<PluginEnvironmentLease> {
     const config = parseConfig(params.config);
-    const state = findLease(params) ?? await createLeaseState({
+    // Without the folder it names, a lease goes on in the one that now has its id: reuse is by company and environment.
+    const found = findLease(params) ?? findLease({ ...params, leaseMetadata: undefined });
+    const state = found ? adoptLease(found) : await createLeaseState({
       providerLeaseId: params.providerLeaseId,
+      companyId: params.companyId,
       image: config.image,
       reuseLease: config.reuseLease,
     });
@@ -445,9 +495,7 @@ const plugin = definePlugin({
   async onEnvironmentRealizeWorkspace(
     params: PluginEnvironmentRealizeWorkspaceParams,
   ): Promise<PluginEnvironmentRealizeWorkspaceResult> {
-    const state = params.lease.providerLeaseId
-      ? leases.get(params.lease.providerLeaseId)
-      : null;
+    const state = findLease({ ...params, ...params.lease, leaseMetadata: params.lease.metadata });
     const remoteCwd =
       state?.remoteCwd ??
       (typeof params.lease.metadata?.remoteCwd === "string" ? params.lease.metadata.remoteCwd : null) ??

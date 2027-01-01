@@ -14,6 +14,7 @@ const SESSION = `${RUNTIME}/sessions/one/context/session.jsonl`;
 const RESTAGED = [`${RUNTIME}/provider-pack`, `${RUNTIME}/bin/paperclip-runnerd`, `${RUNTIME}/disk-reserve`];
 const ONLY_COPY = [SESSION, `${RUNTIME}/diagnostics/runner.log`, "workspace/work.txt"];
 const base = { driverKey: "fake-plugin", companyId: "company", environmentId: "environment", config: { reuseLease: true } };
+const RECORDS = [`${RUNTIME}/diagnostics/runner.log`, SESSION];
 type Lease = { providerLeaseId: string; metadata: Record<string, unknown> & { fakeRootDir: string } };
 
 let temporary: string;
@@ -28,6 +29,7 @@ afterEach(async () => {
   await rm(temporary, { recursive: true, force: true });
 });
 
+const named = (lease: Lease) => ({ providerLeaseId: lease.providerLeaseId, leaseMetadata: lease.metadata });
 async function startWorker() {
   const child = spawn(process.execPath, ["--import", path.join(repo, "server/node_modules/tsx/dist/loader.mjs"),
     path.join(repo, "packages/plugins/paperclip-plugin-fake-sandbox/src/worker.ts")],
@@ -49,11 +51,13 @@ async function startWorker() {
   });
   await call("initialize", { manifest: { id: "fake" }, config: {}, instanceInfo: { instanceId: "test", hostVersion: "0" }, apiVersion: 1 });
   return {
-    acquire: () => call<Lease>("environmentAcquireLease", { ...base, runId: "run" }),
-    resume: (lease: Lease) => call<Lease>("environmentResumeLease",
-      { ...base, providerLeaseId: lease.providerLeaseId, leaseMetadata: lease.metadata }),
-    destroy: (lease: Lease) => call("environmentDestroyLease",
-      { ...base, providerLeaseId: lease.providerLeaseId, leaseMetadata: lease.metadata }),
+    acquire: (scope = {}) => call<Lease>("environmentAcquireLease", { ...base, ...scope, runId: "run" }),
+    resume: (lease: Lease, scope = {}) => call<Lease>("environmentResumeLease", { ...base, ...scope, ...named(lease) }),
+    release: (lease: Lease, scope = {}) => call("environmentReleaseLease", { ...base, ...scope, ...named(lease) }),
+    destroy: (lease: Lease, scope = {}) => call("environmentDestroyLease", { ...base, ...scope, ...named(lease) }),
+    inspect: async (lease: Lease, scope = {}) =>
+      (await call<{ state: string }>("environmentInspectLease", { ...base, ...scope, ...named(lease) })).state,
+    realize: (lease: Lease, scope = {}) => call("environmentRealizeWorkspace", { ...base, ...scope, lease, workspace: {} }),
     /** A stopping server signals its process group, then its end closes the worker's input. */
     async serverStops() {
       const closed = once(child, "close");
@@ -71,6 +75,12 @@ async function stage(root: string) {
     await writeFile(path.join(root, file), file);
   }
   await chmod(path.join(root, path.dirname(SESSION)), 0o500);
+}
+/** Every file in a sandbox, without the plugin's own note. */
+async function files(root: string) {
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  return entries.filter((entry) => !entry.isDirectory()).map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)))
+    .filter((name) => name !== "lease.json").sort();
 }
 const sandboxes = async () => (await readdir(temporary)).filter((name) => name.startsWith("paperclip-fake-sandbox-"));
 async function present(root: string, files: string[]) {
@@ -103,7 +113,69 @@ it("resumes the same folder after a restart, and destroys it after another", asy
 
   const third = await startWorker();
   await third.destroy(lease);
-  expect(await sandboxes()).toEqual([]);
+  expect(await files(root)).toEqual(RECORDS);
+}, 60_000);
+
+it.each([
+  ["destroy", "in one process", false], ["destroy", "after a restart", true],
+  ["release", "in one process", false], ["release", "after a restart", true],
+] as const)("keeps session files and logs at a %s %s, and nothing else", async (step, _when, restart) => {
+  const scope = { config: { reuseLease: step === "destroy" } };
+  let worker = await startWorker();
+  const [lease, empty] = [await worker.acquire(scope), await worker.acquire({ ...scope, environmentId: "another" })];
+  await stage(lease.metadata.fakeRootDir);
+  if (restart) { await worker.serverStops(); worker = await startWorker(); }
+  await worker[step](lease, scope);
+  await worker[step](empty, { ...scope, environmentId: "another" });
+  expect(await sandboxes()).toEqual([path.basename(lease.metadata.fakeRootDir)]);
+  expect(await files(lease.metadata.fakeRootDir)).toEqual(RECORDS);
+}, 60_000);
+
+it("keeps a destroyed sandbox destroyed, also after a restart", async () => {
+  const first = await startWorker();
+  const lease = await first.acquire();
+  const root = lease.metadata.fakeRootDir;
+  await stage(root);
+  expect(await first.inspect(lease)).toBe("active");
+  await first.destroy(lease);
+  expect(await first.inspect(lease)).toBe("destroyed");
+  await first.serverStops();
+
+  const second = await startWorker();
+  expect(await second.inspect(lease)).toBe("destroyed");
+  expect((await second.resume(lease)).metadata.fakeRootDir).not.toBe(root);
+  await second.destroy(lease);
+  expect(await files(root)).toEqual(RECORDS);
+}, 60_000);
+
+it("gives no company the sandbox of another, in one process or after a restart", async () => {
+  const other = { companyId: "other" };
+  let worker = await startWorker();
+  const lease = await worker.acquire();
+  const root = lease.metadata.fakeRootDir;
+  await stage(root);
+  expect((await worker.acquire()).metadata.fakeRootDir).toBe(root);
+  expect((await worker.acquire(other)).metadata.fakeRootDir).not.toBe(root);
+  for (const restart of [false, true]) {
+    if (restart) { await worker.serverStops(); worker = await startWorker(); }
+    for (const step of ["inspect", "resume", "realize", "release", "destroy"] as const) {
+      await expect(worker[step](lease, { ...other, config: {} }), step).rejects.toThrow("belongs to another lease");
+    }
+    expect(await worker.inspect(lease)).toBe("active");
+    expect((await worker.acquire(other)).metadata.fakeRootDir).not.toBe(root);
+  }
+  expect(await present(root, ONLY_COPY)).toEqual(ONLY_COPY);
+}, 60_000);
+
+it("changes nothing when it only inspects a sandbox", async () => {
+  const first = await startWorker();
+  const lease = await first.acquire();
+  await first.serverStops();
+  await stage(lease.metadata.fakeRootDir);
+  const second = await startWorker();
+  expect(await second.inspect(lease)).toBe("active");
+  await second.serverStops();
+  expect(await present(lease.metadata.fakeRootDir, RESTAGED)).toEqual(RESTAGED);
 }, 60_000);
 
 it("keeps a sandbox whole while its Runner still runs, and leaves another server's sandbox alone", async () => {
