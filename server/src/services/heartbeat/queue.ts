@@ -3786,16 +3786,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (inSilence && (stoppedRunStillEnds(action) || Date.now() < hinted.requestedAt.getTime() + PUT_AWAY_MS)) continue;
       const pick = await resolvedHoldPersonPick(hinted, action);
       if (inSilence && (!pick?.followsStop || pick.wake.id !== hinted.id)) continue;
-      resolvedPersonQueues.add(key);
-      if (!pick) continue;
+      if (!pick) { resolvedPersonQueues.add(key); continue; }
       const { wake, predatesStop, followsStop, runnerRun, messageAt } = pick;
       const [task] = await db.select({ status: issues.status }).from(issues)
         .where(and(eq(issues.companyId, hinted.companyId), eq(issues.id, issueId)));
-      if (action.outcome === "cancelled" && parseObject(wake.payload?.executionWait).reason === CRASH_START_WAIT
+      const wait = parseObject(wake.payload?.executionWait);
+      // Ordinary admission cannot reopen a finished task. Leave this queue to the stranded drain below:
+      // it checks the recovered run's exact closing decision under lock before claiming the comment.
+      if (task?.status === "done" && !predatesStop && wait.reason === "execution_recovery" &&
+          typeof wait.recoveryActionId === "string" && !wake.payload?.interactionId) continue;
+      resolvedPersonQueues.add(key);
+      if (action.outcome === "cancelled" && wait.reason === CRASH_START_WAIT
         && !await mayStartAfterStoppedStart(db, { companyId: hinted.companyId, issueId, runId: action.evidence.runId }, wake)) continue;
       try {
         // Fork: a person's later Blocked holds a message whose wait names no hold. Nothing else would ask, and the page says so.
-        const wait = parseObject(wake.payload?.executionWait);
         const unconfirmedStop = action.outcome === "false_positive" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED;
         // So does one behind somebody else's Stop of a turn that never ended, also when its wait names the hold: the person decided after that Stop.
         const endedRunId = action.evidence.runId ?? action.evidence.sourceRunId;
