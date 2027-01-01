@@ -50,6 +50,26 @@ function confirmedPlan(jobs, pr) {
   return lines.length === 1 && lines[0] === PLAN + JSON.stringify(plan) ? plan : null;
 }
 
+// A selected file needs a result, not just a mention, an all-skipped row or another file in the same shard.
+function countServer(jobs, didRun, verdict) {
+  const gate = jobs.find(job => GATE.test(job.name) && job.conclusion === 'success');
+  const lines = [...strip(gate?.log ?? '').matchAll(/^ci-count: server plan (.+)$/gm)];
+  if (!lines.length) return; // full suite or a base that predates the inventory
+  try {
+    const rows = lines.map(([, json]) => JSON.parse(json));
+    const { chosen, held } = rows[0];
+    const files = rows.flatMap(row => row.files);
+    if (rows.some(row => row.chosen !== chosen || row.held !== held || !Array.isArray(row.files))
+      || files.length !== chosen || new Set(files).size !== chosen || files.some(file => !file.startsWith('server/'))) {
+      throw new Error('incomplete inventory');
+    }
+    const missing = files.filter(file => !didRun(file));
+    verdict.server = { chosen, held, reallyRun: chosen - missing.length, missing };
+  } catch {
+    verdict.unread.push('Incomplete server test inventory');
+  }
+}
+
 const ENDED = /^ci-count: (.+) ended with (\d+)$/gm;
 const strip = (text) => text.replace(/\x1b\[[0-9;]*m/g, '').replace(/^\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z ?/gm, '');
 /** One spelling for a title: single spaces, no line numbers, no durations. */
@@ -295,6 +315,7 @@ export function judge({ jobs, known, ownTests = [], dirs = {}, pr }) {
     // Beside a known error the new one is what a person has to read.
     verdict.own.push({ ...failure, error: [...new Set(failure.errors.map((shown) => shown.error))].join(' ; also: ').slice(0, 600) });
   }
+  countServer(jobs, didRun, verdict);
   for (const file of new Set([...ownTests, ...changed])) {
     const config = BROWSER.test(file) && file.endsWith('.config.ts');
     if (!(config ? finished.has(file.slice('tests/e2e/'.length)) : didRun(file))) verdict.notRun.push(file);
@@ -314,7 +335,10 @@ export function describe(verdict, runId, tip) {
 
 export function report(verdict, line) {
   const list = (name, rows) => (rows.length ? [`### ${name}`, ...rows.map((row) => (typeof row === 'string' ? `- ${row}` : `- ${row.title}\n  - \`${row.error || 'no error line found'}\` (${row.job})`)), ''] : []);
+  const server = verdict.server;
   return [`## ${line}`, '', `${verdict.titles} failing titles, ${verdict.standing} of them standing on the line.`, '',
+    ...(server ? [`Server files: ${server.chosen} chosen, ${server.reallyRun} really run, ${server.missing.length} missing, ${server.held} held back.`, '',
+      ...list('Selected server files without results', server.missing)] : []),
     ...list('To read: the change\'s own until cleared', verdict.own), ...list('No result', verdict.unread),
     ...list('Own test files of which no log shows that they ran', verdict.notRun), ...list('Known by chance (title and error match)', verdict.chance),
     ...list('Red by design (twin green)', verdict.byDesign), ...list('Standing, but with another error than on the line', verdict.changed)].join('\n');
@@ -364,9 +388,11 @@ async function main() {
         fullCi: live.changed_files >= 3000 || live.labels.some(label => label.name === 'full-ci') };
     }
   }
-  // The journeys log must account for every marked config, even on a green job.
+  // Read successful server lanes too: a green exit alone does not show which selected files ran.
+  const serverLane = /General tests \((?:server|chat) |vitest native server |Verify serialized server suites/;
   const wanted = listed.filter((job) => job.conclusion === 'failure' ||
-    (job.conclusion === 'success' && (JOURNEYS.test(job.name) || (pr && GATE.test(job.name)) || ownTests.length || known.byDesign?.length)));
+    (job.conclusion === 'success' && (JOURNEYS.test(job.name) ||
+      (pr && (GATE.test(job.name) || serverLane.test(job.name))) || ownTests.length || known.byDesign?.length)));
   for (let index = 0; index < wanted.length; index += 6) {
     await Promise.all(wanted.slice(index, index + 6).map(async (job) => {
       job.log = await jobLog(`repos/${repo}/actions/jobs/${job.id}/logs`).catch((error) => { job.logError = String(error.stderr || error.message).trim().slice(0, 120); return ''; });
