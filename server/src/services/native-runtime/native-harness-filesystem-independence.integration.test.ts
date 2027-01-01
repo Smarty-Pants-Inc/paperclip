@@ -1437,6 +1437,6 @@ describeEmbeddedPostgres("owner-verified native harness filesystem independence"
       .not.toHaveProperty("nativeHarnessFilesystemIndependence");
     const rows = await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, f.input.companyId));
     // An upload that failed retires its own row; nothing here was ever current.
-    expect(rows.every(row => row.status === (control === "changed-after-upload" ? "superseded" : "pending"))).toBe(true);
+    expect(rows.every(row => row.status === (control === "changed-after-upload" ? "upload_failed" : "pending"))).toBe(true);
   });
 });
