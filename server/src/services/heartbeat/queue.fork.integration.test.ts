@@ -1,70 +1,51 @@
-import type { Db } from "@paperclipai/db";
-import { activityLog, authUsers, agents, agentTaskSessions, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
-import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { createHeartbeatQueue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "./queue.js";
-import { createWakeQueue } from "../../modules/wake-queue/index.js";
-import { mergeCoalescedContextSnapshot } from "./run-preparation.js";
+import { randomUUID } from "node:crypto";
+import {
+  activityLog, authUsers, agents, agentTaskSessions, agentWakeupRequests, companies, createDb,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
+} from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { heartbeatDatabase } from "../../__tests__/helpers/heartbeat-database.fork.js";
 import { withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
 import { prepareConversationTurn } from "../agent-conversations.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { automaticSteeringInput } from "../../modules/wake-queue/adapters/automatic-comment-steering.js";
+import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering, readBoardQueuedComments } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { closeProcessRunAdmission } from "./run-admission.js";
 
-import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
-
-// Fork-only cases moved out of queue.test.ts, which stays byte-equal to upstream
-// paperclipai/paperclip. Setup and helpers are copied from that file.
-
-// Only the provider transport is substituted; admission, locks, identity, ACKs
-// and deferred wake consumption below all execute against real PostgreSQL.
-const automaticSteering = vi.hoisted(() => ({ available: false, closing: false, sent: [] as string[] }));
-vi.mock("../native-runtime/native-session-executor.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../native-runtime/native-session-executor.js")>();
-  return { ...actual,
-    getNativeSessionSteeringState: async () => ({ disposition: automaticSteering.available ? "available" : "temporarily_unavailable" }),
-    steerNativeSession: async (input: { correlationId: string }) => {
-      if (automaticSteering.closing) throw new actual.NativeSessionSteeringError("steering_stale_turn", "Held turn is closing");
-      automaticSteering.sent.push(input.correlationId);
-      return { turnId: "automatic-comment-turn" };
-    },
-  };
-});
-
-const external = resolveExternalTestDatabaseUrl("PAPERCLIP_QUEUE_TEST_DATABASE_URL");
-const support = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
-if (!support.supported) console.warn(`Skipping queue module database tests: ${support.reason}`);
-describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
-  let db: Db;
+describe("heartbeat queue database wiring", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let service: ReturnType<typeof heartbeatDatabase>;
+  const previousSplit = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
   beforeAll(async () => {
-    if (!external) database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-queue-module");
-    db = createDb(external ?? database!.connectionString, { maxConnections: 4 });
+    database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-queue-module");
+    db = createDb(database.connectionString);
+    process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
+    // This isolated worker admits wakes but never launches a provider for the resulting queued runs.
+    closeProcessRunAdmission();
+    service = heartbeatDatabase(db);
+    await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => {
+    if (previousSplit === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    else process.env.PAPERCLIP_CROSS_PROCESS_WORK = previousSplit;
     await db?.$client.end();
     await database?.cleanup();
-  });
-  beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
   });
 
   async function waitingConversationFixture() {
     const [user] = await db.insert(authUsers).values({ id: "queue-conversation-owner", name: "Owner",
       email: "queue-owner@paperclip.test", createdAt: new Date(), updatedAt: new Date() })
       .onConflictDoUpdate({ target: authUsers.id, set: { name: "Owner" } }).returning();
-    const [company] = await db.insert(companies).values({ name: "Waiting conversation", issuePrefix: "WC" }).returning();
+    const [company] = await db.insert(companies).values({ name: "Waiting conversation", issuePrefix: `W${randomUUID().slice(0, 8)}` }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Chat agent", status: "idle", adapterType: "process" }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Waiting for input",
       assigneeAgentId: agent.id, responsibleUserId: user.id, conversationAgentId: agent.id,
       conversationUserId: user.id, conversationState: "waiting", status: "in_review" }).returning();
-    const deps = callbacks(db);
-    deps.getAgent.mockResolvedValue(agent);
-    deps.instanceSettings.getExperimental.mockResolvedValue({ enableAgentChat: true } as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
-    deps.getSchedulingSuppression.mockResolvedValue({ suppressed: true, reason: "task_drain" });
-    deps.getSchedulingSuppression.mockResolvedValueOnce({ suppressed: false, reason: null });
-    await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
-    return { user, company, agent, issue, deps, queue: createHeartbeatQueue(db, deps) };
+    return { user, company, agent, issue };
   }
 
   it.each(["agent", "self", "person", "unavailable", "stopped", "reset", "fresh", "closing", "chat-disabled", "chat-enabled",
@@ -73,16 +54,16 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       const f = await waitingConversationFixture();
       const [recipient] = await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", sessionContinuity: "continuous" } })
         .where(eq(agents.id, f.agent.id)).returning();
-      f.deps.getAgent.mockResolvedValue(recipient);
       const [sender] = await db.insert(agents).values({ companyId: f.company.id, name: "Agent A", status: "idle", adapterType: "process" }).returning();
       await db.update(issues).set({ conversationAgentId: scenario.startsWith("chat-") ? recipient.id : null,
         conversationUserId: scenario.startsWith("chat-") ? f.user.id : null,
         conversationState: scenario.startsWith("chat-") ? "active" : null, status: "in_progress" }).where(eq(issues.id, f.issue.id));
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: recipient.id, nativeIssueId: f.issue.id,
-        status: "running", runtimeMode: scenario === "unsupported" ? "legacy" : "native", contextSnapshot: { issueId: f.issue.id },
+        status: "running", startedAt: new Date(), runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } },
+        runtimeMode: scenario === "unsupported" ? "legacy" : "native", contextSnapshot: { issueId: f.issue.id },
         resultJson: scenario === "stopped" ? { personStop: { requestedAt: new Date().toISOString() } } : {},
       }).returning();
-      await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issue.id));
+      const [issue] = await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issue.id)).returning();
       const person = scenario === "person";
       const actorId = person ? f.user.id : scenario === "self" ? recipient.id : sender.id;
       const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
@@ -95,11 +76,25 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       const flag = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
       if (scenario === "chat-enabled") process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
       else delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
-      automaticSteering.available = scenario !== "unavailable";
-      automaticSteering.closing = scenario === "closing";
-      automaticSteering.sent = [];
       try {
-        await f.queue.enqueueWakeup(recipient.id, { source: "on_demand",
+        const turnId = "automatic-comment-turn";
+        const target = { companyId: f.company.id, agentId: recipient.id, runId: run.id };
+        if (scenario !== "unsupported") {
+          await db.insert(nativeRunFinalizations).values({ companyId: f.company.id, issueId: f.issue.id, runId: run.id,
+            phase: "executing", controllerBootId: currentControllerBootId(), controllerGeneration: 0,
+            leaseExpiresAt: new Date(Date.now() + 60_000) });
+          // A person and an agent in a default-off chat have no unannounced-turn fallback.
+          if (!person && scenario !== "chat-disabled" && scenario !== "unavailable" && scenario !== "closing") {
+            // Re-drive a recorded provider ACK. Even ineligible messages get the same receipt:
+            // only the queue's own policy may decide which messages reach the delivery path.
+            await db.insert(heartbeatRunEvents).values([
+              { ...target, seq: 1, eventType: "turn.started", payload: { prpEvent: { turnId } } },
+              { ...target, seq: 2, eventType: "item.completed", sourceEventId: `ack-${comment.id}`,
+                payload: { prpEvent: { turnId, itemId: `item:steer:${comment.id}`, payload: { kind: "steering_acknowledgement" } } } },
+            ]);
+          }
+        }
+        await service.heartbeat.wakeup(recipient.id, { source: "on_demand",
           reason: scenario === "completion" ? "issue_children_completed" : scenario === "stage" ? "execution_review_requested" : "issue_commented",
           requestedByActorType: person ? "user" : "agent", requestedByActorId: actorId,
           payload: { issueId: f.issue.id, commentId: comment.id },
@@ -107,26 +102,56 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
             ...(scenario === "fresh" ? { forceFreshSession: true } : {}) },
         });
         const expected = scenario === "agent" || scenario === "chat-enabled";
-        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
         const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, recipient.id));
-        expect(automaticSteering.sent).toEqual(expected ? [comment.id] : []);
         expect(wakes).toHaveLength(1);
         expect(wakes[0].status).toBe(expected ? "cancelled" : "deferred_issue_execution");
+        if (scenario === "closing") {
+          // A real turn ends after the board offers this queued message but before dispatch takes the lock.
+          const actor = { actorType: "agent" as const, actorId, agentId: sender.id, runId: null, agentApiKeyId: null };
+          await db.insert(heartbeatRunEvents).values({ ...target, seq: 1, eventType: "turn.started", payload: { prpEvent: { turnId } } });
+          const board = await readBoardQueuedComments({ executor: db, issue, activeRun: run, actor });
+          expect(board.steeringDisposition).toBe("available");
+          await db.insert(heartbeatRunEvents).values({ ...target, seq: 2, eventType: "turn.completed", payload: { prpEvent: { turnId } } });
+          await expect(createAutomaticQueuedCommentSteering(db)(automaticSteeringInput({
+            issue, actor, queueId: wakes[0].id, revision: board.revision, targetRunId: run.id, commentId: comment.id,
+          }))).rejects.toMatchObject({ name: "NativeSessionSteeringError", code: "steering_temporarily_unavailable" });
+          const [pending] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakes[0].id));
+          expect(pending.status).toBe("deferred_issue_execution");
+        }
+        if (person || scenario === "chat-disabled") {
+          // Exercise the single-controller gate too. Even with the legacy fallback offered,
+          // these messages must be refused before the provider is asked for a receipt.
+          process.env.PAPERCLIP_CROSS_PROCESS_WORK = "false";
+          const actor = { actorType: person ? "user" as const : "agent" as const, actorId,
+            agentId: person ? null : sender.id, runId: null, agentApiKeyId: null };
+          const board = await readBoardQueuedComments({ executor: db, issue, activeRun: run, actor });
+          const steer = createBoardQueuedCommentSteering(db, { requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn: true });
+          const request = automaticSteeringInput({ issue, actor, queueId: board.queueId!, revision: board.revision,
+            targetRunId: run.id, commentId: comment.id });
+          await expect(steer(request)).rejects.toMatchObject({ code: "steering_temporarily_unavailable",
+            name: "QueuedCommentMutationError" });
+          if (!person) {
+            // Enabling chat steering takes this very message past that gate, up to the unattached native session.
+            process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+            await expect(steer(request)).rejects.toMatchObject({ code: "steering_temporarily_unavailable",
+              name: "NativeSessionSteeringError" });
+          }
+        }
+        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+        const sends = saved.resultJson?.automaticSteeringSends ?? [];
+        expect(sends).toEqual(expected ? [expect.objectContaining({ commentId: comment.id, turnId, state: "acknowledged" })] : []);
         if (expected) {
           expect(saved.resultJson?.queuedSteeringAcknowledgements).toMatchObject({ [comment.id]: {
             status: "acknowledged", queueId: wakes[0].id, turnId: "automatic-comment-turn",
           } });
           expect(wakes.filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
           expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, recipient.id))).toHaveLength(1);
-          const activities = await db.select().from(activityLog).where(eq(activityLog.action, "issue.queued_comment_steered"));
+          const activities = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id), eq(activityLog.action, "issue.queued_comment_steered")));
           expect(activities).toEqual([expect.objectContaining({ actorType: "agent", actorId })]);
           expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issue.id))).toHaveLength(1);
         } else expect(saved.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();
-        process.stdout.write(`AUTO_STEER_PG ${JSON.stringify({ scenario, runId: run.id, commentId: comment.id,
-          wakeId: wakes[0].id, wakeStatus: wakes[0].status, acknowledged: saved.resultJson?.queuedSteeringAcknowledgements ?? null,
-          providerTurns: automaticSteering.sent.length })}\n`);
       } finally {
-        automaticSteering.available = false; automaticSteering.closing = false;
+        process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
         if (flag === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
         else process.env.PAPERCLIP_AGENT_CHAT_STEERING = flag;
       }
@@ -136,10 +161,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
   async function fifoFixture(bodies: string[]) {
     const f = await waitingConversationFixture();
     await db.update(issues).set({ conversationState: "active", status: "in_progress" }).where(eq(issues.id, f.issue.id));
-    f.deps.getSchedulingSuppression.mockResolvedValue({ suppressed: false, reason: null });
-    // Provider execution is held; admission, reset preparation and release are real.
-    f.deps.isRunAdmissionClosed = () => true;
-    const queue = createHeartbeatQueue(db, f.deps);
     // The old run has just ended; there is no running/queued successor and no
     // release worker left to promote the messages that arrived during it.
     const [previous] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
@@ -165,32 +186,24 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     }
     function enqueue(index: number, receipt?: typeof agentWakeupRequests.$inferSelect) {
       const comment = comments[index]!;
-      return queue.enqueueWakeup(f.agent.id, {
+      return service.heartbeat.wakeup(f.agent.id, {
+        executionWaitRequestId: receipt?.id,
         source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: f.user.id,
         payload: { issueId: f.issue.id, commentId: comment.id },
         contextSnapshot: receipt?.payload?._paperclipWakeContext as Record<string, unknown> | undefined,
-      }, receipt?.id);
+      });
     }
-    const release = createWakeQueue(db, {
-      resolveResponsibleUserId: async () => f.user.id,
-      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-      resolveSessionBeforeForWakeup: async () => (await db.select().from(agentTaskSessions)
-        .where(eq(agentTaskSessions.taskKey, f.issue.id)))[0]?.sessionDisplayId ?? null,
-      wakeAdmissionHelpers: { filterZombieCoalesceTarget: f.deps.filterZombieCoalesceTarget,
-        mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
-      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
-    }).releaseIssueExecution;
     async function complete(run: typeof heartbeatRuns.$inferSelect) {
       await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, run.id));
-      await release({ companyId: f.company.id, runId: run.id, now: new Date(), suppressImmediateRecovery: true });
+      await service.releaseIssueExecutionAndPromote(run, { suppressImmediateRecovery: true });
     }
     async function runs() {
       return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))
         .orderBy(heartbeatRuns.createdAt)).filter(run => run.id !== previous.id);
     }
-    return { ...f, queue, comments, defer, enqueue, complete, runs, release };
+    return { ...f, comments, defer, enqueue, complete, runs };
   }
 
   it("FIFO admission: deferred /new precedes a question five seconds later and resets before its new-session answer", async () => {
