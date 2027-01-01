@@ -239,6 +239,8 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   options: {
     queue: DeliveryQueue;
     batchSize?: number;
+    /** See the coordinator: this queue takes none of the shared slots. */
+    bypassConcurrencyLimit?: boolean;
     minimumPassIntervalMs?: number;
     /** Whether throttled/deferred dirty hints keep the coordinator's idle hold active. Defaults to true. */
     holdIdleWhileDeferred?: boolean;
@@ -364,6 +366,7 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
   const worker = coordinator.register(options.queue, {
     retryMs: 30_000,
     pausePassiveMaintenance: true,
+    bypassConcurrencyLimit: options.bypassConcurrencyLimit,
     onStop: () => { stopped = true; revision++; options.onStop?.(); },
     onSettled: hints => { revision++; for (const hint of hints ?? ["*"]) {
       dirty.add(hint); versions.set(hint, (versions.get(hint) ?? 0) + 1);

@@ -57,8 +57,8 @@ async function startsOf(db: Db, companyId: string, issueId: string): Promise<str
 }
 
 const LET_GO = "broken_off_turn_task_goes_on";
-/** Ends with an error as soon as the task has a start that it did not have, or when the pass has had the sandbox for too long. */
-function untilSomebodyComes(db: Db, companyId: string, issueId: string, before: string[]) {
+/** Ends with an error as soon as the task has a start that it did not have, when this server stops, or when the pass has had the sandbox for too long. */
+function untilSomebodyComes(db: Db, companyId: string, issueId: string, before: string[], stops?: AbortSignal) {
   let over = false, timer: ReturnType<typeof setTimeout> | undefined;
   const until = Date.now() + brokenOffTurnPass.holdMs;
   const come = new Promise<never>((_resolve, reject) => {
@@ -66,7 +66,7 @@ function untilSomebodyComes(db: Db, companyId: string, issueId: string, before: 
       // A look that fails says nothing. The next one is a second away.
       const now = await startsOf(db, companyId, issueId).catch(() => before);
       if (over) return;
-      if (now.some(start => !before.includes(start))) return reject(new Error(LET_GO));
+      if (stops?.aborted || now.some(start => !before.includes(start))) return reject(new Error(LET_GO));
       if (Date.now() > until) return reject(new Error("broken_off_turn_took_too_long"));
       timer = setTimeout(() => void look(), 1_000);
     };
@@ -80,7 +80,7 @@ const stopState = (lease: Lease) => (lease.metadata?.remoteExecutionTermination 
 
 /** Opens the stopped sandbox of this lease, does the work, and stops it again. Null: somebody else has it, or is about to. */
 async function whileOpen<T>(db: Db, runtime: EnvironmentRuntimeService, lease: Lease, issueId: string, work: (input: { runner: NonNullable<Parameters<typeof recordBrokenOffTurn>[0]["runner"]>;
-  remoteCwd: string; assertHeld: () => Promise<void> }) => Promise<T>): Promise<{ value: T } | null> {
+  remoteCwd: string; assertHeld: () => Promise<void> }) => Promise<T>, stops?: AbortSignal): Promise<{ value: T } | null> {
   const token = randomUUID(), remoteCwd = lease.metadata?.remoteCwd;
   const [environment] = lease.environmentId ? await db.select().from(environments).where(eq(environments.id, lease.environmentId)) : [];
   if (!environment || typeof remoteCwd !== "string") throw new Error("broken_off_turn_sandbox_unknown");
@@ -109,7 +109,7 @@ async function whileOpen<T>(db: Db, runtime: EnvironmentRuntimeService, lease: L
   const keepalive = setInterval(() => { renewal = renewal.then(async () => {
     await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{pendingCleanupLeaseExpiresAtMs}', ${JSON.stringify(Date.now() + brokenOffTurnPass.claimMs)}::jsonb)` }).where(mine);
   }).catch(() => undefined); }, Math.min(30_000, brokenOffTurnPass.claimMs / 4));
-  const somebody = untilSomebodyComes(db, lease.companyId, issueId, before);
+  const somebody = untilSomebodyComes(db, lease.companyId, issueId, before, stops);
   try {
     const opened = await runtime.resumeBrokenOffTurnLease({ environment: environment as unknown as Environment, lease: claimed as EnvironmentLease, attemptId: token, remoteCwd });
     if (opened?.providerLeaseId !== claimed.providerLeaseId) throw new Error("broken_off_turn_sandbox_not_opened");
@@ -137,7 +137,7 @@ async function whileOpen<T>(db: Db, runtime: EnvironmentRuntimeService, lease: L
 }
 
 /** One turn. Null: nothing is owed for it any more. Otherwise when to look again. */
-export async function takeBrokenOffTurn(db: Db, runtime: EnvironmentRuntimeService, input: { companyId: string; runId: string }): Promise<Date | null> {
+export async function takeBrokenOffTurn(db: Db, runtime: EnvironmentRuntimeService, input: { companyId: string; runId: string }, stops?: AbortSignal): Promise<Date | null> {
   const { companyId, runId } = input, later = (ms: number) => new Date(Date.now() + ms);
   if (!await owesBrokenOffRecord(db, input)) return null;
   const nothing = async (reason: NothingToTake) => { await markNothingToTake(db, input, reason); return null; };
@@ -157,7 +157,7 @@ export async function takeBrokenOffTurn(db: Db, runtime: EnvironmentRuntimeServi
   // Its stop or its clean-up is still under way, or it is in use.
   if (lease.status !== "released" || stopState(lease) !== "stopped") return later(brokenOffTurnPass.busyMs);
   try {
-    const done = await whileOpen(db, runtime, lease, run.issueId, open => recordBrokenOffTurn({ db, ...input, providerLeaseId: lease.providerLeaseId!, ...open }));
+    const done = await whileOpen(db, runtime, lease, run.issueId, open => recordBrokenOffTurn({ db, ...input, providerLeaseId: lease.providerLeaseId!, ...open }), stops);
     if (!done) return later(brokenOffTurnPass.busyMs);
     if (done.value === "recorded" || done.value === "not_owed" || done.value === "no_store") return null;
     return null;
@@ -179,6 +179,8 @@ export function registerBrokenOffTurnWork(db: Db, coordinator: ReturnType<typeof
     queue: DELIVERY_QUEUES.brokenOffTurns,
     // One sandbox at a time, the oldest first: the provider removes those first.
     batchSize: 1,
+    // A sandbox that hangs holds up this pass alone, and none of the server's other background work.
+    bypassConcurrencyLimit: true,
     decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as Scope,
     matches: (entry, scope) => !scope || entry.companyId === scope.companyId && (!scope.runId || entry.id === scope.runId),
     async load(scope) {
@@ -189,9 +191,11 @@ export function registerBrokenOffTurnWork(db: Db, coordinator: ReturnType<typeof
         .orderBy(asc(heartbeatRuns.finishedAt)).limit(1_000);
       return rows.map(row => ({ id: row.id, companyId: row.companyId, dueAt: Math.max(row.finishedAt!.getTime() + brokenOffTurnPass.quietMs, row.nextAt ? Date.parse(row.nextAt) || 0 : 0) }));
     },
-    async check(entry) {
+    async check(entry, stops) {
       if (!await canRecover()) return { ...entry, dueAt: Date.now() + brokenOffTurnPass.busyMs };
-      const next = await takeBrokenOffTurn(db, runtime, { companyId: entry.companyId, runId: entry.id });
+      // A server that stops doesn't wait for a sandbox either. The turn stays owed, and the next server's clean-up stops what is still open.
+      const stopped = new Promise<Date>(resolve => stops?.addEventListener("abort", () => resolve(new Date()), { once: true }));
+      const next = await Promise.race([takeBrokenOffTurn(db, runtime, { companyId: entry.companyId, runId: entry.id }, stops), stopped]);
       return next ? { ...entry, dueAt: next.getTime() } : null;
     },
   }, canRun);

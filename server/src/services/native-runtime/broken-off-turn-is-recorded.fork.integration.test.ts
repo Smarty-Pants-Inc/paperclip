@@ -616,9 +616,42 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
     });
   }, 420_000);
 
+  boxIt("holds up neither the start nor the stop of a server when its sandbox hangs: the next server records it", async () => {
+    await onTask(async () => {
+      const { first, cut } = await stoppedTurn(), live = (await t.histories())[0]!;
+      await brokeOff(cut.id);
+      inItsLastDays();
+      let letGo!: () => void, reached = false;
+      const gate = new Promise<void>(resolve => { letGo = resolve; });
+      t.provider.before = async method => {
+        if (method !== "environmentResumeLease") return;
+        reached = true;
+        await gate;
+      };
+      const within = (work: Promise<unknown>) => Promise.race([work.then(() => "done"), new Promise(resolve => setTimeout(() => resolve("still waiting"), 15_000))]); // test-budget:allow-sleep: waited out only when the start or the stop hangs
+      // One place for all of the server's background work: a pass that hangs in it would hold up every other one, too.
+      const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: () => undefined, maxConcurrentRuns: 1 });
+      try {
+        // index.ts waits for this one before the server's timers begin.
+        expect(await within(t.heartbeat.registerCancelledWorkspacePreservationWork(work, () => true).ready), "the start").toBe("done");
+        await expect.poll(() => reached, { timeout: 30_000 }).toBe(true);
+        expect(await within(work.stop()), "the stop").toBe("done");
+        expect(await owed(cut.id)).toBe(true);
+        expect(await mark(cut.id), "that was no failed try").toBeUndefined();
+      } finally {
+        letGo();
+        t.provider.before = undefined;
+      }
+      await serverWorks(async () => (await ofRun(cut.id)).length > 0, 90_000);
+      await expectRecord(first, cut.id, live);
+    });
+  }, 420_000);
+
   boxIt("takes no other turn's words: a folder that a later turn works on, or another company's question, gives nothing", async () => {
     await onTask(async () => {
       const { cut, box } = await inItsTurn();
+      // Nothing else starts in the task meanwhile: a next turn would go on in that folder.
+      await t.db.update(issues).set({ status: "blocked" }).where(eq(issues.id, t.issueId));
       await end("a newer commit overtakes its review", cut.id, box);
       box.halt();
       box.cut();
@@ -629,6 +662,7 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       expect(await mark(cut.id), await seen()).toMatchObject({ state: "nothing_to_take", reason: "conversation_went_on" });
       expect(await ofRun(cut.id)).toEqual([]);
       // The same folder with its own turn is recorded, and only its own company reads it.
+      inItsLastDays();
       await writeFile(state, own);
       await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - ${BROKEN_OFF_KEY}::text` }).where(eq(heartbeatRuns.id, cut.id));
       await serverWorks(async () => (await ofRun(cut.id)).length > 0, 90_000);
