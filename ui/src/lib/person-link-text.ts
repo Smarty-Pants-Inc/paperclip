@@ -1,6 +1,6 @@
 import type { Company } from "@/api/person-links";
 
-const longest = 100;
+const longest = 100, longestPrefix = 24;
 
 /**
  * A name or an address from another server, as a short part of the line that it belongs to. Each run of blank characters
@@ -17,15 +17,24 @@ export function foreignText(text: unknown) {
 }
 
 /**
- * The companies of one server, all with their prefix as soon as two of them read the same. With only those two marked, a
- * third one could be named like a marked one. The server they are on decides that from the whole list, so the mark also
- * stays when just one of them is taken to the other server.
+ * The companies of one server, all with a mark as soon as two of them read the same. With only those two marked, a third
+ * one could be named like a marked one. The server they are on decides that from the whole list, so the mark also stays
+ * when just one of them is taken to the other server.
+ *
+ * The mark is the prefix, which no other company of that server has. A line doesn't show all of a long one, and then only
+ * the number of the company in this list makes sure that no two marks are equal.
  */
 export function marked(companies: Company[]): Company[] {
   const same = new Set(companies.map(({ name }) => foreignText(name))).size < companies.length;
-  return companies.map(({ id, name, prefix }) => ({ id, name, ...(same && { prefix }) }));
+  return companies.map(({ id, name, prefix = "" }, n) => {
+    const shown = [...foreignText(prefix)].slice(0, longestPrefix).join("");
+    return { id, name, ...(same && { prefix: shown === prefix ? prefix : shown + "… no. " + (n + 1) }) };
+  });
 }
 export const companyMark = ({ prefix }: Company) => prefix ? " (" + foreignText(prefix) + ")" : "";
 
-/** The class for a line with such a text: when it wraps, what follows is set in, so it never looks like a line of its own. */
-export const wrapped = "break-words pl-5 -indent-5";
+/**
+ * The class for a line with such a text: when it wraps, what follows is set in, so it never looks like a line of its own. A
+ * long word breaks too. Otherwise it makes the page wider than a phone, and there nobody can press Link then.
+ */
+export const wrapped = "wrap-anywhere pl-5 -indent-5";

@@ -9,9 +9,10 @@ import pino from "pino";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { callersFor } from "./helpers/person-link-callers.js";
 import { agentLinksOf, makeRequest, offline } from "./helpers/person-link-requests.js";
 import { and, eq, sql } from "drizzle-orm";
-import { agentApiKeys, agents, authSessions, authUsers, boardApiKeys, heartbeatRuns, companyWorkloadIdentityKeys, issueComments, issues, primaryAgentLinkAuditEvents, primaryAgentLinkMessages, companies, companyMemberships, createDb, instanceSettings, instanceUserRoles, personLinkAudit, personLinks, personLinkPins, personLinkSigningKeys, primaryAgentAccountLinks, primaryAgentLinks, primaryAgentLinkSigningKeys, startEmbeddedPostgresTestDatabase, userCompanyPreferences } from "@paperclipai/db";
+import { agentApiKeys, agentWakeupRequests, agents, authSessions, authUsers, boardApiKeys, heartbeatRuns, companyWorkloadIdentityKeys, issueComments, issues, primaryAgentLinkAuditEvents, primaryAgentLinkMessages, companies, companyMemberships, createDb, instanceSettings, instanceUserRoles, personLinkAudit, personLinks, personLinkPins, personLinkSigningKeys, primaryAgentAccountLinks, primaryAgentLinks, primaryAgentLinkSigningKeys, startEmbeddedPostgresTestDatabase, userCompanyPreferences } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { buildWorkspaceHandoffExchangeUrl, issueWorkspaceHandoffTicket } from "../auth/workspace-login-handoff.js";
 import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession } from "../auth/better-auth.js";
@@ -1175,7 +1176,14 @@ it("27-8: a check from a server with a newer release gets the same answer as any
       for (const fields of [{},{ key },{ round },{ key,round }]) expect(await asks(fields)).toEqual([200,{ approved }]);
     }
     for (const fields of [{ key:"short" },{ round:"no ID" },{ key,round,more:true }]) expect((await asks(fields))[0]).toBe(403);
+    // Nor does the answer say how many others are listed.
+    await adminRequest(admin,"PATCH","settings/experimental",{ enablePrimaryAgentLinks:true });
+    for (const others of [[],[second.origin],[second.origin,"https://more.example.test","https://another.example.test"]]) {
+      listOf(first.origin,other.origin,...others);
+      expect(await asks({})).toEqual([200,{ approved:true }]);
+    }
   } finally {
+    delete process.env.PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS;
     await adminRequest(admin,"PATCH","settings/experimental",{ enablePrimaryAgentLinks:true });
     await other.close();
   }
@@ -1875,6 +1883,63 @@ it("27-4i: a field the page does not send is refused at every step", async () =>
   expect((await strict(a,"unlink",{ id })).state).toBe("ended");
 },60_000);
 
+it("27-4i: no agent, key, assistant, Cloud sign-in or support login takes any step, reads the page or changes the key", async () => {
+  const a = await login(first), b = await login(second);
+  const left = await company(a), right = await company(b);
+  const [agent] = await first.db.select().from(agents).where(eq(agents.companyId,left.companyId));
+  const callers = await callersFor(a,{ companyId:left.companyId,agentId:agent!.id });
+  const kept = async () => JSON.stringify([
+    await first.db.select().from(personLinks).where(eq(personLinks.userId,a.user.id)).orderBy(personLinks.step),
+    (await halves(a)).map(h => [h.id,h.endedReason,h.stopGeneration]),
+    await first.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.userId,a.user.id)),
+    await first.db.select().from(personLinkSigningKeys).orderBy(personLinkSigningKeys.slot),
+  ]);
+  const tried = new Map<string,number>();
+  async function refused(path: string, body?: object) {
+    const before = await kept();
+    for (const [name,caller] of Object.entries(callers)) {
+      const answer = await caller.act(path,body);
+      expect([answer.status,answer.body.links,answer.body.notice],name + " at " + path).toEqual([name === "an assistant" ? 401 : 403,undefined,undefined]);
+      if (body && name !== "an assistant") expect(answer.body.code,name + " at " + path).toBe("signed_in_person_required");
+      tried.set(name,(tried.get(name) ?? 0) + 1);
+    }
+    expect(await kept(),path).toBe(before);
+  }
+  // Each time the same request then goes through from the person's own sign-in.
+  async function own(step: string, body: object, status = 200) {
+    await refused("person-links/" + step,body);
+    return a.call("person-links/" + step,body,status);
+  }
+  for (const [name,caller] of Object.entries(callers)) expect(await caller.works(),name).toBe(200);
+  // The server where the person begins.
+  const { round, deadline } = await own("start",{ peer:second.origin,account:a.user.id,companies:[left.companyId] });
+  const step = await b.call("person-links/visit",{ round,deadline,peer:first.origin });
+  const { code } = await own("bind",{ round,...step });
+  await b.call("person-links/read",{ id:step.id,code });
+  const choice = { local:right.companyId,remote:left.companyId };
+  await b.call("person-links/confirm",{ id:step.id,account:b.user.id,other:a.user.id,companies:[choice] });
+  await refused("person-links");
+  await refused("person-links/notices");
+  const { claimToken } = await b.call("person-links/claim",{ id:step.id,...choice },201);
+  await own("redeem",{ id:step.id,local:left.companyId,remote:right.companyId,claimToken },201);
+  await own("dismiss",{ event:(await a.call("person-links/notices")).notice.event });
+  expect((await own("unlink",{ id:step.id })).state).toBe("ended");
+  await waitForUnlink(second,step.id);
+  // The server where he comes to, with the last press.
+  const back = await b.call("person-links/start",{ peer:first.origin,account:b.user.id,companies:[right.companyId] });
+  const visited = await own("visit",{ ...back,peer:second.origin });
+  const bound = await b.call("person-links/bind",{ round:back.round,...visited });
+  await own("read",{ id:visited.id,code:bound.code });
+  const mine = { local:left.companyId,remote:right.companyId };
+  expect((await own("confirm",{ id:visited.id,account:a.user.id,other:b.user.id,companies:[mine] })).state).toBe("linked");
+  await own("claim",{ id:visited.id,...mine },201);
+  await own("cancel",{ id:visited.id });
+  // An admin's own change of the key is in P19 and P35. Here it would change the key for every later case.
+  for (const phase of ["begin","complete","emergency"]) await refused("person-links/rotate",{ step:phase });
+  expect([...tried]).toEqual(Object.keys(callers).map(name => [name,15]));
+  for (const [name,caller] of Object.entries(callers)) expect(await caller.works(),name).toBe(200);
+},120_000);
+
 it("27-4e: another live sign-in of the same login does not press in place of the one that opened the step", async () => {
   const a = await login(first), b = await login(second);
   const earlier = new Map(b.jar);
@@ -1969,6 +2034,36 @@ it("P1 / 27-5: a company code from outside the round or after its end links noth
   await redeem(claimToken,201);
   expect([(await halves(a)).length,(await halves(b)).length]).toEqual([1,1]);
 },60_000);
+
+it("27-5: a company code meant for another account, company or server links nothing", async () => {
+  const third = await start("127.0.0.3");
+  listOf(first.origin,second.origin,third.origin);
+  try {
+    const a = await login(first), b = await login(second), x = await login(first), y = await login(third);
+    const [left,leftToo] = [(await company(a)).companyId,(await company(a)).companyId];
+    const [right,rightToo] = [(await company(b)).companyId,(await company(b)).companyId], far = (await company(y)).companyId;
+    await company(x,left);
+    const id = await selected(a,b,[left,leftToo],[left,leftToo].flatMap(remote => [right,rightToo].map(local => ({ local,remote }))));
+    const elsewhere = await selected(a,y,[left],[{ local:far,remote:left }]);
+    const { claimToken } = await b.call("person-links/claim",{ id,local:right,remote:left },201);
+    const none = async () => expect((await Promise.all([a,b,x,y].map(halves))).flat()).toEqual([]);
+    for (const [person,body] of [
+      [x,{ id,local:left,remote:right }],            // another account
+      [a,{ id,local:leftToo,remote:right }],         // another company here
+      [a,{ id,local:left,remote:rightToo }],         // another company over there
+      [a,{ id:elsewhere,local:left,remote:far }],    // another server
+      [b,{ id,local:right,remote:left }],            // the server that gave the code
+    ] as const) {
+      const answer = await person.call("person-links/redeem",{ ...body,claimToken },0);
+      expect(answer.status,JSON.stringify(body)).toBeGreaterThanOrEqual(400);
+      await none();
+    }
+    await a.call("person-links/redeem",{ id,local:left,remote:right,claimToken },201);
+  } finally {
+    delete process.env.PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS;
+    await third.close();
+  }
+},120_000);
 
 it("27-1: links turned off in the middle of a round, on either server, stop it", async () => {
   const admins = { first:await adminAt(first), second:await adminAt(second) };
@@ -2280,6 +2375,37 @@ it("P43: a new sign-in needs the step's cookie for the later press, and a compan
   for (const [key,value] of pressed) b.jar.set(key,value);
   await b.call("person-links/claim",{ id:press.id, ...choice },201);
 },60_000);
+
+it("delivers a message once when the answer that made its link was lost after the hello, and the agent sends it again", async () => {
+  const a = await login(first), b = await login(second);
+  const left = (await company(a)).companyId, right = (await company(b)).companyId;
+  const proof = await authorize(a,b,left,right), words = "Which day suits you?";
+  // The other server has said hello: both sides are open. Only now, before its answer to the code is lost, the agent sends.
+  let send!: Awaited<ReturnType<typeof sender>>, sent: Awaited<ReturnType<typeof send>> | undefined;
+  const cut = (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
+    const statement = req.headers["paperclip-primary-agent-link-assertion"];
+    if (sent || typeof statement !== "string" || JSON.parse(Buffer.from(statement.split(".")[1]!,"base64url").toString()).kind !== "account_link") return;
+    res.end = () => {
+      void (async () => { send = await sender(a); sent = await send(words); })().finally(() => req.socket.destroy());
+      return res;
+    };
+  };
+  second.http.prependListener("request",cut);
+  let made: { status: number };
+  try { made = await a.call("person-links/redeem",proof,0); } finally { second.http.off("request",cut); }
+  expect([sent?.status,sent?.state]).toEqual([201,"delivered"]);
+  if (made.status !== 201) {
+    const { claimToken } = await b.call("person-links/claim",{ id:proof.id,local:right,remote:left },201);
+    await a.call("person-links/redeem",{ ...proof,claimToken },0);
+  }
+  // The same run says it again, as an agent does that got no answer.
+  const again = await send(words);
+  expect([again.status,again.state,again.messageId]).toEqual([200,"delivered",sent!.messageId]);
+  expect(await thread(b,words)).toBe(1);
+  const [there] = await halves(b);
+  expect((await second.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId,there!.primaryAgentId!),
+    sql`${agentWakeupRequests.payload}->>'linkId' is not null`))).length).toBe(1);
+},90_000);
 
 /** What the page's list says about the one account link: may this sign-in finish it, and does the link of its companies stand? */
 async function standing(person: Browser, cookie?: string) {

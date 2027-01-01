@@ -224,30 +224,47 @@ async function proveLate(page: Page, sites: [Server, Server]) {
 /** Companies with the same name can be told apart, on both pages and in the result, also when he takes only one of them. */
 async function proveSameNames(page: Page, sites: [Server, Server]) {
   const people = [await member(page, sites[0], "Aster", false, 4), await member(page, sites[1], "Birch", false, 2)];
-  const mark = async (server: Server, userId: string, names: string[], start: string) => {
+  const mark = async (server: Server, userId: string, names: string[], prefix: (n: number) => string) => {
     const mine = await server.db.select({ id: companyMemberships.companyId }).from(companyMemberships).where(eq(companyMemberships.principalId, userId));
-    for (const [n, { id }] of mine.entries()) await server.db.update(companies).set({ name: names[n]!, issuePrefix: start + n }).where(eq(companies.id, id));
+    for (const [n, { id }] of mine.entries()) await server.db.update(companies).set({ name: names[n]!, issuePrefix: prefix(n) }).where(eq(companies.id, id));
+    return mine.map(({ id }) => id);
   };
   const run = randomUUID().slice(0, 8).toUpperCase();
-  await mark(sites[0], people[0]!.userId, ["Example", "Example ", `Example (A${run}0)`, "Other"], "A" + run);
-  await mark(sites[1], people[1]!.userId, ["Same", "Same"], "B" + run);
-  await page.goto(sites[0].origin + "/link-accounts");
+  await mark(sites[0], people[0]!.userId, ["Example", "Example ", `Example (A${run}0)`, "Other"], n => "A" + run + n);
+  // Two names without a blank that differ only after what the other server shows of them. Their prefixes do so too: a server
+  // tells equal beginnings apart by one more letter at the end.
+  const name = (n: number) => "N".repeat(120) + n;
+  const second = await mark(sites[1], people[1]!.userId, [name(1), name(2)], n => "B" + run + "A".repeat(100 + n));
+  const sign = (n: number) => `(B${run}${"A".repeat(15)}… no. ${n})`, there = (n: number) => `${name(n)} ${sign(n)}`, seen = (n: number) => `${"N".repeat(100)}… ${sign(n)}`;
   const line = (text: string) => text.replace("(left out)", "").replace(/\s+/g, " ").trim();
-  const lines = async () => (await page.locator("fieldset label").allInnerTexts()).map(line).sort();
-  await page.getByLabel("Other server address").fill(sites[1].origin);
+  // Every page has to fit into the window. A phone shows a wider one shrunk, and a press then misses the button.
+  const fits = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= page.viewportSize()!.width, "the page is wider than the window");
+  const lines = async () => {
+    await fits();
+    return (await page.locator("fieldset label").allInnerTexts()).map(line).sort();
+  };
+  const address = page.getByLabel("Other server address");
+  await page.goto(sites[1].origin + "/link-accounts");
+  await address.waitFor();
+  assert.deepEqual(await lines(), [there(1), there(2)]);
+  await page.goto(sites[0].origin + "/link-accounts");
+  await address.fill(sites[1].origin);
   // One of them is named as another one reads with its mark.
   assert.deepEqual(await lines(), [`Example (A${run}0)`, `Example (A${run}0) (A${run}2)`, `Example (A${run}1)`, `Other (A${run}3)`]);
   for (const n of [1, 2]) await page.locator("fieldset label").filter({ hasText: `(A${run}${n})` }).getByRole("checkbox").uncheck();
   const link = page.getByRole("button", { name: "Link", exact: true });
   await link.click();
   await page.getByText("Link these two accounts").waitFor();
-  assert.deepEqual(await lines(), [`Same (B${run}0) ↔ Example (A${run}0)`, `Same (B${run}0) ↔ Other (A${run}3)`, `Same (B${run}1) ↔ Example (A${run}0)`, `Same (B${run}1) ↔ Other (A${run}3)`]);
-  await page.locator("fieldset label").filter({ hasText: `(B${run}1)` }).first().getByRole("checkbox").uncheck();
-  await page.locator("fieldset label").filter({ hasText: `(B${run}1)` }).last().getByRole("checkbox").uncheck();
+  assert.deepEqual(await lines(), [1, 2].flatMap(n => [`${there(n)} ↔ Example (A${run}0)`, `${there(n)} ↔ Other (A${run}3)`]));
+  const other = page.locator("fieldset label").filter({ hasText: sign(2) }).getByRole("checkbox");
+  for (const n of [0, 1]) await other.nth(n).uncheck();
   await link.click();
   const results = page.locator("main > p").filter({ hasText: " ↔ " });
   await results.nth(1).waitFor();
-  assert.deepEqual((await results.allInnerTexts()).map(line).sort(), [`Example (A${run}0) ↔ Same (B${run}0): Linked`, `Other (A${run}3) ↔ Same (B${run}0): Linked`]);
+  await fits();
+  assert.deepEqual((await results.allInnerTexts()).map(line).sort(), [`Example (A${run}0) ↔ ${seen(1)}: Linked`, `Other (A${run}3) ↔ ${seen(1)}: Linked`]);
+  // The line that was left ticked is the company that is linked.
+  assert.deepEqual((await agentLinksOf(sites[1].db, people[1]!.userId)).map(half => half.companyId), [second[0], second[0]]);
 }
 
 export async function provePersonLinks(sites: [Server,Server], dir: string) {
@@ -291,6 +308,15 @@ export async function provePersonLinks(sites: [Server,Server], dir: string) {
       await page.goto(sites[0].origin + "/link-accounts");
       await page.getByLabel("Other server address").fill(sites[1].origin);
       const press = page.getByRole("button", { name:"Link", exact:true });
+      await press.click();
+      await page.getByText("Link these two accounts").waitFor();
+      // Without the accounts ticked, the same press links nothing and ends the round.
+      await page.getByLabel("Link these two accounts").uncheck();
+      await press.click();
+      await page.getByText("Cancelled. This server made no link in this round.").waitFor();
+      for (const site of sites) assert.ok((await site.db.select().from(personLinks)).every(row => row.state !== "linked" || row.userId !== early.userId));
+      await page.goto(sites[0].origin + "/link-accounts");
+      await page.getByLabel("Other server address").fill(sites[1].origin);
       await press.click();
       await page.getByText("Link these two accounts").waitFor();
       await press.click();

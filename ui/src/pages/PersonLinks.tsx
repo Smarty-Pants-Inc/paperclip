@@ -295,7 +295,7 @@ export default function PersonLinks() {
                   <input type="checkbox" name="company" value={JSON.stringify({ local: c.id, remote: remote.id })} defaultChecked={i * preview.companies.length + j < limit} className="peer" /> {labelOf(c.id, page.companies)} ↔ <bdi>{foreignLabel(remote.id, preview.companies)}</bdi>
                   <span className="text-muted-foreground peer-checked:hidden"> (left out)</span>
                 </label>
-              )) : <label key={c.id} className="block"><input type="checkbox" name="company" value={c.id} defaultChecked={i < limit} className="peer" /> {labelOf(c.id, page.companies)}
+              )) : <label key={c.id} className={"block " + wrapped}><input type="checkbox" name="company" value={c.id} defaultChecked={i < limit} className="peer" /> {labelOf(c.id, page.companies)}
                 <span className="text-muted-foreground peer-checked:hidden"> (left out)</span></label>)}
               <p className="text-sm text-muted-foreground">With no companies selected, only your accounts are linked.</p>
             </fieldset>

@@ -15,7 +15,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authSessions, authUsers, channelAccessMembers, channels, companies, companyMemberships, createDb, heartbeatRuns,
+  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, channelAccessMembers, channels, companies, companyMemberships, createDb, heartbeatRuns,
   instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
   primaryAgentLinkAuditEvents, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
@@ -1961,53 +1961,6 @@ const support = await getEmbeddedPostgresTestSupport();
       spy.mockRestore();
     }
   }, 90_000);
-
-  it("delivers a message once when the answer that made its link was lost after the hello, and the agent sends it again", async () => {
-    const one = await person(s1, "ned"), two = await person(s2, "ned");
-    await member(s1, w.a1, one);
-    await member(s2, w.b1, two);
-    const agentOne = await agent(s1, w.a1, "Ned's agent", [one]), agentTwo = await agent(s2, w.b1, "Ned's agent", [two]);
-    const run = await liveRun(s1, { companyId: w.a1, agentId: agentOne, responsibleUserId: one, keyUserId: one });
-    for (const [site, userId] of [[s1, one],[s2, two]] as const) {
-      await site.db.insert(authSessions).values({ id: "session-" + userId, userId, token: randomUUID(),
-        expiresAt: new Date(Date.now() + 3_600_000), createdAt: new Date(), updatedAt: new Date() });
-    }
-    const step = async (site: TestServer, user: string, action: string, data: object, cookie = "") => {
-      const result = await request(site.origin).post("/api/person-links/" + action)
-        .set({ ...asPerson(user), origin: site.origin, cookie }).send(data);
-      return { status: result.status, body: result.body, cookie: result.get("set-cookie")?.[0]?.split(";")[0] };
-    };
-    const start = await step(s1, one, "start", { account: one, peer: s2.origin, companies: [w.a1] });
-    const { round, deadline } = start.body;
-    const visit = await step(s2, two, "visit", { round, deadline, peer: s1.origin });
-    const { id } = visit.body;
-    const bound = await step(s1, one, "bind", { round, ...visit.body }, start.cookie);
-    expect((await step(s2, two, "read", { id, code: bound.body.code }, visit.cookie)).status).toBe(200);
-    const choice = { local: w.b1, remote: w.a1 };
-    const confirmed = await step(s2, two, "confirm", { id, account: two, other: one, companies: [choice] }, visit.cookie);
-    expect(confirmed.body.state).toBe("linked");
-    const claim = async () => (await step(s2, two, "claim", { id, ...choice }, visit.cookie)).body.claimToken as string;
-    const link = async (claimToken: string) => step(s1, one, "redeem", { id, local: w.a1, remote: w.b1, claimToken }, bound.cookie);
-    const own = async () => (await s1.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, one)))[0];
-    const words = { body: "Which day suits you?", idempotencyKey: "once" };
-    // The other server has said hello: both sides are open. Only now, before its answer to the claim is lost, the agent sends.
-    let first: { status: number; body: { state?: string; messageId?: string } } | undefined;
-    s2.beforeAnswer(async (kind) => {
-      if (kind !== "account_link" || first) return false;
-      const sent = await send(s1, run, (await own())!.id, words);
-      first = { status: sent.status, body: sent.body };
-      return true;
-    });
-    const made = await link(await claim());
-    s2.beforeAnswer(null);
-    expect({ status: first?.status, state: first?.body.state }).toEqual({ status: 201, state: "delivered" });
-    if (made.status >= 400) expect((await link(await claim())).status).toBeLessThan(300);
-    const again = await send(s1, run, (await own())!.id, words);
-    expect({ status: again.status, body: again.body }).toMatchObject({ status: 200, body: { state: "delivered", replayed: true, messageId: first?.body.messageId } });
-    const [there] = await s2.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, two));
-    expect((await threadComments(s2, there!.id)).map((comment) => comment.body)).toEqual([words.body]);
-    expect(await wakes(s2, agentTwo)).toHaveLength(1);
-  });
 
   it("reads link wake receipts only in the receiving company and refuses a colliding id", async () => {
     const p = await linkedPerson(randomUUID(), { wakeOnDemand: true, maxConcurrentRuns: 1 });
