@@ -1,3 +1,4 @@
+import { PREVIOUS_TURN_WAIT_CODES } from "../previous-turn-wait.fork.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { withoutKeptCrash } from "../native-runtime/kept-crash-context.fork.js";
 import { NATIVE_TURN_START_REFUSED } from "../native-runtime/native-turn-start-refusal.js";
@@ -345,6 +346,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
 // of these codes when a failure happens before `adapter.execute`.
 const PRE_ADAPTER_SETUP_FAILURE_CODES = new Set<string>([
   "setup_failed",
+  ...PREVIOUS_TURN_WAIT_CODES, // Fork
   CONTROLLER_LEASE_LOST_FAILURE_CODE,
   CONFIGURATION_INCOMPLETE_FAILURE_CODE,
   WORKSPACE_VALIDATION_FAILURE_CODE,

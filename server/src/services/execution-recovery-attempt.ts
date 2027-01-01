@@ -1,6 +1,7 @@
 import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
+import { PREVIOUS_TURN_WAIT_RETRY_REASON } from "./previous-turn-wait.fork.js";
 import { RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
@@ -36,6 +37,7 @@ const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   INTERRUPTED_PREPARATION_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SERVER_RESTART_RETRY_REASON,
   ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, RUNTIME_UPDATE_WAIT_RETRY_REASON,
+  PREVIOUS_TURN_WAIT_RETRY_REASON, // Fork
   // Fork: a run that reached the tool-call limit made progress; its continuations keep their own count, saved
   // with the chain (toolCallLimitContinuations) so a resource wait in between never resets it.
   NATIVE_TOOL_CALL_LIMIT_CODE,

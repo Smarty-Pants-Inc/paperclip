@@ -50,7 +50,7 @@ import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
 import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
 import { brokenOffFailure, markBrokenOffOwed, recordBrokenOffTurn } from "./native-runtime/broken-off-turn.fork.js";
-import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxNotKeptAfterReplacementSql, reusableSandboxUnprotectedSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
 const terminal = ["failed", "interrupted", "timed_out", "cancelled", "succeeded"];
@@ -456,13 +456,19 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               sql`${workspaceOperations.metadata}->>'leaseId' = ${lease.id}`,
               sql`${workspaceOperations.metadata}->>'snapshotId' = ${saved.snapshotId}`,
             )).limit(1);
-            const operation = existing ?? (await db.insert(workspaceOperations).values({ companyId: input.companyId,
+            const { epoch } = source.remoteReference;
+            // Fork: the insert alone locks the folder, then the run, then the task. Everybody else takes them the other way round, so it could fall in a deadlock.
+            const operation = existing ?? await db.transaction(async tx => {
+              await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("key share");
+              await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("key share");
+              return (await tx.insert(workspaceOperations).values({ companyId: input.companyId,
               issueId: input.issueId, heartbeatRunId: input.runId, executionWorkspaceId: workspace.id,
               phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: {
                 recoveryActionId: input.actionId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId,
                 snapshotId: saved.snapshotId, generation: saved.generation, sha256: saved.sha256,
-                storage: "remote_workspace", epoch: source.remoteReference.epoch,
+                storage: "remote_workspace", epoch,
               } }).returning({ id: workspaceOperations.id }))[0]!;
+            });
             operationId = operation.id;
           } else if (reference) {
             const copied = await resumeNativeWorkspaceSync({ db, runId: input.runId, target, assertOwnership: ownership.assertHeld });
@@ -712,7 +718,7 @@ export async function scheduleRecoveredWorkspaceCleanup(db: Db, run: typeof hear
     eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.providerLeaseId, ref.providerLeaseId),
     eq(environmentLeases.status, "released"), eq(environmentLeases.cleanupStatus, "success"),
     sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
-    sql`${environmentLeases.metadata}->>'workspaceRecoveryCleanup' is null`, reusableSandboxNotKeptAfterReplacementSql())),
+    sql`${environmentLeases.metadata}->>'workspaceRecoveryCleanup' is null`, reusableSandboxUnprotectedSql())),
   { companyId: run.companyId, runId: run.id });
 }
 /** `dueOnly` narrows the obligations to exhausted holds whose re-arm or

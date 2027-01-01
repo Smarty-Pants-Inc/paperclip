@@ -2,6 +2,7 @@ import { predecessorSettlingElsewhere } from "./predecessor-settling-elsewhere.f
 import { wakeOfNoUnknownAnswer } from "../answer-delivery-states.fork.js";
 import { messageWaitForPersonDecision, PERSON_BLOCK_WAIT } from "../native-runtime/person-block.fork.js";
 import { stoppedTurnNeverEnded } from "../native-runtime/ended-turn-unsaved.fork.js";
+import { lookAtOwnSave } from "../fresh-workspace-continuation.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { notStopHeldAnswer, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
 import { wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
@@ -37,7 +38,8 @@ import {
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { blockedAfterContinuation, continuationDecisionCurrent, continueFreshInTransaction, freshContinuationKeepsSession, runRefusedBackup, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, restartOwnsKeep, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { retryMetRefusedConversation } from "../saved-conversation-refused.fork.js";
+import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -6103,6 +6105,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         activeRunExecutions.size === 0,
       );
 
+      // Fork: a Retry, or a message that waited, may go on from the task's last save. The store is asked now, not while the task is locked.
+      const savedFolder = opts.taskRetryRequestId || opts.queuedCommentRequestId
+        ? await lookAtOwnSave(db, { companyId: agent.companyId, issueId, retry: personRetryQuestionSource?.automatic === false }) : undefined;
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         {
           companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
@@ -6887,7 +6892,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: savedResultAnswerId || cameBackAnswerId ? undefined : opts.queuedCommentRequestId,
             resumingSavedResultAnswer: Boolean(savedResultAnswerId), answerCameBack: Boolean(cameBackAnswerId),
             newConversation: opts.requestedByActorType === "user" && !opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession === true,
-            taskRetryRequestId: opts.taskRetryRequestId,
+            taskRetryRequestId: opts.taskRetryRequestId, savedFolder,
+            // Fork: the conditions on which this start gets the saved conversation below, as far as they stand already.
+            opensSavedSession: !afterSessionHandback && !taskRetryKeepsSession && !keptCrash && !failedChatRetry && !durableRequest
+              && agent.adapterType === "paperclip_runner" && opts.contextSnapshot?.forceFreshSession !== true,
             ...(durableRequest?.resumeDeferred && !failedChatRetry ? { durableChatRequest: durableRequest } : {}),
             interactionPayload: payload,
             reconciliation: reconciledSourceRunId && reconciledRecoveryActionId ? {
@@ -8349,7 +8357,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["nativeExactResumeRefusal"]) })
               .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, failedSource),
                 eq(heartbeatRuns.agentId, agentId), eq(boundRunIssueIdSql(), issue.id)));
-            const refused = source && runRefusedBackup(source);
+            const refused = source && (runRefusedBackup(source)
+              || (!!retry && await retryMetRefusedConversation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: failedSource })));
             const saved = !refused && await preTurnRetrySession(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource, retry }, true);
             if (refused) {
               enrichedContextSnapshot.forceFreshSession = true;

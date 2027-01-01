@@ -31,6 +31,7 @@ const ALWAYS_QUIET_RESOURCE_WAIT_REASONS = new Set([
   "environment_provider_wait",
   "runtime_update_wait",
   "runner_revision_wait",
+  "previous_turn_wait", // Fork
 ]);
 
 const ON_SCHEDULE_QUIET_SYSTEM_WAIT_REASONS = new Set([

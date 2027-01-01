@@ -171,6 +171,18 @@ export async function agentWroteInRun(db: Pick<Db, "select">, companyId: string,
   return comment !== undefined;
 }
 
+/** Whether a turn of the run was ever sent out. The first mark is written before it is, and only while the run is running. The rest is for runs of older servers. */
+export const turnWasDispatchedSql = sql<boolean>`coalesce(heartbeat_runs.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb, false)
+      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,activeTurnId}' is not null
+      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,semanticResult}' is not null
+      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminal}' is not null
+      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminalTurns}', '[]') <> '[]'
+      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,pendingRuntimeRequests}', '[]') <> '[]'
+      or exists (select 1 from native_run_results r where r.company_id = heartbeat_runs.company_id and r.run_id = heartbeat_runs.id)
+      or exists (select 1 from heartbeat_run_events e where e.company_id = heartbeat_runs.company_id and e.run_id = heartbeat_runs.id
+        and (e.event_type like 'turn.%' or e.event_type like 'tool.%' or e.event_type like 'item.%'
+          or e.event_type in ('provider.event', 'provider.rpc_result')))`;
+
 /** A comment can win the issue lock before the restart Retry is requested or
  * dispatched. Look at exactly the attempt that admission will supersede, not
  * the latest failure in history. This transfers input, never Retry authority. */
@@ -184,16 +196,7 @@ export async function interruptedCommentsForFollowup(db: Pick<Db, "select">, inp
     reason: agentWakeupRequests.reason, payload: agentWakeupRequests.payload, person: heartbeatRuns.responsibleUserId,
     asked: sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType} = 'user' and ${agentWakeupRequests.requestedByActorId} = ${userId}, false)`,
     inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
-    work: sql<boolean>`coalesce(heartbeat_runs.result_json->'firstTurnDispatchCommitted' = 'true'::jsonb, false)
-      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,activeTurnId}' is not null
-      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,semanticResult}' is not null
-      or heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminal}' is not null
-      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,terminalTurns}', '[]') <> '[]'
-      or coalesce(heartbeat_runs.runner_profile_json#>>'{sessionCheckpoint,pendingRuntimeRequests}', '[]') <> '[]'
-      or exists (select 1 from native_run_results r where r.company_id = heartbeat_runs.company_id and r.run_id = heartbeat_runs.id)
-      or exists (select 1 from heartbeat_run_events e where e.company_id = heartbeat_runs.company_id and e.run_id = heartbeat_runs.id
-        and (e.event_type like 'turn.%' or e.event_type like 'tool.%' or e.event_type like 'item.%'
-          or e.event_type in ('provider.event', 'provider.rpc_result')))`,
+    work: turnWasDispatchedSql,
   }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
       eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, latest)))

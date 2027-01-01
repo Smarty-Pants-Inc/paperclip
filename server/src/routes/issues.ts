@@ -1,3 +1,4 @@
+import { PREVIOUS_TURN_WAIT_RETRY_REASON } from "../services/previous-turn-wait.fork.js";
 import { withCrashStartWait } from "../services/native-runtime/crash-start-waiting.fork.js";
 import {
   hasPluginAvailabilitySubscription,
@@ -17699,6 +17700,8 @@ export function issueRoutes(
       let shouldResumeInProgressScheduledRetry =
         scheduledRetryForHumanComment?.status === "scheduled_retry" &&
         !scheduledRetryForHumanComment.quotaInputHeld &&
+        // Fork: a start that waits for an earlier turn hears the message. A new one would begin that wait anew.
+        scheduledRetryForHumanComment.scheduledRetryReason !== PREVIOUS_TURN_WAIT_RETRY_REASON &&
         scheduledRetryForHumanComment.agentId === requestedAssigneeAgentId;
       const assigneeSelfCommentOnTerminal =
         isAssigneeSelfCommentOnTerminalIssue({
@@ -23606,6 +23609,8 @@ export function issueRoutes(
       let shouldResumeInProgressScheduledRetry =
         scheduledRetryForHumanComment?.status === "scheduled_retry" &&
         !scheduledRetryForHumanComment.quotaInputHeld &&
+        // Fork: a start that waits for an earlier turn hears the message. A new one would begin that wait anew.
+        scheduledRetryForHumanComment.scheduledRetryReason !== PREVIOUS_TURN_WAIT_RETRY_REASON &&
         scheduledRetryForHumanComment.agentId === issue.assigneeAgentId;
       const assigneeSelfCommentOnTerminal =
         isAssigneeSelfCommentOnTerminalIssue({

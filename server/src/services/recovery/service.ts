@@ -1,3 +1,6 @@
+import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
+import { isPreviousTurnWaitCode, PREVIOUS_TURN_WAIT_CODES } from "../previous-turn-wait.fork.js";
+import { leavesSaveNextAction } from "../last-save-notice.fork.js";
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import type { StopGate } from "./stop-gate.js";
@@ -985,6 +988,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // process starts. Known transient preflight failures use dedicated bounded
   // retry paths instead of generic issue continuation recovery.
   "setup_failed",
+  ...PREVIOUS_TURN_WAIT_CODES, // Fork
   // Setup owns the shared durable retry budget for temporary Git scans.
   // Generic continuation must not retry permanent failures or reset that budget.
   "workspace_git_scan_timeout",
@@ -3315,10 +3319,18 @@ export function recoveryService(
     if (isAssignmentRefusal(recoveryCause) && !refusal) return null;
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+    const leavesSave = isProviderQuotaWait ? null : await leavesSaveNextAction(database, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }); // Fork
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
-    const setupWait = recoveryCause === "stranded_assigned_issue" && input.latestRun?.agentId === input.issue.assigneeAgentId
+    const wait = recoveryCause === "stranded_assigned_issue" && input.latestRun?.agentId === input.issue.assigneeAgentId
       ? await setupWaitOf(database as Db, { companyId: input.issue.companyId, issueId: input.issue.id }, input.latestRun) : null;
+    // Fork: the task goes on by itself, with its saved files. Retry pressed in the meantime leaves them, so the waiting card says that too.
+    const setupWait = wait && leavesSave ? { ...wait, retryLeaves: leavesSave } : wait;
+    const words = setupWait ? setupWaitText(setupWaitCard(setupWait)) : leavesSave;
+    const shown = leavesSave || input.latestRun?.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE ? await actions.getActiveForIssue(input.issue.companyId, input.issue.id) : null; // Fork
+    // The card of an earlier run makes room when it is about a cut run that Retry has gone on from, or doesn't say yet that Retry leaves the save.
+    const makesRoom = shown && ![shown.evidence.runId, shown.evidence.latestRunId].includes(input.latestRun?.id)
+      && (shown.cause === "native_session_interrupted" || leavesSave !== null && shown.cause === recoveryCause && shown.nextAction !== words);
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -3327,6 +3339,7 @@ export function recoveryService(
       // distinct blocker, so it must get a new recovery action and notify the
       // operator, not overwrite the active action of the prior ref.
       supersedeOnIdentityChange: recoveryCause === "configuration_incomplete",
+      ...(makesRoom ? { makesRoom: shown } : {}), // Fork
       preserveExistingOwner: true,
       kind: strandedRecoveryActionKind(recoveryCause),
       ownerType: refusal?.maker ? "agent" : isProviderQuotaWait || isEnvironmentProviderWait ? "system" : "board",
@@ -3358,7 +3371,9 @@ export function recoveryService(
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
-        : setupWait ? setupWaitText(setupWaitCard(setupWait))
+        : words ? words
+        : isPreviousTurnWaitCode(input.latestRun?.errorCode) ? PREVIOUS_TURN_WORDS.run // Fork
+        : input.latestRun?.errorCode === "reusable_sandbox_resume_failed" ? PREVIOUS_TURN_WORDS.pressAgain // Fork: a chat shows only these words
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -3408,7 +3423,8 @@ export function recoveryService(
       lastAttemptAt: now,
     });
 
-    return action;
+    // Fork: the person reads a notice for new words as well, not only for a new action.
+    return { ...action, newWords: Boolean(makesRoom) && (action.id !== shown?.id || action.nextAction === words) };
   }
 
   function readProviderQuotaRetryAt(latestRun: LatestIssueRun, now: Date) {
@@ -5089,6 +5105,8 @@ export function recoveryService(
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
+      // Fork: a waiting card's own words say it already.
+      nextAction: setupWait && retryOffered ? null : await leavesSaveNextAction(tx, { companyId: input.issue.companyId, issueId: input.issue.id, run: input.latestRun }),
       retryOffered,
       continuesAutomatically: deliveryOwned && Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
         && recoveryAction.ownerType === "board" && input.latestRun?.agentId === input.issue.assigneeAgentId
@@ -5125,7 +5143,7 @@ export function recoveryService(
     });
 
     const shouldPostEscalationComment =
-      recoveryAction.attemptCount === 1 ||
+      recoveryAction.attemptCount === 1 || recoveryAction.newWords ||
       input.recoveryCause === "workspace_validation_failed" ||
       input.recoveryCause === "configuration_incomplete";
     if (shouldPostEscalationComment) {
@@ -5160,7 +5178,7 @@ export function recoveryService(
           ),
         );
 
-      if (!hasEscalationComment) {
+      if (!hasEscalationComment || recoveryAction.newWords) {
         if (notice) {
           await transactionIssuesSvc.addComment(
             input.issue.id,

@@ -1,10 +1,12 @@
 // Fork: a later attempt prevents applying an accepted result, not preserving its files.
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { matchesUnrecoveredFilesNotice, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
-  environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
+  environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
   issues, issueQuestionResponseDeliveries, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+import { getStorageService } from "../storage/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
@@ -14,14 +16,21 @@ import { heartbeatService } from "./heartbeat.js";
 import { createHeartbeatRunPreparation, type WakeupOptions } from "./heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "./heartbeat/run-state.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
+import { sayWhatFilesTheTurnHas } from "./last-save-notice.fork.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { ensureFreshContinuation } from "./fresh-continuation-fallback.js";
+import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
+import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { reconcileRetainedWorkspaces } from "./workspace-recovery.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { questionResponseDeliveryService } from "./question-response-delivery.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { retryMetRefusedConversation } from "./saved-conversation-refused.fork.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { recoveryService } from "./recovery/service.js";
+import { saveNextRetryLeaves } from "./remote-workspace-snapshot-storage.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { canResumePreservedResultFinalization, resumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -120,6 +129,9 @@ describe("continuing a chat after its saved result was overtaken", () => {
         sourceRunId: id, sourceOperationId: saveId, generation, epoch, status: first && options.advanced ? "superseded" : "committed",
         objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, sha256, byteSize: 100,
         key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
+      // The store has it: a Retry is promised the last save only then.
+      if (first || options.advanced) await getStorageService().putFile({ companyId, namespace: "workspace-snapshots", originalFilename: null,
+        objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, contentType: "application/octet-stream", body: Buffer.alloc(100) });
       await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch,
         dirty: false, source: { kind: "empty" }, location: null, snapshotId, writerRunId: null },
         ...(!first && !options.advanced && !options.noBaseline && !pending ? { remoteWorkspaceUnchangedBaseline: {
@@ -288,7 +300,8 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await f.successors(), JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
   });
 
-  it.each([true, false])("an overtaken save preserves Retry when the later writer spent its save budget (earlier hold: %s)", async held => {
+  /** The later writer C has spent its tries to save its files and still holds the task's folder. */
+  async function laterWriterSpent(held: boolean, place: boolean) {
     const f = await seed();
     if (!held) await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(),
       evidence: { ...f.source.evidence, executionReconciliation: { state: "complete" } } }).where(eq(issueRecoveryActions.id, f.source.actionId));
@@ -304,13 +317,287 @@ describe("continuing a chat after its saved result was overtaken", () => {
     await db.update(workspaceOperations).set({ status: "failed" }).where(eq(workspaceOperations.heartbeatRunId, f.c));
     await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(jsonb_set(${executionWorkspaces.metadata} - 'remoteWorkspaceUnchangedBaseline',
       '{remoteWorkspace,dirty}', 'true'::jsonb), '{remoteWorkspace,writerRunId}', to_jsonb(${f.c}::text))` }).where(eq(executionWorkspaces.id, f.workspaceId));
+    if (place) {
+      const [writer] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.c));
+      const { leaseId, providerLeaseId, remoteCwd } = writer!.profile!.remoteWorkspace as Record<string, string>;
+      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,location}',
+        ${JSON.stringify({ environmentId: randomUUID(), leaseId, providerLeaseId, remoteCwd })}::jsonb)` }).where(eq(executionWorkspaces.id, f.workspaceId));
+    }
+    return f;
+  }
+
+  it.each([[true, false], [false, false], [true, true], [false, true]])("an overtaken save preserves Retry when the later writer spent its save budget (earlier hold: %s, its box is known: %s)", async (held, place) => {
+    const f = await laterWriterSpent(held, place);
     await f.retry();
     const runs = await f.successors();
     expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
-    expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
-    const [old] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
-    expect(old?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
+    const [folder] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    if (place) {
+      // The Retry goes on in the task's own folder, from its last save. The later writer's files are given up and stay in their box.
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
+      expect(folder?.metadata?.remoteWorkspace).toMatchObject({ dirty: false, writerRunId: null });
+      expect(folder?.metadata?.remoteWorkspaceAbandonedEpochs).toEqual([expect.objectContaining({ runId: f.c })]);
+    } else {
+      // Files whose box nobody can name cannot be given up: the folder stays theirs.
+      expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
+      expect(folder?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
+    }
   });
+
+  // What the failed start itself says about the task's own folder counts for a Retry that is let go here as for one that had nothing to wait
+  // for (`retry-keeps-task-folder`). In the first case that start still holds the folder. In the others nobody does: its hold has ended.
+  it.each([
+    ["it holds the folder, and its files are given up", null, true],
+    ["it worked in another folder", { remoteWorkspace: { workspaceId: randomUUID() } }, false],
+    ["its files were saved the older way", { nativeWorkspaceSync: { state: "prepared" } }, false],
+    ["its files need a repair", { remoteWorkspace: { epoch: 1 } }, false],
+  ] as const)("takes the task's own folder at Retry only if the failed start allows it: %s", async (_what, says, own) => {
+    const f = await laterWriterSpent(false, true);
+    const [writer] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.c));
+    const reference = writer!.profile!.remoteWorkspace as { epoch: number; snapshotId: string } & Record<"workspaceId" | "leaseId" | "providerLeaseId" | "remoteCwd", string>;
+    const [folder] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    const { location } = (folder!.metadata as { remoteWorkspace: { location: { environmentId: string; leaseId: string; providerLeaseId: string; remoteCwd: string } } }).remoteWorkspace;
+    if (says) await db.transaction(tx => abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: f.companyId, workspaceId: f.workspaceId, runId: f.c, epoch: reference.epoch,
+      snapshotId: reference.snapshotId, location }));
+    if (says) await db.update(heartbeatRuns).set({ runnerProfileJson: { ...writer!.profile, ...says,
+      remoteWorkspace: { ...reference, ...("remoteWorkspace" in says ? says.remoteWorkspace : {}) } } }).where(eq(heartbeatRuns.id, f.c));
+    await f.retry();
+    const [run] = await f.successors();
+    expect(run, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toBeDefined();
+    const chosen = run!.contextSnapshot?.explicitUserContinuation;
+    if (own) expect(chosen).not.toHaveProperty("readiness");
+    else expect(chosen).toMatchObject({ previousRunId: f.c, readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
+    // The start that prepares the folder decides alike.
+    const prepared = await readFreshWorkspaceReadiness(db as never, run!);
+    if (own) expect(prepared).toBeNull(); else expect(prepared).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: f.c });
+  }, 60_000);
+
+  // One failed start still holds the task's folder, and its save was given up. Its own late save lands between Retry's look at the folder and
+  // the step that gives the files up. That step then gives nothing up. The Retry must not go on in a folder that the writer still holds: it
+  // looks again, and gives up what is left after that save. (With an earlier result, as in the other cases, the folder is locked before the look.)
+  it("lets Retry go only once the failed start's hold on the folder has ended", async () => {
+    const f = await seed({ newest: true, missing: true });
+    await db.update(nativeRunFinalizations).set({ resultId: null }).where(eq(nativeRunFinalizations.runId, f.a));
+    await db.delete(nativeRunResults).where(eq(nativeRunResults.runId, f.a));
+    await db.update(issueRecoveryActions).set({ evidence: { ...f.source.evidence, systemRecovery: { ...f.source.evidence.systemRecovery, state: "exhausted",
+      phase: "preserve_files", attempts: 6, retriesUsed: 5, preservationOperationIds: [],
+      failure: { code: "export_interrupted", retryClass: "retry_transient", evidenceFingerprint: "e".repeat(64) } },
+      workspaceRecovery: { ...f.source.evidence.workspaceRecovery, status: "blocked" } } }).where(eq(issueRecoveryActions.id, f.source.actionId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{remoteWorkspace,state}', '"prepared"'::jsonb)` }).where(eq(heartbeatRuns.id, f.a));
+    const [writer] = await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.a));
+    const { leaseId, providerLeaseId, remoteCwd } = writer!.profile!.remoteWorkspace as Record<string, string>;
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace}', (${executionWorkspaces.metadata}->'remoteWorkspace')
+      || ${JSON.stringify({ dirty: true, writerRunId: f.a, location: { environmentId: randomUUID(), leaseId, providerLeaseId, remoteCwd } })}::jsonb)` })
+      .where(eq(executionWorkspaces.id, f.workspaceId));
+    const folder = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId)))[0]!;
+    const { remoteWorkspace } = (await folder()).metadata as { remoteWorkspace: { snapshotId: string } };
+    const [old] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, remoteWorkspace.snapshotId));
+    const [work] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, old!.sourceOperationId!));
+    const snapshotId = randomUUID(), operationId = randomUUID(), objectKey = old!.objectKey!.replace(old!.id, snapshotId);
+    await getStorageService().putFile({ companyId: f.companyId, namespace: "workspace-snapshots", originalFilename: null, objectKey,
+      contentType: "application/octet-stream", body: Buffer.alloc(100) });
+    // Its rows stand already, so that what is left to write locks nothing but the folder.
+    await db.insert(workspaceOperations).values({ ...work!, id: operationId, heartbeatRunId: f.a, metadata: { ...work!.metadata, snapshotId } });
+    await db.insert(executionWorkspaceSnapshots).values({ ...old!, id: snapshotId, sourceRunId: f.a, sourceOperationId: operationId,
+      generation: old!.generation + 1, objectKey, status: "uploaded" });
+    let commit!: () => void, wrote!: () => void;
+    const written = new Promise<void>(resolve => { wrote = resolve; }), landed = new Promise<void>(resolve => { commit = resolve; });
+    const late = db.transaction(async tx => {
+      await tx.update(executionWorkspaceSnapshots).set({ status: "superseded" }).where(eq(executionWorkspaceSnapshots.id, old!.id));
+      await tx.update(executionWorkspaceSnapshots).set({ status: "committed" }).where(eq(executionWorkspaceSnapshots.id, snapshotId));
+      await tx.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}',
+        to_jsonb(${snapshotId}::text))` }).where(eq(executionWorkspaces.id, f.workspaceId));
+      wrote();
+      await landed;
+    });
+    await written;
+    const retry = f.retry();
+    // The Retry has looked, and now waits for that row. Then the save lands.
+    await expect.poll(async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks
+      where locktype = 'tuple' and relation = 'execution_workspaces'::regclass`))[0]!.n, { timeout: 30_000 }).toBeGreaterThan(0);
+    commit();
+    await late; await retry;
+    await f.sweep();
+    const runs = await f.successors(), waits = JSON.stringify((await f.wakes()).map(wake => wake.payload?.executionWait));
+    expect(runs, waits).toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.explicitUserContinuation, "in the task's own folder").not.toHaveProperty("readiness");
+    expect((await folder()).metadata?.remoteWorkspace, "nobody holds the folder that this Retry goes on in").toMatchObject({ dirty: false, writerRunId: null, snapshotId });
+    expect((await folder()).metadata?.remoteWorkspaceAbandonedEpochs).toEqual([expect.objectContaining({ runId: f.a, snapshotId })]);
+  }, 60_000);
+
+  it.each(["person", "provider_limit_reset"] as const)("counts only a person's Retry when deciding to leave a save: %s", async source => {
+    const f = await seed({ task: true });
+    const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+      idempotencyKey: randomUUID(), observedRunId: f.c, ...(source === "person" ? {} : { initiatedBy: source }) });
+    expect(request.accepted).toBe(true);
+    await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+    const [run] = await f.successors();
+    expect(run?.contextSnapshot?.taskRetryRequestId).toBe(request.requestId);
+    const wake = (await f.wakes()).find(w => w.id === request.requestId);
+    expect(wake?.payload?.taskRetry).toMatchObject({ generationId: request.requestId, ...(source === "person" ? {} : { initiatedBy: source }) });
+    // Same admitted start, two alternative failures: refusing the conversation, or failing to open the task's files.
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed", finishedAt: new Date(),
+      error: "Failed to acquire lease for environment fixture: native_harness_storage_hash_mismatch" }).where(eq(heartbeatRuns.id, run!.id));
+    expect.soft(await retryMetRefusedConversation(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      sourceRunId: run!.id })).toBe(source === "person");
+    // A Retry about a run that is not among this task's own: that refusal is another run's and says nothing about it.
+    for (const sourceRunId of [randomUUID(), (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, f.agentId),
+      isNull(heartbeatRuns.issueId))).limit(1))[0]!.id]) expect.soft(await retryMetRefusedConversation(db, { companyId: f.companyId,
+      agentId: f.agentId, issueId: f.issueId, sourceRunId }), "without the source run no refusal counts").toBe(false);
+    await db.update(heartbeatRuns).set({ errorCode: "remote_workspace_restore_failed", error: "Store unavailable",
+      resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId } } }).where(eq(heartbeatRuns.id, run!.id));
+    const left = await saveNextRetryLeaves(db, { companyId: f.companyId, issueId: f.issueId,
+      workspaceId: f.workspaceId, snapshotId: f.source.snapshotId });
+    expect(left !== null).toBe(source === "person");
+  }, 120_000);
+
+  /** A start that could not put the task's saved files back into a sandbox: at the person's Retry, or at the server's own. */
+  async function couldNotRestore(f: Awaited<ReturnType<typeof seed>>, observedRunId: string, initiatedBy?: "provider_limit_reset") {
+    const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+      idempotencyKey: randomUUID(), observedRunId, ...(initiatedBy ? { initiatedBy } : {}) });
+    expect(request.accepted).toBe(true);
+    await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+    const [run] = await f.successors(), [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));
+    expect(run?.contextSnapshot?.taskRetryRequestId, JSON.stringify(wake?.payload)).toBe(request.requestId);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed", error: "Store unavailable", finishedAt: new Date(),
+      runtimeMode: "legacy", resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, run!.id));
+    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(and(eq(agentWakeupRequests.runId, run!.id), eq(agentWakeupRequests.status, "queued")));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    return run!;
+  }
+
+  const LEAVES = "Press Retry to continue without them, in a new conversation";
+  /** A card that asks the person, as the end of a start of the server's own left it. Its words do not name the save yet. Then the person's
+   * Retry could not put the files back either: the next one goes on without them, and the end of that start says so. */
+  async function cardWithOldWords() {
+    const f = await seed({ task: true });
+    // What the queue does at the end of a run that leaves its task without anybody at work.
+    const end = async (run: typeof heartbeatRuns.$inferSelect) => {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId)), [latestRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      await recoveryService(db, { enqueueWakeup: f.heartbeat.wakeup }).escalateStrandedAssignedIssue({ issue: issue!, previousStatus: "in_progress", latestRun: latestRun! });
+    };
+    const card = async () => {
+      const open = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId), inArray(issueRecoveryActions.status, ["active", "escalated"])));
+      expect(open, "one card").toHaveLength(1);
+      return open[0]!;
+    };
+    const notices = async () => (await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system"))))
+      .filter(comment => comment.body.includes(LEAVES));
+    const first = await couldNotRestore(f, f.c, "provider_limit_reset");
+    await end(first);
+    const old = await card();
+    expect(old).toMatchObject({ status: "active", ownerType: "board", evidence: { latestRunId: first.id } });
+    expect(old.nextAction).not.toContain(LEAVES);
+    const second = await couldNotRestore(f, first.id);
+    expect(await notices()).toEqual([]);
+    return { f, old, second, card, notices, end };
+  }
+
+  it.each([["the same failure", "stranded_assigned_issue"], ["a run that was cut off", "native_session_interrupted"]])("new words on a card give back no try: it was about %s", async (_what, cause) => {
+    const { f, old, second, card, notices, end } = await cardWithOldWords();
+    // Its three tries are used up, as the writer of every card records it.
+    const about = cause === old.cause ? { cause, fingerprint: old.fingerprint } : { cause, fingerprint: `native-session:${old.evidence.latestRunId}` };
+    for (let n = 0; n < 2; n++) await issueRecoveryActionService(db).upsertSourceScoped({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "stranded_assigned_issue",
+      ownerType: "board", ...about, evidence: old.evidence, nextAction: old.nextAction, maxAttempts: 3 });
+    const spent = { status: "escalated", ownerType: "board", attemptCount: 3, maxAttempts: 3, wakePolicy: null, monitorPolicy: null };
+    expect(await card()).toMatchObject({ ...spent, ...about, id: old.id });
+    // Said once, also when the same end is seen twice.
+    for (let n = 0; n < 2; n++) await end(second);
+    const now = await card();
+    expect.soft(now).toMatchObject({ ...spent, evidence: { latestRunId: second.id, recoveryBudget: { state: "exhausted", attemptsUsed: 3, maxAttempts: 3 } } });
+    expect.soft(now.nextAction).toContain(LEAVES);
+    expect(await notices()).toHaveLength(1);
+  }, 60_000);
+
+  it.each([["the same failure", "stranded_assigned_issue"], ["a run that was cut off", "native_session_interrupted"]])("a card that a person has stays hers with its new words: it was about %s", async (_what, cause) => {
+    const { f, old, second, card, notices, end } = await cardWithOldWords();
+    await db.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: f.userId, cause }).where(eq(issueRecoveryActions.id, old.id));
+    await end(second);
+    const now = await card();
+    expect.soft(now).toMatchObject({ status: "active", ownerType: "user", ownerUserId: f.userId, evidence: { latestRunId: second.id } });
+    expect.soft(now.nextAction).toContain(LEAVES);
+    expect(await notices()).toHaveLength(1);
+  }, 60_000);
+
+  it.each([["the same failure", "stranded_assigned_issue"], ["a run that was cut off", "native_session_interrupted"]])("so does one whose tries are used up: it was about %s", async (_what, cause) => {
+    const { f, old, second, card, end } = await cardWithOldWords();
+    const recoveryBudget = { state: "exhausted", attemptsUsed: 3, maxAttempts: 3, cause, fingerprint: old.fingerprint };
+    await db.update(issueRecoveryActions).set({ status: "escalated", ownerType: "user", ownerUserId: f.userId, cause, attemptCount: 3, maxAttempts: 3,
+      evidence: { ...old.evidence, recoveryBudget } }).where(eq(issueRecoveryActions.id, old.id));
+    await end(second);
+    const now = await card();
+    expect.soft(now).toMatchObject({ status: "escalated", ownerType: "user", ownerUserId: f.userId, attemptCount: 3, maxAttempts: 3,
+      evidence: { latestRunId: second.id, recoveryBudget: { state: "exhausted", attemptsUsed: 3, maxAttempts: 3 } } });
+    expect(now.nextAction).toContain(LEAVES);
+  }, 60_000);
+
+  it("leaves the words and the owner of a card alone that a person takes over while it is about to get new words", async () => {
+    const { f, old, second, card, notices, end } = await cardWithOldWords(), mine = "I look into this myself.";
+    let commit!: () => void, wrote!: () => void;
+    const written = new Promise<void>(resolve => { wrote = resolve; }), landed = new Promise<void>(resolve => { commit = resolve; });
+    const takeover = db.transaction(async tx => {
+      await tx.update(issueRecoveryActions).set({ ownerType: "user", ownerUserId: f.userId, nextAction: mine }).where(eq(issueRecoveryActions.id, old.id));
+      wrote();
+      await landed;
+    });
+    await written;
+    const ended = end(second);
+    // That step has read the card as it was, and now waits for its row. Then the person has it.
+    await expect.poll(async () => (await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks
+      where locktype = 'tuple' and relation = 'issue_recovery_actions'::regclass`))[0]!.n, { timeout: 30_000 }).toBeGreaterThan(0);
+    commit();
+    await takeover; await ended;
+    expect(await card()).toMatchObject({ id: old.id, status: "active", ownerType: "user", ownerUserId: f.userId, nextAction: mine });
+    expect(await notices()).toEqual([]);
+  }, 60_000);
+
+  // The person's first Retry could not open the task's files. Whether the next one leaves them is the person's choice, by pressing again.
+  it.each(["person", "provider_limit_reset", "restart_recovery", "person_comment"] as const)("leaves the save only at the person's own second press: %s", async source => {
+    const f = await seed({ task: true });
+    async function admitted(observedRunId: string, initiatedBy?: Exclude<typeof source, "person">) {
+      const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+        idempotencyKey: randomUUID(), observedRunId, ...(initiatedBy ? { initiatedBy } : {}) });
+      expect(request.accepted).toBe(true);
+      await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+      const [run] = await f.successors(), [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, request.requestId!));
+      expect(run?.contextSnapshot?.taskRetryRequestId, JSON.stringify(wake?.payload)).toBe(request.requestId);
+      return run!;
+    }
+    const first = await admitted(f.c);
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "remote_workspace_restore_failed", error: "Store unavailable", finishedAt: new Date(),
+      runtimeMode: "legacy", resultJson: { remoteWorkspaceRestore: { snapshotId: f.source.snapshotId }, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    }).where(eq(heartbeatRuns.id, first.id));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    const next = await admitted(first.id, source === "person" ? undefined : source);
+    const folder = await readFreshWorkspaceReadiness(db as never, next);
+    if (source === "person") expect(folder).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
+    else expect(folder, "it goes on in the task's own folder and tries the save again").toBeNull();
+  }, 120_000);
+
+  // The same while that failed start still has a recovery that is not settled. Nothing above chooses the task's own folder then. The start
+  // looks at the save once more when it prepares its folder, and there too only the person's own press leaves it.
+  it.each(["person", "provider_limit_reset", "restart_recovery", "person_comment"] as const)("leaves it only then also while the failed start's recovery is open: %s", async source => {
+    const f = await seed({ task: true });
+    const [sandbox] = await db.insert(environments).values({ name: `Sandbox of ${f.issueId}`, driver: "sandbox" }).returning();
+    await db.update(environmentLeases).set({ environmentId: sandbox!.id }).where(eq(environmentLeases.companyId, f.companyId));
+    const first = await couldNotRestore(f, f.c);
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "stranded_assigned_issue", ownerType: "board",
+      cause: "stranded_assigned_issue", fingerprint: `stranded:${first.id}`, nextAction: "Press Retry.",
+      evidence: { latestRunId: first.id, runId: first.id, systemRecovery: createSystemRecovery(first.id) } });
+    const request = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorSource: "session", actorId: f.userId,
+      idempotencyKey: randomUUID(), observedRunId: first.id, ...(source === "person" ? {} : { initiatedBy: source }) });
+    await f.heartbeat.resumeTaskRetry(f.companyId, request.requestId!);
+    const [next] = await f.successors();
+    expect(next?.contextSnapshot?.taskRetryRequestId, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toBe(request.requestId);
+    const before = await readFreshWorkspaceReadiness(db as never, next!);
+    expect(before, "nothing chose the task's own folder yet").toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
+    const chosen = await verifyRetryWorkspace(db as never, undefined, next!, f.issueId, f.userId, before!);
+    if (source === "person") expect(chosen).toMatchObject({ mode: "fresh_isolated_workspace", sourceRunId: first.id });
+    else expect(chosen, "it goes on in the task's own folder and tries the save again").toMatchObject({ mode: "reuse_issue_workspace", workspaceId: f.workspaceId });
+  }, 120_000);
 
   it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
     "an overtaken save preserves the existing way out: %s", async situation => {
@@ -331,10 +618,33 @@ describe("continuing a chat after its saved result was overtaken", () => {
         ...(situation === "owner stop" ? { workspaceOwnerRecovery: { state: "operator_required" } } : {})
       } }).where(eq(issueRecoveryActions.id, f.source.actionId));
       if (situation === "lost files") {
-        await f.retry();
+        // Probe with another connection at each actual store request, not with a timing threshold.
+        const storage = getStorageService(), head = storage.headObject.bind(storage);
+        const locked: boolean[] = [];
+        const spy = vi.spyOn(storage, "headObject").mockImplementation(async (...args) => {
+          const available = await db.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId))
+            .for("update", { skipLocked: true });
+          locked.push(!available.length);
+          return head(...args);
+        });
+        try { await f.retry(); } finally { spy.mockRestore(); }
+        expect(locked.length).toBeGreaterThan(0);
+        expect(locked).not.toContain(true);
         const runs = await f.successors();
         expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
-        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace" } });
+        // The task's own saved folder holds nothing unsaved, so the Retry goes on there, and the person reads from where.
+        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
+        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
+        const said = async () => (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+          .filter(comment => comment.metadata?.kind === UNRECOVERED_FILES_NOTICE_KIND);
+        expect(await said(), "not before that start has the folder").toEqual([]);
+        // Two starts can come to that point. It is said once.
+        for (let n = 0; n < 2; n++) await sayWhatFilesTheTurnHas(db as never, { companyId: f.companyId, issueId: f.issueId, runId: runs[0]!.id, workspaceId: f.workspaceId });
+        const notices = await said();
+        expect(notices.map(notice => notice.body)).toEqual(["Your agent is continuing from the last save. Files changed since then may be missing."]);
+        expect(matchesUnrecoveredFilesNotice(notices[0]!.body, notices[0]!.presentation?.kind)).toBe(true);
+        const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.source.actionId));
+        expect(action?.nextAction).toBe("Continued from the last save. Files changed since then may be missing.");
       } else {
         await f.send("Keep the existing recovery option.");
         const [wake] = await f.wakes();

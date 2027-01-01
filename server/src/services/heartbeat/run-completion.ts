@@ -84,6 +84,7 @@ import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
 import { EnvironmentRunError } from "../environment-run-orchestrator.js";
+import { OutdatedSandboxTurnNotEndedError } from "../environment-runtime.js";
 import { environmentProviderWaitHonoursUnavailableUntil } from "../environment-provider-wait.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError, findTransientEnvironmentRpcUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
@@ -91,6 +92,7 @@ import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { PreviousTurnAtWorkError, PREVIOUS_TURN_PENDING_CODE, RETRY_SANDBOX_STOP_ORDERED_CODE } from "../previous-turn-wait.fork.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import {
   RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE,
@@ -2868,6 +2870,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
+      (outerErr instanceof EnvironmentRunError && outerErr.cause instanceof OutdatedSandboxTurnNotEndedError
+        ? outerErr.cause.stopOrdered ? RETRY_SANDBOX_STOP_ORDERED_CODE : PREVIOUS_TURN_PENDING_CODE
+        : outerErr instanceof PreviousTurnAtWorkError ? outerErr.code : null) ??
       reusableSandboxResumeFailure?.code ??
       remoteWorkspaceRestoreFailure?.code ??
       pluginWorkerUnavailableFailure?.code ??
@@ -2994,7 +2999,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...controllerLeaseLossResultJson(signal),
       ...reviewedChatBindingDenialResultJson(outerErr),
       ...(remoteWorkspaceRestoreFailure ? { remoteWorkspaceRestore: {
-        step: remoteWorkspaceRestoreFailure.step, retryable: remoteWorkspaceRestoreFailure.retryable } } : {}),
+        step: remoteWorkspaceRestoreFailure.step, retryable: remoteWorkspaceRestoreFailure.retryable,
+        ...(remoteWorkspaceRestoreFailure.snapshotId ? { snapshotId: remoteWorkspaceRestoreFailure.snapshotId } : {}) } } : {}), // Fork: which save
       ...(!providerDispatchStarted
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),

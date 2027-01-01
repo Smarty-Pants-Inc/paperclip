@@ -11,7 +11,7 @@ import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from 
 import { hasDurableNativeHarnessStorage } from "./native-runtime/native-harness-backup-storage.js";
 import { brokenOffWithoutRecordSql } from "./native-runtime/broken-off-turn.fork.js";
 import { replacedSandboxUnsaved } from "./replaced-sandbox-cleanup.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxProtected, reusableSandboxUnprotectedSql, reusableSandboxRetired, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 
 /** Failure reason on a retained orphan sandbox released for destruction. */
 export const RETAINED_ORPHAN_RELEASED_REASON = "retained_orphan_sandbox_released";
@@ -138,7 +138,7 @@ function localAlwaysHeldSql() {
   return sql`(${environmentLeases.metadata} ?| array['nativeWorkspaceExportResume', 'sandboxStopAndRetain',
       'workspaceRestoreRecovery', 'workspaceRecoveryCleanup']
     -- Fork: the marker holds a sandbox to be kept, not one that was replaced and is to be removed.
-    or (${environmentLeases.metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY} and not ${reusableSandboxRetiredSql()})
+    or (not ${reusableSandboxUnprotectedSql()} and not ${reusableSandboxRetiredSql()})
     or coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') = 'true'
     or coalesce(${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending', false))`;
 }
@@ -325,7 +325,7 @@ async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promis
   if (metadata.pendingCleanupInFlight === true) return "cleanup_claim_in_flight";
   if (metadata.workspaceRestoreRecovery !== undefined) return "workspace_restore_recovery";
   if (metadata.workspaceRecoveryCleanup !== undefined) return "workspace_recovery_cleanup";
-  if (metadata[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] !== undefined && !reusableSandboxRetired(lease)) return "kept_after_replacement";
+  if (reusableSandboxProtected(lease) && !reusableSandboxRetired(lease)) return "kept_after_replacement";
   if (await replacedSandboxUnsaved(tx, lease)) return "replaced_sandbox_unsaved";
   if (await homeLeftOutHeld(tx, lease, now)) return "home_left_out_of_save";
   const [broken] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), brokenOffTurnInSandboxSql()));

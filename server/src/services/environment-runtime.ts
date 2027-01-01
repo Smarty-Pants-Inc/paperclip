@@ -1,3 +1,4 @@
+import { ORDERED_STOP_MS, PREVIOUS_TURN_LEFT_AFTER_WAITS, PREVIOUS_TURN_STOP_AFTER_WAITS } from "./previous-turn-wait.fork.js";
 import { keepSandboxForHomeLeftOut, letHomeLeftOutGo } from "./home-left-out.fork.js";
 import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
@@ -17,6 +18,7 @@ import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retain
 import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
+import { nativeTurnState } from "./execution-blocker.js";
 import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
@@ -28,6 +30,7 @@ import {
   nameReusableSandboxReplacement,
   sandboxAwaitingReplacement,
   tryRetiredSandboxOnceMore,
+  retainBeforeRetrySandboxResume,
   retireReplacedReusableSandboxLease,
   sandboxSeenDestroyed,
   reusableSandboxKeptAfterReplacement,
@@ -35,18 +38,26 @@ import {
   reusableSandboxNotKeptAfterReplacementSql,
   reusableSandboxReplacementPlan,
   reusableSandboxBackupState,
+  writerTurnSaved,
   warmSaveDeadline,
   anySave,
   lastTurnsOpen,
   waitForOnlyCopy,
   answerNeverGivenOut,
   type ReusableSandboxReplacementPlan,
+  type RetrySandboxPolicy,
+  refusedForExportCleanup,
+  oldConversationForRetry,
+  oldConversationOfTask,
+  type OldConversation,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
   RESUME_RETRY_FIRST_DELAY_MS,
   resumeFailureTimedOut,
   transientSandboxResumeFailure,
 } from "./reusable-sandbox-resume-replacement.js";
+import { goesOnWithoutConversation } from "./saved-conversation-refused.fork.js";
+import { serverHoldsUnsavedTurns } from "./last-turn-held-here.fork.js";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import {
   isRetryablePluginTaskCleanupReason,
@@ -70,7 +81,8 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { claimedWorkspaceRecoveryLease, ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, prepareUnconfirmedSourceSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_PUT_AWAY, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -140,7 +152,7 @@ import { isOutsideLiveRunScope } from "./execution-preparation-timing.js";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
-import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { nativeHarnessBackupProvenUnusable, verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { requireSavesOpenedBeforeRemoval, SAVED_CONVERSATION_NOT_OPENED, savesOpenedBeforeRemoval, unopenedSavesOfSandbox } from "./native-runtime/sandbox-removal-saves.fork.js";
 import {
   collectEnvironmentSecretRefs,
@@ -345,7 +357,7 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
-import { reusableSandboxRetired, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxProtected, reusableSandboxRetired, reusableSandboxUnprotectedSql, stoppedByRetry, STOPPED_BY_RETRY_KEY, withoutReplacementMarker } from "./reusable-sandbox-kept-marker.js";
 import { earlierConversationUnsaved, lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, turnsInSandbox, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
@@ -543,6 +555,8 @@ export interface EnvironmentDriverAcquireInput {
   purpose?: "run" | "login";
   /** Set when the caller already arbitrated the newest predecessor stop (#22515). */
   predecessorStopArbitration?: PredecessorStopArbitration;
+  /** Set for a Retry only. */
+  retry?: RetrySandboxPolicy;
   loginCommandKey?: import("@paperclipai/plugin-sdk").PluginLoginCommandKey;
   companyId: string;
   environment: Environment;
@@ -865,6 +879,15 @@ export class RunnerHarnessBackupUnavailableError extends Error {
   }
 }
 
+/** Not proof of a lost conversation. Only an actual stop order lets us offer the next Retry. */
+export class OutdatedSandboxTurnNotEndedError extends Error {
+  constructor(providerLeaseId: string, readonly stopOrdered: boolean) {
+    super(`outdated_sandbox_turn_not_ended: the last turn in sandbox "${providerLeaseId}" is not proven to have ended yet`
+      + (stopOrdered ? ". A stop was requested with the disk kept." : ""));
+    this.name = "OutdatedSandboxTurnNotEndedError";
+  }
+}
+
 export interface EnvironmentRuntimeLeaseRecord {
   environment: Environment;
   lease: EnvironmentLease;
@@ -928,8 +951,59 @@ export async function replacedUnsavedWriter(db: Db, lease: EnvironmentLease, age
   const old = toEnvironmentLeaseSnapshot(source.lease);
   const kept = old.metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { runId?: string; replacementLeaseId?: string } | undefined;
   return kept?.runId === runId && kept.replacementLeaseId === lease.id && old.executionWorkspaceId === lease.executionWorkspaceId &&
-    warmSaveDeadline(old) !== null && await reusableSandboxBackupState(db, old, pin.lastRunId) === "unsaved_owner";
+    warmSaveDeadline(old) !== null && (await writerTurnSaved(db, old, pin.lastRunId) === false
+      // A damaged object is no answer about the last turn. The caller then asks for the conversation itself.
+      || await reusableSandboxBackupState(db, old, pin.lastRunId).catch(error => {
+        if (nativeHarnessBackupProvenUnusable(error)) return null;
+        throw error;
+      }) === "unsaved_owner");
 }
+
+/** Fork: the same when an earlier start left that sandbox for good and then failed before it opened anything. The next start is still tied to
+ * the conversation, but its own sandbox did not replace the one that was left, so nobody brings the conversation there: `missing` when its
+ * last turn or that turn's files were never saved, `moved` when both were, but only for the sandbox that was left. Only a person's Retry gives a conversation up like that: any
+ * other start waits for a save that does not open now (unread-saved-conversation.fork.ts). */
+export async function writerLeftByEarlierStart(db: Db, lease: EnvironmentLease, agentId: string, pin: Record<string, unknown>): Promise<false | "missing" | "moved"> {
+  const { companyId, heartbeatRunId: runId, issueId } = lease;
+  if (pin.personRetry !== true || !runId || !issueId || !lease.provider || !lease.providerLeaseId || pin.receivingRunId !== runId || pin.driverKind !== "pi_rpc" ||
+    typeof pin.lastRunId !== "string" || typeof pin.sessionId !== "string" || typeof pin.id !== "string") return false;
+  const kept = sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}`;
+  const [left, other] = await db.select({ lease: environmentLeases }).from(environmentLeases)
+    .innerJoin(agentTaskSessions, and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
+      eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.id, pin.id), eq(agentTaskSessions.lastRunId, pin.lastRunId),
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${pin.sessionId}`))
+    .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.issueId, issueId), eq(environmentLeases.provider, lease.provider),
+      eq(environmentLeases.heartbeatRunId, pin.lastRunId), ne(environmentLeases.providerLeaseId, lease.providerLeaseId),
+      sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`, sql`${kept}->>'disposition' = 'retire'`,
+      sql`${kept}->>'replacementLeaseId' <> ${lease.id}`)).limit(2);
+  if (!left || other) return false;
+  if (await writerTurnSaved(db, toEnvironmentLeaseSnapshot(left.lease), pin.lastRunId) === false
+    || await abandonedWorkspaceFilesHeldOnLease(db, left.lease)) return "missing";
+  if ((lease.metadata?.sandboxLeaseAcquisition as { outcome?: unknown } | undefined)?.outcome === "replacement") return false;
+  // A save that opens for another sandbox takes the conversation there, so nobody gives it up. One that can't be read now is waited for as well.
+  const save = await reusableSandboxBackupState(db, toEnvironmentLeaseSnapshot(left.lease), pin.lastRunId).catch(error => {
+    if (nativeHarnessBackupProvenUnusable(error)) return null;
+    throw error;
+  });
+  return save !== "current" && "moved";
+}
+
+/** For the notice only: this run's sandbox replaced one with the last turn of the task's conversation, and that turn was
+ * never saved. An older turn does not count: a later save of the conversation holds it. */
+export async function replacementLeftUnsavedTurn(db: Db, lease: EnvironmentLease, agentId: string): Promise<boolean> {
+  if (!lease.heartbeatRunId || !lease.issueId) return false;
+  const kept = sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}`;
+  const left = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, lease.companyId),
+    eq(environmentLeases.issueId, lease.issueId), sql`${kept}->>'replacementLeaseId' = ${lease.id}`, sql`${kept}->>'runId' = ${lease.heartbeatRunId}`));
+  const sessions = left.length === 0 ? [] : await db.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, lease.companyId), eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, lease.issueId)));
+  for (const row of left) {
+    const writer = readReplaceBeforeReuseMarker(row.metadata)?.predecessorRunId;
+    if (writer && sessions.some(({ lastRunId }) => lastRunId === writer) && await writerTurnSaved(db, toEnvironmentLeaseSnapshot(row), writer) === false) return true;
+  }
+  return false;
+}
+
 
 function toEnvironmentLeaseSnapshot(row: typeof environmentLeases.$inferSelect): EnvironmentLease {
   return {
@@ -1381,6 +1455,8 @@ async function settleWait(db: Db, input: {
         eq(environmentLeases.leasePolicy, "reuse_by_environment"),
         or(eq(environmentLeases.status, "active"), and(eq(environmentLeases.status, "pending_cleanup"),
           sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`)),
+        // No run resumes a kept sandbox, so no start waits for its stop.
+        reusableSandboxNotKeptAfterReplacementSql(),
         // The arbitrated stop is never waited for again; any other predecessor keeps the stock wait, within D.
         input.arbitration ? ne(environmentLeases.id, input.arbitration.leaseId) : undefined,
         ne(environmentLeases.heartbeatRunId, input.heartbeatRunId),
@@ -1713,6 +1789,8 @@ function detachExecParent(value: StartupSpanContext): StartupSpanContext {
 function createSandboxEnvironmentDriver(
   db: Db,
   options: {
+    /** Fork: sends a stop that was just ordered. */
+    sendStop?: (lease: typeof environmentLeases.$inferSelect) => Promise<boolean>;
     pluginWorkerManager?: PluginWorkerManager;
     readOnlyInspection?: boolean;
     pluginWorkerReadyTimeoutMs?: number;
@@ -2539,10 +2617,103 @@ function createSandboxEnvironmentDriver(
           }),
         );
         let leftWithOnlyCopy: EnvironmentLease[] = [];
+        // A Retry never destroys an outdated sandbox whose conversation is not proven readable elsewhere. One that still
+        // holds a warm session stays as it is, unmarked. Asking closes this server's own session, which saves it, so the
+        // backup is read from the row after that.
+        // A kept sandbox ends by a stop that keeps the disk. Where its own provider has none, a Retry does not keep it.
+        // A yes holds for this whole acquisition: the worker can reload before the sandbox is marked, and a kept one without
+        // its stop would run on.
+        const stoppable = new Set<string>();
+        const canStop = (lease: EnvironmentLease) => {
+          if (pluginWorkerVerifiesLifecycleMethod(readString(lease.metadata?.pluginId) ?? "", "environmentStopLease")) stoppable.add(lease.id);
+          return stoppable.has(lease.id);
+        };
+        reusableCandidateLeases.forEach(canStop);
+        const sparedLeases: EnvironmentLease[] = [];
+        const untouchedLeases: EnvironmentLease[] = [];
+        let turnNotEnded: OutdatedSandboxTurnNotEndedError | null = null;
+        // A conversation is given up on one of the spared ones. Or there was no answer about one: then the failure to wait on.
+        let sparedWithout = false;
+        let unread: { error: unknown } | null = null;
+        const onUnread = (error: unknown) => { unread = { error }; };
+        // The last turn on that sandbox is in no save. It decides about the sandbox only, never about the conversation.
+        const lastTurnOwed = async (lease: EnvironmentLease) => {
+          const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
+          return !row || await warmSessionBackupOwed(db, row, { earlierRuns: true });
+        };
+        // Stop it here, with its disk, unless somebody took it since it was listed.
+        const orderStop = async (lease: EnvironmentLease, statuses: string[]) => {
+          const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
+          if (!row || !statuses.includes(row.status) || row.heartbeatRunId !== lease.heartbeatRunId
+            || row.provider !== lease.provider || row.providerLeaseId !== lease.providerLeaseId || stoppedByRetry(row)
+            || reusableSandboxKeptAfterReplacement(row)) return false;
+          const ordered = await prepareUnconfirmedSourceSandboxStop(db, row, { [STOPPED_BY_RETRY_KEY]: { runId: input.heartbeatRunId } });
+          if (ordered) await options.sendStop?.(ordered); // Fork: now, not with the next clean-up.
+          return Boolean(ordered);
+        };
+        const destroyedAtProvider = (lease: EnvironmentLease) => sandboxSeenDestroyed(lease, () => pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease")
+          ? pluginWorkerManager!.call(pluginProvider.resolved.plugin.id, "environmentInspectLease", {
+              driverKey: parsed.config.provider, companyId: input.companyId, environmentId: input.environment.id,
+              issueId: input.issueId, config: workerConfig, providerLeaseId: lease.providerLeaseId!,
+              leaseMetadata: lease.metadata ?? {},
+            }, 15_000) : undefined);
+        if (input.retry && input.adapterType === "paperclip_runner") {
+          for (const lease of reusableCandidateLeases) {
+            if (reusableExistingLeases.includes(lease) || !reusableLeaseCanBeCleanedUp(lease)) continue;
+            if (!canStop(lease)) {
+              // While its provider's worker is not there, nobody can say whether it has a stop. Then nothing is done to it.
+              if (!pluginWorkerManager?.isRunning(readString(lease.metadata?.pluginId) ?? "")) untouchedLeases.push(lease);
+              continue;
+            }
+            await measureRunPhase("environment.acquire.outdated_backup", async () => {
+              if (await obsoleteBoxHoldsWarmSession(db, lease)) return void untouchedLeases.push(lease);
+              const current = await environmentsSvc.getCompanyLeaseById(input.companyId, lease.id);
+              const answer = current?.provider !== lease.provider || current.providerLeaseId !== lease.providerLeaseId ? "given_up"
+                : await oldConversationForRetry({ db, lease: current, companyId: input.companyId, tied: false, onUnread });
+              if (answer !== "readable" || await lastTurnOwed(lease)) {
+                // A turn that could not be closed there has to have ended first, as for a sandbox that still fits. A
+                // destroy would have ended it, a kept sandbox does not.
+                const unretiredRunId = readReplaceBeforeReuseMarker((current ?? lease).metadata)?.predecessorRunId;
+                const [stored] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, lease.id)));
+                // Once a Retry has ordered the stop there, no later one waits for that turn again.
+                // Fork: nor is anything at work in a sandbox that is proven stopped.
+                const turn = unretiredRunId && !stoppedByRetry(current ?? lease) && !(stored && hasRemoteTerminationReceipt(stored)) ? await nativeTurnState(db, input.companyId, unretiredRunId) : "ended";
+                if (turn !== "ended") {
+                  // Fork: nothing is at work in a sandbox that the provider sees destroyed. It is an ordinary lost one, as for any other start.
+                  if (await destroyedAtProvider(lease)) return;
+                  const waits = input.retry!.previousTurnWaits ?? 0;
+                  const ordered = (turn === "gave_up" || waits >= PREVIOUS_TURN_STOP_AFTER_WAITS) && await orderStop(lease, ["released", "retained"]);
+                  if (ordered || waits < PREVIOUS_TURN_LEFT_AFTER_WAITS) {
+                    if (!turnNotEnded || !ordered) turnNotEnded = new OutdatedSandboxTurnNotEndedError(lease.providerLeaseId!, ordered);
+                    return void untouchedLeases.push(lease);
+                  }
+                }
+                sparedLeases.push(lease);
+                if (answer === "given_up") sparedWithout = true;
+                // Out of reuse for its full disk: nobody holds a session there, and if this start fails, nothing else stops it.
+                const superseded = (current ?? lease).metadata?.[SUPERSEDED_REUSABLE_SANDBOX_KEY] as { reason?: unknown } | undefined;
+                if (superseded?.reason === "sandbox_disk_full" || superseded?.reason === "sandbox_low_space") await orderStop(lease, ["retained"]);
+              }
+            });
+          }
+        }
+        if (input.retry && input.adapterType === "paperclip_runner") {
+          // Stopped by an earlier Retry, and that was not confirmed when the candidates were listed: it is kept too.
+          const ordered = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+            eq(environmentLeases.environmentId, input.environment.id), inArray(environmentLeases.status, ["pending_cleanup", "released"]),
+            reusableSandboxNotKeptAfterReplacementSql(),
+            input.executionWorkspaceId ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
+              : and(isNull(environmentLeases.executionWorkspaceId), eq(environmentLeases.issueId, input.issueId!)),
+            sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
+            sql`coalesce(${environmentLeases.metadata} ? ${STOPPED_BY_RETRY_KEY}, false)`));
+          sparedLeases.push(...ordered.filter(row => !reusableCandidateLeases.some(({ id }) => id === row.id)).map(toEnvironmentLeaseSnapshot));
+        }
         if (reusableCandidateLeases.length > reusableExistingLeases.length) {
           leftWithOnlyCopy = await cleanupObsoleteReusableSandboxLeases({
             environment: input.environment,
-            leases: reusableCandidateLeases,
+            // A message asks nothing about the conversation there, so it leaves one that a Retry stopped.
+            leases: reusableCandidateLeases.filter(lease => !sparedLeases.includes(lease) && !untouchedLeases.includes(lease)
+              && (input.retry || !stoppedByRetry(lease))),
             reusableLeases: reusableExistingLeases,
             heartbeatRunId: input.heartbeatRunId,
           });
@@ -2558,6 +2729,13 @@ function createSandboxEnvironmentDriver(
         const ownLease = reusableProviderLeaseId
           ? reusableExistingLeases.find((lease) => lease.providerLeaseId === reusableProviderLeaseId)
           : null;
+        // Nothing else to go on in: a person's Retry waits for the store, as any start does that needs the conversation.
+        const unanswered = unread as { error: unknown } | null;
+        if (unanswered && !ownLease && input.retry?.mayGiveUpConversation) {
+          throw unanswered.error;
+        }
+        if (turnNotEnded) throw turnNotEnded;
+
         // Fork: the sandbox an earlier run gave up without getting a new one. With the only copy of a turn in it, it is tried once
         // more. Otherwise this run's new sandbox is its replacement.
         const awaiting = canReuseSandboxLease && !ownLease
@@ -2590,7 +2768,7 @@ function createSandboxEnvironmentDriver(
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false, leavesUnsavedAnswer = false;
-        let replacementPlan: ReusableSandboxReplacementPlan | null = null;
+        let replacementPlan: ReusableSandboxReplacementPlan | "stop" | null = null;
         // Fork: replaced without proof that it is gone, and marked for the cleanup before the new one is asked for.
         let retiredFirst = false;
         // Fork: a run that begins a new conversation needs nothing of the one that the person has left: it doesn't wait for it, and loses nothing.
@@ -2600,13 +2778,38 @@ function createSandboxEnvironmentDriver(
         let savedConversationLost = outgrownLease !== null && await noSaveOpens();
         // Fork: no save of the conversation opens, and that sandbox is not proven gone. It is stopped and keeps its disk.
         let mayHoldOnlyCopy = false;
+        // Set only for a Retry that may give up the conversation. The backup is read at most once.
+        let conversation: OldConversation | undefined;
+        // Why the conversation there could not be asked for. The start waits on that, not on a failed resume.
+        let unreadHere: { error: unknown } | null = null;
+        const oldConversation = input.retry?.mayGiveUpConversation && input.adapterType === "paperclip_runner" && reusableLease && canStop(reusableLease)
+          ? async () => conversation ??= await oldConversationOfTask({ db, lease: reusableLease, companyId: input.companyId, issueId: input.issueId,
+            tied: input.retry!.tied, onUnread: error => { unreadHere = { error }; } }) : undefined;
+        const waitWhenUnread = () => {
+          const failure = unreadHere as { error: unknown } | null;
+          if (conversation === "unread" && failure) throw failure.error;
+        };
+        // Fork: the store lacks the last turn there, but this server holds it, and the sandbox is destroyed (last-turn-held-here.fork.ts). A start
+        // takes that copy only once the old lease has ended. So it ends here, and a person's Retry goes on as any start does after a lost sandbox.
+        // If it can't end, nothing changes.
+        const goesOnFromCopyHere = async () => {
+          if (!input.retry?.fromPerson || input.adapterType !== "paperclip_runner" || !reusableLease || await leavesConversation()
+            || await abandonedWorkspaceFilesHeldOnLease(db, reusableLease)
+            || !await serverHoldsUnsavedTurns(db, { lease: reusableLease, currentRunId: input.heartbeatRunId,
+              warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs, isDestroyed: () => destroyedAtProvider(reusableLease) })) return false;
+          await letHomeLeftOutGo(db, reusableLease);
+          const ended = await destroyReusableSandboxLease({ environment: input.environment, lease: reusableLease, failureReason: "not_found",
+            seenDestroyed: true, unsavedTurnsHeldHere: true });
+          return ended?.status === "expired";
+        };
         let replacementReason:
           | "not_found"
           | "expired"
           | "identity_mismatch"
           | "resume_failed"
           | undefined;
-        if (reusableLease?.providerLeaseId) {
+        if (await goesOnFromCopyHere()) replacementReason = "not_found";
+        else if (reusableLease?.providerLeaseId) {
           // The `supportsReusableLeases` check above reads a snapshot of the
           // worker methods. The runtime then does asynchronous database work
           // (list, fingerprint, obsolete-lease cleanup) before this dispatch. A
@@ -2633,18 +2836,17 @@ function createSandboxEnvironmentDriver(
           const unsavedRunId = input.adapterType === "paperclip_runner" ? await answerNeverGivenOut(db, reusableLease) : null;
           const stuckRunId = unretiredOwner ? null : unsavedRunId;
           if (stuckRunId) unretiredOwner = { predecessorRunId: stuckRunId };
-          const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner ? reusableSandboxReplacementPlan({
+          const planForOwner = (providerConfirmedAbsent = false) => unretiredOwner && !stoppedByRetry(reusableLease) ? reusableSandboxReplacementPlan({
             providerConfirmedAbsent,
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
             executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
             cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
-            unretiredOwnerRunId: unretiredOwner.predecessorRunId,
+            unretiredOwnerRunId: unretiredOwner.predecessorRunId, oldConversation,
           }) : null;
           const unretiredOwnerPlan = await planForOwner();
           if (stuckRunId && !unretiredOwnerPlan) unretiredOwner = null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           leavesUnsavedAnswer = replacingUnretiredOwner && unsavedRunId !== null;
-          const askedForResume = !replacingUnretiredOwner;
           let idleStartWaitSpent = false;
           let confirmedAbsent = false;
           const askedSince = Date.now();
@@ -2672,9 +2874,43 @@ function createSandboxEnvironmentDriver(
             },
             timeoutMs,
           );
-          if (replacingUnretiredOwner) {
+          // The clean-up of a saved export keeps failing in this sandbox. Resuming it would refuse this Retry too.
+          const exportCleanupPlan = !replacingUnretiredOwner && oldConversation
+            && await refusedForExportCleanup(db, { companyId: input.companyId, runId: input.retry!.sourceRunId,
+              providerLeaseId: reusableLease.providerLeaseId })
+            ? await reusableSandboxReplacementPlan({
+              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
+              executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
+              cause: new Error("remote_workspace_export_cleanup_pending"), oldConversation,
+              unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
+            }) : null;
+          const askedForResume = !replacingUnretiredOwner && !exportCleanupPlan;
+          const afterFailedResume = async (cause: unknown) => {
+            const plan = await reusableSandboxReplacementPlan({
+              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
+              executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause,
+              providerCannotStart: idleStartWaitSpent, providerConfirmedAbsent: confirmedAbsent, oldConversation,
+              unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
+              failedRetryResume: input.retry ? { canStop: input.adapterType === "paperclip_runner" && canStop(reusableLease) } : undefined,
+            });
+            if (plan !== "stop") return plan;
+            const deadline = warmSaveDeadline(reusableLease);
+            if (await obsoleteBoxHoldsWarmSession(db, reusableLease)) {
+              throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: reusableLease.providerLeaseId!,
+                retryNotBefore: deadline, cause });
+            }
+            // Fork: a save or an end that can still come gets as long as an earlier turn does. The stop keeps the disk, so nothing is lost by it.
+            const mayStillCome = !deadline || deadline.getTime() > Date.now() || Boolean(unretiredOwner?.predecessorRunId) && await nativeTurnState(db, input.companyId, unretiredOwner!.predecessorRunId!) === "pending";
+            if (mayStillCome && (input.retry?.previousTurnWaits ?? 0) < PREVIOUS_TURN_STOP_AFTER_WAITS) {
+              throw new OutdatedSandboxTurnNotEndedError(reusableLease.providerLeaseId!, false);
+            }
+            throw new OutdatedSandboxTurnNotEndedError(reusableLease.providerLeaseId!, await orderStop(reusableLease, ["released", "retained"]));
+          };
+          if (unretiredOwnerPlan ?? exportCleanupPlan) {
             replacementReason = "resume_failed";
-            replacementPlan = unretiredOwnerPlan;
+            replacementPlan = unretiredOwnerPlan ?? exportCleanupPlan;
+          } else if (!await retainBeforeRetrySandboxResume(db, reusableLease)) {
+            throw new ReusableSandboxResumeError({ provider: parsed.config.provider, providerLeaseId: reusableLease.providerLeaseId });
           } else try {
             // One run spends a bounded budget resuming, retries included; the
             // provider's own start deadline (five minutes on Daytona) is not it.
@@ -2761,7 +2997,8 @@ function createSandboxEnvironmentDriver(
               // Fork: a failed resume cannot waive the outstanding writer's save.
               unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
-            replacementPlan = await planFor(false);
+            // Fork: only a person's Retry can order the stop here.
+            replacementPlan = input.retry ? await afterFailedResume(error) : await planFor(false);
             // Fork: when only the missing save speaks against another sandbox, this one is waited for, and is then given up with its disk.
             // A wake that timed out can have started it all the same, so it owes a stop like any other that is given up.
             if (!replacementPlan && (idleStartWaitSpent || canWait())) {
@@ -2770,6 +3007,7 @@ function createSandboxEnvironmentDriver(
               if (noSaveForReplacement) replacementPlan = "retire";
             }
             if (!replacementPlan) {
+              waitWhenUnread();
               throw new ReusableSandboxResumeError({
                 provider: parsed.config.provider,
                 providerLeaseId: reusableLease.providerLeaseId,
@@ -2782,12 +3020,7 @@ function createSandboxEnvironmentDriver(
             replacementReason = "resume_failed";
           }
           let destroyed: Promise<boolean> | undefined;
-          const seenDestroyed = () => destroyed ??= sandboxSeenDestroyed(reusableLease, () => pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentInspectLease")
-            ? pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentInspectLease", {
-                driverKey: parsed.config.provider, companyId: input.companyId, environmentId: input.environment.id,
-                issueId: input.issueId, config: workerConfig, providerLeaseId: reusableLease.providerLeaseId!,
-                leaseMetadata: reusableLease.metadata ?? {},
-              }, 15_000) : undefined);
+          const seenDestroyed = () => destroyed ??= destroyedAtProvider(reusableLease);
           // Fork: a sandbox that is not proven gone is asked again, for ten minutes at most, while only it holds something of the conversation.
           let waitIsOver = false;
           const waitForSandbox = async (isStillNeeded?: () => Promise<boolean>) => {
@@ -2830,19 +3063,47 @@ function createSandboxEnvironmentDriver(
             mayHoldOnlyCopy = !await seenDestroyed();
             if (mayHoldOnlyCopy) await giveUp();
           }
-          if (!providerLease && replacementReason !== "resume_failed") {
+          // Fork: this start does without the conversation that could not be opened. The files are saved; the sandbox is kept.
+          if (!providerLease && replacementReason !== "resume_failed" && await goesOnWithoutConversation(db, input) && await reusableSandboxReplacementPlan({
+            db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId, executionWorkspaceId: input.executionWorkspaceId,
+            adapterType: input.adapterType, cause: null, unretiredOwnerRunId: unretiredOwner?.predecessorRunId }) === "keep") {
+            replacementPlan = "keep";
+            replacementReason = "resume_failed";
+            replacingUnretiredOwner = !!unretiredOwner;
+          }
+          // Fork: asked once more, because the sandbox can be gone only since then.
+          if (!providerLease && replacementReason !== "resume_failed" && !await goesOnFromCopyHere()) {
             // Fork: an expired reply is not authority to destroy the only
             // copy of a newer turn, even when an older save verifies.
-            const backup = input.adapterType === "paperclip_runner"
+            // A person's fresh Retry goes on without the old conversation when the files are safe. A provider can say
+            // "gone" for a sandbox that is still there, so without a readable backup it is kept, never destroyed.
+            const givenUp = await oldConversation?.() === "given_up";
+            // No answer is not asked for a second time here: a shorter look could then allow a destroy.
+            waitWhenUnread();
+            const backup = input.adapterType === "paperclip_runner" && !givenUp
               ? await reusableSandboxBackupState(db, reusableLease, unretiredOwner?.predecessorRunId) : "current";
+            // Fork: this question comes first. What the provider sees destroyed needs no stop and no proof.
+            const goneForGood = confirmedAbsent && await seenDestroyed();
+            const givenUpPlan = givenUp && !goneForGood ? await afterFailedResume(new Error(replacementReason ?? "not_found")) : null;
             // The deadline can pass during the resume call. Revalidate the
             // workspace before replacing and never destroy the unsaved disk.
-            if (backup === "unread") {
+            if (givenUpPlan) {
+              replacementPlan = "keep";
+              // The person has to read that the last turn is missing, not only that the conversation could not be opened.
+              if (unretiredOwner?.predecessorRunId && await writerTurnSaved(db, reusableLease, unretiredOwner.predecessorRunId) === false) {
+                replacementReason = "resume_failed";
+                replacingUnretiredOwner = true;
+              }
+            } else if (backup === "unread") {
               // Fork: the start goes on into a new sandbox, reads the save there itself and waits for it. This one can hold the only copy,
               // also when its provider calls it expired: some say that of a sandbox that is still there.
               replacementPlan = "keep";
               replacementReason = "resume_failed";
-            } else if (backup === "unsaved_owner" && await planForOwner(confirmedAbsent) === "keep") {
+            } else if (givenUp && !goneForGood && !confirmedAbsent && replacementReason === "expired" && unretiredOwner && warmSaveDeadline(reusableLease)) {
+              // The save of the last turn is still due.
+              throw new ReusableSandboxResumeError({ provider: parsed.config.provider,
+                providerLeaseId: reusableLease.providerLeaseId, retryNotBefore: warmSaveDeadline(reusableLease) });
+            } else if (backup === "unsaved_owner" && !goneForGood && await (input.retry ? afterFailedResume(new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE)) : planForOwner(confirmedAbsent)) === "keep") {
               replacementPlan = "keep";
               replacementReason = "resume_failed";
               replacingUnretiredOwner = true;
@@ -2850,7 +3111,7 @@ function createSandboxEnvironmentDriver(
               // An empty answer without the provider's expiry bit proves nothing.
               throw new ReusableSandboxResumeError({ provider: parsed.config.provider,
                 providerLeaseId: reusableLease.providerLeaseId, retryNotBefore: warmSaveDeadline(reusableLease) });
-            } else if (backup === "unsaved_owner" || (backup === "unavailable" &&
+            } else if (givenUp || backup === "unsaved_owner" || (backup === "unavailable" &&
               !(process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT === "true" && (input.warmRunnerIdleTimeoutMs ?? 0) > 0 &&
                 await import("./native-runtime/native-session-executor.js").then(({ verifyRecoverableWarmNativeCheckpoint }) =>
                   verifyRecoverableWarmNativeCheckpoint({ db, companyId: input.companyId, environmentId: input.environment.id,
@@ -2873,6 +3134,9 @@ function createSandboxEnvironmentDriver(
               }
               savedConversationLost = !providerLease && await noSaveOpens();
             }
+            // Without its key record a whole backup is no proof, so that sandbox is kept. The same without its last turn.
+            if (conversation === "key_closed" || (replacementPlan !== "keep" && input.retry && canStop(reusableLease)
+              && await lastTurnOwed(reusableLease))) replacementPlan = "keep";
             // A verified lease-bound backup or exact private warm source
             // authorizes replacement, not lease-end proof or promotion.
             // Fork: nor does that reply prove that the box is gone. Unless the provider sees it destroyed, the box is replaced
@@ -2897,6 +3161,9 @@ function createSandboxEnvironmentDriver(
             }
           }
         }
+        // A person's Retry left the old conversation behind: in the replaced sandbox, or in an outdated one.
+        const gaveUp = !providerLease && (replacementPlan === "keep" && conversation === "given_up"
+          || sparedWithout && !reusableLease && input.retry?.mayGiveUpConversation === true && !input.retry.tied);
         const acquiredLease = providerLease ?? await createOwnedSandbox(db, {
           companyId: input.companyId, environmentId: input.environment.id,
           heartbeatRunId: input.heartbeatRunId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
@@ -3011,7 +3278,12 @@ function createSandboxEnvironmentDriver(
               : {
                   outcome: "created",
                 },
-          ...(savedConversationLost ? { savedConversationLost: input.heartbeatRunId } : replacedLease?.metadata?.nativeHarnessBackup
+          // A given-up conversation does not follow the run: its backup is not this sandbox's.
+          ...(input.retry?.saved && (gaveUp || (!providerLease && conversation === "readable"))
+            ? { retryLeftNativeSession: { ...input.retry.saved, providerLeaseId: acquiredLease.providerLeaseId, readable: !gaveUp } }
+            : providerLease && reusableLease?.metadata?.retryLeftNativeSession
+              ? { retryLeftNativeSession: reusableLease.metadata.retryLeftNativeSession } : {}),
+          ...(savedConversationLost ? { savedConversationLost: input.heartbeatRunId } : replacedLease?.metadata?.nativeHarnessBackup && !gaveUp
             ? { nativeHarnessBackup: replacedLease.metadata.nativeHarnessBackup }
             : {}),
           ...(providerLease && reusableLease?.metadata?.nativeWorkspaceSync
@@ -3039,11 +3311,17 @@ function createSandboxEnvironmentDriver(
             acquiredLease.expiresAt ? new Date(acquiredLease.expiresAt) : undefined,
           ),
           metadata: pluginLeaseMetadata,
-          markReplacedSandbox: (replacementReason === "resume_failed" || retiredFirst || !reusableLease) && replacedLease && input.heartbeatRunId
-            ? (tx, replacementLeaseId) => (retiredFirst || !reusableLease ? nameReusableSandboxReplacement
-                : replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
-                db: tx, lease: replacedLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
-              })
+          markReplacedSandbox: ((replacementReason === "resume_failed" || replacementPlan === "keep" || retiredFirst || !reusableLease) && replacedLease || sparedLeases.length > 0)
+              && input.heartbeatRunId
+            ? async (tx, replacementLeaseId) => {
+                const mark = { db: tx, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId };
+                for (const lease of sparedLeases) if (!await keepReplacedReusableSandboxLease({ ...mark, lease, canStop: canStop(lease) })) return false;
+                if (providerLease || !replacedLease) return true;
+                if (retiredFirst || !reusableLease) return nameReusableSandboxReplacement({ ...mark, lease: replacedLease });
+                if (replacementReason !== "resume_failed" && replacementPlan !== "keep") return true;
+                return replacementPlan === "keep" || stoppedByRetry(reusableLease) ? keepReplacedReusableSandboxLease({ ...mark, lease: reusableLease, canStop: canStop(reusableLease) })
+                  : retireReplacedReusableSandboxLease({ ...mark, lease: reusableLease });
+              }
             : undefined,
           reusesReusableLeaseId:
             providerLease &&
@@ -4196,6 +4474,8 @@ function createSandboxEnvironmentDriver(
     operatorDiscard?: boolean;
     /** Fork: the provider was asked just now and sees it destroyed. That is its receipt, whatever the destroy below answers. */
     seenDestroyed?: boolean;
+    /** Fork: and this server holds what the store lacks of it. Neither a mark that kept its disk nor a store that gives no answer protects anything any more. */
+    unsavedTurnsHeldHere?: true;
   }): Promise<EnvironmentLease | null> {
     // Fork: outside of the lock below, which every new lease of the sandbox waits for. Null: go on.
     const keptForItsSaves = async (): Promise<{ lease: EnvironmentLease | null } | null> => {
@@ -4211,7 +4491,8 @@ function createSandboxEnvironmentDriver(
     // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
     const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
       .where(and(eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id)));
-    if (reusableSandboxKeptAfterReplacement(input.lease) || (stored && reusableSandboxKeptAfterReplacement(stored))) {
+    if (!input.unsavedTurnsHeldHere && (stoppedByRetry(input.lease) || (stored && stoppedByRetry(stored)))) return null;
+    if (!input.unsavedTurnsHeldHere && (reusableSandboxKeptAfterReplacement(input.lease) || (stored && reusableSandboxKeptAfterReplacement(stored)))) {
       // Fork: only a retired predecessor's own outstanding cleanup may finish.
       // A kept box, a completed stop or a stale claim never authorizes a destroy.
       const attempt = input.ownedCleanupAttemptId;
@@ -4245,7 +4526,7 @@ function createSandboxEnvironmentDriver(
     if (input.unused && (await unopenedSavesOfSandbox(db, input.lease)).length) return null;
     // Fork: a sandbox that alone has folders of its agent's home is stopped, for a time. A save can leave them out, so this comes after it.
     if (await keepSandboxForHomeLeftOut(db, input.lease, input.ownedCleanupAttemptId)) return null;
-    if (!input.unused) {
+    if (!input.unused && !input.unsavedTurnsHeldHere) {
       const kept = await keptForItsSaves();
       if (kept) return kept.lease;
     }
@@ -5274,6 +5555,7 @@ export function environmentRuntimeService(
     createLocalEnvironmentDriver(db),
     createSshEnvironmentDriver(db),
     createSandboxEnvironmentDriver(db, {
+      sendStop: lease => sendOrderedStop(lease),
       pluginWorkerManager,
       readOnlyInspection: options.readOnlyInspection,
       pluginWorkerReadyTimeoutMs: options.pluginWorkerReadyTimeoutMs,
@@ -5362,6 +5644,20 @@ export function environmentRuntimeService(
     return claimed ? { snapshot: toEnvironmentLeaseSnapshot(claimed), attemptId } : null;
   }
 
+  /** Fork: one attempt, right now, on a stop that was ordered and waits for the clean-up, which makes the later ones. True once the
+   * provider has confirmed it. */
+  async function sendOrderedStop(lease: Pick<typeof environmentLeases.$inferSelect, "id" | "companyId" | "heartbeatRunId">): Promise<boolean> {
+    const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId),
+      eq(environmentLeases.status, "pending_cleanup")));
+    if (!row?.heartbeatRunId || !hasStopOnlyCleanup(row) || row.metadata?.pendingCleanupInFlight === true
+      || !await allowLegacyShutdownWorkspaceCleanup(db, row, new Date())) return false;
+    const claim = await claimStopOnlyCleanup(row, toEnvironmentLeaseSnapshot(row), row.heartbeatRunId);
+    if (!claim) return false;
+    const environment = row.environmentId ? await environmentsSvc.getById(row.environmentId).catch(() => null) : null;
+    return runClaimedStopOnlyCleanup(claim, environment, { deadlineAt: performance.now() + ORDERED_STOP_MS }).then(stopped => stopped?.status === "released",
+      error => { logger.info({ err: error, leaseId: row.id }, "an ordered sandbox stop is not confirmed yet"); return false; });
+  }
+
   /** Makes a claimed stop-only attempt and settles it by that attempt id only. A failed or timed-out call
    * settles without a receipt, so the lease stays pending for the cleanup sweep. */
   async function runClaimedStopOnlyCleanup(claim: { snapshot: EnvironmentLease; attemptId: string },
@@ -5394,6 +5690,7 @@ export function environmentRuntimeService(
     /** An operator consented to discard this sandbox (environment delete): the unsaved-session guard does not apply. */
     operatorDiscard?: boolean;
   }): Promise<EnvironmentLease | null> {
+    if (!input.releasesKeptSandbox && reusableSandboxProtected(input.leaseRow)) return null;
     if (await nativeWorkspaceExportPendingForLease(db, input.leaseRow)) return null;
     if (input.operatorDiscard) await letHomeLeftOutGo(db, input.leaseRow);
     if (!input.operatorDiscard
@@ -5421,7 +5718,8 @@ export function environmentRuntimeService(
       updatedAt: now,
       metadata: sql`(case when jsonb_typeof(${environmentLeases.metadata}) = 'object'
         then ${environmentLeases.metadata} else '{}'::jsonb end - 'remoteExecutionTermination'
-        - ${input.releasesKeptSandbox ? REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY : ""}::text)
+        - ${input.releasesKeptSandbox ? REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY : ""}::text
+        - ${input.releasesKeptSandbox ? STOPPED_BY_RETRY_KEY : ""}::text)
         || ${JSON.stringify({ pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
           pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller,
           ...pluginDestroy })}::jsonb`,
@@ -5433,7 +5731,7 @@ export function environmentRuntimeService(
         : input.anyLeasePolicy ? undefined : eq(environmentLeases.leasePolicy, "reuse_by_environment"),
       eq(environmentLeases.status, input.leaseRow.status),
       input.scopeCondition,
-      input.releasesKeptSandbox ? undefined : reusableSandboxNotKeptAfterReplacementSql(),
+      input.releasesKeptSandbox ? undefined : reusableSandboxUnprotectedSql(),
       sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
 
 
@@ -5564,6 +5862,7 @@ export function environmentRuntimeService(
        */
       assertCompanyBinding?: boolean;
       predecessorStopArbitration?: PredecessorStopArbitration;
+      retry?: RetrySandboxPolicy;
     }): Promise<EnvironmentRuntimeLeaseRecord> {
       if (input.environment.status !== "active") {
         throw new Error(`Environment "${input.environment.name}" is not active.`);
@@ -5588,6 +5887,7 @@ export function environmentRuntimeService(
         runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
         replacementWorkspaceCreation: input.replacementWorkspaceCreation,
         ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
+        ...(input.retry ? { retry: input.retry } : {}),
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,
@@ -5631,6 +5931,8 @@ export function environmentRuntimeService(
         leaseContext,
       };
     },
+
+    sendOrderedStop,
 
     /** One targeted stop-only attempt on a finished predecessor's newest pending stop (#22515). The caller
      * claims inside its short fence and commits before `confirmClaimedStopOnly` makes the provider call. */

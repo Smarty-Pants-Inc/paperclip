@@ -14,6 +14,7 @@ import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "./reusable-sandbox-resume-e
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
+import { PREVIOUS_TURN_WAIT_CODES } from "./previous-turn-wait.fork.js";
 import { PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
 import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
 import { REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "./remote-workspace-authority-error.js";
@@ -33,6 +34,7 @@ export const TRANSIENT_WORKSPACE_PREPARATION_CODES: readonly string[] = [
   REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
   "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE,
   PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+  ...PREVIOUS_TURN_WAIT_CODES, // Fork
 ];
 
 /** Transient setup codes whose accepted-interaction wakes stay on the interaction continuation retry lane. */

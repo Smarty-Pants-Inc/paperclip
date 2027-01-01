@@ -1,3 +1,4 @@
+import { isPreviousTurnWaitCode } from "./previous-turn-wait.fork.js";
 import { isRetainedWorkspaceWorkerStopProof } from "./native-runtime/native-workspace-platform-proof.js";
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { createHash } from "node:crypto";
@@ -48,7 +49,7 @@ export async function isFailedNativePreparationRetryAncestor(db: Db, run: Run, c
 async function failedNativePreparation(db: Db, run: Run, coordinator: Coordinator | undefined, historicalRetryAncestor: boolean) {
   if (!historicalRetryAncestor && !coordinator && await isInterruptedNativePreparation(db, run)) return true;
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
-  const preparationFailure = run.errorCode === "setup_failed" || historicalRetryAncestor && run.errorCode === "adapter_failed";
+  const preparationFailure = run.errorCode === "setup_failed" || isPreviousTurnWaitCode(run.errorCode) || historicalRetryAncestor && run.errorCode === "adapter_failed";
   if (run.status !== "failed" || !run.finishedAt || run.runtimeMode !== "legacy" || run.runtimeModeResolvedAt
     || !preparationFailure || run.executionStage !== "preparing"
     || claimedAdapterType(run) !== "paperclip_runner" || coordinator

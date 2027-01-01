@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { cleanupLastUsedAt, REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxKeptAfterReplacement, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxFreeForSql, reusableSandboxKeptAfterReplacement, reusableSandboxProtected, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1009,6 +1009,13 @@ export function environmentService(db: Db) {
       return Array.from(new Set(rows.map((row) => row.companyId)));
     },
 
+    /** One company's lease. Another company's lease id finds nothing. */
+    getCompanyLeaseById: async (companyId: string, id: string): Promise<EnvironmentLease | null> => {
+      const [row] = await db.select().from(environmentLeases)
+        .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, id)));
+      return row ? toEnvironmentLease(row) : null;
+    },
+
     getLeaseById: async (id: string): Promise<EnvironmentLease | null> => {
       if (!id.trim()) return null;
       const row = await db
@@ -1676,6 +1683,13 @@ export function environmentService(db: Db) {
         }
         await lockAllocation(tx);
       };
+      // A sandbox that this lease leaves behind is marked before the lease becomes visible, also when the lease resumes another one.
+      const markReplaced = async <T extends { id: string }>(tx: DbTransaction, lease: T | undefined): Promise<T | null> => {
+        if (lease && input.markReplacedSandbox && !await input.markReplacedSandbox(tx as unknown as Db, lease.id)) {
+          throw conflict("Reusable sandbox lease ownership changed during replacement.");
+        }
+        return lease ?? null;
+      };
       const row = await withLeaseAllocation(db, values, lockAllocation =>
         input.replacesReusableLeaseId || input.reusesReusableLeaseId
           ? db.transaction(async (tx) => {
@@ -1736,7 +1750,7 @@ export function environmentService(db: Db) {
                   } }).where(eq(environmentLeases.id, retired[0]!.id)),
                   tx.insert(environmentLeases).values(values).returning(),
                 ]);
-                return insertedRows[0] ?? null;
+                return markReplaced(tx, insertedRows[0]);
               }
               if (input.reusesReusableLeaseId) {
                 const [previous] = await tx.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
@@ -1790,7 +1804,7 @@ export function environmentService(db: Db) {
                     "Reusable sandbox lease ownership changed during reacquisition.",
                   );
                 }
-                return reacquired;
+                return markReplaced(tx, reacquired);
               }
               return tx
                 .insert(environmentLeases)
@@ -1801,10 +1815,7 @@ export function environmentService(db: Db) {
           : db.transaction(async tx => {
               await prepareLeaseWrite(tx, lockAllocation);
               const [inserted] = await tx.insert(environmentLeases).values(values).returning();
-              if (inserted && input.markReplacedSandbox && !await input.markReplacedSandbox(tx as unknown as Db, inserted.id)) {
-                throw conflict("Reusable sandbox lease ownership changed during replacement.");
-              }
-              return inserted ?? null;
+              return markReplaced(tx, inserted);
             }));
       if (!row) {
         throw new Error("Failed to acquire environment lease");
@@ -2005,7 +2016,7 @@ export function environmentService(db: Db) {
             : eq(environmentLeases.id, id)).for("update");
         // Fork: a late whole-row copy is not authority to clear a replacement
         // marker, erase its stop receipt or refresh the predecessor's use time.
-        if (!lease || reusableSandboxKeptAfterReplacement(lease)) return null;
+        if (!lease || reusableSandboxProtected(lease)) return null;
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
         return tx.update(environmentLeases)
         .set({

@@ -3,6 +3,7 @@ import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { savedFilesMissing, savedFilesMissingText } from "./remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
+import { leavesSaveNextAction } from "./last-save-notice.fork.js";
 import { REMOTE_WORKSPACE_RESTORE_NEXT_ACTION } from "./recovery/stranded-notice.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -47,7 +48,7 @@ export async function escalateRemoteWorkspaceRestoreFailure(db: Db, run: Run): P
         restoreFailure: run.error,
         executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
       },
-      nextAction: missing ? savedFilesMissingText(missing) : REMOTE_WORKSPACE_RESTORE_NEXT_ACTION,
+      nextAction: missing ? savedFilesMissingText(missing) : await leavesSaveNextAction(tx, { companyId: run.companyId, issueId: issue.id, run }) ?? REMOTE_WORKSPACE_RESTORE_NEXT_ACTION, // Fork
       maxAttempts: null,
       wakePolicy: null,
       createOnly: true,

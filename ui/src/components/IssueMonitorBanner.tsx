@@ -1,3 +1,4 @@
+import { PREVIOUS_TURN_WORDS } from "@paperclipai/shared";
 import { useMemo, useState } from "react";
 import { Clock, X } from "lucide-react";
 import type { Issue, IssueWorkProduct } from "@paperclipai/shared";
@@ -119,6 +120,19 @@ export function buildMonitorSurfaceCopy(
       stripTitle: "Waiting for Runner update",
       bannerMeta: ["The remote Runner is updating to match this Paperclip version. Work starts automatically when it finishes."],
       stripMeta: ["Work starts automatically when the Runner update finishes."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  // Fork
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "previous_turn_wait") {
+    return {
+      bannerTitle: PREVIOUS_TURN_WORDS.title,
+      stripTitle: PREVIOUS_TURN_WORDS.title,
+      bannerMeta: [PREVIOUS_TURN_WORDS.strip],
+      stripMeta: [PREVIOUS_TURN_WORDS.strip],
       stripHint: "You can keep sending instructions while the agent waits.",
       tone: "info",
       workspaceWait: true,

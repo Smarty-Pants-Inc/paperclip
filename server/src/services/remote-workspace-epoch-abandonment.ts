@@ -8,6 +8,8 @@ import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspace-abandoned-epoch.v1";
+/** Released receipts that a workspace keeps. A held one is an obligation and is never dropped. */
+export const ABANDONED_EPOCH_HISTORY = 20;
 export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 30;
 export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
@@ -51,7 +53,8 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
     return held(receipt) && value.location?.providerLeaseId === location.providerLeaseId && value.location?.remoteCwd === location.remoteCwd;
   };
   const kept = [...prior.filter(receipt => !sameRoot(receipt)), abandoned];
-  const releasedHistory = kept.filter(receipt => !held(receipt)).slice(-20);
+  // Fork: the oldest are forgotten here. What that means for their folders' names is decided where a name is used again (`folderNameTaken`).
+  const releasedHistory = kept.filter(receipt => !held(receipt)).slice(-ABANDONED_EPOCH_HISTORY);
   const metadata: Record<string, unknown> = { ...workspace.metadata, remoteWorkspace: next,
     remoteWorkspaceAbandonedEpochs: kept.filter(receipt => held(receipt) || releasedHistory.includes(receipt)) };
   // The migration receipt names the old root as the next preparation's root.

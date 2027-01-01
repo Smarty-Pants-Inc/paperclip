@@ -200,6 +200,9 @@ export function stopProofRearmPending(state: SystemRecoveryState, evidence: Reco
     && evidence.executionReconciliation === undefined && evidence.retainedSourceFallback === undefined;
 }
 
+/** Fork: on a spent recovery, that Retry goes on in the task's own folder from its last save. */
+export const RETRY_FROM_LAST_SAVE_KEY = "retryFromLastSave";
+
 /** User-facing text for a spent recovery budget. It names what happens next and
  * never asks a person to inspect a sandbox or environment. The code stays for support. */
 export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, evidence?: Record<string, unknown> | null): string {
@@ -220,6 +223,9 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
       + "Retry saves the files again. The agent's result is kept, and the agent will not repeat its work.";
   if (gitStateSaveRest(state)) return `${gitStateSaveRestCauseText(state)} ${CONTINUE_FROM_SAVED_STATE_TEXT}`;
   const lostFiles = unrecoverableSavedFilesFailure(state);
+  // Fork: said where the task's own folder has a last save that Retry goes on from (`retryContinuesFromLastSave`).
+  if (lostFiles && evidence?.[RETRY_FROM_LAST_SAVE_KEY] === true) return "Your agent's latest files couldn't be saved. "
+    + "Press Retry to continue from the last save, without the files changed since then.";
   if (lostFiles)
     return `Paperclip cannot recover the unsaved files from the previous run: ${unrecoverableSavedFilesReason(lostFiles)}. `
       + "Retry continues the task in a new workspace from its recorded work, without those files. The agent will not repeat its completed actions.";

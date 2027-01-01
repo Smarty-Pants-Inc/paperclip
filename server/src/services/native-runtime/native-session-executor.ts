@@ -145,7 +145,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { assertPreTurnRetrySession, missedRunnerSignIns, silentRunnerSignIn } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, SIGN_IN_HANDOFF, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
-import { isLostSave, isUnreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
+import { isLostSave, isUnreadSave, unreadSave, unreadSaveError, type UnreadStart, UNREAD_AFTER_RESTART } from "./unread-saved-conversation.fork.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError, readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
@@ -4647,12 +4647,16 @@ export function sessionToolAuthorityCount(): number {
   return sessionToolAuthorityEpochs.size;
 }
 
-export function nativeSessionScopeDigestIsBusy(digest: string): boolean {
+/** Fork: `endedRunId`: the idle session that this run left open doesn't count, nor its close, nor a save of it that is tried once more. */
+export function nativeSessionScopeDigestIsBusy(digest: string, endedRunId?: string): boolean {
+  const leftOpen = (scope: string) => {
+    const entry = endedRunId === undefined ? undefined : warmNativeSessions.get(scope);
+    return entry?.runId === endedRunId && entry?.busy === false && !entry.preparingRunId;
+  };
   const scopes = [
     ...executingRunnerdSessionScopes.keys(),
     ...initializingSessionToolAuthorities,
-    ...warmNativeSessions.keys(),
-    ...closingWarmNativeSessions.keys(),
+    ...[...warmNativeSessions.keys(), ...closingWarmNativeSessions.keys()].filter(scope => !leftOpen(scope)),
   ];
   return scopes.some(
     (scope) => createHash("sha256").update(scope).digest("hex") === digest,
@@ -8924,6 +8928,9 @@ async function verifiedWarmNativeCheckpoint(input: {
 export async function verifyRecoverableWarmNativeCheckpoint(input: {
   db: Db; companyId: string; environmentId: string; agentId: string | null; issueId: string | null;
   executionWorkspaceId: string | null; currentRunId: string | null; leaseId: string; providerLeaseId: string;
+  /** Fork: the provider sees that sandbox destroyed. The session of its last run can still be open here, and is closed only once the next start
+   * asks for it: nothing is at work in it any more. Then a check that got no answer throws. */
+  sandboxDestroyed?: true;
 }): Promise<boolean> {
   if (process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT !== "true" || process.env.PAPERCLIP_EPHEMERAL_SERVER === "true"
     || !input.currentRunId || !input.agentId || !input.issueId) return false;
@@ -8944,7 +8951,8 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
       || execution.binding.executionWorkspaceId !== (input.executionWorkspaceId ?? source.run.id)
       || source.run.nativeSessionId !== nativeSessionKey(execution)) return false;
     const scopeDigest = createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex");
-    if (nativeSessionScopeDigestIsBusy(scopeDigest) || nativeSessionStartups.has(source.run.id)) return false;
+    const busy = () => nativeSessionScopeDigestIsBusy(scopeDigest, input.sandboxDestroyed && source.run.id) || nativeSessionStartups.has(source.run.id);
+    if (busy()) return false;
     const root = scopedRunnerdStateRoot(execution);
     const checkpoint = await loadNativeRunnerCheckpoint(input.db, {
       companyId: input.companyId, issueId: input.issueId, runId: source.run.id,
@@ -8960,12 +8968,17 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
       if (!proof || proof.backup.manifest.sourceProviderLeaseId !== input.providerLeaseId) return false;
       const stampValue = source.lease.metadata?.nativeHarnessBackup;
       const stamp = readNativeHarnessBackupStamp(stampValue, input.providerLeaseId);
-      if (stampValue != null && (!stamp || stamp.sessionScopeSha256 !== scopeDigest
+      // Fork: where tasks share a sandbox, the entry of one can still name the save of another's conversation. That says nothing about this copy.
+      const ofAnother = input.sandboxDestroyed && stamp !== null && stamp.normalizedSessionId !== identity.normalizedSessionId;
+      if (stampValue != null && !ofAnother && (!stamp || stamp.sessionScopeSha256 !== scopeDigest
         || stamp.normalizedSessionId !== identity.normalizedSessionId || stamp.runnerInstanceId !== identity.runnerInstanceId
         || Date.parse(stamp.completedAt) >= Date.parse(proof.backup.manifest.completedAt))) return false;
-      return !nativeSessionScopeDigestIsBusy(scopeDigest) && !nativeSessionStartups.has(source.run.id);
+      return !busy();
     } finally { rmSync(controllerRoot, { recursive: true, force: true }); }
-  } catch { return false; }
+  } catch (error) {
+    if (input.sandboxDestroyed && unreadSave(error) === "away") throw error;
+    return false;
+  }
 }
 
 /**
@@ -11887,7 +11900,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     // Stopped or refused followers require the Runner's own settled suspension.
     stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
-      || retained.admittedBy === "model_refusal" || retained.admittedBy === "stopped_turn";
+      || retained.admittedBy === "model_refusal" || retained.admittedBy === "stopped_turn" || retained.admittedBy === "retry_stopped";
     const runner = target.runner, stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)), limitMs = KEPT_SANDBOX_FIRST_READ_LIMIT_MS;
     const { companyId, issueId, agentId, runId: currentRunId } = input.execution.binding, goodRunId = prior.runId;
     state = await readRemoteRunnerState({ runner, stateDirectory, limitMs }).catch(async (error: unknown) => {

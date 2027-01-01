@@ -195,6 +195,27 @@ exec /usr/bin/git -c 'url.file://${directory}/.insteadOf=${REMOTE}' -c protocol.
     expect(turns.map(turn => turn.before)).toEqual(turns.map((_, n) => n));
   }, 280_000);
 
+  // Its save is whole, and still no box takes it. The person's first Retry tries it once more. The next one goes on without, as the card says before.
+  boxIt("answers the second Retry in a folder of its own when no box takes the files of a folder that tasks share", async () => {
+    await serverOf(true); await inSharedFolder();
+    const before = await savedAndBoxGone(false);
+    const manager = t.pluginWorkerManager as unknown as { call(plugin: string, method: string, params: unknown, ...rest: unknown[]): Promise<unknown> }, call = manager.call;
+    manager.call = async (plugin, method, params, ...rest) => {
+      if (method === "environmentSyncIn" && JSON.stringify(params).includes("workspace.pcws")) throw new Error("The upload was refused");
+      return call(plugin, method, params, ...rest);
+    };
+    const card = async () => (await t.holds()).filter(hold => hold.status === "active").map(hold => hold.nextAction), failed = async () => (await t.runs()).at(-1)!.status === "failed";
+    await t.say(WORDS); await ended(); await serverWorks(24, failed);
+    await press(); await serverWorks(24, failed);
+    expect(await t.heard(WORDS), await seen()).toBe(0);
+    expect(await card()).toEqual([expect.stringContaining("Press Retry to continue without them: that begins a new conversation in a folder of its own.")]);
+    await press(); await serverWorks(12, async () => (await t.runs()).at(-1)!.status === "succeeded" && await t.heard(WORDS) > 0);
+    expect(await t.heard(WORDS), await seen()).toBe(1);
+    expect((await workspace()).mode).toBe("isolated_workspace");
+    const [shared] = await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, before.workspaceId));
+    expect(shared!.metadata!.remoteWorkspace, "the shared folder keeps its save").toMatchObject({ snapshotId: before.snapshotId });
+  }, 400_000);
+
   // The start that finds it gone has restored the folder, and did nothing else in it.
   boxIt.each([["the only server", false, false, false], ["servers that share their work", true, false, false], ["the Retry goes on before the server's own recovery", false, true, false],
     ["the Retry goes on before the server's own recovery, after a start that fell before its folder", false, true, true]] as const)(

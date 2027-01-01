@@ -107,7 +107,9 @@ export function remoteLeaseCleanupScope(lease: Pick<LeaseIdentity, "provider" | 
     ? JSON.stringify([lease.provider, lease.providerLeaseId]) : undefined;
 }
 
-export async function resolveRemoteTerminationLease(db: Db, lease: Lease): Promise<Lease> {
+/** `acceptStopped`: a confirmed stop of the last lease on that sandbox proves the end too. Only for a question that never
+ * starts the sandbox again: a stopped one can be resumed. */
+export async function resolveRemoteTerminationLease(db: Db, lease: Lease, options: { acceptStopped?: boolean } = {}): Promise<Lease> {
   if (hasRemoteTerminationReceipt(lease) || lease.status !== "expired" ||
       lease.leasePolicy !== "reuse_by_environment" || !lease.provider || !lease.providerLeaseId) return lease;
   const history = await db.select().from(environmentLeases).where(and(
@@ -119,33 +121,33 @@ export async function resolveRemoteTerminationLease(db: Db, lease: Lease): Promi
   if (tips.length !== 1) return current;
   const tip = tips[0]!;
   const receipt = tip.metadata?.remoteExecutionTermination as Record<string, unknown> | undefined;
-  if (!hasRemoteTerminationReceipt(tip) || receipt?.state !== "destroyed") return current;
+  if (!hasRemoteTerminationReceipt(tip) || !receipt || (receipt.state !== "destroyed" && !options.acceptStopped)) return current;
   const predecessors = retiredReusableLeasePredecessors(tip, history.filter(row => row.id !== tip.id));
   if (!predecessors?.some(row => row.id === current.id)) return current;
-  const termination = remoteTerminationReceipt(current, { providerLeaseId: current.providerLeaseId, state: "destroyed" });
+  const termination = remoteTerminationReceipt(current, { providerLeaseId: current.providerLeaseId, state: receipt.state });
   if (!termination) return current;
   return { ...current, metadata: { ...current.metadata, remoteExecutionTermination: {
     ...termination, confirmedAt: receipt.confirmedAt,
   } } };
 }
 
-async function runRemoteLeases(db: Db, companyId: string, runId: string) {
+async function runRemoteLeases(db: Db, companyId: string, runId: string, options?: { acceptStopped?: boolean }) {
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId),
   ));
-  return Promise.all(leases.map(lease => resolveRemoteTerminationLease(db, lease)));
+  return Promise.all(leases.map(lease => resolveRemoteTerminationLease(db, lease, options)));
 }
 
 /** Cleanup scopes of a run whose every lease has stopped execution, or null. */
-export async function stoppedRemoteCleanupScopes(db: Db, companyId: string, runId: string) {
-  const leases = await runRemoteLeases(db, companyId, runId);
+export async function stoppedRemoteCleanupScopes(db: Db, companyId: string, runId: string, options?: { acceptStopped?: boolean }) {
+  const leases = await runRemoteLeases(db, companyId, runId, options);
   if (leases.length === 0 || !leases.every(remoteLeaseExecutionStopped)) return null;
   return [...new Set(leases.map(lease => remoteLeaseCleanupScope(lease)!))];
 }
 
 /** Every lease of the run has stopped execution. Its resources can still be held. */
-export async function remoteExecutionHasStopped(db: Db, companyId: string, runId: string) {
-  return await stoppedRemoteCleanupScopes(db, companyId, runId) !== null;
+export async function remoteExecutionHasStopped(db: Db, companyId: string, runId: string, options?: { acceptStopped?: boolean }) {
+  return await stoppedRemoteCleanupScopes(db, companyId, runId, options) !== null;
 }
 
 /** Every lease of the run was released with its termination receipt. */

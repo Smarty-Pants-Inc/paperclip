@@ -928,7 +928,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
     /** From now on each turn writes a line into the task's folder. */
     worksInFolder: () => writeFile(join(shared, "works"), ""),
-    /** While on, a turn begins, writes its files and then goes on without an end. */
+    /** A turn that begins while this is on writes its files and then goes on without an end. */
     endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
     /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
     answersStop: () => writeFile(join(shared, "answers-stop"), ""),
@@ -950,6 +950,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     stampsHistory: () => writeFile(join(shared, "stamps"), ""),
     /** The next provider process holds its turn open until the turn is interrupted. */
     holdTurnOfNextProvider: (options: string[] = []) => writeFile(join(shared, "hold-turn-of-next-provider"), JSON.stringify(options)),
+    /** The model gets the next turn, and nobody hears from it that it did. */
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     /** The running turn's report waits until the test lets it go on. */
     waitForInput: () => writeFile(join(shared, "hold-answer"), ""),

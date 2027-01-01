@@ -3,7 +3,7 @@ import { companies, environmentLeases, executionWorkspaces, heartbeatRuns, issue
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
-import { reusableSandboxNotKeptAfterReplacementSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
+import { reusableSandboxUnprotectedSql, reusableSandboxRetiredSql } from "./reusable-sandbox-kept-marker.js";
 import {
   ABANDONED_WORKSPACE_FILES_RETENTION_DAYS, ABANDONED_WORKSPACE_FILES_RETENTION_MS, REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA,
 } from "./remote-workspace-epoch-abandonment.js";
@@ -132,7 +132,7 @@ export async function releaseAbandonedWorkspaceFiles(db: Db, input: {
       eq(environmentLeases.status, "retained"), sql`${environmentLeases.metadata} ? ${ABANDONED_WORKSPACE_FILES_PARKED_KEY}`,
       // Fork: a sandbox parked while it was replaced goes too. This hold was all that kept it.
       sql`not ${abandonedWorkspaceFilesHeldOnLeaseRowSql()}`,
-      or(reusableSandboxNotKeptAfterReplacementSql(), reusableSandboxRetiredSql()))).returning({ id: environmentLeases.id }),
+      or(reusableSandboxUnprotectedSql(), reusableSandboxRetiredSql()))).returning({ id: environmentLeases.id }),
     { companyId: input.companyId });
     const scheduled = unparked.length > 0;
     const summary = input.reason === "retention_expired"

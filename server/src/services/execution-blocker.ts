@@ -46,7 +46,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { heldRecoveryStopAt } from "./held-recovery-stop-at.js";
-import { nativeManualAdmissionHoldMatches } from "./native-runtime/native-runner-ownership.js";
+import { nativeManualAdmissionHoldMatches, nativeManualAdmissionHoldsExecution } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
@@ -80,6 +80,34 @@ function uncleanedEnvironmentLeaseCondition() {
         AND ${environmentLeases.cleanupStatus} = 'success'), false)))`;
 }
 
+/** A native run whose turn or workspace is still being finished, on the run row that the query reads. */
+function nativeTurnPendingSql(companyId: string, except: SQL = sql``): SQL {
+  return sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
+      WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+        AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
+          OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure'))
+        ${except})
+    OR ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL)`;
+}
+
+/** The run's turn has ended and nobody is finishing it. Its result need not be committed. A turn whose recovery gave up
+ * without a result has not ended until its execution is proven stopped, the same hold as in `pendingRunCleanupRunIds`. Here
+ * a confirmed stop is a proof also when a later run had taken the sandbox over: a Retry asks this only to leave it. */
+export async function nativeTurnEnded(db: Db, companyId: string, runId: string): Promise<boolean> {
+  return await nativeTurnState(db, companyId, runId) === "ended";
+}
+
+/** `gave_up`: nobody finishes that turn any more, and its execution is not proven stopped. */
+export async function nativeTurnState(db: Db, companyId: string, runId: string): Promise<"ended" | "gave_up" | "pending"> {
+  const rows = await db.execute<{ ended: boolean }>(sql`SELECT (NOT ${nativeTurnPendingSql(companyId)}
+      AND EXISTS (SELECT 1 FROM ${nativeRunFinalizations} WHERE ${nativeRunFinalizations.companyId} = ${companyId}
+        AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})) AS ended
+    FROM ${heartbeatRuns} WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${heartbeatRuns.id} = ${runId}`);
+  if (rows[0]?.ended !== true) return "pending";
+  return !await nativeManualAdmissionHoldsExecution(db, { companyId, runId })
+    || await remoteExecutionHasStopped(db, companyId, runId, { acceptStopped: true }) ? "ended" : "gave_up";
+}
+
 /**
  * Batched cleanup-pending check for predecessor runs in one company. Preserves the
  * `hasPendingRunCleanup` predicate in one fixed-arity SQL pass without `SELECT *`.
@@ -108,12 +136,8 @@ export async function pendingRunCleanupRunIds(
     : options?.ignoreUnconfirmedStop
       ? sql`(${uncleanedEnvironmentLeaseCondition()} AND NOT (${environmentLeases.status} = 'pending_cleanup' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'))`
     : uncleanedEnvironmentLeaseCondition();
-  const directPendingSql = sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
-      WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
-        AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
-          OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure'))
-        ${options?.ignoreHeldReusableLease ? sql`AND NOT ${recordedFinalizationErrorOnlyCondition()}` : sql``})
-    OR ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL)`;
+  const directPendingSql = nativeTurnPendingSql(companyId,
+    options?.ignoreHeldReusableLease ? sql`AND NOT ${recordedFinalizationErrorOnlyCondition()}` : sql``);
   const manualHoldWhereSql = sql`${heartbeatRuns.runtimeMode} = 'native'
     AND ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
     AND ${nativeRunFinalizations.issueId} = ${heartbeatRuns.nativeIssueId} AND ${nativeRunFinalizations.phase} = 'terminal_failure'

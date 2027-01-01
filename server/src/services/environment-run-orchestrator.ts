@@ -2,6 +2,7 @@ import { RetainedSandboxAbsentError } from "./retained-sandbox-absent-error.js";
 import { freshWorkspaceSchema } from "@paperclipai/plugin-sdk";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, remoteWorkspaceRepositoryPath, supportsSshRemoteWorkspace } from "./remote-workspaces.js";
+import type { ConversationFolder } from "./kept-workspace-folder.fork.js";
 /**
  * Centralized environment run orchestrator.
  *
@@ -60,7 +61,7 @@ import {
   type PredecessorStopArbitration,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
-import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retryTransientResumeCall } from "./reusable-sandbox-resume-replacement.js";
+import { REUSABLE_SANDBOX_RESUME_BUDGET_MS, retryTransientResumeCall, type RetrySandboxPolicy } from "./reusable-sandbox-resume-replacement.js";
 import { ENVIRONMENT_DRIVER_TRAITS } from "./environment-driver-traits.js";
 import type { PluginTaskDescription } from "./environment-task-runtime.js";
 import { unlaunchedPortableTaskLease } from "./plugin-task-ownership.js";
@@ -436,6 +437,7 @@ export function environmentRunOrchestrator(
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
     predecessorStopArbitration?: PredecessorStopArbitration;
+    retry?: RetrySandboxPolicy;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
     try {
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
@@ -641,6 +643,8 @@ export function environmentRunOrchestrator(
     replacementWorkspaceCreation?: string;
     /** Set after `arbitratePredecessorStop`: its result is final, and the settling wait shares its deadline. */
     predecessorStopArbitration?: PredecessorStopArbitration;
+    /** Set for a Retry only: whether it starts a new conversation anyway, so that the old one's backup never refuses it. */
+    retry?: RetrySandboxPolicy;
     /** Return `activityLogPromise` instead of awaiting it so callers can overlap it with `realizeForRun`. */
     deferActivityLog?: boolean;
   }): Promise<EnvironmentAcquisitionResult> {
@@ -705,6 +709,7 @@ export function environmentRunOrchestrator(
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
       ...(input.predecessorStopArbitration ? { predecessorStopArbitration: input.predecessorStopArbitration } : {}),
+      ...(input.retry ? { retry: input.retry } : {}),
     };
     let leaseRecord: EnvironmentRuntimeLeaseRecord;
     let sandboxLeaseAcquisition: SandboxLeaseAcquisition | undefined;
@@ -883,6 +888,8 @@ export function environmentRunOrchestrator(
     runnerTaskProjectIds?: readonly string[];
     preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
     deferInitialSave?: boolean;
+    /** Fork: the folder of the saved conversation this start goes on in. */
+    conversationFolder?: ConversationFolder | null;
     signal?: AbortSignal;
     assertOwned?: () => Promise<void>;
     /**
@@ -936,6 +943,7 @@ export function environmentRunOrchestrator(
         db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
         source: remoteAuthority.source,
         deferInitialSave: input.deferInitialSave,
+        conversationFolder: input.conversationFolder,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace!.config?.runtimeProvisionCommand,

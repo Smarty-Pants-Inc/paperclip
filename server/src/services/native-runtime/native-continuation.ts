@@ -233,6 +233,7 @@ export function buildNativeContinuationPrompt(input: {
     ...(finishedCalls ? { finishedCalls } : {}),
     // Fork: cards that a person has answered while this turn waited (answers-not-brought.fork.ts).
     ...(answersOnTheWay ? { answersOnTheWay } : {}),
+    ...(wake.filesNotBroughtOver ? { taskFiles: wake.filesNotBroughtOver } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     ...(input.issue.notice ? { taskNotice: input.issue.notice } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.

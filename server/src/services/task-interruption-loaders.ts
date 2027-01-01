@@ -1,3 +1,4 @@
+import { PREVIOUS_TURN_AT_WORK_CODE, PREVIOUS_TURN_WAIT_RETRY_REASON } from "./previous-turn-wait.fork.js";
 import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
@@ -322,6 +323,9 @@ export async function loadLatestInterruptionRuns(
       savedConversationWait: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${STORAGE_UNAVAILABLE_WAIT_RETRY_REASON} then (
         select replace(left(tried.error, 600), ' (runner_harness_state_mismatch: resumed_unavailable)', '') from heartbeat_runs tried join native_run_finalizations ended on ended.run_id = tried.id
         where tried.id = ${heartbeatRuns.retryOfRunId} and ended.failure_detail->>'savedConversationUnread' is not null) end`,
+      // Fork: whether the start before this one waited for an earlier turn whose files are not saved.
+      previousTurnAtWork: sql<boolean>`coalesce(${heartbeatRuns.scheduledRetryReason} = ${PREVIOUS_TURN_WAIT_RETRY_REASON} and (
+        select waited.error_code = ${PREVIOUS_TURN_AT_WORK_CODE} from heartbeat_runs waited where waited.id = ${heartbeatRuns.retryOfRunId}), false)`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while
