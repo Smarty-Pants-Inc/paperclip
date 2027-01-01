@@ -99,6 +99,26 @@ AssertionError: expected false to be true // Object.is equality
   compare(log, log.replaceAll('163', '149'), log + 'Caused by: Error: another fault');
 });
 
+test('a second error after a Vitest code frame needs no repeated FAIL heading', () => {
+  const report = ` FAIL  server/src/__tests__/authorization-retained-rows.test.ts > authorization with retained rows > decides like a fresh read
+AssertionError: expected [ Array(1) ] to deeply equal []
+ ❯ src/__tests__/authorization-retained-rows.test.ts:96:122
+     96| expect(retainedQueries).toEqual([]);
+       |                         ^
+     97| }
+     98|     }
+`;
+  const divider = '\n⎯⎯⎯[1/6]⎯\n';
+  const extra = 'Error: second independent failure after code frame';
+  const original = report + divider;
+  const changed = report + extra + '\n' + divider;
+  compare(original, changed);
+  const [first, second] = readFailures(changed)[0].errors;
+  assert.deepEqual(first, readFailures(original)[0].errors[0]);
+  assert.deepEqual(second, { error: extra, at: '' });
+  assert.equal(readFailures(original + extra)[0].errors.length, 1);
+});
+
 test('a changed queued message inside a multiline received value stays red', () => {
   const log = ` FAIL  src/components/TaskChatThread.test.tsx > TaskChatThread Paperclip Runner queue > keeps a chat follow-up in the conversation while its previous turn finishes
 AssertionError: expected <div …(2)>…(2)</div> to be null

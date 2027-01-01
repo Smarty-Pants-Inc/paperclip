@@ -92,7 +92,7 @@ const placed = (project, path, root, dirs) => (dirs[project] !== undefined ? [di
 
 /**
  * Failing titles of one job's log, each with its file and every error under it: its text and the line of the test it stands on.
- * Vitest gives each error a heading of its own; Playwright prints several under one.
+ * A single heading can cover several errors, including one after a Vitest code frame.
  */
 export function readFailures(log, dirs = {}) {
   const lines = strip(log).split('\n');
@@ -115,16 +115,23 @@ export function readFailures(log, dirs = {}) {
       // different test's diff. It is not part of the last error.
       if (!browser && /^\s*(?:⎯{3,}|##\[error\]|test at |\[check:static\] --- )/.test(line)) break;
       if (browser && /^\s+\d+ (?:failed|flaky|passed|skipped|did not run|interrupted)\b|^##\[/.test(line)) break;
-      const starts = browser ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line)) : !errors.length && next < index + 30 && ERROR_LINE.test(line);
+      // After the stack or frame, only a standalone error can start another
+      // report. Keep "Caused by:" with its parent and ignore numbered source.
+      const starts = browser
+        ? /^ {4}\S/.test(line) && !DETAIL.test(line.trim()) && (!lines[next - 1].trim() || /^ {4}\w*Error\b/.test(line))
+        : errors.length
+          ? !collecting && /^\s*\w*Error(?: \[\w+\])?:/.test(line)
+          : next < index + 30 && ERROR_LINE.test(line);
       if (starts) {
         const raw = line.trim();
         const normalized = errorShape(raw);
         const text = normalized.length > 300 ? normalized.slice(0, 300) + ' … ' + fingerprint(raw) : normalized;
         // "toBeVisible() failed", then "element(s) not found": one error in two lines. Every other line starts one of its own,
         // and an error without a code frame cannot match a row with an assertion.
-        if (open && /^Error: element\(s\) not found/.test(text)) open.error = `${open.error} | ${text}`.slice(0, 400);
+        if (browser && open && /^Error: element\(s\) not found/.test(text)) open.error = `${open.error} | ${text}`.slice(0, 400);
         else {
           errors.push(open = { error: text, at: '', detail: [] });
+          inCause = false;
           source = '';
           collecting = true;
         }
