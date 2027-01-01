@@ -75,7 +75,8 @@ function askOwn(documentId: string, text: AgentText, end: number): Promise<Outco
       });
     });
     req.on("timeout", () => req.destroy()).on("error", unknown);
-    req.on("socket", (socket) => socket.once("connect", () => (sent = true)));
+    // A connection that an earlier text has left open is used again: then it goes out at once.
+    req.on("socket", (socket) => (socket.connecting ? socket.once("connect", () => (sent = true)) : (sent = true)));
     req.end(body);
   });
 }
@@ -180,6 +181,7 @@ export async function askForVersion(db: Db, documentId: string, text: AgentText)
     case "changed":
     case "busy": throw conflict(outcome.say ?? "People are writing in the same lines. Your text wasn't saved. Read the document again, then decide.", { code: `line-${outcome.why}`, saved: false, line: outcome.line ?? null });
     case "too-large": throw payloadTooLarge("This document is open in the editor and would become too large for it. Your text wasn't saved. Save it under another key.", { code: "too-large", saved: false });
+    case "being-locked": throw notSaved("Somebody is locking this document at this moment. Send your call again in a few seconds.", outcome.why);
     default: throw notSaved("Smarts are busy just now. Try again in a minute.", outcome.why);
   }
 }

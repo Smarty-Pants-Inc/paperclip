@@ -1490,7 +1490,7 @@ export class Room implements memory.Tenant {
       const curClock = cur?.clock ?? -1;
       if (curClock < e.clock || (curClock === e.clock && e.state === null && cur?.state !== null)) {
         const still = cur !== undefined && JSON.stringify(cur.state) === JSON.stringify(e.state);
-        moved ||= !still;
+        moved ||= !still && !(cur === undefined && e.state === null);
         this.setPresence(e, conn, still ? cur.movedAt : undefined);
         if (e.state === null) conn.awarenessClients.delete(e.clientId);
         else conn.awarenessClients.add(e.clientId);

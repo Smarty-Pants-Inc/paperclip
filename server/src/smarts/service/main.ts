@@ -155,12 +155,13 @@ async function start({ databaseUrl, listenUrl, paperclipUrl, secret }: Extract<T
     }
   };
   const finisher = new Finisher({ store, page: PAGE, settled: async (documentId) => rooms.get(documentId)?.settled(), withRight, tell: () => tell({ t: "version" }) });
-  const agents = new AgentTexts({ store, page: PAGE, roomFor, finisher, withRight, tell: () => tell({ t: "agent-version" }) });
   store.onSaved = (documentId, docId) => finisher.saved(documentId, docId);
   /** Documents that are being locked just now: what people type there waits, for STILL_MS at most. */
-  const still = new Map<number, { over: boolean; go: () => void }>();
+  const still = new Map<number, { documentId: string; over: boolean; go: () => void }>();
+  const beingLocked = (documentId: string) => [...still.values()].some((lock) => lock.documentId === documentId);
+  const agents = new AgentTexts({ store, page: PAGE, roomFor, finisher, withRight, beingLocked, tell: () => tell({ t: "agent-version" }) });
   finish = (documentId, id) => {
-    const lock = { over: false, go: () => undefined as void };
+    const lock = { documentId, over: false, go: () => undefined as void };
     still.set(id, lock);
     setTimeout(() => goOn?.(id), STILL_MS).unref();
     return finisher.finish(documentId, async () => {

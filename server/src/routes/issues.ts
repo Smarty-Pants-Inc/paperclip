@@ -418,6 +418,7 @@ import {
 import { decideIssueAccess as decideIssueAccessWith, type DecidedIssue } from "./issue-access.js";
 import { smartsAsSwitched } from "../smarts/documents.js";
 import type { SmartsSupervisor } from "../smarts/supervisor.js";
+import type { UpsertedDocument } from "../services/documents.js";
 import { assertFinished, createSmartVersionSaver, NotFinished } from "../smarts/versions.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -13836,7 +13837,7 @@ export function issueRoutes(
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
       );
-      await logExpiredRequestConfirmations({
+      if (!(result.logged && lapsed)) await logExpiredRequestConfirmations({
         issue,
         interactions: expiredInteractions,
         actor,
@@ -14208,7 +14209,9 @@ export function issueRoutes(
         });
       }
 
-      const expiredInteractions = await issueThreadInteractionService(
+      // Those of a Smart ended together with its old text, and the log has them (smarts/versions.ts).
+      const { lapsed } = result as Pick<UpsertedDocument, "lapsed">;
+      const expiredInteractions = lapsed ?? await issueThreadInteractionService(
         db,
       ).expireStaleRequestConfirmationsForIssueDocument(
         issue,
@@ -14223,7 +14226,7 @@ export function issueRoutes(
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
       );
-      await logExpiredRequestConfirmations({
+      if (!lapsed) await logExpiredRequestConfirmations({
         issue,
         interactions: expiredInteractions,
         actor,

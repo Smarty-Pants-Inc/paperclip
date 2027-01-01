@@ -21,8 +21,9 @@ import { randomUUID } from "node:crypto";
 
 import type { Finisher } from "./finish.ts";
 import { storedBytes } from "../markdown/size.ts";
+import { kindOf } from "./kind-of.ts";
 import { COMPARED_BYTES, NoRoomNow, PageTooLarge, withPageThread } from "./page-host.ts";
-import type { Attempt, Edit, PageCall, TextOf } from "./page-thread.ts";
+import type { Attempt, Edit, PageCall } from "./page-thread.ts";
 import { agentName, b64, newKeeper, type Room } from "./room.ts";
 import type { AgentVersion, Newest, SmartStore } from "./store.ts";
 import { bytesOf, storedOf } from "./text.ts";
@@ -36,7 +37,7 @@ const ATTEMPTS = 8;
 export const TEXT_EDIT = "text:";
 
 export type AgentText = { callId: string; agentId: string | null; userId: string | null; runId: string | null; baseRevisionId: string; title: string; body: string };
-export type NotSaved = "outdated" | "waiting" | "locked" | "gone" | "changed" | "busy" | "too-large" | "no-room" | "late";
+export type NotSaved = "outdated" | "waiting" | "locked" | "gone" | "changed" | "busy" | "too-large" | "no-room" | "late" | "being-locked";
 export type Outcome =
   | { saved: true; versionId: string }
   /** `say`: for the agent, if there is more to say than the reason. `line`: which line it's about. */
@@ -50,6 +51,8 @@ type Input = {
   page: string;
   roomFor: (documentId: string) => Room;
   finisher: Finisher;
+  /** Nothing is saved in this document just now, until it's locked. */
+  beingLocked: (documentId: string) => boolean;
   withRight: <T>(work: () => Promise<T>) => Promise<T>;
   /** There is an agent's version that its own server will save, or, if that has died, this one's. */
   tell: () => void;
@@ -60,7 +63,7 @@ const REFUSED: Record<string, NotSaved> = { "no-room": "no-room", "too-large": "
 
 const notNow = (err: unknown): Refusal => {
   if (err instanceof PageTooLarge) return { saved: false, why: "too-large" };
-  if (!(err instanceof NoRoomNow)) console.error("[smarts] a text for a page:", err instanceof Error ? err.message : err);
+  if (!(err instanceof NoRoomNow)) console.error("[smarts] a text for a page:", kindOf(err));
   return { saved: false, why: "no-room" };
 };
 
@@ -79,6 +82,8 @@ export class AgentTexts {
     let stop = () => {};
     const work = finisher.inTurn(documentId, () => withRight(async (): Promise<Outcome> => {
       if (late()) return { saved: false, why: "late" };
+      // Whoever locks it waits for the agent's transaction, and that one for this answer.
+      if (this.input.beingLocked(documentId)) return { saved: false, why: "being-locked" };
       const before = await store.versionOfCall(documentId, text.callId);
       if (before) return { saved: true, versionId: before };
       const newest = await store.newest(documentId);
@@ -122,7 +127,7 @@ export class AgentTexts {
     let timer: NodeJS.Timeout | undefined;
     const over = new Promise<Refusal>((go) => (timer = setTimeout(() => go({ saved: null }), waitMs)));
     const outcome = await Promise.race([work, over]).finally(() => clearTimeout(timer));
-    return outcome && `a text that was saved outside the editor isn't on its page yet: ${JSON.stringify(outcome)}`;
+    return outcome && `a text that was saved outside the editor isn't on its page yet: ${outcome.saved === false ? outcome.why : "not known"}`;
   }
 
   /**
@@ -172,11 +177,11 @@ export class AgentTexts {
     try {
       const pictures = await store.pictures(documentId);
       const [now, root] = [await storedOf(store, documentId, page), await storedOf(store, documentId, documentId)];
-      const made = await ask<TextOf>({ op: "agent", documentId, base, page: now.updates, root: root.updates, title: version.title, body: version.body, pictures, whole });
+      await ask<void>({ op: "agent", documentId, base, page: now.updates, root: root.updates, title: version.title, body: version.body, pictures, whole });
       for (let round = 1; round <= ATTEMPTS && !late(); round++) {
         const attempt = await ask<Attempt>({ op: "attempt", edits: inbox.splice(0), cursors: [...room.cursors(page, BUSY_MS)] });
         if ("refused" in attempt) return { saved: false, why: attempt.refused.code, say: attempt.refused.say, line: attempt.refused.line };
-        ready = { ...version, state: made.state, first: attempt.first };
+        ready = { ...version, state: attempt.state, first: attempt.first };
         onSend?.();
         const error = await new Promise<string | null>((resolve) => {
           answered = resolve; // all edits of one message get the same answer

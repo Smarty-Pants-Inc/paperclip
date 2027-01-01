@@ -7,7 +7,7 @@ import { parentPort } from "node:worker_threads";
 
 import * as Y from "yjs";
 
-import { type Block, blocks, flavour, newSmart } from "../markdown/blocks.ts";
+import { type Block, blocks, flavour } from "../markdown/blocks.ts";
 import { fromMarkdown, type Options, toMarkdown } from "../markdown/index.ts";
 import { attempt, make, meets, noteOf, Refused } from "./change.ts";
 import { compare, type Plan, titleOf } from "./compare.ts";
@@ -29,7 +29,8 @@ export type PageCall =
   | { op: "stands"; edits: Edit[] }
   | { op: "end" };
 export type TextOf = { title: string; body: string; state: Uint8Array };
-export type Attempt = { edits: Edit[]; first: boolean } | { refused: { code: "changed" | "busy"; say: string; line: string } };
+/** `state`: the page that this text is from now on. */
+export type Attempt = { edits: Edit[]; first: boolean; state: Uint8Array } | { refused: { code: "changed" | "busy"; say: string; line: string } };
 
 const newDoc = () => new Y.Doc({ gc: false });
 const docOf = (updates: Uint8Array[]) => {
@@ -44,8 +45,7 @@ const optionsFor = (page: Y.Doc, pictures: Pictures): Options => {
 };
 
 /** The page without a word on it: what an agent has read of a document of which there is no finished version yet. */
-function empty(page: Y.Doc, documentId: string): Y.Doc {
-  if (!noteThere(page)) return newSmart("", documentId).page;
+function empty(page: Y.Doc): Y.Doc {
   page.transact(() => {
     for (const b of [...blocks(page).values()]) {
       if (flavour(b) === "affine:note") (b.get("sys:children") as Y.Array<string>).delete(0, kidsOf(b).length);
@@ -59,32 +59,34 @@ function empty(page: Y.Doc, documentId: string): Y.Doc {
 class Agent {
   private readonly page: Y.Doc;
   private readonly root: Y.Doc;
-  private readonly plan: Plan;
-  private readonly documentId: string;
-  private readonly title: string;
-  private readonly body: string;
-  private readonly pictures: Pictures;
-  private readonly whole: boolean;
+  private readonly call: Pick<Extract<PageCall, { op: "agent" }>, "documentId" | "title" | "body" | "pictures" | "whole">;
+  /** What the text changes, and the page it is then. Null as long as nobody has made a page of this document. */
+  private made: { plan: Plan; state: Uint8Array } | null = null;
   private touched = new Set<string>();
   private uses = new Set<string>();
   private readonly numbers = new Set<number>();
-  readonly version: TextOf;
 
-  constructor(call: Extract<PageCall, { op: "agent" }>) {
-    this.documentId = call.documentId;
-    this.title = call.title;
-    this.body = call.body;
-    this.pictures = call.pictures;
-    this.whole = call.whole;
+  constructor({ base, page, root, ...call }: Extract<PageCall, { op: "agent" }>) {
+    this.call = call;
     // One whole page after the other: of a large one there isn't room for several.
-    const base = call.base ? docOf([call.base]) : empty(docOf(call.page), call.documentId);
-    this.plan = compare(base, call.body, call.title, optionsFor(base, call.pictures), call.whole);
-    base.transact(() => make(base, this.plan, optionsFor(base, call.pictures)));
-    this.version = { title: call.title, body: call.body, state: Y.encodeStateAsUpdate(base) };
-    base.destroy();
-    this.page = docOf(call.page);
-    this.root = docOf(call.root);
+    if (base) this.compareWith(docOf([base]));
+    else this.compareWithEmpty(docOf(page));
+    this.page = docOf(page);
+    this.root = docOf(root);
     watch(this.page, (part) => this.touched.add(part));
+  }
+
+  private compareWith(base: Y.Doc) {
+    const { title, body, pictures, whole } = this.call;
+    const plan = compare(base, body, title, optionsFor(base, pictures), whole);
+    base.transact(() => make(base, plan, optionsFor(base, pictures)));
+    this.made = { plan, state: Y.encodeStateAsUpdate(base) };
+    base.destroy();
+  }
+
+  private compareWithEmpty(page: Y.Doc) {
+    if (noteThere(page)) this.compareWith(empty(page));
+    else page.destroy();
   }
 
   take(edits: Edit[]) {
@@ -102,15 +104,21 @@ class Agent {
 
   attempt(cursors: [string, string][]): Attempt {
     this.touched.clear();
+    const { documentId, title, body, pictures, whole } = this.call;
     if (!noteThere(this.page)) {
-      const made = fromMarkdown(this.body, this.title, this.documentId, this.whole);
+      const made = fromMarkdown(body, title, documentId, whole);
+      // The live page and the one that later texts are compared with are the same one. Made twice, no line of it would be the same.
+      const state = Y.encodeStateAsUpdate(made.page);
       this.uses = new Set(["*"]);
-      return { first: true, edits: [{ doc: "root", update: Y.encodeStateAsUpdate(made.root) }, { doc: "page", update: Y.encodeStateAsUpdate(made.page) }] };
+      return { first: true, state, edits: [{ doc: "root", update: Y.encodeStateAsUpdate(made.root) }, { doc: "page", update: state }] };
     }
+    // Somebody has made the first page in their browser meanwhile.
+    if (!this.made) this.compareWithEmpty(docOf([Y.encodeStateAsUpdate(this.page)]));
+    const { plan, state } = this.made!;
     try {
-      const { update, uses } = attempt(this.page, this.plan, new Map(cursors), optionsFor(this.page, this.pictures), this.number());
+      const { update, uses } = attempt(this.page, plan, new Map(cursors), optionsFor(this.page, pictures), this.number());
       this.uses = uses;
-      return { first: false, edits: [{ doc: "page", update }, ...this.titleInList()] };
+      return { first: false, state, edits: [{ doc: "page", update }, ...this.titleInList(plan)] };
     } catch (err) {
       if (!(err instanceof Refused)) throw err;
       return { refused: { code: err.code, say: err.message, line: err.line } };
@@ -120,14 +128,14 @@ class Agent {
   stands = () => !meets(this.touched, this.uses);
 
   /** The title stands in the document's list of pages too. */
-  private titleInList(): Edit[] {
-    if (!this.plan.title) return [];
+  private titleInList(plan: Plan): Edit[] {
+    if (!plan.title) return [];
     const copy = docOf([Y.encodeStateAsUpdate(this.root)]);
     copy.clientID = this.number();
     const before = Y.encodeStateVector(copy);
     const entry = (copy.getMap("meta").get("pages") as Y.Array<Y.Map<unknown>> | undefined)?.get(0);
-    if (!(entry instanceof Y.Map) || entry.get("title") === this.plan.title.to) return [];
-    entry.set("title", this.plan.title.to);
+    if (!(entry instanceof Y.Map) || entry.get("title") === plan.title.to) return [];
+    entry.set("title", plan.title.to);
     return [{ doc: "root", update: Y.encodeStateAsUpdate(copy, before) }];
   }
 }
@@ -146,7 +154,7 @@ function answer(call: PageCall): unknown {
       const said = noteThere(page) ? { title: titleOf(page).replace(/\s+/g, " ").trim(), body: toMarkdown(page, optionsFor(page, call.pictures)) } : { title: "", body: "" };
       return { ...said, state: call.page.length === 1 ? call.page[0] : Y.mergeUpdates(call.page) } satisfies TextOf;
     }
-    case "agent": return (agent = new Agent(call)).version;
+    case "agent": return void (agent = new Agent(call));
     case "attempt": return agent!.take(call.edits), agent!.attempt(call.cursors);
     case "stands": return agent!.take(call.edits), agent!.stands();
     case "end": return void (agent = null);

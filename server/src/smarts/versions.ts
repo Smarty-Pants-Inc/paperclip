@@ -23,12 +23,15 @@ type Log = { error(o: object, m: string): void; warn(o: object, m: string): void
 /** What was typed last isn't in the text that agents and today's view have. */
 export class NotFinished extends Error {}
 
-/** Throws NotFinished unless every saved edit of the page is in that text. In a transaction that holds the document's row, no save can come after this. */
+/**
+ * Throws NotFinished unless every saved edit of the page is in that text. In a transaction that holds the document's row, no save
+ * can come after this. A whole text that isn't a revision yet doesn't count: the lock itself completes those (saveWaiting).
+ */
 export async function assertFinished(db: Pick<Db, "select">, documentId: string): Promise<void> {
   const typed = db.select({ seq: smartUpdates.seq }).from(smartUpdates)
     .where(and(eq(smartUpdates.documentId, documentId), eq(smartUpdates.part, "page"), gt(smartUpdates.seq, smartDocuments.finishedSeq)));
   const waiting = db.select({ id: smartVersions.id }).from(smartVersions)
-    .where(and(eq(smartVersions.documentId, documentId), isNull(smartVersions.revisionId), isNotNull(smartVersions.byUserId)));
+    .where(and(eq(smartVersions.documentId, documentId), isNull(smartVersions.revisionId), isNull(smartVersions.callId)));
   const unfinished = await db.select({ id: smartDocuments.documentId }).from(smartDocuments)
     .where(and(eq(smartDocuments.documentId, documentId), or(exists(typed), exists(waiting))));
   if (unfinished.length) throw new NotFinished();
@@ -81,7 +84,7 @@ export function createSmartVersionSaver(db: Db, asDocumentWrite: AsDocumentWrite
  */
 export async function saveVersion(tx: Db, versionId: string, issueId: string, more: { changeSummary?: string | null; sourceTrust?: typeof documents.$inferInsert.sourceTrust; restored?: { id: string; number: number } }, log: Log): Promise<UpsertedDocument | null> {
   // Whoever answers an approval locks the task, the approval and the document, in this order. So the task comes first here too.
-  await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("no key update");
+  const [issue] = await tx.select({ identifier: issues.identifier }).from(issues).where(eq(issues.id, issueId)).for("no key update");
   const [version] = await tx.select().from(smartVersions).where(and(eq(smartVersions.id, versionId), isNull(smartVersions.revisionId))).for("update");
   if (!version) return null;
   const [current] = await tx
@@ -118,17 +121,24 @@ export async function saveVersion(tx: Db, versionId: string, issueId: string, mo
   // An approval that can't be read must not keep the text from being saved.
   const lapsed = await tx.transaction((inner) => issueThreadInteractionService(inner as unknown as Db)
     .expireStaleRequestConfirmationsForIssueDocument({ id: issueId, companyId }, { id, key, latestRevisionId, latestRevisionNumber }, version.byAgentId ? { agentId: version.byAgentId } : { userId: version.byUserId }))
-    .catch((err) => void log.warn({ err, documentId: id }, "the approvals of a Smart's old text could not end together with it"));
+    .catch((err) => void log.warn({ why: kindOf(err), documentId: id }, "the approvals of a Smart's old text could not end together with it"));
   if (!ofCall) return { ...written, lapsed: lapsed ?? undefined };
   // Together with the text or not at all, whichever way it came in and whoever saves it.
+  const entry = { companyId, actorType: version.byAgentId ? "agent" : version.byUserId ? "user" : "system", actorId: version.byAgentId ?? version.byUserId ?? "smarts", agentId: version.byAgentId, runId: version.byRunId, entityType: "issue", entityId: issueId } as const;
+  const action = more.restored ? "issue.document_restored" : "issue.document_updated";
   await logActivityAfterCommit(tx, {
-    companyId, actorType: version.byAgentId ? "agent" : version.byUserId ? "user" : "system", actorId: version.byAgentId ?? version.byUserId ?? "smarts", agentId: version.byAgentId, runId: version.byRunId,
-    action: more.restored ? "issue.document_restored" : "issue.document_updated", entityType: "issue", entityId: issueId,
+    ...entry, action,
     details: {
       key, documentId: id, title, format, revisionNumber: latestRevisionNumber, smart: true,
       ...(more.restored ? { restoredFromRevisionId: more.restored.id, restoredFromRevisionNumber: more.restored.number } : {}),
     },
   });
+  for (const { id: interactionId, kind, status, result } of lapsed ?? []) {
+    await logActivityAfterCommit(tx, {
+      ...entry, action: "issue.thread_interaction_expired",
+      details: { identifier: issue?.identifier ?? null, interactionId, interactionKind: kind, interactionStatus: status, source: action, result: result ?? null },
+    });
+  }
   return { ...written, lapsed: lapsed ?? undefined, logged: true };
 }
 

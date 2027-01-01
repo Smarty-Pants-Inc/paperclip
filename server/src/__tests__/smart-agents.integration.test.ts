@@ -1,5 +1,7 @@
 // Documents that were there already, open in the editor, and agents that write in them, from outside.
 import { randomUUID } from "node:crypto";
+import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
 import { readdirSync, readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -10,6 +12,11 @@ import { createDb } from "@paperclipai/db";
 import { documentService } from "../services/documents.js";
 import { inSmartTurn } from "../smarts/agent-writes.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
+import { definePlugin } from "../../../packages/plugins/sdk/src/define-plugin.js";
+import { createHostClientHandlers } from "../../../packages/plugins/sdk/src/host-client-factory.js";
+import { startWorkerRpcHost } from "../../../packages/plugins/sdk/src/worker-rpc-host.js";
 import { Person, TestServer, until, Window } from "./helpers/smarts-server.js";
 
 let server: TestServer, ada: Person, ben: Person;
@@ -76,6 +83,8 @@ async function whileNothingIsSaved<T>(id: string, then: () => Promise<T>): Promi
     await db.end();
   }
 }
+/** How many edits have reached the process since it began. */
+const pushes = async () => (await ada.ok("GET", "/api/instance/smarts/metrics")).pushesReceived as number;
 /** Nobody has anything unfinished in it, and no version waits. */
 const quiet = (id: string) => until("everything is finished", async () => !(await sql("select 1 from smart_documents d where document_id = $1 and (exists (select 1 from smart_updates u where u.document_id = $1 and part = 'page' and u.seq > d.finished_seq) or exists (select 1 from smart_versions where document_id = $1 and revision_id is null))", [id])).length, 30_000);
 const revisions = async (key: string) => (await ada.ok("GET", `/api${doc(key)}/revisions`)) as Json[];
@@ -103,6 +112,17 @@ beforeAll(async () => {
   agentKey = (await ada.ok("POST", `/api/agents/${agent}/keys`, { name: "test" })).token;
 }, 240_000);
 afterEach(() => Window.leaveAll());
+
+let addressed = false;
+/** As at HQ: only the server with the pages has an address for the others, and only it runs the process. */
+async function hasAddress() {
+  process.env.BETTER_AUTH_SECRET = "made-up-for-this-test"; // the servers sign what they send each other with this, and this test counts as one
+  if (addressed) return;
+  await server.stop();
+  await server.up({ PAPERCLIP_PEER_IPC_URL: server.origin });
+  await server.smartsAre("ready");
+  addressed = true;
+}
 afterAll(() => server?.end());
 
 /** More than the 25 database connections that a server has if nobody says otherwise. */
@@ -167,6 +187,54 @@ describe("an agent writes in it", () => {
   });
 });
 
+describe("an agent writes the first words of a document that was made in the editor", () => {
+  /** Made with "New": nobody has written in it yet. */
+  const fresh = async (title: string) => {
+    const { id, key } = await ada.ok("POST", `/api/issues/${task}/smarts`, { title });
+    return { id: id as string, key: key as string };
+  };
+  const text = (...lines: string[]) => `${lines.join("\n\n")}\n`;
+
+  it("and later takes a line out: it's gone from the page too, and doesn't come back with the next words somebody types", async () => {
+    const { id, key } = await fresh("Beds");
+    const bodies = [text("# Beds", "North", "South", "West"), text("# Beds", "North", "West"), text("# Beds", "West, with ferns", "North")];
+    for (const body of bodies) {
+      const saved = await rewrites(key, () => body);
+      expect([saved.status, saved.body.body], JSON.stringify(saved.body)).toEqual([200, body]);
+      expect((await pageOf(id)).filter(Boolean)).toEqual(body.replace("# ", "").trim().split("\n\n"));
+    }
+    const a = await ada.open(id);
+    await types(a, "North", ", too");
+    await go(a);
+    await agentSees(key, text("# Beds", "West, with ferns", "North, too"));
+  });
+
+  it("while somebody has it open, and in one where a browser has already made the first empty line", async () => {
+    for (const seeded of [false, true]) {
+      const { id, key } = await fresh("Beds");
+      const a = await ada.open(id);
+      if (seeded) {
+        expect((await a.request({ t: "seed" })).granted).toBe(true);
+        const ids = { page: randomUUID(), surface: randomUUID(), note: randomUUID(), line: randomUUID() };
+        const block = (blockId: string, flavour: string, children: string[], props: Json = {}) => new Y.Map<unknown>(Object.entries({ "sys:id": blockId, "sys:flavour": flavour, "sys:version": 1, "sys:children": Y.Array.from(children), ...props }));
+        expect((await a.request(a.edit((page) => {
+          const all = page.getMap("blocks");
+          all.set(ids.line, block(ids.line, "affine:paragraph", [], { "prop:type": "text", "prop:text": new Y.Text(), "prop:collapsed": false }));
+          all.set(ids.note, block(ids.note, "affine:note", [ids.line]));
+          all.set(ids.surface, block(ids.surface, "affine:surface", []));
+          all.set(ids.page, block(ids.page, "affine:page", [ids.surface, ids.note], { "prop:title": new Y.Text("Beds") }));
+        }))).t).toBe("ack");
+        expect((await a.request({ t: "seeded" })).ok).toBe(true);
+      }
+      for (const body of [text("North", "South"), text("North"), text("North", "East")]) {
+        expect((await rewrites(key, () => body)).status).toBe(200);
+        await until(`Ada sees ${JSON.stringify(body)} (seeded: ${seeded})`, () => JSON.stringify(lines(a).filter(Boolean)) === JSON.stringify(body.trim().split("\n\n")));
+      }
+      await go(a);
+    }
+  });
+});
+
 describe("somebody's cursor stands in a line, and nothing they have typed there has arrived", () => {
   it("an agent can't change that line, but any other; once the cursor has rested for ten seconds, that one too", async () => {
     const key = await written(PLAN), a = await ada.open(await opens(ada, key));
@@ -190,7 +258,6 @@ describe("somebody's cursor stands in a line, and nothing they have typed there 
 });
 
 describe("an agent's text and somebody's edit meet in the documents' process", () => {
-  const pushes = async () => (await ada.ok("GET", "/api/instance/smarts/metrics")).pushesReceived as number;
 
   it("hers is saved after the agent's was made and before it is saved: in the same line it's refused, elsewhere both are there", async () => {
     for (const [words, status] of [["Dig", 409], ["Water", 200]] as const) {
@@ -375,6 +442,33 @@ describe("an agent writes in it: what is refused", () => {
   });
 });
 
+describe("somebody locks it while agents write", () => {
+  it("neither waits for the other: each text is in the locked document, in a second one, or was never saved, and its agent knows which", async () => {
+    for (let round = 0; round < 6; round++) {
+      const key = await written(PLAN), id = await opens(ada, key), a = await ada.open(id);
+      await types(a, "Water", " it");
+      const call = async (n: number) => {
+        await new Promise((later) => setTimeout(later, Math.random() * 120));
+        return rewrites(key, (t) => `${t}\nText ${n}.\n`);
+      };
+      const from = performance.now();
+      const [locked, ...saved] = await Promise.all([new Promise((later) => setTimeout(later, 40)).then(() => ada.ask("POST", `/api${doc(key)}/lock`, {})), ...[1, 2, 3].map(call)]);
+      expect(performance.now() - from).toBeLessThan(4_000);
+      expect([200, 503]).toContain(locked.status);
+      const now = (await reads(key)).body as string;
+      for (const [i, { status, body }] of saved.entries()) {
+        const line = `Text ${i + 1}.`;
+        if (status === 200) expect(now.includes(line), `${line} is there: ${now}`).toBe(true);
+        else if (status === 201) expect([body.key === key, body.body.includes(line), now.includes(line)]).toEqual([false, true, false]);
+        else expect([status, body.details?.saved === true, now.includes(line)], JSON.stringify(body)).toEqual([expect.toSatisfy((s) => s === 409 || s === 503), false, false]);
+      }
+      if (locked.status === 200) expect(now).toContain("Water it");
+      expect(await sql("select 1 from smart_versions where document_id = $1 and call_id is not null and revision_id is null", [id])).toEqual([]);
+      a.ws.close();
+    }
+  }, 120_000);
+});
+
 describe("the same call again", () => {
   it("is one text, one version and one entry in the log", async () => {
     const key = await written(PLAN);
@@ -391,6 +485,25 @@ describe("the same call again", () => {
     expect((await revisions(key)).map((r) => r.revisionNumber)).toEqual([3, 2, 1]);
     expect((await logged(id)).map((l) => l.revision)).toEqual(["2", "3"]);
   });
+
+  it("the process is killed while it has the text: nobody knows, and the agent hears just that, for its first text and for a later one", async () => {
+    const key = await written(PLAN), id = await opens(ada, key);
+    for (const round of [1, 2]) {
+      expect((await rewrites(key, (t) => `${t}\nBefore ${round}.\n`)).status).toBe(200); // the connection to the process is open now
+      const now = await reads(key), call = { title: now.title, format: "markdown", body: `${now.body}\nRound ${round}.\n`, baseRevisionId: now.latestRevisionId };
+      const said = await whileNothingIsSaved(id, async () => {
+        const before = await pushes(), saving = asAgent("PUT", doc(key), call);
+        await until("the process has it", async () => (await pushes()) > before);
+        process.kill(server.process()!.pid, "SIGKILL");
+        return saving;
+      });
+      expect([said.status, said.body.details], JSON.stringify(said.body)).toEqual([503, expect.objectContaining({ saved: null })]);
+      await until("a process is there", () => server.process());
+      await server.smartsAre("ready");
+      expect((await until("it is saved", async () => { const r = await asAgent("PUT", doc(key), call); return r.status === 200 && r.body; }, 40_000)).body).toBe(call.body);
+      expect((await pageOf(id)).filter((l) => l === `Round ${round}.`)).toHaveLength(1);
+    }
+  }, 120_000);
 
   it("after the documents' process was killed at any moment: it's there once, or it never was and is saved now", async () => {
     const key = await written(PLAN);
@@ -484,6 +597,30 @@ describe("an agent brings back an older version", () => {
     await until("Ada sees that too", () => lines(a).includes("Dig"));
     expect(lines(a)).toEqual(expect.arrayContaining(["Water", "every day or so"]));
     expect((await logged(first!.documentId ?? (await reads(key)).id)).map((l) => l.action)).toEqual(["issue.document_updated", "issue.document_restored"]);
+  });
+
+  it("with its title of then, and the log says which approval of the newer text ended: as for a document that nobody has opened in the editor", async () => {
+    const seen = [];
+    for (const open of [false, true]) {
+      const own = (await ada.ok("POST", `/api/companies/${company}/issues`, { title: `A plan, ${open ? "opened" : "not opened"} in the editor` })).id, route = `/issues/${own}/documents/plan`;
+      const put = async (body: object) => {
+        const { status, body: saved } = await asAgent("PUT", route, { format: "markdown", ...body });
+        expect([200, 201], JSON.stringify(saved)).toContain(status);
+        return saved;
+      };
+      const first = await put({ title: null, body: PLAN });
+      if (open) await ada.ok("POST", `/api${route}/smart`);
+      const second = await put({ title: "With a title", body: PLAN.replace("Dig", "Dig deep"), baseRevisionId: first.latestRevisionId });
+      const asked = await ada.ok("POST", `/api/issues/${own}/interactions`, {
+        kind: "request_confirmation", payload: { version: 1, prompt: "Is this plan right?", target: { type: "issue_document", issueId: own, documentId: second.id, key: "plan", revisionId: second.latestRevisionId, revisionNumber: 2 } },
+      });
+      const back = await asAgent("POST", `${route}/revisions/${first.latestRevisionId}/restore`, {});
+      const now = (await asAgent("GET", route)).body;
+      const ended = await sql("select agent_id, details->>'interactionStatus' as status, details->>'source' as source, details->'identifier' is not null as named from activity_log where action = 'issue.thread_interaction_expired' and details->>'interactionId' = $1", [asked.id]);
+      seen.push([back.status, now.title, now.body, now.latestRevisionNumber, ended]);
+    }
+    expect(seen[0]).toEqual([200, null, PLAN, 3, [{ agent_id: agent, status: "expired", source: "issue.document_restored", named: true }]]);
+    expect(seen[1]).toEqual(seen[0]);
   });
 });
 
@@ -642,6 +779,7 @@ describe("a plan that waits for approval", () => {
     expect((await asAgent("PUT", route, { title: "Plan", format: "markdown", body: PLAN, baseRevisionId: first.latestRevisionId })).body.latestRevisionId).toBe(first.latestRevisionId);
     expect(await sql("select status from issue_thread_interactions where id = $1", [asked.id])).toEqual([{ status: "pending" }]);
     expect((await asAgent("PUT", route, { title: "Plan", format: "markdown", body: PLAN.replace("Dig", "Rest"), baseRevisionId: first.latestRevisionId })).status).toBe(200);
+    expect(await sql("select count(*)::int as n from activity_log where action = 'issue.thread_interaction_expired' and details->>'interactionId' = $1", [asked.id])).toEqual([{ n: 1 }]);
     expect(await sql("select i.status, i.resolved_at = r.created_at or i.resolved_at is not null as over from issue_thread_interactions i, document_revisions r where i.id = $1 and r.document_id = $2 and r.revision_number = 2", [asked.id, first.id])).toEqual([{ status: "expired", over: true }]);
   });
 });
@@ -650,10 +788,7 @@ describe("the agent runs in another server, which has no process of its own", ()
   let other: TestServer;
 
   beforeAll(async () => {
-    // As at HQ: only the server with the pages has an address for the others, and only it runs the process.
-    await server.stop();
-    await server.up({ PAPERCLIP_PEER_IPC_URL: server.origin });
-    await server.smartsAre("ready");
+    await hasAddress();
     other = await TestServer.start({ DATABASE_URL: server.databaseUrl, PAPERCLIP_SMARTS_SERVICE: "off" });
   }, 240_000);
   afterAll(() => other?.end());
@@ -757,7 +892,7 @@ describe("the tool write_document", () => {
   let tool: PaperclipRunnerToolAuthority, own = "", run = "";
   let close = async () => {};
   beforeAll(async () => {
-    process.env.BETTER_AUTH_SECRET = "made-up-for-this-test"; // the servers sign what they send each other with this
+    await hasAddress();
     const db = createDb(server.databaseUrl);
     close = async () => { await (db as any).$client.end(); };
     own = (await ada.ok("POST", `/api/companies/${company}/issues`, { title: "With the tool" })).id;
@@ -765,7 +900,7 @@ describe("the tool write_document", () => {
     await sql("insert into heartbeat_runs (id, company_id, agent_id, status, runtime_mode, native_issue_id, invocation_source) values ($1, $2, $3, 'running', 'native', $4, 'on_demand')", [run, company, agent, own]);
     await sql("update issues set assignee_agent_id = $2, execution_run_id = $3, status = 'in_progress' where id = $1", [own, agent, run]);
     tool = new PaperclipRunnerToolAuthority(db, { companyId: company, agentId: agent, issueId: own, runId: run } as any);
-  }, 60_000);
+  }, 240_000);
   afterAll(() => close());
   const write = (args: Json) => tool.execute({ tool: "write_document", callId: randomUUID(), arguments: { title: "Plan", changeSummary: null, ...args } }) as Promise<any>;
   const route = "documents/plan";
@@ -821,4 +956,56 @@ describe("the tool write_document", () => {
       await quiet(id);
     }
   }, 120_000);
+});
+
+/** A real plugin worker of the SDK, over the real protocol, in a server that has no process for documents: this test's. */
+describe("a plugin", () => {
+  beforeAll(hasAddress, 240_000);
+  it("writes, names the version it has read, and changes a document that somebody has open; without that it's refused, as before", async () => {
+    const db = createDb(server.databaseUrl), pluginId = randomUUID();
+    const handlers = createHostClientHandlers({ pluginId, capabilities: ["issue.documents.read", "issue.documents.write"], services: buildHostServices(db, pluginId, "made-up", createPluginEventBus()) }) as unknown as Record<string, (params: unknown, context: object) => Promise<unknown>>;
+    const stdin = new PassThrough(), stdout = new PassThrough(), answers = new Map<unknown, (m: any) => void>();
+    const plugin = definePlugin({ async setup(ctx) {
+      ctx.actions.register("write", async (input: any) => {
+        try {
+          const now = input.named ? await ctx.issues.documents.get(input.issueId, input.key, input.companyId) : null;
+          const { body, latestRevisionNumber } = await ctx.issues.documents.upsert({ issueId: input.issueId, companyId: input.companyId, key: input.key, title: "From a plugin", body: input.body, ...(now ? { baseRevisionId: now.latestRevisionId! } : {}) });
+          return { body, latestRevisionNumber };
+        } catch (err) {
+          return { refused: (err as Error).message };
+        }
+      });
+    } });
+    const host = startWorkerRpcHost({ plugin, stdin, stdout });
+    const send = (m: object) => stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+    createInterface({ input: stdout }).on("line", async (raw) => {
+      const m = JSON.parse(raw);
+      if (!m.method) return answers.get(m.id)?.(m);
+      if (m.id === undefined) return;
+      await handlers[m.method]!(m.params, { invocationScope: { companyId: company } }).then((result) => send({ id: m.id, result: result ?? null }), (err) => send({ id: m.id, error: { code: -32000, message: String(err.message) } }));
+    });
+    let n = 0;
+    const call = (method: string, params: object) => new Promise<any>((go, no) => {
+      const id = `t${++n}`;
+      answers.set(id, (m) => (m.error ? no(new Error(JSON.stringify(m.error))) : go(m.result)));
+      send({ id, method, params });
+    });
+    try {
+      await call("initialize", { manifest: { id: pluginId, apiVersion: 1, version: "1.0.0", displayName: "Made up", description: "For this test", author: "Nobody", categories: ["automation"], capabilities: ["issue.documents.read", "issue.documents.write"], entrypoints: { worker: "made-up" } }, config: {}, instanceInfo: { instanceId: "made-up", hostVersion: "1.0.0" }, apiVersion: 1 });
+      const key = `p-${randomUUID().slice(0, 8)}`;
+      const write = (body: string, named: boolean) => call("performAction", { key: "write", params: { issueId: task, companyId: company, key, body, named } });
+      expect(await write(PLAN, false)).toEqual({ body: PLAN, latestRevisionNumber: 1 });
+      const a = await ada.open(await opens(ada, key));
+      await types(a, "Water", " it");
+      const next = PLAN.replace("Dig", "Dig deep");
+      expect(await write(next, false)).toEqual({ refused: expect.stringContaining("requires baseRevisionId") });
+      expect(await write(next, true)).toEqual({ body: next, latestRevisionNumber: 2 });
+      await until("Ada sees it", () => lines(a).includes("Dig deep"));
+      await go(a);
+      await agentSees(key, next.replace("Water", "Water it"));
+    } finally {
+      host.stop();
+      await (db as any).$client.end();
+    }
+  }, 60_000);
 });

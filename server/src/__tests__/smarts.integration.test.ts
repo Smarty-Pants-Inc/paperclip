@@ -646,10 +646,12 @@ describe("when something is in the way", () => {
   it("another process has taken the right to write: the next save is refused, though nobody was told", async () => {
     const id = await newSmart("Taken over");
     const w = await ada.open(id);
+    const old = server.process()!.pid;
     await w.type("Before");
     await sql((db) => db.query("update smart_writer set holder = gen_random_uuid(), fence = fence + 1, expires_at = clock_timestamp() + interval '2 seconds'"));
     expect((await w.type("Too late")).t).not.toBe("ack");
     await w.gone();
+    await until("the old process has ended", () => server.process()?.pid !== old);
     await server.smartsAre("ready");
     expect((await ada.open(id)).text()).toBe("Before\n");
   }, 60_000);

@@ -44,7 +44,8 @@ people write in it at the same time. It is off until the experimental setting
   Paperclip's own row of the document and looks at it.
 - **A whole text that comes in by Paperclip's ordinary ways goes onto the page,**
   never beside it: an agent's, a plugin's, or a person's from another program. See "An
-  agent writes". Bringing back an older version is refused to people so far (`409`).
+  agent writes". A plugin has to name the version it has read (`baseRevisionId`), as
+  everybody has to. Bringing back an older version is refused to people so far (`409`).
   Reading, locking and deleting work as for any document. With the switch off,
   everybody writes as before.
 - **Whoever writes the first content claims it on the same terms:** Paperclip is
@@ -112,7 +113,12 @@ Paperclip's ways of writing a document. What happens then:
   by the parts of the page they touch (`parts.ts`). With nothing in common the agent's
   is saved as it is. Else it is made again.
 - **A lock first saves what agents were told is saved,** in its own transaction. A
-  document that isn't a Smart is locked as before.
+  document that isn't a Smart is locked as before. A text that arrives while nothing is
+  saved because of a lock is turned away at once: the lock waits for the agent's
+  transaction, and that one for the process.
+- **An agent's first text in an empty Smart is made into a page once.** That page goes
+  live and is kept with the version. Made twice, no line of the two would be the same
+  one, and a line that is later taken out of the text would stay on the page.
 - **Always lock the task first, then the approval, then the document.** Never hold the
   document's row while you wait for the process: its save needs it.
 

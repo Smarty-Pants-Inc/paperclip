@@ -134,7 +134,7 @@ export type UpsertedDocument = {
   document: Omit<ReturnType<typeof mapIssueDocumentRow>, "body" | "smart" | "latestRevisionId"> & { body: string; latestRevisionId: string };
   /** The document was locked, so an agent's text became another one. */
   redirectedFromLockedDocument?: { id: string; key: string };
-  /** Of a Smart (smarts/versions.ts): the approvals of the old text, which ended together with it; not there if that is still to be done. */
+  /** Of a Smart (smarts/versions.ts): the approvals of the old text, which ended together with it; not there if that is still to be done. With `logged`, the log has them too. */
   lapsed?: IssueThreadInteraction[];
   /** Of a Smart: the activity log has this write already. */
   logged?: true;
@@ -454,7 +454,7 @@ export function documentService(db: Db) {
 
           const smart = existing && wholeText && await isLiveSmart(tx as unknown as Db, existing.id) ? existing : null;
           const call = smart && input.baseRevisionId ? {
-            documentId: smart.id, agentId: input.createdByAgentId ?? null, userId: input.createdByUserId ?? null, baseRevisionId: input.baseRevisionId, title: input.title ?? smart.title ?? "", body: input.body,
+            documentId: smart.id, agentId: input.createdByAgentId ?? null, userId: input.createdByUserId ?? null, baseRevisionId: input.baseRevisionId, title: input.title ?? (options.restored ? "" : smart.title) ?? "", body: input.body,
           } : null;
           const callId = call && callIdOf(call);
           // The page has this very text already, and only the answer was lost: then nothing can refuse it any more.

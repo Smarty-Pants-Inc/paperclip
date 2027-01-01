@@ -3,6 +3,7 @@
 // counted against the memory ceiling as long as it is there.
 import { Worker } from "node:worker_threads";
 
+import { kindOf } from "./kind-of.ts";
 import * as memory from "./memory.ts";
 import type { PageCall } from "./page-thread.ts";
 
@@ -49,7 +50,7 @@ class PageThread {
       else w?.resolve(value);
     });
     this.worker.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code !== "ERR_WORKER_OUT_OF_MEMORY") console.error("[smarts] the thread for whole pages failed:", err.message);
+      if (err.code !== "ERR_WORKER_OUT_OF_MEMORY") console.error("[smarts] the thread for whole pages failed:", kindOf(err));
     });
     this.over = new Promise((resolve) => this.worker.once("exit", () => {
       this.ended = true;
