@@ -1221,6 +1221,23 @@ export function createPostgresRunDispatchAdapter(
       }
 
       let gate = decideScheduledRetryGate(factsResult.facts, now);
+      // Fork: a newer start in this chat has taken this one's message along (interruptedCommentsForFollowup). It is settled when that one ended well, or
+      // when a Stop gave the message back to the person. While that one can still have its turn, this one waits. Otherwise nobody else would answer it.
+      const newer = gate.allowed && run.issueId && run.retryOfRunId && run.contextSnapshot?.wakeCommentId ? await tx.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
+        returned: sql<boolean>`coalesce(${heartbeatRuns.resultJson}#>'{personStop,returned}' ? ${String(run.contextSnapshot.wakeCommentId)}, false)` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+        eq(heartbeatRuns.issueId, run.issueId), sql`${heartbeatRuns.id} <> ${run.id} and ${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds' ? ${String(run.contextSnapshot.wakeCommentId)}
+          and ${heartbeatRuns.createdAt} > (select fell.created_at from ${heartbeatRuns} fell join ${issues} chat on chat.id = fell.issue_id and chat.conversation_agent_id is not null where fell.id = ${run.retryOfRunId})`)) : [];
+      const settled = newer.some(start => start.status === "succeeded" || start.returned);
+      // Of two planned starts only the older one waits, so they never wait for each other.
+      if (!settled && newer.some(start => ["queued", "running"].includes(start.status) || start.status === "scheduled_retry" && start.createdAt > run.createdAt)) {
+        const scheduledRetryAt = new Date(now.getTime() + 30_000);
+        await notifyScheduledRetryCancellation(tx, { companyId: run.companyId, runId: run.id });
+        await tx.update(heartbeatRuns).set({ scheduledRetryAt, updatedAt: now, contextSnapshot: runContextWithRedactionHistory({ ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() }) })
+          .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+        return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+      }
+      if (settled)
+        gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: "issue_execution_lock_changed", reason: "A newer message has started this chat again, with this one", details: {} };
       if (beforeCapTurn(run)) {
         // Fork: the stopped run can still hold the task. capStart tells its lock from another run's.
         const result = await capStart(tx, run, gate.allowed || gate.errorCode === "issue_execution_lock_changed" ? "check" : "refusal", publications);

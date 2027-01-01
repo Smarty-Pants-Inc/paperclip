@@ -115,6 +115,7 @@ import { parseIssueExecutionState } from "../../../services/issue-execution-poli
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
+  withQueuedCommentIdsInRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
@@ -1017,6 +1018,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       const receivingRunId = randomUUID();
       if (freshAfterHandback.has(input.wakeId)) input.contextSnapshot.forceFreshSession = true;
+      // Fork: a message that waited in a chat takes along what fallen starts were given, as one that comes after the fall does. The run that ended just
+      // before needn't be one of them: it can be a report that ended well, and this message's own good turn then ends every later search.
+      const commentId = readNonEmptyString(input.contextSnapshot.wakeCommentId);
+      if (commentId && input.responsibleUserId && input.issue.conversationAgentId) {
+        const { broughtToWaitingMessage } = await import("../../../services/heartbeat/restart-interrupted-turn.js"), own = queuedCommentIdsFromRunContext(input.contextSnapshot);
+        const brought = await broughtToWaitingMessage(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id, userId: input.responsibleUserId, commentId });
+        if (brought.length) {
+          const ids = [...new Set([...brought, ...(own.length ? own : [commentId])])];
+          Object.assign(input.contextSnapshot, withQueuedCommentIdsInRunContext(input.contextSnapshot, ids), { carriedQuestionCommentIds: brought });
+          // The request keeps all else that it says: what the agent may do in this run is read from it (owner-chat-instruction-authority.ts).
+          const [saved] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, input.wakeId));
+          await tx.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(saved?.payload, ids, { preserveSource: true }) }).where(eq(agentWakeupRequests.id, input.wakeId));
+        }
+      }
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, receivingRunId, context: input.contextSnapshot });
       await notifyQueuedRunDispatch(tx, {
