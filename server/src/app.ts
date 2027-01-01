@@ -1169,6 +1169,7 @@ export async function createApp(
   // route prefixes, so this dependency does not change issue-route precedence.
   apiDispatch.use("/issues", issueDetailEtagMiddleware);
   apiDispatch.use(issueRoutes(db, opts.storageService, {
+    smarts: opts.smarts,
     chatRunRetries: chatChannels,
     pluginWorkerManager: workerManager,
     approveToolActionRequest: (input) => toolGateway.approveActionRequest(input),

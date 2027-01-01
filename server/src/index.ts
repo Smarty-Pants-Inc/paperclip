@@ -2567,7 +2567,7 @@ async function startServerWithDatabaseTeardown(
       : null;
     setStartupRecoveryPhase("draining");
     // First of all: its last saves still ask this server about the person, so it has to be listening.
-    if (smarts) await runBoundedShutdownStep({ step: "smarts_stop", signal, timeoutMs: 6_000, run: () => smarts.stop(), log: logger });
+    if (smarts) await runBoundedShutdownStep({ step: "smarts_stop", signal, timeoutMs: 8_000, run: () => smarts.stop(), log: logger });
     for (const client of liveEventsWebSocketServer.clients) client.close(1012, "Server restarting");
     liveEventsWebSocketServer.close();
     // Finish admitted HTTP requests while their services, workers and database
