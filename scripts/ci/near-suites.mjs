@@ -148,7 +148,7 @@ export function laneCount(suites, minutes, most, each = 20) {
 }
 
 /** What the packages of general-workspaces-b are made of, and the files outside them that their tests read. */
-export const PACKAGES = /^(?:packages\/(?!db\/|paperclip-runner\/)|skills\/|\.agents\/|doc\/connections\/|scripts\/(?:mcp-fixtures|app-definition-overrides)\/|\.gitignore$)/;
+export const PACKAGES = /^(?:packages\/(?!db\/|paperclip-runner\/)|skills\/|\.agents\/|doc\/connections\/|scripts\/(?:(?:mcp-fixtures|app-definition-overrides)\/|ingest-app-definitions\.mjs$)|ui\/public\/brands\/apps\/|\.gitignore$)/;
 
 /** The same jobs as in the whole suite, only fewer of them. The tests of a package run when the package changed. */
 export function matrices({ native, server }, runnerChanged, packagesChanged) {
@@ -191,7 +191,7 @@ function main() {
     const own = new Set(JSON.parse(read('scripts/run-vitest-stable-fork-native-suites.json')));
     const native = result.run.filter(suite => own.has(suite)), server = result.run.filter(suite => !own.has(suite));
     // The Runner's suites start processes: 20 minutes of them took 8 to 9 on a machine, the server's 6.
-    const lanes = matrices({ native: laneCount(native, minutes, 18, 14), server: laneCount(server, minutes, 12) },
+    const lanes = matrices({ native: laneCount(native, minutes, 24, 14), server: laneCount(server, minutes, 18) },
       [...changed].some(file => /^packages\/(?:paperclip-runner|paperclip-eval-kernel|shared)\//.test(file)), [...changed].some(file => PACKAGES.test(file)));
     for (const [name, include] of Object.entries(lanes)) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${JSON.stringify({ include })}\n`);
     console.log(`Machines: ${lanes.near_general.length} for the server and the workspaces, ${lanes.near_runner.length} for the Runner.`);
