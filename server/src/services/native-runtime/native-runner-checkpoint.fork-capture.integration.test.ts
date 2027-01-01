@@ -144,20 +144,21 @@ describeEmbeddedPostgres("incremental Runner checkpoints", () => {
     const { plane, write, load } = await setup("COALESCE");
     const core = plane();
     const batches: string[][] = [];
-    const started = Promise.withResolvers<void>();
+    let signalStart!: () => void;
+    const started = new Promise<void>(resolve => { signalStart = resolve; });
     core.setCheckpointPersistence(async checkpoint => {
       const ids = [...checkpoint.changedRecords].filter(([key]) => key.startsWith("command:"))
         .map(([, text]) => JSON.parse(text).commandId);
       batches.push(ids);
       const saving = write(checkpoint);
-      if (ids.includes("in-flight")) started.resolve();
+      if (ids.includes("in-flight")) signalStart();
       await saving;
     });
     try {
       for (let i = 0; i < 8; i++) core.queueCommand("session.snapshot", { i }, `base-${i}`);
       await core.flushCheckpoint();
       core.queueCommand("session.snapshot", {}, "in-flight");
-      await started.promise;
+      await started;
       // Observe the actual cache insertions while the preceding SQL write is
       // in flight. There is no record in the database for the withdrawn version.
       const inserts = vi.spyOn(WeakMap.prototype, "set");

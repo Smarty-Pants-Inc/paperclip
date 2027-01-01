@@ -139,7 +139,11 @@ type ResumeOptions = Pick<Parameters<typeof buildNativeExecutionWithCheckpoint>[
 
 function resume(previousRun: Awaited<ReturnType<typeof selectRun>>, current: ReturnType<typeof parseNativeExecutionInput>, options: ResumeOptions) {
   return buildNativeExecutionWithCheckpoint({ previousRun, normalizedSessionId, ...options,
-    buildExecution: args => ({ ...current, session: { ...current.session, normalizedSessionId: args.normalizedSessionId } }),
+    buildExecution: args => {
+      const next = structuredClone(current);
+      next.session.normalizedSessionId = args.normalizedSessionId;
+      return next;
+    },
   }).checkpoint;
 }
 
