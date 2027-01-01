@@ -15,7 +15,7 @@ jobs:
         side: [without, with]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with: { persist-credentials: false, ref: bcbdd7950bdd373ae6b322b1e175e80a119c2545 }
+        with: { persist-credentials: false, ref: 860292fe4545ac2233021f1249f7a4c9b7ecdeff }
       - name: Take the repair out
         if: matrix.side == 'without'
         run: |
