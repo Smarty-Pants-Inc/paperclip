@@ -1,8 +1,11 @@
-import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, realProcessIt as nativeTest } from "../../__tests__/helpers/native-restart.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { heldTaskFixture, expectResumedOnce, type Held } from "../../__tests__/helpers/pi-crash-held-task.fork.js";
 
 // The provider ended at thread/resume, before any work. The system holds the task and resumes the same conversation by
 // itself. A write that decides nothing about the task leaves that plan alone; a decision about the task still ends it.
+const realProcessIt = inParts(nativeTest, 2);
+
 describeEmbeddedPostgres("a write to a task whose crashed resume the system repeats", () => {
   const heldTask = heldTaskFixture();
   const words = "Check the violet ledger";
