@@ -6,7 +6,7 @@ import { accountSessionQueryOptions } from "@/api/companies-query";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { DOCUMENT_TITLE_SEPARATOR, useBreadcrumbs, useOptionalBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
-import { useDialogActions } from "@/context/DialogContext";
+import { useSetNewIssueAssignee } from "@/context/NewIssueAssigneeContext";
 import { useAgentChatEnabled } from "@/hooks/useAgentChatEnabled";
 import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
 import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
@@ -195,7 +195,7 @@ export function AgentChat() {
       if (inFlightByRef.current?.promise === promise) inFlightByRef.current = null;
     };
   }, [enabled, resolvedCompanyId, agentRef, client, earlyInFlight, Boolean(validEarlyPayload)]);
-  const { setNewIssueAssigneeAgentId } = useDialogActions();
+  const setNewIssueAssigneeAgentId = useSetNewIssueAssignee();
   const assigneeId = enabled && effectiveAgent?.companyId === selectedCompanyId ? effectiveAgent?.id : undefined;
   useEffect(() => {
     setNewIssueAssigneeAgentId(assigneeId);

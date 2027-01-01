@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { NewIssueAssigneeContext } from "./NewIssueAssigneeContext";
 import type { IssueWorkMode } from "@paperclipai/shared";
 
 interface NewIssueDefaults {
@@ -34,7 +35,6 @@ interface DialogContextValue {
   newIssueOpen: boolean;
   newIssueDefaults: NewIssueDefaults;
   openNewIssue: (defaults?: NewIssueDefaults) => void;
-  setNewIssueAssigneeAgentId: (agentId: string | undefined) => void;
   closeNewIssue: () => void;
   newProjectOpen: boolean;
   openNewProject: () => void;
@@ -167,7 +167,6 @@ export function DialogProvider({ children }: { children: ReactNode }) {
   const actionsValue = useMemo<DialogActionsValue>(
     () => ({
       openNewIssue,
-      setNewIssueAssigneeAgentId,
       closeNewIssue,
       openNewProject,
       closeNewProject,
@@ -206,7 +205,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
     <DialogActionsContext.Provider value={actionsValue}>
       <OnboardingDialogStateContext.Provider value={onboardingStateValue}>
         <DialogStateContext.Provider value={stateValue}>
-          {children}
+          <NewIssueAssigneeContext.Provider value={setNewIssueAssigneeAgentId}>{children}</NewIssueAssigneeContext.Provider>
         </DialogStateContext.Provider>
       </OnboardingDialogStateContext.Provider>
     </DialogActionsContext.Provider>
