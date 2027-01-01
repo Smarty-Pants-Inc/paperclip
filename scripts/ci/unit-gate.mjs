@@ -76,10 +76,12 @@ export function nodeTestArgs(args) {
   const takesValue = /^--(?:test-name-pattern|test-skip-pattern|test-reporter|test-reporter-destination|test-concurrency|test-timeout|test-shard|import|require)$/;
   const expanded = args.flatMap((arg, index) => {
     if (arg.startsWith("-") || takesValue.test(args[index - 1])) return [arg];
-    if (!/\.(?:test|spec|node-test)\.[cm]?[jt]sx?$/.test(arg)) throw new Error("Expected explicit Node test paths or globs");
-    const matches = /[*?[]/.test(arg) ? globSync(arg) : [arg];
+    // Delegate glob syntax (including brace alternatives) to Node before
+    // checking the concrete filenames, not the literal pattern.
+    const matches = globSync(arg);
     if (!matches.length) throw new Error("No Node tests match " + arg);
     for (const file of matches) {
+      if (!/\.(?:test|spec|node-test)\.[cm]?[jt]sx?$/.test(file)) throw new Error("Expected explicit Node test paths or globs");
       if (!statSync(file).isFile()) throw new Error("Not a Node test file: " + file);
       files.set(file, path.relative(root, path.resolve(file)).split(path.sep).join("/"));
     }
