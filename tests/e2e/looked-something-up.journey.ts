@@ -186,22 +186,26 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
   await expect(liveLine).toHaveText("Looked something up", { timeout: 45_000 });
   release("spoken");
   await settled();
-  // Words came between, so the finished reply has a line on each side of them. Each opens to the look-up.
+  // Words came between, so the finished reply has a line on each side of them. Neither opens to nothing, and how the
+  // look-up ended is said once, at its fetch.
   await expect.poll(() => openFolds(turn), { timeout: 45_000 })
-    .toEqual([["Looked something up"], ["Looked something up", "Check passed Fixture outcome"]]);
+    .toEqual([["Started a look-up"], ["Looked something up", "Check passed Fixture outcome"]]);
   await shot("7e-finished-words-between");
 
-  // The agent thinks between a save and its download: again no line of the finished reply opens to nothing.
+  // The agent thinks between a save and its download: again no line of the finished reply opens to nothing. Then a
+  // save that works and a fetch after its words that fails: "failed" stands once, at the fetch.
   await ask("Think, save, think, fetch.", [{ think: "I need the agents." }, save("a"), { think: "Now I read the file." },
-    fetchOf("a"), { think: "I have them." }]);
+    fetchOf("a"), { think: "I have them." }, save("b", PROJECTS), { say: "Fetching it." }, { download: "b", wrongHash: true }]);
   await settled();
   await expect.poll(() => openFolds(turn), { timeout: 45_000 })
-    .toEqual([["Looked something up"], ["Looked something up"], ["Check passed Fixture outcome"]]);
+    .toEqual([["Started a look-up"], ["Looked something up"], ["Started a look-up"],
+      ["Looked something up · failed", "Check passed Fixture outcome"]]);
   await shot("7f-finished-thought-between");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
   await expect.poll(() => openFolds(turn), { timeout: 45_000 })
-    .toEqual([["Looked something up"], ["Looked something up"], ["Check passed Fixture outcome"]]);
+    .toEqual([["Started a look-up"], ["Looked something up"], ["Started a look-up"],
+      ["Looked something up · failed", "Check passed Fixture outcome"]]);
   await shot("7g-phone-thought-between");
   await page.setViewportSize({ width: 1280, height: 900 });
 
