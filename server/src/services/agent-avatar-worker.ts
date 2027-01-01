@@ -9,7 +9,9 @@ import type { AgentAvatarRequest } from "./agent-avatars.js";
 
 /** A pack draws the stills of its own sets: `still(request, sharp)` in `still.mjs` of its stills folder returns the PNG. */
 async function packStill(request: AgentAvatarRequest): Promise<Buffer> {
-  const { still } = await import(pathToFileURL(path.join(process.env.PAPERCLIP_CHARACTER_STILLS_DIR ?? "", "still.mjs")).href);
+  const folder = process.env.PAPERCLIP_CHARACTER_STILLS_DIR;
+  if (!folder) throw new Error("PAPERCLIP_CHARACTER_STILLS_DIR is not set, so the stills of a character pack cannot be drawn");
+  const { still } = await import(pathToFileURL(path.join(folder, "still.mjs")).href);
   return still(request, sharp);
 }
 

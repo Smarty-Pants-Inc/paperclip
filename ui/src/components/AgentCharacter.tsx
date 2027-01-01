@@ -64,7 +64,7 @@ export function AgentCharacter({ agent, appearance, size = 256, state = "idle", 
       setReady(true);
     }).catch(() => { if (!disposed) setFailed(true); });
     return () => { disposed = true; player.current?.destroy(); player.current = null; setReady(false); };
-  }, [active, ownsSlot, trackingRegion, trackingScope, size, followCursor, followRotation]);
+  }, [active, ownsSlot, identity.characterVersion, trackingRegion, trackingScope, size, followCursor, followRotation]);
   useEffect(() => {
     if (!player.current) return;
     void loadModules(identity.characterVersion).then(([, library]) => {
