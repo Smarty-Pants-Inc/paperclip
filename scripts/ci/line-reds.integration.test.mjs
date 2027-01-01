@@ -66,6 +66,16 @@ const run = (id, sha, ended, conclusion = 'failure') => ({ id, head_sha: sha, co
 const job = (id, name, conclusion = 'failure') => ({ id, name, conclusion, labels: ['ubuntu-latest'], steps: [{}] });
 const known = { summaryJobs: [], intermittent: [], byDesign: [] };
 
+/** The workflow's own run: one machine for the repeat, then two for each commit from the older run's to the newest. */
+const watched = (again, ...commits) => {
+  const logs = commits.flatMap((entry) => (Array.isArray(entry[0]?.[0]) ? entry : [entry, entry]));
+  return {
+    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...logs.map((_, id) => job(91 + id, `alone ${id}`, 'success'))] },
+    'actions/jobs/90/logs': alone(again),
+    ...Object.fromEntries(logs.map((files, id) => [`actions/jobs/${91 + id}/logs`, alone(files)])),
+  };
+};
+
 function step(root, { bin }, name, ...args) {
   writeFileSync(join(bin, 'known.json'), JSON.stringify(known));
   const done = spawnSync(process.execPath, [script, name, '--repo', 'example/project', '--root', root, '--known', join(bin, 'known.json'), '--state', join(bin, 'state.json'), '--report', join(bin, 'report.json'), ...args],
@@ -90,11 +100,7 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
     'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
     'actions/jobs/20/logs': lane([OLD, OTHER, BROKEN, CHANCE, LATE]),
     'actions/jobs/10/logs': lane([OLD]),
-    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
-    'actions/jobs/90/logs': alone(again),
-    'actions/jobs/91/logs': alone([OLD, ['broken']]),
-    'actions/jobs/92/logs': alone([OTHER, ['broken']]),
-    'actions/jobs/93/logs': alone([OTHER, BROKEN, LATE]),
+    ...watched(again, [OLD, ['broken']], [OTHER, ['broken']], [OTHER, BROKEN, LATE], again),
     'actions/artifacts?name=line-reds': { artifacts: [] },
     ...Object.fromEntries(shas.map((sha) => [`commits/${sha}/pulls`, []])),
     ...Object.fromEntries([11, 12].map((pull) => [`issues/${pull}/comments`, []])),
@@ -104,7 +110,7 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
   assert.deepEqual(compared.read('state.json').reds.map((red) => red.file).sort(), ['broken', 'chance', 'known', 'late'].map((name) => `pkg/src/${name}.test.ts`));
   const narrowed = step(root, hub, 'narrow', '--watch', '9');
   assert.equal(narrowed.status, 0, narrowed.stderr);
-  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => [machine.sha, machine.files.length]), [[shas[0], 2], [shas[1], 2], [shas[2], 3]]);
+  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => [machine.sha, machine.files.length]), [[shas[0], 2], [shas[1], 2], [shas[2], 3], [shas[3], 3]].flatMap((machine) => [machine, machine]));
 
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 0, told.stdout + told.stderr);
@@ -129,11 +135,7 @@ test('what has no clear landing accuses nobody, and the step is red', () => {
     'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
     'actions/jobs/20/logs': lane([BROKEN, CHANCE, ['known', 'expected 3 to be 4', 'expect(third()).toBe(4)']]),
     'actions/jobs/10/logs': lane([OLD]),
-    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
-    'actions/jobs/90/logs': alone([BROKEN, CHANCE, OTHER]),
-    'actions/jobs/91/logs': alone([BROKEN, ['chance'], OLD]),
-    'actions/jobs/92/logs': alone([BROKEN, CHANCE, OLD]),
-    'actions/jobs/93/logs': alone([BROKEN, ['chance'], OLD]),
+    ...watched([BROKEN, CHANCE, OTHER], [BROKEN, ['chance'], OLD], [BROKEN, CHANCE, OLD], [BROKEN, ['chance'], OLD], [BROKEN, CHANCE, OTHER]),
     'actions/artifacts?name=line-reds': { artifacts: [] },
   });
   assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
@@ -141,12 +143,36 @@ test('what has no clear landing accuses nobody, and the step is red', () => {
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 1);
   assert.deepEqual(hub.posted(), []);
-  assert.match(told.stdout, /^::error title=line-reds open::run=2 new reds without a landing=3$/m);
+  assert.match(told.stdout, /^::error title=line-reds open::run=2 new reds without a landing=2$/m);
   assert.deepEqual(told.read('report.json').open.map((red) => [red.file, red.why]).sort(), [
     ['pkg/src/broken.test.ts', 'alone it is red on the commit of the older run, too'],
-    ['pkg/src/chance.test.ts', 'it comes and goes between the landings'],
-    ['pkg/src/known.test.ts', 'red before, too, and its error reads differently from run to run'],
+    ['pkg/src/known.test.ts', 'its error reads differently from run to run'],
   ]);
+});
+
+test('a test that fails every other time accuses nobody, and neither does a single run', () => {
+  const { root, shas } = line();
+  const fine = [['broken'], ['chance']];
+  const hub = github({
+    [runs]: { workflow_runs: [run(2, shas[3], 1), run(1, shas[0], 5)] },
+    'actions/runs/2': run(2, shas[3], 1),
+    'actions/runs/2/jobs': { jobs: [job(20, 'server (1/2)')] },
+    'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
+    'actions/jobs/20/logs': lane([BROKEN, CHANCE]),
+    'actions/jobs/10/logs': lane([OLD]),
+    // One machine was lost on the second landing. The chance red looks like the third landing's until its second run there.
+    ...watched([BROKEN, CHANCE], fine, fine, [[['chance']], []], [[BROKEN, CHANCE], [BROKEN, ['chance']]]),
+    'actions/jobs/95/logs': alone(fine),
+    'actions/artifacts?name=line-reds': { artifacts: [] },
+  });
+  assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
+  assert.equal(step(root, hub, 'narrow', '--watch', '9').status, 0);
+  const told = step(root, hub, 'tell', '--watch', '9');
+  assert.equal(told.status, 1);
+  assert.deepEqual(hub.posted(), []);
+  const report = told.read('report.json');
+  assert.deepEqual(report.chance.map((red) => red.file), ['pkg/src/chance.test.ts']);
+  assert.deepEqual(report.open.map((red) => [red.file, red.why]), [['pkg/src/broken.test.ts', 'a machine was lost, and one run on a commit is not enough to name a landing']]);
 });
 
 test('an old red that only moved down, or shows other values each time, accuses nobody', () => {
@@ -160,9 +186,7 @@ test('an old red that only moved down, or shows other values each time, accuses 
     'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
     'actions/jobs/20/logs': lane([moved, varies('two')]),
     'actions/jobs/10/logs': lane([OLD, varies('one')]),
-    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
-    'actions/jobs/90/logs': alone([varies('three')]),
-    ...Object.fromEntries([1, 2, 3].map((id) => [`actions/jobs/${90 + id}/logs`, alone([varies(`on ${id}`)])])),
+    ...watched([varies('three')], ...[1, 2, 3, 4].map((id) => [[varies(`on ${id}`)], [varies(`again on ${id}`)]])),
     'actions/artifacts?name=line-reds': { artifacts: [] },
   });
   const compared = step(root, hub, 'compare', '--run', '2');
@@ -185,18 +209,14 @@ test('a file that was split later, or a case that was added to an old file, stil
     'actions/runs/1/jobs': { jobs: [job(10, 'server (2/2)')] },
     'actions/jobs/20/logs': lane([split('split.part-2'), ['chance', ...error]]),
     'actions/jobs/10/logs': lane([OLD]),
-    'actions/runs/9/jobs': { jobs: [job(90, 'again 0', 'success'), ...[0, 1, 2].map((id) => job(91 + id, `alone ${id}`, 'success'))] },
-    'actions/jobs/90/logs': alone([split('split.part-2'), ['chance', ...error]]),
-    'actions/jobs/91/logs': alone([['split'], ['chance', '', '', { only: 'another case' }]]),
-    'actions/jobs/92/logs': alone([['split'], ['chance', ...error]]),
-    'actions/jobs/93/logs': alone([split('split'), ['chance', ...error]]),
+    ...watched([split('split.part-2'), ['chance', ...error]], [['split'], ['chance', '', '', { only: 'another case' }]], [['split'], ['chance', ...error]], [split('split'), ['chance', ...error]], [split('split.part-2'), ['chance', ...error]]),
     'actions/artifacts?name=line-reds': { artifacts: [] },
     ...Object.fromEntries(shas.map((sha) => [`commits/${sha}/pulls`, []])),
     ...Object.fromEntries([11, 12].map((pull) => [`issues/${pull}/comments`, []])),
   });
   assert.equal(step(root, hub, 'compare', '--run', '2').status, 0);
   const narrowed = step(root, hub, 'narrow', '--watch', '9');
-  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => machine.files.some((file) => file.endsWith('/split.test.ts'))), [true, true, true]);
+  assert.deepEqual(narrowed.read('state.json').alone.map((machine) => machine.files.some((file) => file.endsWith('/split.test.ts'))), [true, true, true, true, true, true, false, false]);
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 0, told.stdout + told.stderr);
   const posted = Object.fromEntries(hub.posted().map(({ path, body }) => [path, body]));

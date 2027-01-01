@@ -7,7 +7,9 @@
  *   compare  the reds of this run against those of the last full run that finished, by case, error and failing line.
  *            A case that was red before with another error is new.
  *   narrow   reads the repeat of the new reds on the same commit. Green there: "red by chance", listed and counted, never
- *            dropped. Red again: the same files run on every landing between the two runs, and on the older run's commit.
+ *            dropped. Red again: the same files run twice more on this commit, on every landing between the two runs and on
+ *            the older run's commit. One run each would do for a real fault, but a test that fails every other time would
+ *            then look like one, and somebody would be accused for nothing.
  *   tell     names the landing from which on a case is red, and comments on its pull request. What has no clear landing is
  *            listed, and makes this step red.
  * Every report names the last full run that finished and its age. Older than six hours although something has landed since is
@@ -200,18 +202,37 @@ async function compare() {
  * What a run of single files says (.github/scripts/selected-vitest.py prints every line with "| " before it): each red with its
  * errors, and each case that is printed as passed. Only those two are evidence.
  */
-function readAlone(log, dirs, into) {
+function readAlone(log, dirs) {
   const text = log.replace(/^(\uFEFF?\d{4}-\d\d-\d\dT[\d:.]+Z )\| ?/gm, '$1').replace(/(\/home\/runner\/work\/[^/\s]+\/[^/\s]+)\/source\b/g, '$1');
+  const passes = [];
   for (const chunk of text.split(/^(?=\S+ Running node \S+run-selected-vitest)/m)) {
     const file = /run-selected-vitest\.mjs .* \/home\/runner\/work\/[^/\s]+\/[^/\s]+\/(\S+)/.exec(chunk)?.[1];
     if (!file) continue;
-    if (/^\S+ +Tests +.*\d+ (?:passed|failed)/m.test(chunk)) into.ran.add(whole(file));
+    const pass = { file: whole(file), red: new Map(), green: new Set() };
     for (const failure of readFailures(chunk, dirs)) for (const shown of failure.errors) {
       const name = nameOf({ ...failure, file });
-      into.red.set(name, [...(into.red.get(name) ?? []), { ...shown, ...keysOf(name, shown) }]);
+      pass.red.set(name, [...(pass.red.get(name) ?? []), keysOf(name, shown)]);
     }
-    for (const [, title] of chunk.matchAll(/^\S+ +✓ (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) into.green.add(`${whole(file)} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\))+$/, ''))}`);
+    for (const [, title] of chunk.matchAll(/^\S+ +✓ (?:\S+ )?\S+\.test\.\w+ > (.*)$/gm)) pass.green.add(`${pass.file} > ${plain(title.replace(/(?: \d+ms| \((?:retry|repeat) x\d+\))+$/, ''))}`);
+    // A file that didn't load, or a machine that was lost, ran none of its cases: then a missing case says nothing.
+    pass.whole = /^\S+ +Tests +.*\d+ (?:passed|failed)/m.test(chunk) && !pass.red.has(pass.file);
+    passes.push(pass);
   }
+  return passes;
+}
+
+/** How one case ended on one commit, over all runs of its file there. */
+function outcome(red, sha, passes, before = []) {
+  const mine = passes.filter((pass) => pass.file === whole(red.file));
+  const ended = [...before, ...mine.flatMap((pass) => {
+    const shown = pass.red.get(red.name);
+    if (shown) return [!red.alone || shown.some((keys) => red.alone.includes(keys[red.by])) ? 'red' : 'another error'];
+    return pass.green.has(red.name) ? ['green'] : [];
+  })];
+  const kinds = only(ended);
+  if (kinds.length > 1) return { kind: kinds.includes('green') ? 'red and green' : 'changing errors', times: ended.length };
+  if (kinds.length) return { kind: kinds[0], times: ended.length };
+  return { kind: mine.some((pass) => pass.whole) || !partsAt(sha, red.file).length ? 'not there yet' : 'no result', times: 2 };
 }
 
 /** Results by commit, from the jobs of this workflow or from jobs named by hand. */
@@ -224,58 +245,52 @@ async function results(state, kind) {
     return machine ? [{ id: job.id, sha: machine.sha }] : [];
   }) : values.log.map((pair) => ({ sha: git('rev-parse', pair.split('=')[0]), id: pair.split('=')[1] }));
   await eachOf(jobs, async ({ id, sha }) => {
-    if (!found.has(sha)) found.set(sha, { red: new Map(), green: new Set(), ran: new Set() });
+    if (!found.has(sha)) found.set(sha, []);
     // A machine that was lost leaves no log. Its cases stay without a result, and the report says so.
     const log = await ghApi(`${api}/actions/jobs/${id}/logs`, { json: false }).catch((error) => { console.log(`No log of job ${id}: ${error.message.slice(0, 200)}`); return ''; });
-    readAlone(log, dirs, found.get(sha));
+    found.get(sha).push(...readAlone(log, dirs));
   });
   return found;
 }
 
 async function narrow() {
   const state = JSON.parse(readFileSync(values.state, 'utf8'));
-  const again = (await results(state, 'again')).get(state.run?.sha);
+  const again = (await results(state, 'again')).get(state.run?.sha) ?? [];
   for (const red of state.reds.filter((entry) => entry.repeat)) {
-    const shown = again?.red.get(red.name);
-    red.again = shown ? 'red' : again?.green.has(red.name) ? 'green' : 'no result';
+    const { kind } = outcome(red, state.run.sha, again);
+    red.again = { red: 'red', green: 'green', 'red and green': 'green' }[kind] ?? 'no result';
     // Alone a case can fail with another error than in the full run; the landings are searched for the one it shows alone.
-    if (shown) red.alone = only(shown.map((error) => error[red.by]));
+    if (red.again === 'red') red.alone = only(again.flatMap((pass) => pass.red.get(red.name) ?? []).map((keys) => keys[red.by]));
   }
   const files = [...new Set(state.reds.filter((red) => red.again === 'red').map((red) => red.file))];
   const between = (state.landings ?? []).slice(0, -1);
   // Too many landings for a machine each: every n-th, and the report names the stretch that is left.
-  const most = Math.max(1, Math.min(MOST_LANDINGS, Math.floor(MOST_MACHINES / (Math.ceil(files.length / FILES_PER_MACHINE) || 1)) - 1));
+  const most = Math.max(1, Math.min(MOST_LANDINGS, Math.floor(MOST_MACHINES / 2 / (Math.ceil(files.length / FILES_PER_MACHINE) || 1)) - 2));
   const step = Math.ceil(between.length / most) || 1;
-  const commits = files.length ? [state.before.sha, ...between.filter((_, index) => index % step === step - 1).map((landing) => landing.sha)] : [];
-  state.commits = commits;
-  output(state, 'alone', commits.flatMap((sha) => machines(sha, files, state.run.sha)));
-  console.log(`${files.length} files are red again; to run on ${commits.length} earlier commits.`);
+  state.commits = files.length ? [state.before.sha, ...between.filter((_, index) => index % step === step - 1).map((landing) => landing.sha), state.run.sha] : [];
+  output(state, 'alone', state.commits.flatMap((sha) => { const once = machines(sha, files, state.run.sha); return [...once, ...once]; }));
+  console.log(`${files.length} files are red again; to run twice on each of ${state.commits.length} commits.`);
 }
 
-/** From which landing on is the case red? Only an unbroken stretch of red after a green counts. */
-export function findLanding(red, commits, seen, landed) {
-  const at = commits.map((sha) => {
-    const result = seen.get(sha);
-    const shown = result?.red.get(red.name);
-    if (shown) return shown.some((error) => red.alone.includes(error[red.by])) ? 'red' : 'other error';
-    if (result?.green.has(red.name)) return 'green';
-    // A file that didn't load ran none of its cases: then a missing case says nothing.
-    const loaded = result?.ran.has(whole(red.file)) && !result.red.has(whole(red.file));
-    return loaded || !partsAt(sha, red.file).length ? 'not there yet' : 'no result';
-  });
-  let first = at.length;
-  while (first > 0 && at[first - 1] === 'red') first -= 1;
-  const row = [...commits.map((sha, index) => `${short(sha)} ${at[index]}`), `${short(landed.at(-1).sha)} red`];
+/** From which landing on is the case red? Only an unbroken stretch of red after something else counts, each commit agreeing with itself. */
+function findLanding(red, commits, seen, landed) {
+  const at = commits.map((sha, index) => outcome(red, sha, seen.get(sha) ?? [], index === commits.length - 1 ? ['red'] : []));
+  const row = commits.map((sha, index) => `${short(sha)} ${at[index].kind}${['not there yet', 'no result'].includes(at[index].kind) ? '' : ` (${at[index].times}x)`}`);
+  const kinds = at.map(({ kind }) => kind);
+  let first = kinds.length;
+  while (first > 0 && kinds[first - 1] === 'red') first -= 1;
+  if (kinds.includes('red and green')) return { row, chance: true };
   if (first === 0) return { row, why: 'alone it is red on the commit of the older run, too' };
-  const last = at[first - 1];
+  const last = kinds[first - 1];
   // For a case that was red before, "another error" is the whole evidence. An error that reads differently each time is none.
-  if (red.wasRed && last !== 'green' && !red.alone.includes(red.key)) return { row, why: 'red before, too, and its error reads differently from run to run' };
+  if (kinds.includes('changing errors') || (red.wasRed && last !== 'green' && !red.alone.includes(red.key))) return { row, why: 'its error reads differently from run to run' };
   if (last === 'no result') return { row, why: 'no result on the commit before' };
   // Another error before is a clear "before" only for a case that was red in the older full run, too.
-  if (last === 'other error' && !red.wasRed) return { row, why: 'red with another error on the commit before' };
-  if (at.slice(0, first).includes('red')) return { row, why: 'it comes and goes between the landings' };
-  const from = first - 1 === 0 ? 0 : landed.findIndex((landing) => landing.sha === commits[first - 1]) + 1;
-  const to = first === commits.length ? landed.length - 1 : landed.findIndex((landing) => landing.sha === commits[first]);
+  if (last === 'another error' && !red.wasRed) return { row, why: 'red with another error on the commit before' };
+  if (kinds.slice(0, first).includes('red')) return { row, chance: true };
+  if (at[first - 1].times < 2 || at[first].times < 2) return { row, why: 'a machine was lost, and one run on a commit is not enough to name a landing' };
+  const from = first === 1 ? 0 : landed.findIndex((landing) => landing.sha === commits[first - 1]) + 1;
+  const to = landed.findIndex((landing) => landing.sha === commits[first]);
   return from === to ? { row, landing: landed[to] } : { row, why: `one of ${to - from + 1} landings, ${short(landed[from].sha)} to ${short(landed[to].sha)}` };
 }
 
@@ -292,7 +307,7 @@ function comment(state, landing, reds) {
   return [`<!-- line-reds:${state.run.id} -->`,
     `**${reds.length === 1 ? 'A test is' : `${reds.length} tests are`} red on \`${values.line}\` since this change landed.** Please mend ${reds.length === 1 ? 'it' : 'them'} in a new pull request, or take the change out.`, '',
     ...reds.map((red) => `- ${shownCase(red)}\n  - ${red.row.join(', ')}`), '',
-    `Found in the [full run](${runLink(state.run.id)}) on ${short(state.run.sha)}, red again alone on the same commit. The [full run before](${runLink(state.before.id)}) was on ${short(state.before.sha)}${reds.some((red) => red.wasRed) ? '; where a case was red there already, it had another error' : ''}. The rows say how the same file ended alone on each landing between them.`].join('\n');
+    `Found in the [full run](${runLink(state.run.id)}) on ${short(state.run.sha)}, red each time it ran again on the same commit. The [full run before](${runLink(state.before.id)}) was on ${short(state.before.sha)}${reds.some((red) => red.wasRed) ? '; where a case was red there already, it had another error' : ''}. The rows say how each case ended when its file ran alone, from the older commit to this one.`].join('\n');
 }
 
 /** Chance reds of earlier reports, so that the count goes on from run to run. */
@@ -326,6 +341,7 @@ async function tell() {
         const found = findLanding(red, state.commits, seen, state.landings);
         red.row = found.row;
         if (found.landing) owners.set(found.landing.sha, { landing: found.landing, reds: [...(owners.get(found.landing.sha)?.reds ?? []), red] });
+        else if (found.chance) report.chance.push(red);
         else open(red, found.why);
       }
     }
@@ -334,7 +350,7 @@ async function tell() {
     const history = [...await chanceSoFar(), ...(known.intermittent ?? [])].map((row) => ({ key: keysOf(nameOf({ title: plain(row.title), file: row.file }), row).loose, runs: row.runs ?? [] }));
     report.chance = report.chance.map((red) => {
       const runs = [...new Set([state.run.id, ...history.filter((row) => red.loose && row.key === red.loose).flatMap((row) => row.runs)])].sort((one, two) => one - two);
-      return { name: red.name, title: red.title, file: red.file, error: red.error, at: red.at, runs, count: runs.length };
+      return { name: red.name, title: red.title, file: red.file, error: red.error, at: red.at, row: red.row, runs, count: runs.length };
     });
     for (const { landing, reds } of owners.values()) {
       const pull = await pullOf(landing);
@@ -355,7 +371,7 @@ async function tell() {
     ...(state.run ? [`[Run ${state.run.id}](${runLink(state.run.id)}) on ${short(state.run.sha)}: ${state.run.reds} red cases, ${state.run.files} test files seen. Before it, [run ${state.before.id}](${runLink(state.before.id)}) on ${short(state.before.sha)}: ${state.before.reds} red cases, ${state.before.files} files. ${state.reds.length} reds are new, ${state.gone} are gone, ${state.landings.length} landings lie between.`, ''] : []),
     ...list('Since a landing', report.told.flatMap(({ pull, landing, link, reds }) => [`- ${link ? `[#${pull}](${link})` : `#${pull}`}, ${short(landing.sha)}${link ? ', told there' : ', not told (dry run)'}`, ...reds.map((red) => `  - ${shownCase(red).replace(/\n/g, '\n  ')}\n    - ${red.row.join(', ')}`)])),
     ...list('New, and no landing found', report.open.map((red) => `- ${shownCase(red)}\n  - ${red.why}${red.row ? `: ${red.row.join(', ')}` : ''}${red.ranBefore ? '' : '; the file didn\'t run in the older run'}`)),
-    ...list('Red by chance: green when run again on the same commit', report.chance.map((red) => `- ${shownCase(red)}\n  - red by chance in ${red.count} full run${red.count === 1 ? '' : 's'}: ${red.runs.join(', ')}`)),
+    ...list('Red by chance: green at least once when run again', report.chance.map((red) => `- ${shownCase(red)}${red.row ? `\n  - ${red.row.join(', ')}` : ''}\n  - red by chance in ${red.count} full run${red.count === 1 ? '' : 's'}: ${red.runs.join(', ')}`)),
     ...list('The same failure as before, with other values under it', report.varies.map((red) => `- ${red.name}\n  - ${red.why}`)),
     ...list('Jobs without a whole result', [...(state.run?.unread ?? []).map((row) => `- ${row}`), ...(state.before?.unread ?? []).map((row) => `- in the older run: ${row}`)])].join('\n');
   console.log(text);
