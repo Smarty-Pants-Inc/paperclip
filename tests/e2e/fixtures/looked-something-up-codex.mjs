@@ -62,6 +62,12 @@ async function play() {
   let files = 0;
   for (const step of script.steps) {
     if (step.say) say(step.say, "commentary");
+    else if (step.think) {
+      const id = randomUUID();
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "reasoning", id, summary: [], content: [] } } });
+      send({ method: "item/reasoning/summaryTextDelta", params: { threadId, turnId, itemId: id, summaryIndex: 0, delta: step.think } });
+      send({ method: "item/completed", params: { threadId, turnId, item: { type: "reasoning", id, summary: [step.think], content: [] } } });
+    }
     else if (step.hold) await released(step.hold);
     else {
       let [tool, args] = [step.tool, step.args];

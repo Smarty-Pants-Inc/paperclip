@@ -186,8 +186,24 @@ test("a look-up is one quiet line, in a running reply and in a finished one, on 
   await expect(liveLine).toHaveText("Looked something up", { timeout: 45_000 });
   release("spoken");
   await settled();
-  await openReply(turn);
-  await expect.poll(() => rows(turn)).toEqual(["Looked something up", "Check passed Fixture outcome"]);
+  // Words came between, so the finished reply has a line on each side of them. Each opens to the look-up.
+  await expect.poll(() => openFolds(turn), { timeout: 45_000 })
+    .toEqual([["Looked something up"], ["Looked something up", "Check passed Fixture outcome"]]);
+  await shot("7e-finished-words-between");
+
+  // The agent thinks between a save and its download: again no line of the finished reply opens to nothing.
+  await ask("Think, save, think, fetch.", [{ think: "I need the agents." }, save("a"), { think: "Now I read the file." },
+    fetchOf("a"), { think: "I have them." }]);
+  await settled();
+  await expect.poll(() => openFolds(turn), { timeout: 45_000 })
+    .toEqual([["Looked something up"], ["Looked something up"], ["Check passed Fixture outcome"]]);
+  await shot("7f-finished-thought-between");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.reload();
+  await expect.poll(() => openFolds(turn), { timeout: 45_000 })
+    .toEqual([["Looked something up"], ["Looked something up"], ["Check passed Fixture outcome"]]);
+  await shot("7g-phone-thought-between");
+  await page.setViewportSize({ width: 1280, height: 900 });
 
   // 5. A provider that also reports its own call of each tool draws the same lines.
   await ask("Look as the other providers do.", [...look("a"), ...look("b", PROJECTS), { download: realFile }, { say: "Read." }, ...look("c"), { hold: "native" }], true);
@@ -266,6 +282,14 @@ async function openReply(turn: Locator) {
   const fold = turn.getByTestId("task-chat-turn-timeline").getByRole("button").first();
   await expect(fold).toBeVisible({ timeout: 45_000 });
   if (await fold.getAttribute("aria-expanded") !== "true") await fold.click();
+}
+
+/** Opens every line of the newest reply and reads the rows under each one. */
+async function openFolds(turn: Locator) {
+  const closed = turn.locator('[data-work-disclosure] > button[aria-expanded="false"]');
+  await expect(turn.locator("[data-work-disclosure]").first()).toBeVisible({ timeout: 45_000 });
+  while (await closed.count()) await closed.first().click();
+  return Promise.all((await turn.locator("[data-work-disclosure]").all()).map(rows));
 }
 
 /** The words of each row, one string each; an opened row's own detail and list are not part of it. */
