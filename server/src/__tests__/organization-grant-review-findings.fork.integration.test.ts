@@ -460,6 +460,29 @@ function readingAcross(db: Db, gap: Gap): Db {
   }) as Db;
 }
 
+// A handle on the same database that runs `before` ahead of each read of whole
+// rows, also between the two reads that a check makes together.
+function beforeWholeReads(db: Db, before: (table: unknown) => Promise<void>): Db {
+  return new Proxy(db as any, {
+    get(target, property) {
+      const value = target[property];
+      if (property !== "select") return typeof value === "function" ? value.bind(target) : value;
+      return (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
+        const query = target.select(fields).from(table);
+        if (fields) return query;
+        const where = query.where.bind(query);
+        query.where = (condition: unknown) => {
+          const read = where(condition);
+          const then = read.then.bind(read);
+          read.then = (resolve: any, reject: any) => before(table).then(() => new Promise(then)).then(resolve, reject);
+          return read;
+        };
+        return query;
+      } });
+    },
+  }) as Db;
+}
+
 // The path at which a sign-in keeps its access token. A reader finds a key there
 // on the grant, with no header on the connection to ask for it.
 const TOKEN_PATH = "oauth.access_token";
@@ -3027,6 +3050,46 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         await remote.close();
       }
     });
+
+    // The same limit holds for edits between the connection and its grant, at the start or in the look before the key goes out.
+    it.each((["checkHealth", "refreshCatalog"] as const).flatMap((step) => (["at its start", "before its request"] as const).flatMap((moment) => ([19, 20, "no end of"] as const).map((count) => [step, count, moment] as const))))("(%s) %s edits between its two reads %s: twenty end it with 409, and nothing is sent or stored", async (step, count, moment) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const keys = [synthetic(), synthetic()];
+        const secrets = [await createSecretThroughRoute(db, company.id, keys[0]!), await createSecretThroughRoute(db, company.id, keys[1]!)];
+        const naming = (which: number) => ({ credentialRefs: [headerRef(secrets[which]!.id, HEADER_PATH, "Authorization", `Key${which} `)], credentialSecretRefs: [secretRef(secrets[which]!.id)] });
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...naming(0) });
+        const { healthStatus, healthCheckedAt } = await connectionRow(db, connection.id);
+        let edits = 0, reads = 0, between = false;
+        const overtaken = beforeWholeReads(db, async (table) => {
+          if (table === toolConnections) between = true;
+          if (table !== connectionGrants || !between) return;
+          between = false;
+          reads += 1;
+          // Each start reads first at its start and then before its request.
+          if (moment === "before its request" && reads % 2 === 1) return;
+          if (count !== "no end of" && edits >= count) return;
+          edits += 1;
+          expect((await patchConnection(db, connection.id, naming(edits % 2))).status).toBe(200);
+        });
+        const before = remote.requestCount();
+        const checked = toolAccessService(overtaken)[step]({ id: connection.id, companyId: company.id });
+        const sent = () => remote.requestsSince(before).map((entry) => entry.headers.authorization);
+        if (count === 19) {
+          await checked;
+          expect([...new Set(sent())]).toEqual([`Key1 ${keys[1]}`]);
+          expect((await connectionRow(db, connection.id)).healthStatus).toBe("ok");
+        } else {
+          await expect(checked).rejects.toMatchObject({ status: 409, details: { code: "connection_credentials_changed" } });
+          const after = await connectionRow(db, connection.id);
+          expect({ sent: sent(), healthStatus: after.healthStatus, healthCheckedAt: after.healthCheckedAt }).toEqual({ sent: [], healthStatus, healthCheckedAt });
+        }
+        expect(edits).toBe(count === "no end of" ? 20 : count);
+      } finally {
+        await remote.close();
+      }
+    });
   });
 
   // A check and a refresh read the connection anew for each start, before a key
@@ -3100,28 +3163,10 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         // the check, and in both looks before its request, the one for the address and the one for the header.
         const steps = [{ table: connectionGrants, edit: "New" }, ...[1, 2].flatMap(() => [{ table: toolConnections, edit: "Old" }, { table: connectionGrants, edit: "New" }] as const)] as const;
         let at = 0, opened = false;
-        const overtaken = new Proxy(db as any, {
-          get(target, property) {
-            if (property === "select") {
-              return (fields?: Record<string, unknown>) => ({ from: (table: unknown) => {
-                const query = target.select(fields).from(table);
-                const where = query.where.bind(query);
-                query.where = (condition: unknown) => {
-                  const read = where(condition);
-                  const then = read.then.bind(read);
-                  read.then = (resolve: any, reject: any) => (async () => {
-                    if (!fields && table === toolConnections) opened = true;
-                    if (!fields && opened && steps[at]?.table === table) await edit(steps[at++]!.edit);
-                  })().then(() => new Promise(then)).then(resolve, reject);
-                  return read;
-                };
-                return query;
-              } });
-            }
-            const value = target[property];
-            return typeof value === "function" ? value.bind(target) : value;
-          },
-        }) as Db;
+        const overtaken = beforeWholeReads(db, async (table) => {
+          if (table === toolConnections) opened = true;
+          if (opened && steps[at]?.table === table) await edit(steps[at++]!.edit);
+        });
         const before = remote.requestCount();
         await toolAccessService(overtaken)[step]({ id: connection.id, companyId: company.id });
         expect(edits).toEqual([200, 200, 200, 200, 200]);

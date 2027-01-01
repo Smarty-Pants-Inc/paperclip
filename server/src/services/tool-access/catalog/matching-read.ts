@@ -119,17 +119,14 @@ export function createMatchingReads(db: Db, { getConnectionRow, readVaultGrant, 
   // An edit writes the connection and its grant in one transaction. With no
   // write between the two looks at their last writes, what is read in between
   // is from one moment: both from before an edit or both from after it. Any
-  // write reads them again. No transaction is held for it, so the first one of
-  // a catalog refresh stays the one that publishes.
+  // write in between is an edit that overtook the check: it starts again, and
+  // that start counts. No transaction is held for it, so the first one of a
+  // catalog refresh stays the one that publishes.
   async function readTogether(ref: ConnectionRef, actor: ActorInfo | undefined) {
-    let before = await lastWrites(ref);
-    for (let looks = 0; looks < MOST_STARTS; looks += 1) {
-      const stored = await readRows(ref, actor);
-      const after = await lastWrites(ref);
-      if (after === before) return stored;
-      before = after;
-    }
-    throw new ConnectionEditedDuringCheck();
+    const before = await lastWrites(ref);
+    const stored = await readRows(ref, actor);
+    if (await lastWrites(ref) !== before) throw new ConnectionEditedDuringCheck();
+    return stored;
   }
 
   const stateOf = (stored: Awaited<ReturnType<typeof readTogether>>) => [
