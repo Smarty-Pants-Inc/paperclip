@@ -3800,6 +3800,26 @@ export function createToolGatewayService(
     }
   }
 
+  /**
+   * Arguments that the provider refuses use up no rate-limit slot when the call would ask first: such a call is
+   * decided without counting, and refused here as it is refused after a counted decision. Every other call goes on.
+   */
+  async function refuseBeforeCounting(tool: ToolGatewayDescriptor, parameters: unknown,
+    decideWithoutCounting: () => Promise<Pick<ToolAccessDecision, "decision">>) {
+    try {
+      reviewableApprovalTarget(tool, parameters);
+    } catch (error) {
+      if ((await decideWithoutCounting()).decision === "require_approval") throw error;
+    }
+  }
+
+  /** The decision of a test call. Both principals' action controls apply: either denial wins, then either Ask first. */
+  function testCallDecision(caller: ToolAccessDecision | null, target: ToolAccessDecision): ToolAccessDecision {
+    return caller && !caller.allowed && caller.decision !== "require_approval" ? caller
+      : !target.allowed ? target
+        : caller?.decision === "require_approval" ? caller : target;
+  }
+
   async function requestApprovalForRecordedToolCall(input: {
     invocation: typeof toolInvocations.$inferSelect;
     actionRequest: typeof toolActionRequests.$inferSelect | null;
@@ -15325,13 +15345,15 @@ export function createToolGatewayService(
       await assertDelegatedTestCredentialAccess(session, tool);
       const callerSession = delegatedTestCallerSession(session);
       const callerDecisionInput = callerSession ? policyInputForTool({ session: callerSession, tool, parameters: requestedParameters, consumeRateLimit: true }) : null;
+      await refuseBeforeCounting(tool, requestedParameters, async () => {
+        const caller = callerDecisionInput ? await policyService.decide({ ...callerDecisionInput, consumeRateLimit: false }) : null;
+        return testCallDecision(caller, await policyService.decide({ ...decisionInput, consumeRateLimit: false },
+          { sharedRateDecision: caller ?? undefined }));
+      });
       const callerDecision = callerDecisionInput ? await policyService.decide(callerDecisionInput) : null;
       const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined });
-      // Both principals' action controls apply. Either denial wins; either
-      // Ask first decision creates the ordinary human approval request.
-      const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision
-        : !targetDecision.allowed ? targetDecision
-          : callerDecision?.decision === "require_approval" ? callerDecision : targetDecision;
+      // An Ask first decision creates the ordinary human approval request.
+      const chosenDecision = testCallDecision(callerDecision, targetDecision);
       const accessDecision = { ...chosenDecision, policyExplanation: {
         ...chosenDecision.policyExplanation,
         consumedRateAdmissions: targetDecision.policyExplanation?.consumedRateAdmissions,
@@ -16950,6 +16972,11 @@ export function createToolGatewayService(
       } else {
         const savedRead = completedRead?.policyDecision === "allow" ? completedRead : null;
         if (savedRead) decisionInput.consumeRateLimit = false;
+        // A server read never asks anyone (below), so it has no approval card to refuse.
+        if (!input.serverRead) {
+          await refuseBeforeCounting(tool, effectiveParameters, () => policyService.decide(
+            { ...decisionInput, consumeRateLimit: false }, { requiredGatewayAction: "tools/call" }));
+        }
         const decided = decidedContextFor(decisionInput);
         let accessDecision = await policyService.decide(decisionInput, {
           sharedRateDecision: savedRead ?? undefined,
