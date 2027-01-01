@@ -538,6 +538,8 @@ async function otherAuthorsAtStop(tx: Parameters<typeof lockQueuedStopWakes>[0],
   const eligible: string[] = [];
   for (const wake of wakes) {
     const candidate = toDeferredWakeCandidate(wake);
+    // The hand-back above took the pressers' own changes out of a changed task text. What is left is another person's.
+    if (wake.payload?.mutation === "task_text_change") { eligible.push(wake.id); continue; }
     if (candidate.wakeReason !== "issue_commented" || wake.payload?.queuedCommentInterrupt || wake.payload?.interactionId
         || wake.payload?.preDispatchInputOnly || wake.payload?.taskRetry || wake.idempotencyKey?.startsWith("chat-inbound:")) continue;
     const words = candidate.queuedCommentIds;

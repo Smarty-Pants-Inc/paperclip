@@ -403,6 +403,17 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(turns[0]!.contextSnapshot?.paperclipIssue).toMatchObject({ title: "Blake's title", description: "Avery's text" });
     }, 150_000);
 
+  realProcessIt.each([["somebody else's change of the task's text gets its turn", true], ["the presser's own one gets none", false],
+  ] as const)("after a Stop of a starting run %s", async (_what, theirs) => {
+    const t = await task();
+    await t.commentThenStopWhileStarting(t.avery, t.avery, async () => {
+      await issueService(t.db).update(t.issueId, { title: "Another title", actorUserId: theirs ? t.blake : t.avery });
+    });
+    const runs = await t.drain();
+    expect(runs.map(run => [run.status, run.contextSnapshot?.wakeReason])).toEqual([["succeeded", "manual"], ["cancelled", "issue_commented"],
+      ...(theirs ? [["succeeded", "issue_text_changed"]] : [])]);
+  }, 120_000);
+
   realProcessIt("when both authors press Stop their own waiting words stay returned", async () => {
     const t = await task();
     const stopped = await t.commentThenStopWhileStarting(t.avery, t.avery);
