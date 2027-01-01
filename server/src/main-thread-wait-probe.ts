@@ -6,7 +6,10 @@ import { Worker } from "node:worker_threads";
 // to see. A second thread of the process can: Linux tells it in which kernel
 // function the main thread sleeps (wchan: a journal commit for an fsync, a full
 // pipe for a log line, a page read for a cold file) and the first argument of
-// its system call, which for a file or a pipe is the open descriptor.
+// its system call, which for a call on a file or a pipe is the open descriptor.
+//
+// Of the file it says only which kind it is, in one of four fixed words. A name
+// can hold a person's words or a key, so nothing of a path leaves the thread.
 //
 // The main thread only adds one to a shared counter each time its own timer
 // runs (`beat`). The second thread reads /proc only while that counter stands
@@ -17,8 +20,9 @@ export type MainThreadWait = {
   at: string;
   /** The number of its system call (its meaning depends on the processor type). */
   syscall: number | null;
-  /** The file, pipe or socket behind the call, when its first argument is an open descriptor. */
-  file: string | null;
+  /** The kind of file behind a call that works on an open one: the server's log output, a run's state file (or the folder
+   * it is saved in), any other pipe or file. Null for every other call. Never a name. */
+  file: "log output" | "state file" | "pipe" | "other" | null;
   /** How many of the looks found this wait. */
   samples: number;
 };
@@ -33,23 +37,39 @@ export type MainThreadWaitProbe = {
 const SHARED_BYTES = 4_096;
 const MAX_WAITS = 3;
 
+/** The system calls that can keep a thread waiting and whose first argument is an open file: reading, writing, syncing,
+ * sizing, locking, listing and closing one. By processor type, because the numbers depend on it. */
+const CALLS_ON_A_FILE: Partial<Record<NodeJS.Architecture, readonly number[]>> = {
+  // read write close fstat lseek pread64 pwrite64 readv writev sendfile flock fsync fdatasync ftruncate getdents fchmod
+  // fchown getdents64 sync_file_range fallocate preadv pwritev copy_file_range preadv2 pwritev2
+  x64: [0, 1, 3, 5, 8, 17, 18, 19, 20, 40, 73, 74, 75, 77, 78, 91, 93, 217, 277, 285, 295, 296, 326, 327, 328],
+  // flock ftruncate fallocate fchmod fchown close getdents64 lseek read write readv writev pread64 pwrite64 preadv pwritev
+  // sendfile fstat fsync fdatasync sync_file_range copy_file_range preadv2 pwritev2
+  arm64: [32, 46, 47, 52, 55, 57, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 80, 82, 83, 84, 285, 286, 287],
+};
+
 // Plain JavaScript on purpose: the worker starts from this text in the built
 // server and in a test run alike.
 const WORKER_SOURCE = `
 const { workerData } = require("node:worker_threads");
-const { readFileSync, readlinkSync } = require("node:fs");
-const { shared, staleMs, sampleMs, maxWaits } = workerData;
+const { fstatSync, readFileSync, readlinkSync } = require("node:fs");
+const { shared, staleMs, sampleMs, maxWaits, callsOnAFile } = workerData;
 const counters = new Int32Array(shared, 0, 2), text = new Uint8Array(shared, 8);
 const task = "/proc/self/task/" + process.pid + "/";
 const read = name => { try { return readFileSync(task + name, "utf8").trim(); } catch { return ""; } };
+const state = /\\/(?:control-plane|\\.?(?:control-plane|runner|plugin-runner)-state\\.json(?:\\.[0-9a-f-]+\\.tmp)?)(?: \\(deleted\\))?$/;
+// One of the four words, whatever the file is called.
+const kindOf = descriptor => {
+  if (descriptor === 1 || descriptor === 2) return "log output";
+  try { if (state.test(readlinkSync("/proc/self/fd/" + descriptor))) return "state file"; } catch {}
+  try { if (fstatSync(descriptor).isFIFO()) return "pipe"; } catch {}
+  return "other";
+};
 let beat = -1, since = 0, seen = new Map();
 const look = () => {
   const [call, first] = read("syscall").split(" ");
-  const number = /^\\d+$/.test(call) ? Number(call) : null, descriptor = Number(first);
-  let file = null;
-  if (number !== null && Number.isInteger(descriptor) && descriptor < 1048576) {
-    try { file = readlinkSync("/proc/self/fd/" + descriptor).slice(0, 300); } catch {}
-  }
+  const number = /^\\d+$/.test(call) ? Number(call) : null;
+  const file = callsOnAFile.includes(number) ? kindOf(Number(first)) : null;
   const at = call === "running" ? "running" : read("wchan") || "unknown";
   const key = at + " " + number + " " + file, known = seen.get(key);
   if (known) known.samples += 1; else seen.set(key, { at, syscall: number, file, samples: 1 });
@@ -74,7 +94,7 @@ export function startMainThreadWaitProbe(options: { beatIntervalMs: number }): M
   let worker: Worker;
   try {
     worker = new Worker(WORKER_SOURCE, { eval: true, execArgv: [], env: {},
-      workerData: { shared, maxWaits: MAX_WAITS,
+      workerData: { shared, maxWaits: MAX_WAITS, callsOnAFile: CALLS_ON_A_FILE[process.arch] ?? [],
         // Late by more than a slow timer, and then a few looks before the shortest stall that is reported is over.
         staleMs: options.beatIntervalMs + Math.min(500, options.beatIntervalMs), sampleMs: Math.min(500, options.beatIntervalMs) },
       resourceLimits: { maxOldGenerationSizeMb: 16, maxYoungGenerationSizeMb: 2, stackSizeMb: 1 } });

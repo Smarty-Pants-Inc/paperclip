@@ -14,7 +14,7 @@ import { startMainThreadWaitProbe, type MainThreadWait } from "./main-thread-wai
 // - host suspend: wall clock advanced far more than the monotonic clock
 // - CPU throttling by the container: cgroup throttled time grows
 // - sync file I/O or a sync child process: little CPU, none of the above. `waits`
-//   then names what the main thread slept in, and on which file (main-thread-wait-probe.ts)
+//   then names what the main thread slept in, and on which kind of file (main-thread-wait-probe.ts)
 //
 // The timer reads only process counters (and, every ten seconds, the cgroup's
 // cpu.stat). It never queries the database or the network, so it does not keep
