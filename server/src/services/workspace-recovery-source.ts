@@ -181,7 +181,7 @@ export async function inspectWorkspaceRecoverySource(db: Db, input: WorkspaceRec
   const saveHoldGatesTaskDispatch = workspaceExportCauses.includes(action.cause)
     && run.runtimeMode === "native" && run.status === "failed" && run.nativeIssueId === input.issueId
     && recoveryReference !== null && (recoveryReference.state === "prepared" || options.savedInThisPass === true
-      || ["scheduled", "running", "awaiting_evidence"].includes(readSystemRecovery(action.evidence)?.state ?? ""))
+      || ["active", "escalated"].includes(action.status) && ["scheduled", "running", "awaiting_evidence"].includes(readSystemRecovery(action.evidence)?.state ?? ""))
     && reconciliation?.workspaceReconstruction == null
     && (["active", "escalated"].includes(action.status)
       || (action.status === "resolved" && action.resolutionNote === "new_source_execution_path"));

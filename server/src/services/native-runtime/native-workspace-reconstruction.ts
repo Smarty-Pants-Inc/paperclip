@@ -43,8 +43,10 @@ export function unreconciledNativeExportPredicate() {
       and (${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state' = 'prepared'
         or ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'
         -- Fork: saved, but the rescue isn't settled: its stop is still to be booked or confirmed. A start now would count as a
-        -- writer, and the rescue would give up with a card. Its own deadline and number of tries end this wait.
-        or (coalesce(${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state') in ('saved', 'finalized')
+        -- writer, and the rescue would give up with a card. Its own deadline and number of tries end this wait, and so does
+        -- whoever resolves the hold: no rescue takes up a resolved one (workspaceRecoveryActionEligible).
+        or (${issueRecoveryActions.status} in ('active', 'escalated')
+          and coalesce(${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'state', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync'->>'state') in ('saved', 'finalized')
           and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))))`,
   );
 }
