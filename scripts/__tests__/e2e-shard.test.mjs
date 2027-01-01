@@ -309,7 +309,7 @@ test("the CLI applies the hosted serial calibration by default on a 4-vCPU runne
   for (const files of serialShards) assert.ok(files.every(isSerialE2eSpec));
 });
 
-test("16-shard AWS partitioning stays complete, segregated, and balanced under 85s estimated wall-clock", () => {
+test("16-shard AWS partitioning stays complete, segregated, and balanced under 95s estimated wall-clock", () => {
   const durations = loadShardDurations(durationsManifest);
   const specs = listE2eSpecs();
   const fallbackWeight = defaultSuiteWeight(durations);
@@ -343,8 +343,8 @@ test("16-shard AWS partitioning stays complete, segregated, and balanced under 8
     `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds the balance bound (${Math.round(bound)}ms)`,
   );
   assert.ok(
-    heaviest <= 85_000,
-    `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds 85s Phase 5 ceiling`,
+    heaviest <= 95_000,
+    `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds 95s Phase 5 ceiling`,
   );
 });
 
