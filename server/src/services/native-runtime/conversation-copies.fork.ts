@@ -5,6 +5,7 @@
 import { and, asc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { heartbeatRuns, storedObjectDeletions, workspaceOperations, type Db } from "@paperclipai/db";
+import type { StorageService } from "../../storage/types.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 
 const FOLDER = "workspace-recovery/conversations";
@@ -44,12 +45,18 @@ export async function forgetConversationCopies(tx: Db, companyId: string, runId:
       and(eq(heartbeatRuns.nativeIssueId, other.nativeIssueId), eq(heartbeatRuns.agentId, other.agentId), canFollow(other, heartbeatRuns)))));
   await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, object_key) select ${heartbeatRuns.companyId}, 'saved_response', ${keySql} from ${heartbeatRuns}
     where ${inArray(heartbeatRuns.id, concerned)} and not exists (select 1 from ${storedObjectDeletions} queued where queued.company_id = ${companyId} and queued.object_key = ${keySql})`);
-  const named = await tx.update(workspaceOperations)
-    .set({ metadata: sql`(${workspaceOperations.metadata} - 'conversationObject') || '{"earlierConversation":"deleted"}'::jsonb` })
-    .where(and(eq(workspaceOperations.companyId, companyId), sql`${workspaceOperations.metadata} ? 'conversationObject'`,
-      inArray(workspaceOperations.heartbeatRunId, concerned)))
-    .returning({ id: workspaceOperations.id });
-  return named.length > 0;
+  return (await forgetReceipts(tx, companyId, concerned)).length > 0;
+}
+
+const forgetReceipts = (tx: Pick<Db, "update">, companyId: string, runs: Parameters<typeof inArray>[1]) => tx.update(workspaceOperations)
+  .set({ metadata: sql`(${workspaceOperations.metadata} - 'conversationObject') || '{"earlierConversation":"deleted"}'::jsonb` })
+  .where(and(eq(workspaceOperations.companyId, companyId), sql`${workspaceOperations.metadata} ? 'conversationObject'`, inArray(workspaceOperations.heartbeatRunId, runs as string[])))
+  .returning({ id: workspaceOperations.id });
+
+/** The copies of these very turns, at once and whatever the switch says (clearOneConversation). */
+export async function removeConversationCopies(db: Db, storage: StorageService, companyId: string, runIds: string[], signal: AbortSignal): Promise<void> {
+  await forgetReceipts(db, companyId, runIds);
+  for (const id of runIds) await storage.deleteObject(companyId, conversationCopyKey({ companyId, id }), { signal, allVersions: true });
 }
 
 type Source = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId">;

@@ -20,7 +20,7 @@ import { connectionContentDeletionDisabled } from "../tool-access/connections/co
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { settledRunSql } from "../tool-access/connections/tool-invocation-liveness.js";
 import { clearAgentComputers, type AgentComputers } from "./conversation-computers.fork.js";
-import { canFollow, conversationHoldsDeletedContent, firstDeletedTurnIn, oldestSourceSql, other } from "./conversation-copies.fork.js";
+import { canFollow, conversationHoldsDeletedContent, firstDeletedTurnIn, oldestSourceSql, other, removeConversationCopies } from "./conversation-copies.fork.js";
 import { historyStoreIsOn } from "./history-step-back.fork.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
@@ -57,10 +57,7 @@ export async function clearWholeConversation(db: Db, { storage, computers }: { s
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   if (!task?.sessionId) return; // Cleared with another turn of its task.
   const seen = (await db.select({ id: storedObjectDeletions.id }).from(storedObjectDeletions).where(queued)).map(row => row.id);
-  // A start reads which conversation it goes on with long before it is bound to it. One that read it before the deletion can still be on its way there.
-  const [starting] = task.issueId ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, task.agentId),
-    eq(heartbeatRuns.issueId, task.issueId), eq(heartbeatRuns.status, "running"), isNull(heartbeatRuns.nativeSessionId))).limit(1) : [];
-  if (starting) throw new Error("conversation_in_use");
+  await noStartOnItsWay(db, companyId, task);
   // The rule of the copies (conversation-copies.fork.ts): what a conversation holds reaches back to its own start, or to that of the one it was given to read.
   const ofTask = (run: typeof heartbeatRuns | typeof other | typeof own) => and(eq(run.companyId, companyId), eq(run.agentId, task.agentId), or(eq(run.nativeSessionId, task.sessionId!), task.issueId ? eq(run.nativeIssueId, task.issueId) : undefined));
   const held = db.select({ session: own.nativeSessionId, since: oldestSourceSql.as("since") }).from(own).where(and(ofTask(own), isNotNull(own.nativeSessionId)))
@@ -69,6 +66,38 @@ export async function clearWholeConversation(db: Db, { storage, computers }: { s
     .from(heartbeatRuns).innerJoin(held, eq(held.session, heartbeatRuns.nativeSessionId)).where(and(ofTask(heartbeatRuns), exists(db.select({ id: other.id }).from(other)
       .innerJoin(storedObjectDeletions, and(queued, eq(storedObjectDeletions.objectKey, sql`${other.id}::text`)))
       .where(and(ofTask(other), canFollow(other, heartbeatRuns), sql`coalesce((${other.resultJson}->>'contentDeletedAt')::timestamptz, now()) >= ${held.since}`)))));
+  const ids = await clearTurns(db, { storage, computers }, companyId, runs, signal, true);
+  // Only what was queued at the beginning: a save that was stored meanwhile has a row of its own.
+  await db.delete(storedObjectDeletions).where(and(inArray(storedObjectDeletions.id, seen), inArray(storedObjectDeletions.objectKey, ids)));
+}
+
+/**
+ * Clears what this server keeps of ONE conversation, all its turns, whatever the switch says: its saves, folder and journal, the copies of its interrupted
+ * turns, and its folder in the agent's computer. Nothing in the product calls it: it is for a removal that the owner has allowed in writing for exactly this
+ * conversation. Every other conversation stays, also a later one that was given this one to read (`paperclipConversationSource` in its run's context):
+ * that needs a word of its own. NOT touched: what the database has of its runs, and the history store. The same checks as above keep it off a conversation
+ * in use. It may be called again.
+ */
+export async function clearOneConversation(db: Db, deps: { storage: () => StorageService; computers?: AgentComputers },
+  { companyId, sessionId }: { companyId: string; sessionId: string }, signal: AbortSignal): Promise<void> {
+  const runs = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId, sessionId: heartbeatRuns.nativeSessionId,
+    settled: sql<boolean>`${settledRunSql(sql`${heartbeatRuns.id}`)}` }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, sessionId)));
+  if (runs.length === 0) throw new Error("conversation_unknown");
+  await noStartOnItsWay(db, companyId, runs[0]!);
+  const ids = await clearTurns(db, deps, companyId, runs, signal, false);
+  await removeConversationCopies(db, deps.storage(), companyId, ids, signal);
+}
+
+/** A start reads which conversation it goes on with long before it is bound to it. One that read it before the deletion can still be on its way there. */
+async function noStartOnItsWay(db: Db, companyId: string, task: { agentId: string; issueId: string | null }) {
+  const [starting] = task.issueId ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, task.agentId),
+    eq(heartbeatRuns.issueId, task.issueId), eq(heartbeatRuns.status, "running"), isNull(heartbeatRuns.nativeSessionId))).limit(1) : [];
+  if (starting) throw new Error("conversation_in_use");
+}
+
+/** Clears these turns from everything that keeps a whole conversation, and says which they were. */
+async function clearTurns(db: Db, { storage, computers }: { storage: () => StorageService; computers?: AgentComputers }, companyId: string,
+  runs: { id: string; sessionId: string | null; settled: boolean }[], signal: AbortSignal, historyStore: boolean): Promise<string[]> {
   if (runs.some(run => !run.settled)) throw new Error("conversation_in_use");
   const ids = runs.map(run => run.id), sessions = [...new Set(runs.map(run => run.sessionId!))];
 
@@ -118,10 +147,9 @@ export async function clearWholeConversation(db: Db, { storage, computers }: { s
     await tx.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, companyId), inArray(nativeRunnerCheckpoints.runId, ids)));
     await tx.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), inArray(sql<string>`${agentTaskSessions.sessionParamsJson}->>'sessionId'`, sessions)));
   });
-  await deleteFromHistoryStore(db, companyId, ids, signal);
+  if (historyStore) await deleteFromHistoryStore(db, companyId, ids, signal);
   await clearAgentComputers(db, computers, companyId, ids, sessions, signal);
-  // Only what was queued at the beginning: a save that was stored meanwhile has a row of its own.
-  await db.delete(storedObjectDeletions).where(and(inArray(storedObjectDeletions.id, seen), inArray(storedObjectDeletions.objectKey, ids)));
+  return ids;
 }
 
 /**
