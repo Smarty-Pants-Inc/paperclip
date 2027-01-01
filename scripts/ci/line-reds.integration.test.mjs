@@ -113,6 +113,7 @@ test('each new red goes to the landing that brought it; a chance red is listed, 
   const report = told.read('report.json');
   assert.deepEqual(report.chance.map(({ file, runs: seen, count }) => [file, seen, count]), [['pkg/src/chance.test.ts', [2], 1]]);
   assert.match(told.stdout, /Last full run that finished: \[2\]/);
+  assert.doesNotMatch(told.stdout, /::error/);
 });
 
 test('what has no clear landing accuses nobody, and the step is red', () => {
@@ -136,6 +137,7 @@ test('what has no clear landing accuses nobody, and the step is red', () => {
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 1);
   assert.deepEqual(hub.posted(), []);
+  assert.match(told.stdout, /^::error title=line-reds open::run=2 new reds without a landing=3$/m);
   assert.deepEqual(told.read('report.json').open.map((red) => [red.file, red.why]).sort(), [
     ['pkg/src/broken.test.ts', 'alone it is red on the commit of the older run, too'],
     ['pkg/src/chance.test.ts', 'it comes and goes between the landings'],
@@ -149,5 +151,6 @@ test('a line whose full runs are all cut off is red after six hours', () => {
   assert.equal(step(root, hub, 'compare', '--run', '3').status, 0);
   const told = step(root, hub, 'tell', '--watch', '9');
   assert.equal(told.status, 1);
+  assert.match(told.stdout, /^::error title=line-reds stale::last=1 hours=7 landings since=3$/m);
   assert.match(told.stdout, /Too old\.\*\* Last full run that finished: \[1\].*7 h ago; 3 landings since/);
 });

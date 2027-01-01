@@ -327,6 +327,9 @@ async function tell() {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
   if (values.report) writeFileSync(values.report, JSON.stringify(report, null, 1));
   // Red while somebody still has to look: nobody was told of these, or no full run gets to its end.
+  // Two fixed lines, numbers only, for whoever reads this job's annotations: these reds belong to no pull request.
+  if (report.open.length) console.log(`::error title=line-reds open::run=${state.run.id} new reds without a landing=${report.open.length}`);
+  if (state.age.stale) console.log(`::error title=line-reds stale::last=${state.age.id ?? 'none'} hours=${state.age.hours ?? 'none'} landings since=${state.age.since ?? 'none'}`);
   if (report.open.length || state.age.stale) process.exitCode = 1;
 }
 
