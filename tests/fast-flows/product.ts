@@ -131,6 +131,23 @@ function slack(asked: IncomingMessage, text: string, answer: ServerResponse) {
 }
 
 export const SLACK = { secret: '0123456789abcdef0123456789abcdef', key: (w: World) => `xoxb-press-${w.company.issuePrefix}`, user: 'U0PAULA001' };
+type SlackBlock = { type: string; text?: string | { text: string }; fields?: SlackBlock[]; elements?: SlackBlock[]; accessory?: SlackBlock };
+type SlackMessage = { method: string; channel?: string; user?: string; text?: string; markdown_text?: string; blocks?: SlackBlock[] | string };
+const hers = (s: SlackMessage) => s.method === 'chat.postEphemeral' && s.user === SLACK.user;
+
+// Read text, not block IDs, button values or other data sent along with it.
+function blockWords(block: SlackBlock): string {
+  const text = typeof block.text === 'string' ? block.text : block.text?.text;
+  const children = [...(block.fields ?? []), ...(block.elements ?? [])];
+  if (block.accessory) children.push(block.accessory);
+  return [text, ...children.map(blockWords)].filter(Boolean).join(block.type === 'rich_text_section' ? '' : '\n');
+}
+function messageWords(s: SlackMessage): string {
+  // Slack's form requests encode blocks as JSON. When there are blocks, text is only a notification fallback.
+  const blocks: SlackBlock[] | undefined = typeof s.blocks === 'string' ? JSON.parse(s.blocks) : s.blocks;
+  return blocks?.length ? blocks.map(blockWords).filter(Boolean).join('\n') : s.markdown_text ?? s.text ?? '';
+}
+
 // Paula in that Slack: what she types reaches the server as Slack would send it, signed and by the name of the server that Slack knows.
 export class Paula {
   hook: string; command: string; team: string;
@@ -149,12 +166,14 @@ export class Paula {
     return this.sends('application/json', JSON.stringify({ type: 'event_callback', token: 'x', team_id: this.team, api_app_id: 'A0PRESS001', event_id: `Ev${randomBytes(5).toString('hex')}`, event_time: Math.floor(now / 1000), authorizations: [{ team_id: this.team, user_id: 'U0PRESS001', is_bot: true }], event: { type: 'message', channel, channel_type: 'im', user: SLACK.user, text, ts: `${Math.floor(now / 1000)}.${String(now % 1000).padStart(3, '0')}100`, team: this.team } }));
   };
   clearsTheJam = () => fetch(`${PRESS}/slack/clear?team=${this.team}`);
-  private told = async (): Promise<{ method: string; channel?: string; user?: string; text?: string; markdown_text?: string }[]> => (await fetch(`${PRESS}/slack/said?team=${this.team}`)).json();
+  private told = async (): Promise<SlackMessage[]> => (await fetch(`${PRESS}/slack/said?team=${this.team}`)).json();
   // the words she sees in the channel where she writes, and nothing else of what the server sends along
-  reads = async (): Promise<string[]> => (await this.told()).filter((s) => s.channel === 'D0PRESS001').map((s) => s.markdown_text ?? s.text ?? '');
+  reads = async (): Promise<string[]> => (await this.told())
+    .filter((s) => s.channel === 'D0PRESS001' && (s.method === 'chat.postMessage' || s.method === 'chat.update' || hers(s)))
+    .map(messageWords);
   // the private link that the server sends her after `connects`. Whoever opens it can take her account, so nobody else may see it.
   link = async () => {
-    const found = (s: object) => /chat-identity\/confirm\?token=[\w%-]+/.exec(JSON.stringify(s))?.[0], hers = (s: { method: string; user?: string }) => s.method === 'chat.postEphemeral' && s.user === SLACK.user;
+    const found = (s: object) => /chat-identity\/confirm\?token=[\w%-]+/.exec(JSON.stringify(s))?.[0];
     for (const t0 = Date.now(); ; await pause(100)) {
       const all = await this.told(), open = all.find((s) => found(s) && !hers(s));
       if (open) throw new Error(`the private link went out for others to read, too: ${open.method} to ${open.channel}`);

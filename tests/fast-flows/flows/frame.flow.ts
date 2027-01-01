@@ -75,7 +75,11 @@ const backToTheTask: Steps = async (x) => {
   await signIn(x);
   await x.step('the task of the link', async () => { await x.browser.waitForURL(new RegExp(`^https?://[^/]+/${x.prefix}/issues/${x.other.identifier}`)); await expect(x.main.getByRole('heading', { name: x.other.title })).toBeVisible(); });
   // the browser itself says who is signed in; `mine` would ask with the sign-in from before
-  expect(await x.browser.evaluate(async () => (await (await fetch('/api/auth/get-session', { cache: 'no-store' })).json())?.user?.id)).toBe(x.me.id);
+  const who = await x.browser.evaluate(async () => {
+    const { user } = await (await fetch('/api/auth/get-session', { cache: 'no-store' })).json();
+    return { id: user?.id, email: user?.email };
+  });
+  expect(who).toEqual({ id: x.me.id, email: x.me.email });
 };
 
 // ---- the phone
@@ -120,7 +124,10 @@ const notFound: Steps = async (x) => {
     await expect(x.main).toContainText(x.agent.name); await x.browser.keyboard.press('Control+k'); await type(x, 'onboarding');
     await expect(palette(x).getByRole('option', { name: x.project.name })).toBeVisible(); await expect(palette(x).getByRole('option', { name: new RegExp(HIDDEN) })).toHaveCount(0);
   });
-  await x.step('by its own name, nothing', async () => { await type(x, HIDDEN); await expect(palette(x).getByRole('option')).toHaveCount(1); await expect(palette(x).getByRole('option', { name: NAME.searchAll })).toBeVisible(); });
+  for (const query of ['salaries', HIDDEN]) await x.step(`nothing for ${query}`, async () => {
+    await type(x, query);
+    await expect(palette(x).getByRole('option')).toHaveCount(1); await expect(palette(x).getByRole('option', { name: NAME.searchAll })).toBeVisible();
+  });
   await x.step('closed', async () => { await x.browser.keyboard.press('Escape'); await expect(palette(x)).toHaveCount(0); });
   expect((await x.stored(`/api/projects/${x.extra.hidden.id}`)).name).toBe(HIDDEN);
   expect((await x.mine(`/api/companies/${x.company.id}/projects`)).map((p: any) => p.id)).toEqual([x.project.id]);

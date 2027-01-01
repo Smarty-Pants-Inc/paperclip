@@ -101,8 +101,15 @@ const decline: Steps = async (x) => {
 const mayNotDecide: Steps = async (x) => {
   await toReview(x);
   for (const [name, does] of [[NAME.once, 'approve'], [NAME.decline, 'decline']]) {
-    await x.step(`${name}: refused, and says why`, async () => { await button(x.main, name).click(); await readsWhy(x); await expect(button(x.main, name)).toBeVisible(); });
-    expect(await x.tries('POST', `/api/tool-gateway/action-requests/${x.extra.asked}/${does}`, { companyId: x.company.id })).toBe(403);
+    const path = `/api/tool-gateway/action-requests/${x.extra.asked}/${does}`;
+    await x.step(`${name}: refused, and says why`, async () => {
+      // Both refusals have the same note. Don't count the last one for this press.
+      await x.browser.reload();
+      await x.see(NAME.waiting); await x.see(ACTIONS.print);
+      const [answer] = await Promise.all([x.browser.waitForResponse({ method: 'POST', url: `**${path}` }), button(x.main, name).click()]);
+      expect(answer.status).toBe(403); await readsWhy(x); await expect(button(x.main, name)).toBeVisible();
+    });
+    expect(await x.tries('POST', path, { companyId: x.company.id })).toBe(403);
   }
   expect((await asks(x)).length).toBe(1); expect(await didFor(x)).toEqual([]);
 };

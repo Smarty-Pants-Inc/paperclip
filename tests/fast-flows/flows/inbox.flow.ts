@@ -137,10 +137,16 @@ const onTheTaskRefused: Steps = async (x) => {
 };
 
 const hire: Steps = async (x) => {
-  const { agent, approval } = x.extra, state = async () => { const a = await x.stored(`/api/agents/${agent.id}`); return [(await x.stored(`/api/approvals/${approval.id}`)).status, a.status, a.lifecycleState]; };
+  const { agent, approval } = x.extra;
+  const state = async () => {
+    const a = await x.stored(`/api/agents/${agent.id}`);
+    const listed = (await x.stored(`/api/companies/${x.company.id}/agents`)).find((row: any) => row.id === agent.id && row.name === 'Gamma');
+    return [(await x.stored(`/api/approvals/${approval.id}`)).status, a.status, listed?.status, a.lifecycleState];
+  };
   await x.go('/decisions');
-  await x.step('a new agent waits', async () => { await x.see('Gamma'); await x.see('1 decision'); expect((await state()).slice(0, 2)).toEqual(['pending', 'pending_approval']); });
-  await x.step('yes', async () => { await button(x.main, NAME.hire).click(); await x.see(NAME.nothing); await expect.poll(state).toEqual(['approved', 'idle', 'ready']); });
+  await x.step('a new agent waits', async () => { await x.see('Gamma'); await x.see('1 decision'); expect((await state()).slice(0, 3)).toEqual(['pending', 'pending_approval', 'pending_approval']); });
+  await x.step('yes', async () => { await button(x.main, NAME.hire).click(); await x.see(NAME.nothing); await expect.poll(state).toEqual(['approved', 'idle', 'idle', 'ready']); });
+  await x.step('it is among all agents', async () => { await x.go('/agents/all'); await x.see('Gamma'); });
   await x.step('it is among the active agents', async () => { await x.go('/agents/active'); await x.see('Gamma'); });
   await x.step('its own page', async () => { await x.main.getByRole('link', { name: /Gamma/ }).first().click(); await expect(x.main.getByRole('heading', { name: 'Gamma' }).first()).toBeVisible(); await expect(button(x.main, NAME.hire)).toHaveCount(0); });
 };

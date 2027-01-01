@@ -14,11 +14,18 @@ const NAME = {
 const COVERS = ['pages/AgentDetailPage.tsx', 'pages/AgentDetail.tsx'];
 
 // The agent's name stands above every page, so it says nothing about the page itself.
-const shows = async (x: X, page: string) => { await expect(x.screen.getByRole('heading', { name: new RegExp(x.agent.name), ...visible }).first()).toBeVisible(); await x.see(NAME.tabs[page][2]); };
+const shows = async (x: X, page: string) => {
+  await expect(x.screen.getByRole('heading', { name: new RegExp(x.agent.name), ...visible }).first()).toBeVisible();
+  await x.see(x.agent.name);
+  await x.see(NAME.tabs[page][2]);
+};
 const eachPage: Steps = async (x) => {
   await x.go(`/agents/${x.agent.id}`);
   await x.step('overview', () => shows(x, 'overview'));
-  for (const page of ['identity', 'permissions', 'runs', 'budgets']) await x.step(page, async () => { await x.go(`/agents/${x.agent.id}/${page}`); await shows(x, page); });
+  for (const page of ['identity', 'permissions', 'runs', 'budget', 'budgets']) await x.step(page, async () => {
+    await x.go(`/agents/${x.agent.id}/${page}`);
+    await shows(x, page === 'budget' ? 'budgets' : page);
+  });
 };
 const intoTheChat: Steps = async (x) => {
   const chat = button(x.screen, NAME.chat(x.agent.name)).first();
@@ -35,8 +42,9 @@ const walk: Steps = async (x) => {
   const [overview, ...others] = Object.keys(NAME.tabs);
   for (const page of [...others, overview]) await x.step(NAME.tabs[page][0], async () => {
     const [name, url] = NAME.tabs[page];
-    await menu.getByRole('link', { name, exact: true }).first().click(); await x.browser.waitForURL(url);
-    await shows(x, page); await expect.poll(marked).toEqual([name]);
+    const link = menu.getByRole('link', { name, exact: true }).first();
+    await link.click(); await x.browser.waitForURL(url);
+    await shows(x, page); await expect.poll(marked).toEqual([name]); await expect(link).toBeVisible();
     await expect(x.main).not.toContainText(/something went wrong|page not found/i);
   });
 };

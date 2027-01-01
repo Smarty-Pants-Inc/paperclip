@@ -32,6 +32,7 @@ const activity: Steps = async (x) => {
     const row = x.main.getByRole('listitem', visible).filter({ has: x.screen.getByRole('link', { name: `${task.identifier} · ${task.title}`, exact: true }) });
     await expect(row).toHaveCount(1); await expect(row).toContainText(/Person\s*created/);
   });
+  await x.step('not broken', () => expect(x.main).not.toContainText(/something went wrong|page not found/i));
 };
 
 export default [

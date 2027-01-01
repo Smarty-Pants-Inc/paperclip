@@ -207,23 +207,32 @@ const threeOrders = async ({ maker, world }: Make) => {
 const walk: Steps = async (x) => {
   const { third } = x.extra, all: Task[] = [x.task, x.other, third], name = (id: string) => all.find((t) => t.id === id)!.identifier;
   const rows = () => x.browser.evaluate((ids: string[]) => [...document.querySelectorAll('main [role=row]')].flatMap((r) => ids.filter((id) => new RegExp(`${id}(?!\\d)`).test(r.textContent ?? ''))), all.map((t) => t.identifier));
+  // The number alone doesn't say what the person sees beside it. Match each title in its own row.
+  const titles = async (shown: Task[] = all) => {
+    for (const task of all) {
+      if (shown.includes(task)) {
+        const row = x.main.getByRole('row', visible).filter({ has: x.screen.getByText(task.identifier, { exact: true, ...visible }) });
+        await expect(row.getByText(task.title, { exact: true, ...visible })).toBeVisible();
+      } else await expect(x.main.getByText(task.title, visible)).toHaveCount(0);
+    }
+  };
   const sorted = (column: string) => x.browser.evaluate((c: string) => [...document.querySelectorAll('main [role=columnheader]')].find((h) => (h.textContent ?? '').trim() === c)?.getAttribute('aria-sort') ?? 'no such column', column);
   const active = (await x.stored(`/api/companies/${x.company.id}/issues`)).map((t: any) => [Date.parse(t.lastActivityAt ?? t.lastExternalCommentAt ?? t.updatedAt), t.id]).sort((a: any, b: any) => a[0] - b[0]);
   const ascending: Record<string, string[]> = { Task: [x.other, third, x.task].map((t) => t.identifier), 'Task ID': all.map((t) => t.identifier), 'Last updated': [x.other, x.task, third].map((t) => t.identifier) };
   expect(new Set(active.map((a: any) => a[0])).size).toBe(3); expect(active.map((a: any) => name(a[1]))).toEqual(ascending['Last updated']);
   await x.go('/issues?view=all');
-  await x.step('list', () => expect.poll(async () => (await rows()).sort()).toEqual(ascending['Task ID']));
+  await x.step('list', async () => { await expect.poll(async () => (await rows()).sort()).toEqual(ascending['Task ID']); await titles(); });
   await x.step('board', async () => { await button(x.main, NAME.board).click(); await x.see(NAME.column); for (const t of all) await x.see(t.title); await expect(x.main.getByRole('columnheader')).toHaveCount(0); });
-  await x.step('list again', async () => { await button(x.main, NAME.list).click(); await expect.poll(async () => (await rows()).length).toBe(3); await expect(x.main.getByText(NAME.column, visible)).toHaveCount(0); });
+  await x.step('list again', async () => { await button(x.main, NAME.list).click(); await expect.poll(async () => (await rows()).length).toBe(3); await expect(x.main.getByText(NAME.column, visible)).toHaveCount(0); await titles(); });
   for (const [column, order] of Object.entries(ascending)) {
     expect(await sorted(column)).toBe('none');
     for (const [way, ids] of [['ascending', order], ['descending', [...order].reverse()]] as const)
-      await x.step(`by ${column}, ${way}`, async () => { await x.main.getByRole('button', { name: `${column}: sort ${way}`, exact: true }).click(); await expect.poll(async () => [await sorted(column), ...await rows()]).toEqual([way, ...ids]); });
+      await x.step(`by ${column}, ${way}`, async () => { await x.main.getByRole('button', { name: `${column}: sort ${way}`, exact: true }).click(); await expect.poll(async () => [await sorted(column), ...await rows()]).toEqual([way, ...ids]); await titles(); });
   }
   for (const [word, found] of [['printer', x.other], ['welcome', x.task]] as const)
-    await x.step(`search ${word}`, async () => { await search(x).fill(word); await expect.poll(rows).toEqual([found.identifier]); });
-  await x.step('search nothing', async () => { await search(x).fill('zzz'); await x.see(NAME.noMatch); expect(await rows()).toEqual([]); });
-  await x.step('search empty', async () => { await search(x).fill(''); await expect.poll(rows).toEqual([...ascending['Last updated']].reverse()); });
+    await x.step(`search ${word}`, async () => { await search(x).fill(word); await expect.poll(rows).toEqual([found.identifier]); await titles([found]); });
+  await x.step('search nothing', async () => { await search(x).fill('zzz'); await x.see(NAME.noMatch); expect(await rows()).toEqual([]); await titles([]); });
+  await x.step('search empty', async () => { await search(x).fill(''); await expect.poll(rows).toEqual([...ascending['Last updated']].reverse()); await titles(); });
 };
 
 export default [

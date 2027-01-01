@@ -21,9 +21,12 @@ const talk: Steps = async (x) => {
   await x.go(`/chats/${x.agent.id}`);
   await x.step('empty', () => x.see(NAME.empty));
   expect(await chatOf(x)).toBe(null);
-  await x.step('message', async () => { await send(x, 'Hello Alpha'); await expect.poll(async () => (await bubbles(x))[0]).toBe('human: Hello Alpha'); });
+  await x.step('message', async () => {
+    await send(x, 'Hello Alpha'); await expect.poll(async () => (await bubbles(x))[0]).toBe('human: Hello Alpha');
+    await x.see('Hello Alpha');
+  });
   const both = ['human: Hello Alpha', 'agent: Reply generation 0: Hello Alpha'];
-  await x.step('answer', () => expect.poll(() => bubbles(x)).toEqual(both));
+  await x.step('answer', async () => { await expect.poll(() => bubbles(x)).toEqual(both); await x.see(/Reply generation 0: Hello Alpha/); });
   await x.step('the same after a reload', async () => { await x.browser.reload(); await expect.poll(() => bubbles(x)).toEqual(both); });
   expect((await x.stored(`/api/issues/${(await chatOf(x)).id}/comments?order=asc`)).map((c: any) => [c.body, c.authorUserId, c.authorAgentId])).toEqual([['Hello Alpha', x.me.id, null], ['Reply generation 0: Hello Alpha', null, x.agent.id]]);
 };
