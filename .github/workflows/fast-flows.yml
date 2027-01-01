@@ -1,7 +1,7 @@
 name: Fast flows
 
 # What people do in the app, in a real browser against the real server: every flow in tests/fast-flows, with every role and window
-# size. One machine builds the app and starts it once; up to 50 workers on a pull request or 150 on a landing take shares
+# size. One machine builds the app and starts it once; up to 50 workers take shares
 # before the time is taken; the last one gives the verdict. For now it only reports: no merge waits for it.
 
 # Keep this report outside Count start: its reader must not count a red here as a suite failure.
@@ -134,7 +134,7 @@ jobs:
         id: make
         working-directory: tests/fast-flows
         run: |
-          node run.ts make "$STATE" --machines ${{ github.event_name == 'pull_request' && 50 || 150 }} --workers 2
+          node run.ts make "$STATE" --machines 50 --workers 2
           node -e '
             const plan = require(process.argv[1]);
             console.log("run=" + plan.run);
@@ -161,7 +161,7 @@ jobs:
     timeout-minutes: 8
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.event_name == 'pull_request' && 50 || 150 }}
+      max-parallel: 50
       matrix:
         share: ${{ fromJSON(needs.prepare.outputs.shares) }}
     steps:

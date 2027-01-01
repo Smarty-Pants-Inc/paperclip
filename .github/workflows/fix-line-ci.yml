@@ -31,9 +31,10 @@ env:
 
 # A run in progress finishes: fix-line takes merges every few minutes, and cancelling the running suite on each
 # push left no completed post-merge run at all. A newer push replaces only the run still waiting to start.
-# On future-line each landing starts its own run at once: waiting for the run before it took up to 30 of 42 minutes.
+# On future-line as well: on January 1 each landing had its own run at once, six ran side by side, and with them the
+# counts of the pull requests waited up to 15 minutes for a machine.
 concurrency:
-  group: fix-line-ci-${{ github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/future-line' && format('-{0}', github.sha) || '' }}
+  group: fix-line-ci-${{ github.ref }}
   # No line cancels a run that has begun. A pull request runs only the tests near its change, so the whole suite after
   # the landing is what finds the rest, and it has to end.
   cancel-in-progress: false
