@@ -10,7 +10,8 @@ import type {
 import { SecretProviderClientError } from "./types.js";
 import { callOnePasswordProviderWorker, onePasswordProviderError } from "./onepassword/client.js";
 import { onePasswordListingOnce, takeOnePasswordBoardRead, takeOnePasswordRunReads } from "./onepassword/call-budget.js";
-import type { OnePasswordSafeCode, OnePasswordVerifyResult } from "./onepassword/operations.js";
+import { dropKeptOnePasswordValue, keptOnePasswordValue, onePasswordKeepSeconds } from "./onepassword/kept-values.js";
+import type { OnePasswordResolvedReference, OnePasswordSafeCode, OnePasswordVerifyResult } from "./onepassword/operations.js";
 import {
   formatOnePasswordReference,
   parseOnePasswordReference,
@@ -41,7 +42,7 @@ export const ONEPASSWORD_REFUSALS = {
   companyScopeOnly: "1Password secrets are company secrets only.",
   serviceTagged: "This 1Password item is tagged as a service's own key and cannot be linked.",
   relink: "A 1Password secret keeps the field it was linked to. Link another field as another secret.",
-  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: it reads the field's latest value from 1Password on every use.",
+  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: change the field's value in 1Password, and Paperclip reads it from there.",
   listByCompany: "A 1Password vault is listed for import through its company's secret service.",
 } as const;
 
@@ -152,34 +153,51 @@ export type OnePasswordResolution =
   | { reference: string; ok: true; value: string }
   | { reference: string; ok: false; error: SecretProviderClientError };
 
+/** A stored reference, with the secret that holds it. Without the secret, its value is read on every use. */
+export interface OnePasswordStoredReference {
+  reference: string;
+  secret?: { id: string; changedAt: Date };
+}
+
 /**
  * Resolution (`provider_resolve`) of one or more stored references of one company, each with one read of its item.
  * For each, the returned vault must be the company's mapped vault and the returned item the stored reference's item,
  * and the item must not be refused; only then is the value returned. A field that has become blank since it was linked
  * fails too, so a run never gets an empty value that counts as success.
+ *
+ * With `PAPERCLIP_SECRETS_ONEPASSWORD_KEEP_SECONDS`, a secret's value may come from an earlier read (`kept-values.ts`)
+ * and each reference is read by itself. The server's own checks run at every use all the same; a change or a refusal at
+ * 1Password arrives with the next read.
  */
 export async function resolveOnePasswordReferences(input: {
   companyId: string;
   providerConfig: SecretProviderVaultRuntimeConfig | null;
-  references: string[];
-  signal?: AbortSignal;
+  references: OnePasswordStoredReference[];
 }): Promise<OnePasswordResolution[]> {
   const operation = "provider_resolve";
-  const parsed = input.references.map((reference) => ({ reference, ids: requireOnePasswordReference(reference, operation) }));
+  const parsed = input.references.map(({ reference, secret }) => {
+    const ids = requireOnePasswordReference(reference, operation);
+    return { reference, secret, ids, stored: formatOnePasswordReference(ids) };
+  });
   let settings: OnePasswordProviderSettings | null = null;
   for (const entry of parsed) {
-    settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, ids: entry.ids, operation });
+    try {
+      settings = assertOnePasswordTarget({ companyId: input.companyId, providerConfig: input.providerConfig, ids: entry.ids, operation });
+    } catch (error) {
+      if (entry.secret) dropKeptOnePasswordValue(entry.secret.id);
+      throw error;
+    }
   }
   if (!settings) return [];
   const mapped = mappedOnePasswordVault(settings, input.companyId);
-  const stored = parsed.map((entry) => formatOnePasswordReference(entry.ids));
-  // Runtime reads are bounded per company too: an hourly ceiling and a limit in flight, refused before any call.
-  const release = takeOnePasswordRunReads(input.companyId, stored.length);
-  const { results } = await callOnePasswordProviderWorker({ operation, references: stored }, { signal: input.signal })
-    .finally(release);
-  return parsed.map((entry, index): OnePasswordResolution => {
-    const result = results[index];
-    if (!result || result.reference !== stored[index]) {
+  const read = async (references: string[]) => {
+    // Runtime reads are bounded per company too: an hourly ceiling and a limit in flight, refused before any call.
+    const release = takeOnePasswordRunReads(input.companyId, references.length);
+    const { results } = await callOnePasswordProviderWorker({ operation, references }).finally(release);
+    return results;
+  };
+  const checked = (entry: (typeof parsed)[number], result: OnePasswordResolvedReference | undefined): OnePasswordResolution => {
+    if (!result || result.reference !== entry.stored) {
       return { reference: entry.reference, ok: false, error: onePasswordProviderError("provider_unavailable", operation) };
     }
     if (!result.ok) return { reference: entry.reference, ok: false, error: onePasswordProviderError(result.code, operation) };
@@ -196,7 +214,23 @@ export async function resolveOnePasswordReferences(input: {
       return { reference: entry.reference, ok: false, error: refusal("invalid_request", operation, ONEPASSWORD_REFUSALS.blankField) };
     }
     return { reference: entry.reference, ok: true, value: result.value };
-  });
+  };
+  const keepSeconds = onePasswordKeepSeconds();
+  if (keepSeconds === 0) {
+    const results = await read(parsed.map((entry) => entry.stored));
+    return parsed.map((entry, index) => checked(entry, results[index]));
+  }
+  return Promise.all(parsed.map(async (entry) => {
+    const readOne = async () => (await read([entry.stored]))[0];
+    return checked(entry, entry.secret
+      ? await keptOnePasswordValue(
+        { companyId: input.companyId, secretId: entry.secret.id, reference: entry.stored, changedAt: entry.secret.changedAt },
+        keepSeconds,
+        readOne,
+        (result) => checked(entry, result).ok,
+      )
+      : await readOne());
+  }));
 }
 
 /** The default field of an item listed for import: `credential` for API Credential items, `password` for Password and Login items. */
@@ -331,7 +365,10 @@ export const onePasswordProvider: SecretProviderModule = {
     const [resolved] = await resolveOnePasswordReferences({
       companyId,
       providerConfig: input.providerConfig ?? null,
-      references: [reference],
+      references: [{
+        reference,
+        secret: input.context?.secretChangedAt && { id: input.context.secretId, changedAt: input.context.secretChangedAt },
+      }],
     });
     if (!resolved) throw onePasswordProviderError("provider_unavailable", operation);
     if (!resolved.ok) throw resolved.error;

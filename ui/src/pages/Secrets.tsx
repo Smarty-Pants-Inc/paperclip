@@ -1811,7 +1811,7 @@ export function Secrets() {
     );
   }
 
-  // A 1Password pointer keeps the field it was linked to and reads its latest value on every use: it has nothing to
+  // A 1Password pointer keeps the field it was linked to, and its value is changed in 1Password: it has nothing to
   // replace or re-point, and the server refuses both.
   function secretCanRotate(secret: CompanySecret) {
     return secret.provider !== "onepassword";
@@ -3156,7 +3156,7 @@ export function Secrets() {
                   {createAttempted && createValueError
                     ? createValueError
                     : createForm.provider === "onepassword"
-                      ? "Use ids only: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section. Paperclip names the secret from these ids and reads the value from 1Password each time it is used."
+                      ? "Use ids only: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section. Paperclip names the secret from these ids and reads the value from 1Password. A change there arrives with the next use, or within an hour if this server keeps values for a time."
                       : "Paperclip reads the value from your vault when a run starts. Change the value there."}
                 </p>
                 <button

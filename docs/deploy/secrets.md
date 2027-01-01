@@ -383,7 +383,8 @@ rejected.
 The `onepassword` provider reads fields of existing 1Password items with a
 service account token that the deployment holds. It fills the same provider
 slot as AWS Secrets Manager. Paperclip's secret store keeps a pointer, never the
-value: each resolution reads 1Password, and nothing is cached in the provider.
+value. Each resolution reads 1Password, unless the server is set to keep values in
+its memory for a time (see Keeping values).
 
 **The run's copy.** A value served to an agent's run, in its environment or
 through the agent's own read, is also registered on that run so Paperclip can
@@ -402,6 +403,7 @@ a vault config field. The first three are required.
 | `PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS` | Comma-separated `<companyId>:<vaultId>` pairs: the one vault each company may use. |
 | `PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS` | Comma-separated 26-character item ids that are never served, such as the server's own keys. |
 | `PAPERCLIP_SECRETS_ONEPASSWORD_RUN_READS_PER_HOUR` | Optional. The hourly ceiling on each company's runtime reads (see Budget). Default 2,000. |
+| `PAPERCLIP_SECRETS_ONEPASSWORD_KEEP_SECONDS` | Optional. How long a value that was read is used again, in whole seconds from 0 to 3600 (see Keeping values). Missing, 0 or not valid: nothing is kept. |
 
 The provider is ready only when the token is present, the mapping parses and
 maps at least one company, and the refused list is present and parses. An absent refused list is not an empty
@@ -463,6 +465,31 @@ written to the access records: `not_found`, `invalid_request`, `throttled`, `acc
 shown. A prepared setup that holds a 1Password value is never kept for warm
 turns.
 
+**Keeping values.** Without `PAPERCLIP_SECRETS_ONEPASSWORD_KEEP_SECONDS`, nothing is
+kept. With it, a value that was read is used again until that many seconds have
+passed since the read, and uses at the same moment share one read. Whoever runs the
+server chooses the time.
+
+- **The price:** while a value is kept, a change or a refusal at 1Password arrives
+  only when its time is over. That holds for a new value, and also for a field that
+  was removed or made blank, an archived item, and access that was taken away from
+  the service account.
+- **If you can't wait,** disable the secret in Paperclip. Its next use is refused at
+  once in every server process. Made active again, it is read anew by each of them.
+- The server's own checks run at every use, and every use has its access record: the
+  provider's readiness, the company's vault, the refused items, the binding, the
+  secret's state and `latest` only. A refusal by one of these does not wait.
+- A use that is refused because the item is refused, the provider vault is off or the
+  secret is disabled also drops the value from that process's memory. Removing a
+  secret drops it in the process that removes it. Everywhere else, a value that
+  nobody can use any more leaves the memory when its time is over.
+- When the time is over, the value is read anew. If 1Password does not answer then,
+  the use fails; the old value is not served. Failures and blank fields are never
+  kept.
+- A value belongs to one secret of one company and its exact reference. It is held
+  only in the memory of the server process that read it, at most 500 values in
+  each, and the one read longest ago goes first.
+
 **Isolation.** The provider's reads run in their own worker thread with an
 empty environment and a 30-second deadline. A result over 1 MiB (counted in
 bytes), or one that contains the token, is refused whole; it is never altered.
@@ -484,9 +511,9 @@ paging and searching reuse one read.
 
 **Budget.** Each company has an hourly budget of 1Password reads for board work:
 at most 20 listings, and at most 300 reads in all for listing, verifying links
-and imports, and health checks. Runtime reads (a run's or an agent's read of a
-pointer, which is read on every use) have their own bounds: an hourly ceiling of
-2,000 reads per company, counted per reference (set another with
+and imports, and health checks. Runtime reads (a run's or an agent's use of a
+pointer that reads 1Password; a kept value is not counted) have their own bounds: an
+hourly ceiling of 2,000 reads per company, counted per reference (set another with
 `PAPERCLIP_SECRETS_ONEPASSWORD_RUN_READS_PER_HOUR`), and at most 16 of a
 company's reads in flight at once. Past any of these, a read is refused with
 `throttled` before any call. The budgets are kept in memory by each server
@@ -495,7 +522,9 @@ process.
 **Tests.** `server/src/__tests__/onepassword-secrets-provider.integration.test.ts`
 drives the server's routes and database, with nothing replaced, for what needs no
 call to 1Password: readiness, the mapping, refused items, `latest` only, link only,
-company scope only and the listing budget. The calls are tested against a real account by
+company scope only and the listing budget. `onepassword-kept-values.fork.integration.test.ts`,
+beside it, covers keeping values, with a stand-in for 1Password that counts its reads. The
+calls are tested against a real account by
 `server/src/__tests__/onepassword-secrets-provider.live.integration.test.ts`, which
 runs only with `PAPERCLIP_ONEPASSWORD_LIVE=1`; see its header. The typecheck holds
 the SDK 0.5.0 contract in `server/src/secrets/onepassword/sdk-contract.ts`.

@@ -5,7 +5,7 @@ import { onePasswordProviderError } from "./client.js";
  *
  * - Board work (listing a vault for import, verifying a field to link or import it, a provider vault's health check)
  *   has an hourly budget.
- * - Runtime reads (a run's or an agent's read of a pointer, which is read on every use) have their own hourly ceiling,
+ * - Runtime reads (a run's or an agent's use of a pointer that reads 1Password) have their own hourly ceiling,
  *   set above normal run use, and a limit on how many of one company's reads are in flight at once.
  *
  * A vault's listing is also kept for sixty seconds and shared by requests made at the same time, so paging, searching and

@@ -50,7 +50,7 @@ const REFUSALS = {
   invalidReference: "Use a reference made of ids: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section.",
   companyScopeOnly: "1Password secrets are company secrets only.",
   relink: "A 1Password secret keeps the field it was linked to. Link another field as another secret.",
-  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: it reads the field's latest value from 1Password on every use.",
+  nothingToRotate: "A 1Password secret has nothing to rotate in Paperclip: change the field's value in 1Password, and Paperclip reads it from there.",
   vaultNotReady: "A 1Password secret needs this company's 1Password provider vault, in the ready state.",
   tokenRefused: "1Password denied this read. Check the provider's service account and its vault access.",
   budget: "This company has used its hourly budget of 1Password reads for listing, linking and health checks. Try again later.",
