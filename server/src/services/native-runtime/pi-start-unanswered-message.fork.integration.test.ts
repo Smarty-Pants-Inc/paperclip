@@ -249,8 +249,9 @@ describeEmbeddedPostgres("the second start in a row that Pi does not answer", ()
   }
 
   /** Two starts get no answer. The second is the server's own, with or without a message that waits for it, or a message's once the
-   * server's was called off. `whileItHangs` happens before it falls. */
-  async function twoFalls(ask: "message" | "server" | "called off", { chat = false, whileItHangs }: { chat?: boolean; whileItHangs?: (runId: string) => Promise<unknown> } = {}) {
+   * server's was called off. `whileItHangs` happens before it falls, and `firstLook` after that, before the server's own passes. */
+  async function twoFalls(ask: "message" | "server" | "called off", { chat = false, whileItHangs, firstLook }: { chat?: boolean;
+    whileItHangs?: (runId: string) => Promise<unknown>; firstLook?: () => Promise<unknown> } = {}) {
     t.provider.reopenRecordedFolder = true;
     if (chat) await t.db.update(issues).set({ conversationAgentId: t.agentId, conversationUserId: t.owner, conversationState: "active" }).where(eq(issues.id, t.issueId));
     await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "per_turn" } }).where(eq(agents.id, t.agentId));
@@ -272,6 +273,8 @@ describeEmbeddedPostgres("the second start in a row that Pi does not answer", ()
     }, { timeout: 180_000, interval: 1_000 }).toBe(true);
     expect((await t.opens()).map(open => open.event), (await t.runs())[2]!.error ?? "the second start").toEqual(["start", "resume", "resume"]);
     await whileItHangs?.((await t.runs())[2]!.id);
+    await t.drain();
+    await firstLook?.();
     await t.drain();
     const opens = async () => (await t.opens()).map(open => open.event), third = { status: (await t.runs())[2]!.status, opens: await opens() };
     // Nobody presses anything. These passes are what the server has left to do.
@@ -295,6 +298,19 @@ describeEmbeddedPostgres("the second start in a row that Pi does not answer", ()
 
   boxIt("the server's own start falls too, and nobody wrote since: her first message is answered by itself", async () => {
     const end = await twoFalls("server");
+    expect(end, end.why).toMatchObject({ runs: ["succeeded", "failed", "failed", "succeeded"], opens: ["start", "resume", "resume", "resume"], heard: [1, 0], board: 0 });
+  }, 400_000);
+
+  // Two looks at the waiting message run side by side, one for each fallen start. Only the later start's says that the conversation is kept.
+  boxIt("the server's own start falls too, and the look of the start before it finds her message first: the saved conversation goes on all the same", async () => {
+    const agentIs = (status: string) => t.db.update(agents).set({ status }).where(eq(agents.id, t.agentId));
+    const end = await twoFalls("server", { whileItHangs: () => agentIs("paused"), firstLook: async () => {
+      // Its files are saved first. Nothing is left then that would make the message an explicit continuation.
+      for (let round = 0; round < 2; round++) { await pass({ own: false }); await t.drain(); }
+      expect(await t.runs(), "a paused agent begins nothing").toHaveLength(3);
+      await agentIs("idle");
+      await t.heartbeat.resumeRemoteStopComments((await t.runs())[1]!);
+    } });
     expect(end, end.why).toMatchObject({ runs: ["succeeded", "failed", "failed", "succeeded"], opens: ["start", "resume", "resume", "resume"], heard: [1, 0], board: 0 });
   }, 400_000);
 
