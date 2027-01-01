@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { unitTestFiles } from './unit-gate.mjs';
 
 const count = fileURLToPath(new URL('./ci-count.mjs', import.meta.url));
 const job = 'fork journeys (own server)';
@@ -207,8 +208,12 @@ probe('shard absent in a manual run', [own]);
 probe('one shard twice cannot replace the other', [own, ...Array(2).fill({ ...shard, name: 'e2e shard (1/2)' })]);
 probe('suite failure before any case ran', [planned(list([one])), lane(` ❯ ${one} (15 tests | 15 skipped)`), own, shard], []);
 test('changed files disabled by the trusted CI test rule or base lists do not need results', () => {
-  const files = ['server/src/modules/wake-queue/application/fresh-issue-run.test.ts',
-    'packages/adapter-utils/src/execution-target.fork.test.ts', 'ui/src/App.deep-link-routing.test.tsx'];
+  const disabled = unitTestFiles();
+  const files = ['server/src/', 'packages/', 'ui/src/'].map(prefix => {
+    const file = disabled.find(path => path.startsWith(prefix));
+    assert.ok(file, `No disabled test under ${prefix}`);
+    return file;
+  });
   const result = run([planned(list([files[0]])), own, shard], {}, files);
   assert.equal(result.state, 'success');
   assert.equal(result.server.chosen, 0);
