@@ -12,6 +12,7 @@ import { TaskChatPlacedGroup, useTaskChatAnswerQuestions, useTaskChatRunItemPlac
 import type { TaskChatItem, TaskChatMarkerItem, TaskChatMessageItem } from "./task-chat-model";
 import { formatAnswerDuration, taskChatAnswerElapsed } from "./answer-clock";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
+import { TaskChatInterruptedRuns } from "./open-answer-context.fork";
 
 export type TaskChatAnswerNotice = TaskChatMarkerItem | TaskChatMessageItem;
 
@@ -62,6 +63,9 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
   /** A saved reply whose end is not proven yet: its time and Copy, without "Worked for". */
   endPending?: boolean;
 }) {
+  // Fork: Interrupt is the person's own Stop, made to send their next message.
+  const interrupted = useContext(TaskChatInterruptedRuns);
+  if (cancelled && runId && interrupted.has(runId) && state === answerEndState({ duration, failed, cancelled })) state = answerEndState({ duration, personStopped: true });
   // A pending question survives independently; it cannot repaint a failed run.
   if (failed && waiting && !cancelled) state = answerEndState({ failed, duration });
   waiting = waiting && !failed;

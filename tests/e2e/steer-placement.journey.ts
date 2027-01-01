@@ -498,3 +498,56 @@ test("after another window's change an older Send now is refused, and two presse
     await chat.stop();
   }
 });
+
+// A person ends the reply on a task with Interrupt, so that their waiting file is read now. The reply reads "Stopped", the
+// words of a Stop, and not "Run cancelled", the words for an end by the system.
+for (const [device, viewport] of [["desktop", { width: 1280, height: 900 }], ["phone", { width: 390, height: 844 }]] as const) {
+  test(`${device}: a reply on a task that the person interrupts reads Stopped`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const dir = test.info().outputPath("provider");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(root, "current"), dir);
+    const company = await json(await page.request.post("/api/companies", { data: { name: `Interrupt ${Date.now()}` } }));
+    const agent = await json(await page.request.post(`/api/companies/${company.id}/agents`, { data: {
+      name: "Sorter", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    } }));
+    const task = await json(await page.request.post(`/api/companies/${company.id}/issues`, {
+      data: { title: "Song list", description: "Sort the songs.", status: "todo", assigneeAgentId: agent.id },
+    }));
+    const live = async (): Promise<{ id: string }[]> => json(await page.request.get(`/api/issues/${task.id}/live-runs`));
+    try {
+      await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
+      await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 90_000 });
+      const [first] = await live();
+      await page.getByTestId("task-chat-composer-actions").locator('input[type="file"]').setInputFiles({
+        name: "songs.txt", mimeType: "text/plain", buffer: Buffer.from("One song."),
+      });
+      await expect(page.getByTestId("task-chat-composer-send")).toBeEnabled({ timeout: 30_000 });
+      await page.getByTestId("task-chat-composer-send").click();
+      await expect(page.locator("[data-testid^='task-chat-queued-message-']")).toContainText("songs.txt", { timeout: 30_000 });
+      // The request of the Interrupt button, which stands on the row only while the reply cannot take the message.
+      const waiting = () => page.request.get(`/api/issues/${task.id}/queued-comments`).then(json);
+      await expect.poll(async () => (await waiting()).queueId, { timeout: 30_000 }).toBeTruthy();
+      const queue = await waiting();
+      await json(await page.request.post(`/api/issues/${task.id}/queued-comments/interrupt`, {
+        data: { queueId: queue.queueId, revision: queue.revision, targetRunId: first.id },
+      }));
+      const lines: string[] = [];
+      for (const step of ["interrupted", "reloaded"]) {
+        if (step === "reloaded") {
+          await page.reload();
+          await page.getByRole("button", { name: "More messages" }).click();
+        }
+        const ended = page.getByText(/^(Stopped|Run cancelled) after (\d+m )?\d+s$/).first();
+        await expect(ended).toBeVisible({ timeout: 45_000 });
+        await page.screenshot({ path: test.info().outputPath(`${device}-${step}.png`) });
+        lines.push((await ended.innerText()).trim());
+      }
+      console.log("interrupt-on-task", JSON.stringify({ device, lines }));
+      for (const line of lines) expect(line).toMatch(/^Stopped after /);
+    } finally {
+      for (const run of await live()) await page.request.post(`/api/heartbeat-runs/${run.id}/cancel`, { data: {} });
+    }
+  });
+}

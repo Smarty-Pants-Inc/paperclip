@@ -199,6 +199,8 @@ import {
   useRunnerGoalControl,
 } from "@/components/task-chat/RunnerGoalWidget";
 import { queuedMessageSteersIntoLiveReply } from "@/components/task-chat/queued-message-steering";
+import { TaskChatInterruptedRuns } from "@/components/task-chat/open-answer-context.fork";
+import { isOperatorInterruptedRun } from "@/lib/interrupt-handoff";
 import { agentChatDeliveryDefault, agentChatDeliveryNeedsExplicitSteer } from "@/components/task-chat/agent-chat-delivery";
 import { isRequestHeld, useReportContinuation } from "@/components/task-chat/TaskChatStatusContext";
 import { useWaitingToStart } from "@/components/task-chat/useWaitingToStart";
@@ -7476,7 +7478,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
   );
+  // Fork: a reply the person ended with Interrupt reads "Stopped", in a chat and on a task.
+  const interruptedRuns = useMemo(() => new Set((linkedRuns ?? []).flatMap(run =>
+    run.status === "cancelled" && isOperatorInterruptedRun(run.resultJson, run.errorCode) ? [run.runId] : [])), [linkedRuns]);
   const scoped = <ReasoningDisplayAgentContext.Provider value={issueAssigneeAgentId}>
-    <TaskRetryRevealContext.Provider value={historyRevealed}>{thread}</TaskRetryRevealContext.Provider></ReasoningDisplayAgentContext.Provider>;
+    <TaskRetryRevealContext.Provider value={historyRevealed}><TaskChatInterruptedRuns.Provider value={interruptedRuns}>{thread}</TaskChatInterruptedRuns.Provider></TaskRetryRevealContext.Provider></ReasoningDisplayAgentContext.Provider>;
   return toolDisplay ? <ToolDisplayContext.Provider value={toolDisplay}>{scoped}</ToolDisplayContext.Provider> : scoped;
 }
