@@ -94,7 +94,7 @@ import {
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
-import { holdFallenAnswers, returnFallenAnswers } from "../../../services/fallen-card-answer.fork.js";
+import { holdFallenAnswers, returnFallenAnswers, takeParkedAnswers } from "../../../services/fallen-card-answer.fork.js";
 import { heardBlockedQuestion, scopeWaitingAnswer } from "../../../services/waiting-answer-on-blocked-task.fork.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
@@ -361,7 +361,7 @@ type IssueRunSeed = Omit<typeof heartbeatRuns.$inferInsert, "resultJson"> & {
  * of the comment batch: even an exact interrupt can take all of this person's answers. */
 async function insertIssueRun(tx: Db, seed: IssueRunSeed, continuation?: AnswerContinuation) {
   const { companyId, agentId, contextSnapshot } = seed;
-  const issueId = readNonEmptyString(contextSnapshot?.issueId);
+  const issueId = readNonEmptyString(contextSnapshot?.issueId), startsByItself = !continuation;
   if (issueId && continuation?.retryId) {
     // Background recovery and budget resumption also dispatch Task Retry on
     // behalf of a user. Only the original, deliberate click lifts a Stop.
@@ -401,6 +401,10 @@ async function insertIssueRun(tx: Db, seed: IssueRunSeed, continuation?: AnswerC
     // A model correction excludes unrelated queued comments, not the click's own answer.
     const ids = await answerCustody.reserve(tx, { companyId, issueId, agentId, runId: run.id },
       continuation.userId, continuation.retryId ?? run.wakeupRequestId, continuation.commentId);
+    if (ids) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: ids };
+  }
+  if (issueId && startsByItself && run.wakeupRequestId && run.responsibleUserId) {
+    const ids = await takeParkedAnswers(tx, { companyId, issueId, agentId, runId: run.id, userId: run.responsibleUserId, receiptId: run.wakeupRequestId, context: contextSnapshot ?? {} });
     if (ids) run.contextSnapshot = { ...run.contextSnapshot, stopHeldAnswerIds: ids };
   }
   if (issueId && run.wakeupRequestId && readNonEmptyString(contextSnapshot?.wakeReason) === "issue_tree_resumed") {
