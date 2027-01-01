@@ -1110,7 +1110,7 @@ jobs:
   verify:
     name: verify
     if: ${{ always() }}
-    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, sandbox_provider_tests, verify_serialized_server, canary_dry_run, verify_runner_e2e_support]
+    needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, sandbox_provider_tests, verify_serialized_server, canary_scope, canary_dry_run, verify_runner_e2e_support]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
@@ -1132,7 +1132,9 @@ jobs:
           if (plan?.testSelection) assert.equal(results.test_selection.result, 'success', 'Published selection must succeed');
           for (const job of ["typecheck_release_registry","general_tests","verify_paperclip_runner","build","docker_context_integrity","sandbox_provider_tests","verify_serialized_server","canary_dry_run","verify_runner_e2e_support"]) {
             if (plan) assert.equal(typeof plan.jobs[job]?.run, 'boolean', 'Missing suite decision: ' + job);
-            const selected = process.env.FULL_CI === 'true' && (!plan || plan.jobs[job].run);
+            const skipCanary = job === 'canary_dry_run' && results.canary_scope.result === 'success' &&
+              results.canary_scope.outputs.skip === 'true';
+            const selected = process.env.FULL_CI === 'true' && (!plan || plan.jobs[job].run) && !skipCanary;
             assert.equal(results[job].result, selected ? 'success' : 'skipped', job);
           }
           NODE
@@ -1775,10 +1777,44 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Compare the tested merge tree with its first parent. An unavailable or
+  # empty diff never grants a skip. Keep this off the other jobs' path.
+  canary_scope:
+    name: Check release inputs
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      skip: ${{ steps.diff.outputs.skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        continue-on-error: true
+        id: checkout
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        if: steps.checkout.outcome == 'success'
+        shell: bash
+        run: |
+          # Count removals too, including the old path of a renamed manifest.
+          git rev-parse --verify HEAD^2 >/dev/null || exit 0
+          git diff --quiet HEAD^1 HEAD || status=$?
+          [[ "${status:-0}" == 1 ]] || exit 0
+          if git diff --quiet --no-renames HEAD^1 HEAD -- 'scripts/release*' \
+              '.github/workflows/*release*' '.github/workflows/*canary*' \
+              ':(glob)**/package.json' ':(glob)**/pnpm-lock.yaml'; then
+            echo "No release inputs changed; skipping Canary Dry Run."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
   canary_dry_run:
     name: Canary Dry Run
-    needs: [gate]
-    if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.canary_dry_run.run) }}
+    needs: [gate, canary_scope]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.full_ci == 'true' &&
+      (needs.canary_scope.result != 'success' || needs.canary_scope.outputs.skip != 'true') &&
+      (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.canary_dry_run.run)
     runs-on: ${{ needs.gate.outputs.runner }}
     timeout-minutes: 20
 
