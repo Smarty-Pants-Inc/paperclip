@@ -14,6 +14,7 @@ import { agents, agentTaskSessions, environmentLeases, heartbeatRunEvents, heart
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { joinServers } from "../../__tests__/helpers/one-of-several-servers.fork.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { inParts } from "../../__tests__/helpers/test-parts.fork.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { homeLeftOutHeld } from "../home-left-out.fork.js";
@@ -25,7 +26,7 @@ const WORDS = "Yes, it may delete them.";
 describeEmbeddedPostgres("a conversation whose sandbox a second start of the task took", () => {
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
-  const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 4);
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>, leave: undefined | (() => Promise<void>);
   beforeEach(async () => {
     if (!boxSupported) return;
@@ -409,7 +410,10 @@ describeEmbeddedPostgres("a conversation whose sandbox a second start of the tas
         return answer;
       }
       if (args[2] !== "paperclip-runner-save-in-place") return run();
-      if (when.startsWith("while")) { taking = takesOver(); await new Promise(done => setTimeout(done, 1_500)); }
+      if (when.startsWith("while")) {
+        taking = takesOver();
+        await new Promise(done => setTimeout(done, 1_500)); // test-budget:allow-sleep: the other server asks for the run in this time, and nothing tells that it waits
+      }
       const answer = await run();
       stepEnded = performance.now();
       return answer;
