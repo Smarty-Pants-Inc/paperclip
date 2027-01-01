@@ -96,8 +96,9 @@ describe("free run slots by model maker", () => {
     const [row] = await db.execute<{ calls: number }>(sql`select sum(calls)::int as calls from pg_stat_statements
       where query ~* '^(select|with|insert|update|delete)' and query not like '%pg_stat_statements%'`);
     // One claim: the original 38, plus the agent row probe (timeout and share),
-    // the interaction recheck's lock timeout and the check for a predecessor on another server.
-    expect(row!.calls).toBe(38 + 2 + 1 + 1);
+    // the interaction recheck's lock timeout, the check for a predecessor on another server and, on a task
+    // as in a chat, whether earlier saved messages still wait for a turn of their own.
+    expect(row!.calls).toBe(38 + 2 + 1 + 1 + 1);
   });
 
   it("ignores model limits without the priority line", async () => {
