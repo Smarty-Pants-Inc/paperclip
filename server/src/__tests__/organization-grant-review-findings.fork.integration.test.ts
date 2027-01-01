@@ -3858,6 +3858,30 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
 
+    // Under per_user a key can stand in the headers alone. The grant has it once
+    // the connection is shared again, and a token request, refused or not,
+    // brings that grant into line with the connection.
+    it.each(["the headers alone", "both lists, in two spellings"] as const)("a refused token request leaves the shared grant the key that an edit under per_user named in %s", async (sent) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const value = synthetic(), first = await createSecretThroughRoute(db, company.id, synthetic()), second = await createSecretThroughRoute(db, company.id, value);
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, ...namingInBothLists(first.id) });
+        const body = { credentialRefs: [headerRef(second.id)], credentialSecretRefs: sent === "the headers alone" ? [] : [secretRef(second.id, "authorization")] };
+        expect((await refreshCatalog(db, connection.id)).status).toBe(200);
+        for (const edit of [{ credentialPolicy: "per_user" }, body, { credentialPolicy: "shared" }]) expect((await patchConnection(db, connection.id, edit)).status).toBe(200);
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: value });
+        const refused = await tokenRequest(company.id, connection.id);
+        expect({ status: refused.status, code: refused.body?.details?.code }).toEqual({ status: 403, code: "broker_not_enabled" });
+        expect((await defaultOrganizationGrant(db, connection.id)).credentialSecretRefs.map((ref) => ref.secretId)).toEqual([second.id]);
+        // The request installed the app for its own agent only.
+        await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection.id));
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: value });
+      } finally {
+        await remote.close();
+      }
+    });
+
     // One agent's token request, with an install, a run and a profile that allow it.
     async function tokenRequest(companyId: string, connectionId: string) {
       const [agent] = await db.insert(agents).values({
@@ -4102,6 +4126,24 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: value });
         await removeThroughRoute(connection.id);
         expect(await ownKeysLeft(company.id)).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    // `authorization` and `credentials.authorization` are one place, whichever list uses which.
+    it.each(from.flatMap((policy) => by.flatMap((other) => (["credentials.authorization", "authorization"] as const).flatMap((header) =>
+      (["credentials.authorization", "authorization"] as const).map((list) => [policy, other, header, list] as const)))))("(%s, %s) a key named for the header %s and at %s in the list of secrets reaches every reader", async (policy, other, header, list) => {
+      const company = await companyWithManager();
+      const remote = await startRecordingMcpServer();
+      try {
+        const value = synthetic(), first = await createSecretThroughRoute(db, company.id, synthetic()), second = await createSecretThroughRoute(db, company.id, value);
+        const connection = await createConnectionThroughRoute(db, company.id, { config: { url: remote.url }, credentialPolicy: policy, ...namingInBothLists(first.id) });
+        await edit(connection.id, { credentialPolicy: other, credentialRefs: [headerRef(second.id, header)], credentialSecretRefs: [secretRef(second.id, list)] });
+        await edit(connection.id, { credentialPolicy: policy });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: value });
+        await expectHealthSendsWith(connection.id, remote, { authorization: value });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: value });
       } finally {
         await remote.close();
       }

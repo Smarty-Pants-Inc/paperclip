@@ -59,6 +59,17 @@ function samePath(configPath: string) {
 
 const versionOf = (version: unknown) => String(version ?? "latest");
 
+/**
+ * The refs as the headers' readers look for them. A secret ref at a header or
+ * URL credential's path counts in either spelling, `authorization` or
+ * `credentials.authorization`, but a grant is asked for the full path, so it
+ * takes the ref there.
+ */
+function atTheirHeadersPaths(refs: ToolCredentialSecretRef[], credentialRefs: McpConnectionCredentialRef[]): ToolCredentialSecretRef[] {
+  const headers = new Set(credentialRefs.filter((ref) => ref.placement === "header" || ref.placement === "url").map(connectionCredentialConfigPath));
+  return refs.map((ref) => headers.has(samePath(ref.configPath)) ? { ...ref, configPath: samePath(ref.configPath) } : ref);
+}
+
 /** What a binding takes from a secret ref besides its secret and version. */
 function bindingFields(ref: ToolCredentialSecretRef) {
   return JSON.stringify([ref.label ?? null, ref.required ?? true, ref.projectionClass ?? null, ref.projectionAllowlistKey ?? null]);
@@ -257,7 +268,7 @@ export async function grantChangesUnderAnotherPolicy(
     ...lists.credentialRefs.filter((ref) => ref.placement === "header" || ref.placement === "url").map((ref): ToolCredentialSecretRef => ({
       secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath: connectionCredentialConfigPath(ref), required: true,
     })),
-    ...lists.credentialSecretRefs,
+    ...atTheirHeadersPaths(lists.credentialSecretRefs, lists.credentialRefs),
   ].map((ref) => [samePath(ref.configPath), ref]));
   const changes = changedKeys([...byPath(before).values()], [...byPath(after).values()]);
   const companyScoped = await companyScopedSecretIds(dbClient, companyId, [...changes.values()].flatMap((ref) => ref ? [ref.secretId] : []));
@@ -539,9 +550,13 @@ function defaultGrantSecretRefs(
   connection: typeof toolConnections.$inferSelect,
   grantRefs: ToolCredentialSecretRef[],
 ) {
-  return isRailwayConnection(connection)
-    ? [...connection.credentialSecretRefs, ...grantRefs.filter((ref) => ref.configPath === RAILWAY_SSH_SECRET_PATH && !connection.credentialSecretRefs.some((candidate) => candidate.configPath === ref.configPath))]
-    : connection.credentialSecretRefs;
+  const own = atTheirHeadersPaths(connection.credentialSecretRefs, connection.credentialRefs);
+  // An edit under another policy can leave a key in the headers alone. What the
+  // grant holds for such a header stays, as long as the header names it.
+  return [...own, ...grantRefs.filter((ref) => !own.some((candidate) => samePath(candidate.configPath) === samePath(ref.configPath))
+    && (isRailwayConnection(connection) && ref.configPath === RAILWAY_SSH_SECRET_PATH
+      || connection.credentialRefs.some((header) => (header.placement === "header" || header.placement === "url")
+        && connectionCredentialConfigPath(header) === samePath(ref.configPath) && header.secretId === ref.secretId)))];
 }
 
 type SharedCredentialRefs = {
@@ -733,7 +748,7 @@ export function createOrganizationGrantStore(db: Db) {
             revokedByUserId: null,
             updatedAt: new Date(),
           })
-          .where(eq(connectionGrants.id, existing.id))
+          .where(and(eq(connectionGrants.id, existing.id), eq(connectionGrants.companyId, connection.companyId)))
           .returning();
         if (!updated)
           throw new Error("Failed to update default connection grant");
