@@ -216,7 +216,8 @@ export async function lastSavedTurn(db: Db, session: Session & { currentRunId: s
     at = original;
   }
   // A start that went back and fell leaves the save alone, so the save is still the one it had chosen. The next start opens exactly that one.
-  const fell = session.cut && !opening && at > earlier.indexOf(newest) ? earlier.slice(0, earlier.indexOf(newest)).find(run => !run.heardNothing
+  // One that a person stopped left it alone as well: it is passed over, and the conversation goes on.
+  const fell = session.cut && !opening && at > earlier.indexOf(newest) ? earlier.slice(0, earlier.indexOf(newest)).find(run => !run.heardNothing && run.status !== "cancelled"
     && record(record(run.profile)[LAST_SAVED_TURN_KEY]).lostRunId === newest.id) : undefined;
   if (fell) {
     const pin = record(fell.profile)[LAST_SAVED_TURN_KEY] as LastSavedTurnPin;
