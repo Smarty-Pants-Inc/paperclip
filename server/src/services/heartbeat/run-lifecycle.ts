@@ -2840,8 +2840,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     const now = new Date();
 
     const retryRun = await db.transaction(async (tx) => {
+      // Only the task this retry is for: the run may have put it away and hold another one by now.
       await tx.execute(
-        sql`select id from issues where company_id = ${run.companyId} and execution_run_id = ${run.id} for update`,
+        sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} and execution_run_id = ${run.id} for update`,
       );
 
       const issue = await tx
@@ -2850,6 +2851,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         .where(
           and(
             eq(issues.companyId, run.companyId),
+            eq(issues.id, issueId),
             eq(issues.executionRunId, run.id),
           ),
         )
