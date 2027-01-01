@@ -54,12 +54,14 @@ export async function turnEndedAtCard(db: Pick<Db, "select">, input: { companyId
   // Named with its table: in a select's own fields a bare "id" inside a subquery would be that of the subquery's table.
   const ofCard = sql.raw('"issue_thread_interactions"."id"');
   const cards = await db.select({ id: card.id, title: card.title, open: sql<boolean>`${ofCard}::text <> ${comesNow}
-      and not exists (select 1 from ${issueQuestionResponseDeliveries} comes where comes.interaction_id = ${ofCard} and comes.target_run_id = ${input.runId}::uuid)
+      and not exists (select 1 from ${issueQuestionResponseDeliveries} comes where comes.company_id = ${input.companyId}
+        and comes.interaction_id = ${ofCard} and comes.target_run_id = ${input.runId}::uuid)
       and ((${card.status} = 'pending' and not ${deferredInteractionCondition()})
-      or exists (select 1 from ${issueQuestionResponseDeliveries} owed where owed.interaction_id = ${ofCard} and owed.status not in ('delivered', 'failed'))
+      or exists (select 1 from ${issueQuestionResponseDeliveries} owed where owed.company_id = ${input.companyId}
+        and owed.interaction_id = ${ofCard} and owed.status not in ('delivered', 'failed'))
       or exists (select 1 from agent_wakeup_requests waiting where waiting.company_id = ${input.companyId} and waiting.agent_id = ${input.agentId}
         and waiting.status in ('deferred_issue_execution', 'queued') and waiting.payload->>'interactionId' = ${ofCard}::text))` })
-    .from(card).where(and(inArray(card.id, newest.map(({ id }) => id)),
+    .from(card).where(and(eq(card.companyId, input.companyId), inArray(card.id, newest.map(({ id }) => id)),
       sql`exists (select 1 from heartbeat_run_events ended where ended.company_id = ${card.companyId} and ended.run_id = ${card.sourceRunId}
         and ended.event_type = ${TURN_ENDED_AT_CARD} and ended.payload->>'interactionId' = ${card.id}::text)`,
       sql`not exists (select 1 from heartbeat_runs told where told.company_id = ${card.companyId} and told.agent_id = ${input.agentId}

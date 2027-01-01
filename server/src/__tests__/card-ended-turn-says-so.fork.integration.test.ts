@@ -5,6 +5,7 @@
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { agents, authUsers, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import type { PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { withdrawIssueThreadInteractionAndNotify } from "../routes/issues.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -19,10 +20,13 @@ const TOLD = "Paperclip ended your turn as soon as you had put up a card.", OPEN
 describeEmbeddedPostgres("a turn that the server ended at a card", () => {
   const t = chatCardTurns();
   type Task = Awaited<ReturnType<typeof t.chat>>;
+  const storedReport = async (runId: string) => {
+    const [run] = await t.db().select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    return run!.result!.nativeResult as PrpStructuredRunResult;
+  };
   /** What the run's page shows of its report: the line at the top, and the work that is left. */
   const report = async (runId: string) => {
-    const [run] = await t.db().select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const native = run!.result!.nativeResult as { summary: string; completionClaim: { remainingWork: Array<{ description: string }> } };
+    const native = await storedReport(runId);
     return { summary: native.summary, left: native.completionClaim.remainingWork.map(work => work.description) };
   };
   const turn = async (f: Task, number: number) => {
@@ -208,6 +212,38 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.send("How deep?");
     await turn(f, 2);
     expect(told()[1], await f.dump()).toMatch(/^(open|over)$/);
+  }, 120_000);
+
+  it("the stored wait report gains only the cutoff line", async () => {
+    const f = await cutOff([]);
+    const { card } = await taskAndCard(f);
+    const first = t.turns()[0]!;
+    const contract = JSON.parse(first.opening).completionContract as { revision: string; criteria: Array<{ id: string }> };
+    const ref = `interaction:${card.id}`;
+    // The server's governed wait, including the exact summary used by external chats.
+    expect(await storedReport(first.runId)).toEqual({
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "yielded",
+      summary: `Waiting for ${TITLE}.`,
+      completionClaim: {
+        contractRevision: contract.revision,
+        objectiveSatisfied: false,
+        criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [ref] })),
+        remainingWork: [
+          { description: "Resume after the durable interaction is resolved.", blocksCompletion: true },
+          { description: REPORTED, blocksCompletion: true },
+        ],
+      },
+      evidence: [{ ref }],
+      verification: [],
+      attentionRequests: [],
+      artifacts: [{ kind: "issue_thread_interaction", ref }],
+      continuation: {
+        kind: "response_wake",
+        summary: "Resume from the resolved interaction response without repeating prior work.",
+        idempotencyKey: `interaction-response:${card.id}`,
+      },
+    });
   }, 120_000);
 
   const unrelated = "What is the capital of Norway?";
