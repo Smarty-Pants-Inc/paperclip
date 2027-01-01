@@ -1264,6 +1264,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).skipIssueComment === true;
       let resolvedPresentationDecision: RunPresentationDecision | null =
         null;
+      // Nothing waits on this cancelled task any more (`answeredCancelledTask`).
+      let taskCancelled = false;
       try {
         let finalAgentMessage =
           await measureRunPhase("response.resolve", () => findLatestCompletedFinalAgentMessage(
@@ -1302,7 +1304,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
             ))
           : null;
-        const taskCancelled = Boolean(issueId) && persistedResultJson?.finalizationReasonCode === "terminal_status_preserved" &&
+        taskCancelled = Boolean(issueId) && persistedResultJson?.finalizationReasonCode === "terminal_status_preserved" &&
           await measureRunPhase("response.resolve", () => answeredCancelledTask({
             db, companyId: livenessRun.companyId, issueId: issueId!, runId: livenessRun.id }));
         const resolved = resolveHeartbeatRunResponse({
@@ -1594,6 +1596,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         livenessRun,
         agent,
         resolvedPresentationDecision,
+        taskCancelled,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       // The next run may be admitted as soon as the issue is released: save the
