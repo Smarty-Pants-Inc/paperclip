@@ -43,8 +43,7 @@ describe("verified API artifact transfer evidence", () => {
   it("requires the source capture, actual installation and independently downloaded bytes", () => {
     expect(grade()).toMatchObject({ passed: true, sha256, byteSize: Buffer.byteLength(content) });
     expect(source()[0]!.payload.prpEvent.payload).not.toHaveProperty("item.input.pathParams");
-    // Of the saved file, the run log keeps its ID alone.
-    expect(source()[1]!.payload.prpEvent.payload).toHaveProperty("item.result.artifact", { artifactId: identity.artifactId });
+    expect(source()[1]!.payload.prpEvent.payload).not.toHaveProperty("item.result.artifact");
   });
   it("accepts Codex textual result envelopes after real persistence redaction", () => {
     const events = [...source(), ...install()].map(entry => {

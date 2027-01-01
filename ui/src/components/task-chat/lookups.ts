@@ -57,7 +57,8 @@ export function fileCallFacts(source: { name: unknown; namespace?: unknown; inpu
   // `call_api` can arrive wrapped, with the answer under `result`. The log's copy of a wrapper keeps the file ID on top.
   const result = outer.operationId === "call_api" && outer.result ? record(outer.result) : outer;
   const operation = text(result.apiOperationId) ?? (tool === "download_artifact" ? undefined : text(input.operationId));
-  const saved = tool === "download_artifact" ? undefined : uuid(record(result.artifact).artifactId);
+  // The run log keeps the ID as `savedArtifactId`; a result that did not pass through it names the file itself.
+  const saved = tool === "download_artifact" ? undefined : uuid(result.savedArtifactId) ?? uuid(record(result.artifact).artifactId);
   const fetched = tool === "download_artifact" ? uuid(input.artifactId) ?? uuid(result.artifactId) : undefined;
   // A file route names itself; any other answer that is not JSON is a file too. A refusal is neither.
   const type = text(result.contentType);

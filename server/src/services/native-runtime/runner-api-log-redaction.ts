@@ -46,17 +46,16 @@ export function redactRunnerApiEvent<T extends { eventType: string; sourceKind: 
 function savedFileId(entry: Record<string, unknown>) {
   // Only a result: it says `ok` and names its API operation, or is `call_api`'s wrapper with the answer one level down.
   if (typeof entry.ok !== "boolean" || (typeof entry.apiOperationId !== "string" && entry.operationId !== "call_api")) return undefined;
-  return uuid(record(entry.artifact).artifactId) ?? uuid(record(record(entry.result).artifact).artifactId);
+  return uuid(entry.savedArtifactId) ?? uuid(record(entry.artifact).artifactId) ?? uuid(record(record(entry.result).artifact).artifactId);
 }
 
 function redactedPayload(value: unknown, keepSavedFile: boolean) {
   const entry = record(value);
-  // A payload this function already wrote may carry the file ID, in exactly that shape.
-  const fileIdOnly = !("artifact" in entry)
-    || (Object.keys(record(entry.artifact)).join() === "artifactId" && uuid(record(entry.artifact).artifactId) !== undefined);
+  // A payload this function already wrote may carry the saved file's ID.
+  const fileIdOnly = !("savedArtifactId" in entry) || uuid(entry.savedArtifactId) !== undefined;
   const wasRedacted = entry.data === REDACTED_EVENT_VALUE && entry.apiPayloadRedacted === true
     && typeof entry.apiPayloadSha256 === "string" && /^[a-f0-9]{64}$/.test(entry.apiPayloadSha256)
-    && fileIdOnly && Object.keys(entry).every(key => key === "artifact" || REDACTED_FIELDS.has(key));
+    && fileIdOnly && Object.keys(entry).every(key => key === "savedArtifactId" || REDACTED_FIELDS.has(key));
   const artifactId = keepSavedFile ? savedFileId(entry) : undefined;
   return {
     ...Object.fromEntries(Object.entries(entry).filter(([key, item]) => RECEIPT_FIELDS.has(key)
@@ -64,7 +63,7 @@ function redactedPayload(value: unknown, keepSavedFile: boolean) {
     data: REDACTED_EVENT_VALUE,
     apiPayloadRedacted: true,
     apiPayloadSha256: wasRedacted ? entry.apiPayloadSha256 : nativeSha256(value),
-    ...(artifactId ? { artifact: { artifactId } } : {}),
+    ...(artifactId ? { savedArtifactId: artifactId } : {}),
   };
 }
 
