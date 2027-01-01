@@ -35,6 +35,12 @@ type ExplainPlanNode = {
   Plans?: ExplainPlanNode[];
 };
 
+type ExplainResult = { Plan: ExplainPlanNode; Serialization?: ExplainPlanNode };
+
+// Plain EXPLAIN leaves out the TOAST reads for the values that go to the client. A query that unpacks a large column
+// itself then looks dearer than one that returns it as it is, although both read the same. SERIALIZE counts them.
+const EXPLAIN = "EXPLAIN (ANALYZE, BUFFERS, SERIALIZE TEXT, FORMAT JSON)";
+
 function collectPlanNodes(node: ExplainPlanNode, out: ExplainPlanNode[] = []): ExplainPlanNode[] {
   out.push(node);
   for (const child of node.Plans ?? []) collectPlanNodes(child, out);
@@ -88,7 +94,28 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
   });
 
   async function explainJson(query: string, parameters: unknown[], mode: "auto" | "force_generic_plan") {
+    return (await explainWithSerialization(query, parameters, mode)).Plan;
+  }
+
+  /** Every buffer the query needs, with the reads for the rows it sends to the client. */
+  async function explainWithSerialization(
+    query: string,
+    parameters: unknown[],
+    mode: "auto" | "force_generic_plan",
+  ): Promise<{ Plan: ExplainPlanNode; buffers: number }> {
     return await db.$client.begin(async (tx) => {
+      // A connection's first run of a query also loads the catalog, about 40 buffers, and the pool may hand out a new
+      // connection at any time. So the query runs once before the run that counts.
+      const explainWarm = async (statement: string, values?: never[]) => {
+        await tx.unsafe(statement, values);
+        const rows = await tx.unsafe(statement, values);
+        const [result] = Object.values(rows[0] as Record<string, unknown>)[0] as ExplainResult[];
+        const buffers = [result!.Plan, result!.Serialization].reduce(
+          (sum, part) => sum + (part?.["Shared Hit Blocks"] ?? 0) + (part?.["Shared Read Blocks"] ?? 0),
+          0,
+        );
+        return { Plan: result!.Plan, buffers };
+      };
       await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
       if (mode === "force_generic_plan") {
         const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -112,19 +139,12 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
             })
             .join(", ");
           const execSql = parameters.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-          const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
-          const planArray = Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: ExplainPlanNode }>;
-          return planArray[0]!.Plan;
+          return await explainWarm(`${EXPLAIN} ${execSql}`);
         } finally {
           await tx.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
         }
       }
-      const rows = await tx.unsafe(
-        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`,
-        parameters as never[],
-      );
-      const planArray = Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: ExplainPlanNode }>;
-      return planArray[0]!.Plan;
+      return await explainWarm(`${EXPLAIN} ${query}`, parameters as never[]);
     });
   }
 
@@ -747,17 +767,22 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
         `unexpected issue_comments_pkey self-join under ${mode}`,
       ).toBe(false);
 
-      const factsPlan = await explainJson(inputFactsQuery!.query, inputFactsQuery!.parameters, mode);
+      const { Plan: factsPlan, buffers: factsBuffers } = await explainWithSerialization(
+        inputFactsQuery!.query,
+        inputFactsQuery!.parameters,
+        mode,
+      );
       const factsNodes = collectPlanNodes(factsPlan);
       expect(
         factsNodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
         `unexpected Seq Scan on activity_log in single-issue inputFactsForIssues under ${mode}`,
       ).toBe(false);
-      const factsBuffers = (factsPlan["Shared Hit Blocks"] ?? 0) + (factsPlan["Shared Read Blocks"] ?? 0);
+      // About 343: 20 rows, each large `details` unpacked four times at 4 buffers. A fifth time makes it 423, and a full
+      // scan 488.
       expect(
         factsBuffers,
-        `expected indexed activity_log reads (< 350 buffers vs 3,400+ Seq Scan) in single-issue inputFactsForIssues under ${mode}, got ${factsBuffers}`,
-      ).toBeLessThan(350);
+        `expected indexed activity_log reads (< 400 buffers vs about 490 for a Seq Scan) in single-issue inputFactsForIssues under ${mode}, got ${factsBuffers}`,
+      ).toBeLessThan(400);
     }
 
     // Also verify multi-issue inputFactsForIssues avoids Seq Scan on activity_log under force_generic_plan.
@@ -779,13 +804,16 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
     expect(multiFacts.get(secondIssue!.id)?.length).toBe(1);
     expect(queries).toHaveLength(1);
     for (const mode of ["auto", "force_generic_plan"] as const) {
-      const multiPlan = await explainJson(queries[0]!.query, queries[0]!.parameters, mode);
+      const { Plan: multiPlan, buffers: multiBuffers } = await explainWithSerialization(
+        queries[0]!.query,
+        queries[0]!.parameters,
+        mode,
+      );
       const multiNodes = collectPlanNodes(multiPlan);
       expect(
         multiNodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
         `unexpected Seq Scan on activity_log in multi-issue inputFactsForIssues under ${mode}`,
       ).toBe(false);
-      const multiBuffers = (multiPlan["Shared Hit Blocks"] ?? 0) + (multiPlan["Shared Read Blocks"] ?? 0);
       expect(
         multiBuffers,
         `expected indexed activity_log reads (< 600 buffers vs 3,400+ Seq Scan) in multi-issue inputFactsForIssues under ${mode}, got ${multiBuffers}`,
