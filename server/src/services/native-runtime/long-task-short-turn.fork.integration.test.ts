@@ -956,6 +956,20 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(t.ids(last.turn)).toEqual([last.comment.id]);
   }, 300_000);
 
+  // Only the other agent wakes this one, so the person's paste stays the current request. The longer one has no room even beside
+  // the shortest cut of such a message: the second turn says to read it.
+  realProcessIt.each([[120_000, "whole"], [126_990, "not coming"]] as const)("is done with a person's request of 2 x %i characters although another agent's messages wake the agent: %s", async (half, end) => {
+    const t = await task({ history: 6 });
+    await t.send("Please check April.");
+    const paste = await t.say(`START. ${"r".repeat(half)}Required in the middle.${"t".repeat(half)} END.`), shown: string[][] = [];
+    for (let index = 0; index < 3; index += 1) {
+      const { turn, comment } = await t.send(`Update ${index}: ${"h".repeat(30_000)}`, { by: t.helper });
+      shown.push(turn.messages.filter(({ id }) => id === paste.id).map(({ bodyTruncated }) => notComing(turn).includes(paste.id) ? "not coming" : bodyTruncated ? "shortened" : "whole"));
+      expect(t.ids(turn)).toContain(comment.id);
+    }
+    expect(shown).toEqual([["shortened"], [end], []]);
+  }, 300_000);
+
   realProcessIt("shows the current request in a turn that no message started, when more new ones wait than it can carry", async () => {
     const t = await task();
     await t.send("Please check April.");
