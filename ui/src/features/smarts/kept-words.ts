@@ -52,6 +52,8 @@ export class KeptWords {
   readonly broken$ = signal<{ until: number; words: string } | null>(null);
   /** The browser didn't say whether something was left behind. That isn't the same as nothing. */
   readonly unread$ = signal(false);
+  /** Something left behind may still have to go back into the page: until it was looked for, and while its author may only read. */
+  readonly waits$ = signal(true);
   /** Whether the browser has agreed to keep it that long. Without that, Safari for one forgets it after a week away from the site. */
   readonly lasting$ = signal(false);
   private asked = false;
@@ -136,11 +138,11 @@ export class KeptWords {
     return rows && rows.filter(row => row.tab !== this.tab);
   }
 
-  /** Whether something was left behind last time, or may have been. */
-  async isWaiting() {
+  /** Only looks whether something was left behind last time, for somebody who can't send it just now. */
+  async look() {
     const rows = await this.left();
     if (rows?.length) this.until$.value = endOf(rows);
-    return !rows || rows.length > 0;
+    this.waits$.value = !rows || rows.length > 0;
   }
 
   /**
@@ -149,7 +151,7 @@ export class KeptWords {
    */
   async putBack(parts: Map<string, Y.Doc>) {
     const rows = await this.left(), broken: Row[] = [];
-    if (!rows) return;
+    if (!rows) { this.waits$.value = false; return; } // `unread$` says so, until it is tried again
     for (const part of new Set(rows.map(row => row.doc))) {
       const edits = rows.filter(row => row.doc === part), ydoc = parts.get(part);
       if (!ydoc) { broken.push(...edits); continue; }
@@ -166,6 +168,7 @@ export class KeptWords {
     }
     if (rows.length > broken.length) this.until$.value = endOf(rows);
     this.broken$.value = broken.length ? { until: endOf(broken), words: wordsIn(broken) } : null;
+    this.waits$.value = false;
   }
 
   async close() {
