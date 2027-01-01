@@ -19,11 +19,13 @@ function createSql() {
 const capturePolicyVersion = Number(/REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = (\d+)/
   .exec(fs.readFileSync("server/src/services/remote-workspace-snapshot-archive.ts", "utf8"))![1]);
 
-/** Seed a failed remote-workspace save whose only recovery blocker is a missing Git object. */
-async function seedGitObjectMissingHold(sql: SqlClient, input: {
+/** Seed a failed remote-workspace save whose only recovery blocker is a Git repository in the task's folder. */
+async function seedGitRepositoryHold(sql: SqlClient, input: {
   companyId: string;
   issueId: string;
   agentId: string;
+  /** What the save said. The default is a hold from before the save named the repository. */
+  save?: { label: string; refusal: string; nextAction: string };
 }) {
   const runId = randomUUID();
   const actionId = randomUUID();
@@ -91,7 +93,8 @@ async function seedGitObjectMissingHold(sql: SqlClient, input: {
     failure: {
       code: "export_interrupted", retryClass: "user_action_required",
       evidenceFingerprint: "a".repeat(64),
-      cause: { label: "git_object_missing", code: null, status: null },
+      cause: { label: input.save?.label ?? "git_object_missing", code: null, status: null },
+      ...(input.save ? { refusal: input.save.refusal } : {}),
     },
     preservationOperationIds: [], freshAttemptRunId: null,
   };
@@ -99,7 +102,8 @@ async function seedGitObjectMissingHold(sql: SqlClient, input: {
     schema: "paperclip.workspace-recovery.v1", runId, status: "blocked", stage: "restoring_files",
     attempt: 6, requestIds: [], retryable: true,
   };
-  const nextAction = "Saving the agent's files stopped because a Git object is missing from a repository in the workspace.";
+  const nextAction = input.save?.nextAction
+    ?? "Saving the agent's files stopped because a Git object is missing from a repository in the workspace.";
   await sql`
     insert into issue_recovery_actions (
       id, company_id, source_issue_id, kind, status, owner_type, cause, fingerprint, evidence,
@@ -128,7 +132,7 @@ test("a missing-Git-object hold keeps Retry visible and pressing it records a ta
     const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, {
       data: { title: "Recover the refused workspace save", description: "Continue the saved work.", status: "todo", assigneeAgentId: agent.id },
     }));
-    const seeded = await seedGitObjectMissingHold(sql, {
+    const seeded = await seedGitRepositoryHold(sql, {
       companyId: f.company.id, issueId: task.id, agentId: agent.id,
     });
 
@@ -153,6 +157,39 @@ test("a missing-Git-object hold keeps Retry visible and pressing it records a ta
     }).toBeGreaterThan(0);
     const rows = await receipts();
     expect(rows, `Retry receipt for run ${seeded.runId}`).toHaveLength(1);
+  } finally {
+    await sql.end();
+    await f.restore();
+  }
+});
+
+// The person has to know which repository it is: the task's folder can hold several.
+for (const { name, save, says } of [
+  { name: "a repository that lost an object", says: "a Git object is missing from the Git repository at work/repository",
+    save: { label: "git_object_missing", refusal: "remote_workspace_archive_git_object_missing: repo=work/repository",
+      nextAction: "Saving the agent's files stopped because a Git object is missing from the Git repository at work/repository." } },
+  { name: "a repository that Git cannot read", says: "Git cannot read the Git repository at work/repository",
+    save: { label: "git_repository_unreadable", refusal: "remote_workspace_archive_git_repository_unreadable: repo=work/repository",
+      nextAction: "Saving the agent's files stopped because Git cannot read the Git repository at work/repository." } },
+  { name: "a repository whose path is not shown", says: "Git cannot read the workspace's Git repository #2 of 3, whose path is not shown",
+    save: { label: "git_repository_unreadable", refusal: "remote_workspace_archive_invalid_git_repository: repo=#2 of 3",
+      nextAction: "Saving the agent's files stopped because Git cannot read the workspace's Git repository #2 of 3, whose path is not shown." } },
+]) test(`the task's page names ${name} and offers Retry`, async ({ page, request }) => {
+  const f = await setup(request, { agentCount: 1 });
+  const sql = createSql();
+  try {
+    const agent = f.agents[0]!;
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, {
+      data: { title: "Recover the refused workspace save", description: "Continue the saved work.", status: "todo", assigneeAgentId: agent.id },
+    }));
+    await seedGitRepositoryHold(sql, { companyId: f.company.id, issueId: task.id, agentId: agent.id, save });
+
+    await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+    const status = page.getByRole("status", { name: "Task status" });
+    await expect(status).toContainText(says, { timeout: 45_000 });
+    await expect(status).not.toContainText("remote_workspace_archive");
+    await expect(page.getByTestId("task-execution-retry")).toBeEnabled();
+    await test.info().attach("page", { body: await page.screenshot(), contentType: "image/png" });
   } finally {
     await sql.end();
     await f.restore();

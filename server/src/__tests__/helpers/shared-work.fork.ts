@@ -9,8 +9,9 @@ import type { heartbeatService } from "../../services/heartbeat.js";
 import { registerNativeCommandTopics } from "../../services/native-runtime/native-command-delivery.js";
 import { createRunStartHandover, registerRunStartHandover } from "../../services/run-start-handover.js";
 
-/** Returns once this server may start runs. While `takesWork` says no, it leaves them to the others. */
-export async function shareWork(db: Db, databaseUrl: string, heartbeat: ReturnType<typeof heartbeatService>, takesWork = () => true) {
+/** Returns once this server may start runs. While `takesWork` says no, it leaves them to the others. `more`: what else it registers. */
+export async function shareWork(db: Db, databaseUrl: string, heartbeat: ReturnType<typeof heartbeatService>, takesWork = () => true,
+  more?: (work: ReturnType<typeof createDeliveryWorkCoordinator>) => Promise<unknown>) {
   const work = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: takesWork, onError: () => undefined });
   await provisionProcessWorkClaims(db);
   registerControllerInstanceDb(db);
@@ -18,6 +19,7 @@ export async function shareWork(db: Db, databaseUrl: string, heartbeat: ReturnTy
     ...[DELIVERY_QUEUES.queuedRunDispatch, DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.nativeResultCommit]
       .map(topic => registerCrossProcessWorkTopic(db, topic, { roles: ["controller"] })), await startCrossProcessWork(db, databaseUrl, takesWork)];
   await registerControllerInstanceLeaseWork(db, work, { onLost: () => undefined }).ready;
+  await more?.(work);
   const starts = createRunStartHandover({ db, coordinator: work, crossProcessWork: true, canDispatch: takesWork });
   registerRunStartHandover(starts);
   ends.push(() => registerRunStartHandover(null), () => starts.stop());

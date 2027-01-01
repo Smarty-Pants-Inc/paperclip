@@ -1,10 +1,11 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest, nativeExecutionHasStopped } from "../acknowledged-native-stop.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./provider-event-types.fork.js";
 import type { DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { runnerdStateSuspendedBeforeTurn } from "./native-bootstrap-proof.js";
+import { claimedOnlyForRetry } from "./same-run-resume-disposition.js";
 
 export { PROVIDER_WORK_EVENT_TYPES };
 
@@ -116,13 +117,13 @@ export async function stoppedFollowerDidNoProviderWork(db: Pick<Db, "select">, i
  * first turn only after it commits `firstTurnDispatchCommitted` while no startup cancellation is recorded, and a
  * startup Stop is recorded only before that commit. It has no provider-session or turn event and no result, its
  * checkpoint names it without a turn, and no Runner work command of it is known: its journal holds none, or it
- * has no journal and no executor ever claimed it. A remote Runner's controller writes each command to the journal
+ * has no journal and no executor ever claimed it (the server's own retry may have). A remote Runner's controller writes each command to the journal
  * before it sends it; a local Runner keeps no journal, and the executor starts or attaches a Runner only after its
  * claim. Or the executor itself recorded that this Stop ended the provider's start before there was a session (`providerStartEndedByStop`):
  * then the commands known are the start's own. Any missing or contrary evidence, or a failed read, answers false: today's handling stays.
  */
 export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">, input: {
-  companyId: string; runId: string; userId: string; commentId: string;
+  companyId: string; runId: string; userId: string; commentId: string; waitingWakeId?: string;
 }): Promise<boolean> {
   try {
     const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
@@ -132,7 +133,21 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
     const result = object(run.resultJson), startup = result.startupCancellation;
     if (object(result.nativeCancellation).dispatched !== false || !startup || typeof startup !== "object" || Array.isArray(startup)
       || result.firstTurnDispatchCommitted === true) return false;
-    if (result.cancelledByActorType !== "user" || result.cancelledByUserId !== input.userId) return false;
+    if (result.cancelledByActorType !== "user") return false;
+    if (result.cancelledByUserId !== input.userId) {
+      // A board comment already queued for this opening should get ordinary
+      // session matching. A different writer arriving after Stop still starts fresh.
+      const at = object(result.personStop).requestedAt;
+      if (typeof at !== "string" || !input.waitingWakeId) return false;
+      const [waiting] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .innerJoin(issueComments, and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, run.nativeIssueId),
+          eq(issueComments.id, input.commentId), sql`${issueComments.createdAt} < ${at}::timestamptz`))
+        .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.waitingWakeId),
+          eq(agentWakeupRequests.requestedByActorType, "user"),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${run.nativeIssueId}
+            and ${agentWakeupRequests.payload}->>'commentId' = ${input.commentId}`));
+      if (!waiting) return false;
+    }
     const [comment] = await db.select({ authorType: issueComments.authorType, authorUserId: issueComments.authorUserId })
       .from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, run.nativeIssueId),
         eq(issueComments.id, input.commentId), isNull(issueComments.deletedAt))).limit(1);
@@ -142,10 +157,11 @@ export async function personStartupStopDidNoProviderWork(db: Pick<Db, "select">,
     // The loader refuses an incomplete journal.
     const journal = await loadNativeRunnerCheckpoint(db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id });
     if (journal) return journal.workCommandIds.length === 0;
-    const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, bootId: nativeRunFinalizations.controllerBootId })
+    const [coordinator] = await db.select({ attempt: nativeRunFinalizations.attempt, controllerBootId: nativeRunFinalizations.controllerBootId,
+      controllerGeneration: nativeRunFinalizations.controllerGeneration, recoveryHistory: nativeRunFinalizations.recoveryHistory })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId),
         eq(nativeRunFinalizations.runId, run.id))).limit(1);
-    if (coordinator?.attempt === 0 && coordinator.bootId == null) return true;
+    if (coordinator?.attempt === 0 && (coordinator.controllerBootId == null || claimedOnlyForRetry(coordinator))) return true;
     // Fork: the start was claimed, and the Stop came before any Runner of it was heard from. One that was asked for may still come up, so its
     // sandbox has to be on record as stopped. The next start looks into it before it opens anything there. It also waits for the server that ran
     // this one to let go of it, so a run that is still held is no reason against it here, just as it is none above when there is a journal.

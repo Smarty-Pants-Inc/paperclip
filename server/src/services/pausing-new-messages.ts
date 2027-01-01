@@ -38,8 +38,11 @@ const taskAssignedToAgentSql = sql`exists (select 1 from issues saved_issue wher
   and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
   and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`;
 
+/** A pause may save a person's message only for the task's current assignee. */
+export const assignedPersonMessageSql = sql`(${taskAssignedToAgentSql} and ${carriesPersonMessageSql})`;
+
 /** Kept by a pause's own stop: a person's message on a task assigned to the agent, that arrived after the Pause began. */
-export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and ${taskAssignedToAgentSql} and ${carriesPersonMessageSql})`;
+export const keptWhilePausingSql = sql`(${arrivedWhilePausingSql} and ${assignedPersonMessageSql})`;
 
 /**
  * In the pause's stop transaction, a kept person's message becomes the saved message a paused agent's

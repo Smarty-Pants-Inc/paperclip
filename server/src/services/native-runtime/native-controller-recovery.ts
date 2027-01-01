@@ -19,6 +19,7 @@ import { nativeSha256 } from "./canonical.js";
 import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBootstrap, NATIVE_PROVIDER_PROCESS_CRASHED, nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { workedAfter } from "./native-run-order.fork.js";
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { selectFinishedTurnAwaitingEvidence } from "./finished-turn-awaiting-evidence.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
@@ -28,6 +29,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
 import { savedFallenStart } from "./fallen-start.fork.js";
+import { readLastSavedTurnPin } from "./last-saved-turn-pin.fork.js";
 import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { onlyStatusUnsettled } from "./unsettled-status.fork.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
@@ -300,6 +302,7 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId: coordinator.issueId });
   // Its own claimed wake ends with it, as a run's end settles it.
   await settleNativeTerminalWake(tx as unknown as Db, ended);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
   await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
@@ -562,7 +565,12 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     throw new NativeControllerRecoveryWaitingError(owner.leaseExpiresAt);
   }
   // Fork: a good turn whose task's status could not be settled binds this read as a committed one does.
-  if (owner.leaseOwner || (owner.phase !== "committed" && !stoppedWithoutResult && !await onlyStatusUnsettled(db, owner))) {
+  // A finished turn can bind this read while its task still needs evidence. The Runner must
+  // still prove suspension for this run; this does not authorize adoption of a live Runner.
+  const needsProof = owner.phase !== "committed" && !stoppedWithoutResult && !await onlyStatusUnsettled(db, owner);
+  const [finished] = needsProof && owner.leaseOwner === null && owner.resultId
+    ? await selectFinishedTurnAwaitingEvidence(db, input, owner.resultId, "read_sandbox") : [];
+  if (owner.leaseOwner || (needsProof && (!finished || finished.recoveryState !== null))) {
     warnRetainedSandboxBindingRefusal(owner.leaseOwner ? "c9 lease_owner_set" : "c9 phase_not_committed", input.runId, owner, leases);
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
@@ -576,6 +584,8 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
  * reads evidence; it grants neither command nor acknowledgement authority. */
 export async function resolveNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; normalizedSessionId: string; currentRunId: string;
+  /** Fork: the run whose files this server holds for the session, if it asks for a start of its own folder. */
+  folderRunId?: string;
 }): Promise<NativeControllerRecoveryOutcome> {
   if (!isNativeSessionId(input.normalizedSessionId)) return { kind: "missing_evidence", reason: "session_binding" };
   const [current] = await db.select({ createdAt: heartbeatRuns.createdAt, processPid: heartbeatRuns.processPid,
@@ -638,7 +648,9 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     || metadata.checkpoint.runnerInstanceId !== source.runnerInstanceId) {
     return { kind: "missing_evidence", reason: "snapshot_digest_or_checkpoint_binding" };
   }
-  const fallen = await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
+  // Fork: a second try that opens exactly the good turn's save goes on from that turn's own journal.
+  const back = await readLastSavedTurnPin(db, { companyId: input.companyId, runId: input.currentRunId });
+  const fallen = back?.retry?.manifestSha256 ? null : await savedFallenStart(db, { ...input, goodRunId: source.id, runnerInstanceId: source.runnerInstanceId });
   if (fallen) return { kind: "suspended_model_follower", checkpoint: fallen, snapshot: snapshot as unknown as PersistedNativeSession, metadata };
   let checkpoint: DurablePrpCheckpoint | null;
   try {

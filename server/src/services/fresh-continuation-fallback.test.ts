@@ -672,7 +672,8 @@ suite("fresh-continuation fallback", () => {
       contextSnapshot: { issueId: f.issueId, taskId: f.issueId, recoveryActionId: f.actionId, previousRunId: f.runId, retryOfRunId: f.runId,
         forceFreshSession: true, wakeReason: "issue_recovery_action_restored", source: "execution.reconciled",
         freshContinuationIsolation: f.actionId } });
-    await heartbeatService(db).cancelRun(admitted!.id);
+    // The server would go on by itself after its own cancel, and the Retry would then be out of date.
+    await heartbeatService(db).cancelRun(admitted!.id, undefined, { suppressImmediateRecovery: true });
     const retry = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: userId, observedRunId: admitted!.id, idempotencyKey: randomUUID() });
     expect(retry).toMatchObject({ accepted: true });
     await deliver();
