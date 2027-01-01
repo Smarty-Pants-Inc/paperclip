@@ -430,6 +430,9 @@ jobs:
           done
           if (( ${#tests[@]} > 0 )); then node "$CI_NODE_TEST" "${tests[@]}"; fi
 
+      - name: Test the check for new test files
+        run: node "$CI_NODE_TEST" ./scripts/ci/fork-test-layout.integration.test.mjs
+
       - name: Test the count of own reds
         run: node "$CI_NODE_TEST" ./scripts/ci/ci-count.integration.test.mjs
 
