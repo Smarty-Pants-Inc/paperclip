@@ -95,10 +95,10 @@ function countServer(jobs, didRun, skipped, changed, verdict, pr, off, full) {
   if (!lines.length) {
     if (announced || (pr && !whole)) verdict.unread.push('Missing server test inventory');
     if (full) {
-      const finished = new Set(jobs.filter(job => job.conclusion === 'success' || job.conclusion === 'failure')
-        .map(job => job.name.replace(/^suite \/ /, '')));
+      // The job loop already reports cancelled and unfinished jobs. Only absent or skipped lanes are silent.
+      const present = new Set(jobs.filter(job => job.conclusion !== 'skipped').map(job => job.name.replace(/^suite \/ /, '')));
       try {
-        for (const lane of fullServerLanes()) if (!finished.has(lane)) verdict.unread.push(`${lane}: no finished job`);
+        for (const lane of fullServerLanes()) if (!present.has(lane)) verdict.unread.push(`${lane}: no finished job`);
       } catch (error) {
         verdict.unread.push(`Unreadable full server plan: ${error.message}`);
       }

@@ -231,6 +231,10 @@ test('a full run needs every hosted server and Runner lane, even if a workflow r
   const skipped = run([...whole, ...jobs], {}, files);
   assert.equal(skipped.state, 'pending');
   assert.ok(skipped.unread.some(reason => reason.includes('18/18')));
+  last.conclusion = 'cancelled';
+  const cancelled = run([...whole, ...jobs], {}, files);
+  assert.equal(cancelled.state, 'pending');
+  assert.deepEqual(cancelled.unread, [last.name + ': cancelled']);
   assert.equal(run([own, shard, ...fullLanes.slice(1)]).state, 'pending');
 });
 
