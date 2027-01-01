@@ -612,7 +612,8 @@ describe("task tools accept short task numbers", () => {
     };
     const missing = await answerTo(randomUUID());
     if (field === "blockedByTaskIds") expect(missing).toMatchObject({ status: 422 });
-    for (const ref of [s.targetId, s.targetIdentifier.toLowerCase(), "ABSENT-987654"]) {
+    const spellings = field === "blockedByTaskIds" ? [s.targetId.replaceAll("-", ""), `{${s.targetId}}`] : [];
+    for (const ref of [s.targetId, s.targetIdentifier.toLowerCase(), "ABSENT-987654", ...spellings]) {
       const answer = await answerTo(ref);
       expect(answer).toEqual(missing);
       expect(JSON.stringify(answer)).not.toContain(s.targetId);
@@ -625,6 +626,23 @@ describe("task tools accept short task numbers", () => {
     expect(await taskRows()).toEqual(before);
     expect((await s.docs.getIssueDocumentByKey(s.targetId, "notes"))?.latestRevisionId).toBe(s.targetRevisionId);
     expect(await server.db.select().from(issueComments).where(eq(issueComments.issueId, s.targetId))).toHaveLength(0);
+  }, 30_000);
+
+  it.each(["hyphenless", "braced", "uppercase"])("create_task and set_dependencies take a %s UUID", async (spelling) => {
+    const s = await setupTasks(spelling.toUpperCase());
+    const ref = spelling === "hyphenless" ? s.siblingId.replaceAll("-", "")
+      : spelling === "braced" ? `{${s.siblingId}}` : s.siblingId.toUpperCase();
+    const execute = (tool: string, args: Record<string, unknown>) => s.authority.execute({
+      tool, callId: randomUUID(), arguments: { idempotencyKey: randomUUID(), blockedByTaskIds: [ref], ...args },
+    });
+    const created = await execute("create_task", { title: "Child", parentTaskId: ref }) as { task: { id: string; parentId: string } };
+    expect(created.task.parentId).toBe(s.siblingId);
+    await execute("set_dependencies", {});
+    for (const id of [created.task.id, s.fixture.issueId]) {
+      await expect(issueService(server.db).getRelationSummaries(id)).resolves.toMatchObject({
+        blockedBy: [expect.objectContaining({ id: s.siblingId })],
+      });
+    }
   }, 30_000);
 
   it("a repeated or recovered call reads its blockers again", async () => {
