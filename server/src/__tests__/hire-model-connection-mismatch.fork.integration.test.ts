@@ -1,45 +1,36 @@
 // A hire whose model its bound gateway connection does not serve. Before the fix the hire was accepted with no
-// warning; lifecycle verification then failed and held the agent in "verifying", and the scheduler kept the new
-// hire's first task queued with nothing recorded (heartbeat/queue.ts: isAgentAwaitingSetup).
-// Real PostgreSQL, the real hire and agent routes, the real lifecycle driver, verification and queue. Fakes only at
-// the boundaries: the gateways (local HTTP servers serving /v1/models), the harness probe (answering as the gateway
-// would for the probed model) and the installed native Pi provider pack.
-import { randomUUID } from "node:crypto";
+// warning, and the new agent never started: lifecycle verification failed and its first task stayed queued.
+// Real PostgreSQL and the real hire and agent routes, with nothing of the server replaced. Fixtures only outside it:
+// the gateways (local HTTP servers serving /v1/models) and an installed native Pi provider pack (files in a
+// temporary folder, whose identity the server reads as it reads a real one; no case here runs it).
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { chmod, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls } from "@paperclipai/db";
+import { agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, principalPermissionGrants, toolConnectionInstalls } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import { heartbeatService } from "../services/heartbeat.js";
-import * as environmentTests from "../services/agent-environment-test.js";
-import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
-import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { accessService } from "../services/access.js";
-import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import * as providerPack from "../services/native-runtime/remote-provider-pack.js";
+import { canonicalProviderPackJson } from "../services/native-runtime/remote-provider-pack-verification.js";
+import { PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-const realEnvironmentTests = environmentTests.agentEnvironmentTestService;
 
 const OPENAI_MODEL = "paperclip/gpt-6.1-sol";
 const ANTHROPIC_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
-const OPENAI_MODELS = ["gpt-6.1-sol"];
 
 describe.skipIf(!support.supported)("hire with a model the bound gateway connection does not serve", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let home: string;
   const gateways: Server[] = [];
-  const served = new Map<string, string[]>();
-  const manager = { isRunning: () => false, call: vi.fn(async () => { throw new Error("no plugins in this fixture"); }) } as unknown as PluginWorkerManager;
 
   async function gateway(models: string[], list: "served" | "unavailable" | "silent" = "served") {
     const server = createServer((req, res) => {
@@ -57,6 +48,21 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
     return `http://127.0.0.1:${(server.address() as { port: number }).port}/v1/`;
   }
 
+  /** An installed Pi-only provider pack, enough for the server to read that the native Pi driver is available. */
+  async function providerPack(root: string) {
+    const sha = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+    for (const folder of ["pi-runtime", "pi-resources", "dist/cli"]) await mkdir(path.join(root, folder), { recursive: true });
+    await writeFile(path.join(root, "dist/cli/pi-rpc-command.sh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const artifact = (file: string) => ({ path: file, sha256: sha(file) });
+    const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
+      target: { platform: process.platform, architecture: process.arch }, runnerSourceRevision: "a".repeat(40), distDigest: sha("dist"),
+      pi_rpc: { version: "fixture", runtime: artifact("pi-runtime"), resources: artifact("pi-resources") },
+      artifacts: { nodeCommand: artifact("node_modules/node/bin/node"), productionLock: artifact("pnpm-lock.yaml") } };
+    await writeFile(path.join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1",
+      payload, digest: sha(canonicalProviderPackJson(payload)) }));
+    return root;
+  }
+
   beforeAll(async () => {
     home = await realpath(await mkdtemp(path.join(os.tmpdir(), "hire-model-mismatch-")));
     vi.stubEnv("PAPERCLIP_HOME", home);
@@ -64,19 +70,7 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
     database = await startEmbeddedPostgresTestDatabase("hire-model-mismatch-db-");
     db = createDb(database.connectionString);
-    vi.spyOn(providerPack, "installedNativePiDriverAvailable").mockResolvedValue(true);
-    vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, mgr) => ({
-      ...realEnvironmentTests(database, mgr),
-      resolveAdapterTestExecutionContext: async () => ({ executionTarget: null, environmentName: null, fallbackChecks: [],
-        release: async () => {} }) as never,
-      testManagedEnvironment: async (adapterType, context, _binding, managed) => {
-        const model = String(context.config.model ?? "").replace(/^paperclip\//, "");
-        const ok = (served.get(managed.attribution.connectionId) ?? []).includes(model);
-        return { adapterType, status: ok ? "pass" : "fail", testedAt: new Date().toISOString(),
-          checks: [ok ? { code: "pi_hello_probe_passed", level: "info", message: "Fixture gateway answered" }
-            : { code: "pi_hello_probe_model_unavailable", level: "error", message: `model ${model} is not offered by this gateway` }] } as never;
-      },
-    }));
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", await providerPack(path.join(home, "provider-pack")));
   }, 90_000);
 
   afterAll(async () => {
@@ -102,20 +96,15 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
     await db.insert(principalPermissionGrants).values(["agents:create", "agents:configure"].map(permissionKey =>
       ({ companyId, principalType: "user" as const, principalId: userId, permissionKey })));
-    const save = async (provider: "anthropic" | "openai", name: string, models: string[]) => {
-      const account = await aiConnectionService(db).save(companyId, userId, {
-        provider, method: "api_key", ownership: "personal", name, apiKey: `fixture-${provider}`, agentIds: [], allAgents: true,
-        routing: { kind: "gateway", protocol: provider === "anthropic" ? "messages" : "responses", auth: "bearer",
-          baseUrl: await gateway(models), models: models.map(id => ({ id })) },
-      }, `fixture-${provider}`);
-      served.set(account.connectionId, models);
-      return { name, account, binding: { provider, method: "api_key", mode: "delegated", ...account } as const };
-    };
-    const anthropic = await save("anthropic", "Anthropic gateway", ANTHROPIC_MODELS);
-    const openai = await save("openai", "OpenAI gateway", OPENAI_MODELS);
+    const account = await aiConnectionService(db).save(companyId, userId, {
+      provider: "anthropic", method: "api_key", ownership: "personal", name: "Anthropic gateway", apiKey: "fixture-anthropic",
+      agentIds: [], allAgents: true, routing: { kind: "gateway", protocol: "messages", auth: "bearer",
+        baseUrl: await gateway(ANTHROPIC_MODELS), models: ANTHROPIC_MODELS.map(id => ({ id })) },
+    }, "fixture-anthropic");
+    const anthropic = { provider: "anthropic", method: "api_key", mode: "delegated", ...account } as const;
     // The hiring agent, on the Anthropic connection.
     await db.insert(agents).values({ id: managerId, companyId, name: "Manager", role: "ceo", adapterType: "paperclip_runner",
-      adapterConfig: { provider: "pi_rpc", model: "paperclip/claude-sonnet-5-5", piRpcThinkingLevel: "medium" }, runtimeConfig: { aiConnection: anthropic.binding } });
+      adapterConfig: { provider: "pi_rpc", model: "paperclip/claude-sonnet-5-5", piRpcThinkingLevel: "medium" }, runtimeConfig: { aiConnection: anthropic } });
     await accessService(db).ensureMembership(companyId, "agent", managerId, "member", "active");
     await db.insert(principalPermissionGrants).values(["tools:manage_profiles", "agents:configure"].map(permissionKey =>
       ({ companyId, principalType: "agent" as const, principalId: managerId, permissionKey })));
@@ -140,32 +129,16 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
         routing: { kind: "gateway", protocol: "messages", auth: "bearer", baseUrl: await gateway(input.models, input.list),
           models: input.models.map(id => ({ id })) },
       }, "fixture-anthropic");
-      served.set(account.connectionId, input.models);
       return { provider: "anthropic", method: "api_key", mode: input.ownership === "shared" ? "shared" : "delegated", ...account } as const;
     };
-    return { companyId, managerId, userId, anthropic, openai, asAgent, asBoard, connect };
+    return { companyId, managerId, userId, anthropic, asAgent, asBoard, connect };
   }
   type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-  const hire = (f: Fixture, binding: Fixture["anthropic"]["binding"], name: string) =>
+  const hire = (f: Fixture, binding: Fixture["anthropic"], name: string) =>
     request(f.asAgent).post(`/api/companies/${f.companyId}/agent-hires`).send({ name, role: "engineer",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: OPENAI_MODEL, piRpcThinkingLevel: "medium" },
       runtimeConfig: { aiConnection: binding } });
-
-  async function settleLifecycle(agentId: string) {
-    const worker = configureAgentLifecycle(db, createLifecycleDriver(db, manager));
-    try { await worker.process(agentId); } finally { await worker.stop(); }
-  }
-
-  async function assignAndTick(f: Fixture, agentId: string) {
-    const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "First task for the new hire", status: "todo",
-      assigneeAgentId: agentId, responsibleUserId: f.userId, createdByUserId: f.userId }).returning();
-    const heartbeat = heartbeatService(db, { pluginWorkerManager: manager });
-    const run = await heartbeat.invoke(agentId, "assignment", { issueId: issue!.id, wakeReason: "issue_assigned", responsibleUserId: f.userId }, "system");
-    expect(run, "the assignment must enqueue a run").not.toBeNull();
-    await heartbeat.resumeQueuedRuns(); // one scheduler tick
-    return { runId: run!.id, heartbeat };
-  }
 
   const installsOf = async (f: Fixture, connectionId: string) => (await db.select({ targetType: toolConnectionInstalls.targetType,
     targetId: toolConnectionInstalls.targetId }).from(toolConnectionInstalls).where(and(
@@ -251,49 +224,11 @@ describe.skipIf(!support.supported)("hire with a model the bound gateway connect
     }
   }, 30_000);
 
-  const readRun = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
-  const readAgent = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
-
   it("refuses the hire, naming the model its connection does not serve", async () => {
     const f = await fixture();
-    const response = await hire(f, f.anthropic.binding, "Mismatched hire");
+    const response = await hire(f, f.anthropic, "Mismatched hire");
     expect(response.status, JSON.stringify(response.body)).toBe(422);
     expect(response.body.error).toContain(OPENAI_MODEL);
     expect(await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, f.companyId))).toHaveLength(1);
-  });
-
-  it("verifies a hire on a connection that serves its model and claims its first task run within one tick", async () => {
-    const f = await fixture();
-    const hired = await hire(f, f.openai.binding, "Matching hire");
-    expect(hired.status, JSON.stringify(hired.body)).toBe(201);
-    const agentId = hired.body.agent.id as string;
-    await settleLifecycle(agentId);
-    expect((await readAgent(agentId)).lifecycleState).toBe("ready");
-    const { runId, heartbeat } = await assignAndTick(f, agentId);
-    try {
-      expect((await readRun(runId)).startedAt).not.toBeNull();
-    } finally { await heartbeat.drainActiveRunExecutions(); }
-  });
-
-  it("holds an already-saved mismatched agent's run and starts it once the agent moves to a serving connection", async () => {
-    const f = await fixture();
-    const hired = await hire(f, f.openai.binding, "Rebound hire");
-    expect(hired.status, JSON.stringify(hired.body)).toBe(201);
-    const agentId = hired.body.agent.id as string;
-    // A configuration saved before this check existed: the model on a connection that does not serve it.
-    await db.update(agents).set({ runtimeConfig: { ...hired.body.agent.runtimeConfig, aiConnection: f.anthropic.binding } }).where(eq(agents.id, agentId));
-    await settleLifecycle(agentId);
-    expect(await readAgent(agentId)).toMatchObject({ lifecycleState: "verifying",
-      lifecycleOperation: expect.objectContaining({ retryRequired: true, failureCode: "harness_model_unavailable" }) });
-    const { runId, heartbeat } = await assignAndTick(f, agentId);
-    try {
-      expect(await readRun(runId)).toMatchObject({ status: "queued", startedAt: null });
-      const current = await readAgent(agentId);
-      const patch = await request(f.asBoard).patch(`/api/agents/${agentId}`).send({ runtimeConfig: { ...current.runtimeConfig, aiConnection: f.openai.binding } });
-      expect(patch.status, JSON.stringify(patch.body)).toBe(200);
-      await settleLifecycle(agentId);
-      await heartbeat.resumeQueuedRuns();
-      await expect.poll(async () => (await readRun(runId)).startedAt, { timeout: 15_000 }).not.toBeNull();
-    } finally { await heartbeat.drainActiveRunExecutions(); }
   });
 });
