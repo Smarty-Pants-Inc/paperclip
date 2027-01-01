@@ -113,7 +113,7 @@ export function plainTextLinks(text: string): Array<{ text: string; url?: string
       const end = url.at(-1)!;
       if (/[.,;:!?]/.test(end)) url = url.slice(0, -1);
       else if (end === ")" && (url.match(/\(/g)?.length ?? 0) < (url.match(/\)/g)?.length ?? 0)) url = url.slice(0, -1);
-      else if (end === "]" && !url.includes("[")) url = url.slice(0, -1);
+      else if (end === "]" && (url.match(/\[/g)?.length ?? 0) < (url.match(/\]/g)?.length ?? 0)) url = url.slice(0, -1);
       else break;
     }
     const start = match.index ?? 0;
