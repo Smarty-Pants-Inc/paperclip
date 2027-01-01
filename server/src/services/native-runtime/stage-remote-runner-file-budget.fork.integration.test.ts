@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, truncate, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { environmentLeases, environments, plugins } from "@paperclipai/db";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { resolveEnvironmentExecutionTarget } from "../environment-execution-target.js";
@@ -34,7 +34,7 @@ describeEmbeddedPostgres("Runner file transfers through the sandbox worker", () 
     await manager.startWorker(pluginId, {
       entrypointPath: join(import.meta.dirname, "../../__tests__/fixtures", worker), manifest, config: {},
       execArgv: ["--import", import.meta.resolve("tsx")],
-      instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1,
+      instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {},
     });
     await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: provider,
       version: manifest.version, apiVersion: 1, categories: manifest.categories, status: "ready", manifestJson: manifest });
@@ -55,7 +55,7 @@ describeEmbeddedPostgres("Runner file transfers through the sandbox worker", () 
       companyId, heartbeatRunId: run.runId, providerLeaseId: randomUUID(),
       metadata: { ...config, sandboxProviderPlugin: true, provider, remoteCwd, pluginId: sync ? pluginId : randomUUID() } }).returning();
     const target = await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "codex_local",
-      environment: environment!, leaseId: lease!.id, leaseMetadata: lease!.metadata, lease: lease!,
+      environment: environment!, leaseId: lease!.id, leaseMetadata: lease!.metadata, lease: lease as EnvironmentLease,
       environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: manager }) });
     if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner)
       throw new Error("Expected a sandbox execution target");
