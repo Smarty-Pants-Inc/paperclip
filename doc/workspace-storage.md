@@ -751,12 +751,10 @@ too, and where this server's own cleanup is on: more is kept than before, never 
 still has the task's folder is then the only place with all its files, so the server
 stops it and doesn't remove it. No start uses it by itself.
 
-**In this build the task then waits,** as after every start that couldn't open its save. The
-folder stays bound to the start that failed, so a message is kept and tried again, but it
-doesn't get through, also when the base is back. A person's Retry takes a new, empty folder.
-The conversation doesn't go on there, and the old folder's record and saves stay as they were.
-So turn `on` only where a Retry stays in the task's own folder. `beside` isn't affected: no
-start needs a delta.
+**The task stays in its own folder.** A message and a person's Retry try the same save again
+and stop by the same name while the base is missing. No agent begins in an empty folder. Once
+the store has the base again, the next message or Retry goes on with all the files. `beside`
+isn't affected: no start needs a delta.
 
 **`beside` is for a trial.** Every save is whole, written as without the setting, and
 counts. The delta of the same moment is laid beside it. Nothing about it can fail the

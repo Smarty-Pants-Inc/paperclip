@@ -1,5 +1,5 @@
 // Fork: a task whose last save needs a base. When the store has lost that, a start stops by name and keeps everything, and so does whatever comes after it: a message,
-// the server's own periodic work and the end of the task. A person's Retry takes a new folder in this build, and the old one stays as it is. Real queue, worker, PostgreSQL, store client, executor, Runner and Git.
+// Retry, the server's own periodic work and the end of the task. Once the base is back, the task goes on in its own folder. Real queue, worker, PostgreSQL, store client, executor, Runner and Git.
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -108,25 +108,27 @@ describeEmbeddedPostgres("a task whose last save needs a base that the store has
     expect(await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.issueId))).toEqual([expect.objectContaining({ cause: "stranded_assigned_issue", status: "active" })]);
   }
 
-  boxIt("stops by name and stays in its folder, also after a message and the server's own work, and the message waits", async () => {
+  /** The store has the base again, and the newest run has done its turn in the task's own folder, with all its files. */
+  async function expectGoesOn(work: Awaited<ReturnType<typeof smallSaved>>) {
+    const run = (await t.runs()).at(-1)!; expect(run.status, run.error ?? "").toBe("succeeded");
+    expect((await workspace()).id).toBe(work.workspaceId); const root = await folder();
+    expect([(await stat(join(root, "large.bin"))).size, await readFile(join(root, "draft.txt"), "utf8")]).toEqual([2 * 1024 * 1024, "never committed\n"]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }
+
+  boxIt("stops by name and stays in its folder: after a message, Retry and the server's own work, and Retry goes on when the base is back", async () => {
     const work = await smallSaved(); await removeBox(); expect(t.boxes.size).toBe(0);
     await t.say(WORDS); await t.drain(); await expectStopped(work, 4);
-    await serverWorks(3); await expectStopped(work, 4);
-    // In this build the folder stays bound to the start that failed, as after every save that can't be opened. So the next message waits for it.
-    await t.say("And July."); await t.drain(); await serverWorks(2);
-    expect((await t.runs()).at(-1)!).toMatchObject({ status: "scheduled_retry" }); expect((await t.runs()).slice(4, -1).map(run => run.errorCode)).toEqual(Array((await t.runs()).length - 5).fill("workspace_busy"));
-    expect((await workspace()).id).toBe(work.workspaceId); expect(await saved()).toEqual(work.small); expect(await t.turns()).toHaveLength(3);
-    expect(await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.companyId, t.companyId))).toHaveLength(work.saves);
+    expect((await press()).status).toBe(202); await expectStopped(work, 5);
+    await serverWorks(3); await expectStopped(work, 5);
+    await work.back(); expect((await press()).status).toBe(202); await expectGoesOn(work);
   }, 280_000);
 
-  boxIt("keeps the folder's record, its save and its base's row when a person presses Retry", async () => {
+  boxIt("stops the next message by name too, and the one after goes on when the base is back", async () => {
     const work = await smallSaved(); await removeBox(); await t.say(WORDS); await t.drain(); await expectStopped(work, 4);
-    expect((await press()).status).toBe(202);
-    // Where the Retry itself goes on is the same after every save that can't be opened, and not decided here.
-    const [old] = await t.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, work.workspaceId));
-    expect(old!.metadata!.remoteWorkspace).toMatchObject({ snapshotId: work.small.id, dirty: false });
-    expect(await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, work.small.id))).toEqual([work.small]);
+    await t.say("And July."); await t.drain(); await expectStopped(work, 5);
     expect(await t.db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, work.base.id))).toEqual([expect.objectContaining({ status: "superseded", objectKey: work.base.objectKey })]);
+    await work.back(); await t.say("It's repaired."); await t.drain(); await expectGoesOn(work);
   }, 280_000);
 
   boxIt("keeps the old sandbox after such a stop, which has the only whole copy of the folder, also at the end of the task", async () => {
