@@ -1217,14 +1217,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // same, so that the release comes back when that server goes down, and at the end of the wait at the latest. A record that
       // does that already stays as it is. A wait for another run's session has its own limits (heldReleaseRetry).
       const waitEnds = readWarmCloseOwed(lease)?.borrowedCloseBootId ? undefined : waits.get(lease.id);
-      const waited = waitEnds !== undefined && previous !== null && Date.parse(previous.retryAt) <= waitEnds;
+      // After the wait the sandbox is stopped and kept, whatever the release had asked for: nobody knows whether the session was saved, and
+      // a removal would be refused again and again. And once it is to be kept, no later put-off release turns that into a removal.
+      const kept = waitEnds !== undefined || previous?.providerResourceDisposition === "stop_and_retain" && providerResourceDisposition !== "keep_running"
+        ? "stop_and_retain" : providerResourceDisposition ?? null;
+      const waited = waitEnds !== undefined && previous?.providerResourceDisposition === kept && Date.parse(previous.retryAt) <= waitEnds;
       const { attempts, retryAt } = waitEnds === undefined
         ? heldReleaseRetry(lease, previous?.attempts ?? 0, count => nextLeaseReleaseRetryAt(previous, count))
-        : { attempts: previous?.attempts ?? 0, retryAt: new Date(waitEnds).toISOString() };
+        : { attempts: previous?.attempts ?? 0, retryAt: new Date(Math.min(waitEnds, Date.parse(previous?.retryAt ?? "") || waitEnds)).toISOString() };
       const deferral: LeaseReleaseDeferral = { reason, attempts, retryAt: retryWithinWarmCloseHold(retryAt, lease),
         failingSince: previous?.failingSince ?? new Date().toISOString(),
         triggers: nextLeaseReleaseTriggers(previous, input.trigger), attemptedByBootIds: waitEnds === undefined ? nextLeaseReleaseBootIds(previous) : previous?.attemptedByBootIds ?? [],
-        providerResourceDisposition: providerResourceDisposition ?? null };
+        providerResourceDisposition: kept };
       const recorded = await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.orphanActiveLeases,
           JSON.stringify({ companyId: input.companyId, runId: input.runId, leaseId: lease.id }));

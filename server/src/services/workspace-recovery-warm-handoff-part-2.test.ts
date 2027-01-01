@@ -189,7 +189,7 @@ describe("automatic retained workspace recovery", () => {
     async function endedTurn(options: {
       first?: Server | "this"; ranLastBy?: "the first" | "this" | "a third"; third?: Server; heldHere?: boolean; closeHere?: () => Promise<void>;
       status?: "failed" | "cancelled" | "succeeded"; note?: boolean; putOff?: boolean; borrowed?: boolean; endedMsAgo?: number; savedAt?: number;
-      filesSaved?: boolean; result?: boolean;
+      filesSaved?: boolean; result?: boolean; runnerLease?: boolean;
     } = {}) {
       const f = await failedWarmSource(true);
       if (options.heldHere) await holdSessionHere(f, options.closeHere);
@@ -211,6 +211,7 @@ describe("automatic retained workspace recovery", () => {
           ...(options.borrowed ? { borrowedCloseBootId: first } : {}) } } : {}),
         ...(options.putOff ?? note ? { [LEASE_RELEASE_DEFERRAL_KEY]: { reason: "release_skipped", attempts: 1, retryAt: new Date(now + 30_000).toISOString(),
           failingSince: finishedAt.toISOString(), attemptedByBootIds: [ranLast], providerResourceDisposition: "stop_and_retain" } } : {}),
+        ...(options.runnerLease ? { reusableSandboxLease: { adapterType: "paperclip_runner" }, sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: f.providerLeaseId } } : {}),
         ...(stamp ? { nativeHarnessBackup: stamp } : {}) };
       await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null, updatedAt: finishedAt,
         metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination') || ${JSON.stringify(metadata)}::jsonb` }).where(eq(environmentLeases.id, f.lease.id));
@@ -232,8 +233,12 @@ describe("automatic retained workspace recovery", () => {
         looks.length = 0;
         return heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, leaseId: at.leaseId, onDeferredDeadline: next => looks.push(next) });
       };
-      const release = async (disposition: "stop_and_retain" | "destroy" | undefined = "stop_and_retain") => heartbeat.releaseEnvironmentLeasesForRun({
-        runId: at.runId, companyId: f.companyId, agentId: runner.agentId, status: at.status, providerResourceDisposition: disposition });
+      // With nothing said it stops and keeps; an undefined that is passed on really leaves the field out.
+      const release = async (...said: ["stop_and_retain" | "destroy" | undefined] | []) => {
+        const disposition = said.length ? said[0] : "stop_and_retain";
+        return heartbeat.releaseEnvironmentLeasesForRun({ runId: at.runId, companyId: f.companyId, agentId: runner.agentId, status: at.status,
+          ...(disposition ? { providerResourceDisposition: disposition } : {}) });
+      };
       const filesDone = async () => options.filesSaved && db.update(issueRecoveryActions)
         .set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
       const finishTask = async () => {
@@ -781,6 +786,157 @@ describe("automatic retained workspace recovery", () => {
       expect(warmNativeSessionHeldOnSandbox({ environmentId: f.lease.environmentId!, providerLeaseId: f.providerLeaseId })).toBe(false);
       expect(scene.closing).toMatchObject({ status: "active", metadata: {
         [WARM_CLOSE_OWED_KEY]: { borrowedCloseBootId: f.here, borrowedCloseRunId: f.runId }, [ENVIRONMENT_LEASE_CONTROLLER_KEY]: { bootId: note ? takenBy : f.here } } });
+    });
+
+    // Here the servers of the list stay up for hours, unless a case ends one.
+    const staysUp = async (...bootIds: string[]) => {
+      registerControllerInstanceDb(db);
+      for (const bootId of bootIds) await db.update(controllerInstances).set({ leaseExpiresAt: new Date(Date.now() + 7_200_000) }).where(eq(controllerInstances.bootId, bootId));
+    };
+    const goesDown = (bootId: string) => db.update(controllerInstances).set({ stoppedAt: new Date() }).where(eq(controllerInstances.bootId, bootId));
+    const bothSweeps = async (f: Awaited<ReturnType<typeof endedTurn>>) => {
+      await f.sweep();
+      await f.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    };
+
+    describe("17: this server holds the session, and the run's row names another one", () => {
+      const firstCloseFails = async (ranLastBy: "the first" | "a third") => {
+        let closes = 0;
+        const f = await endedTurn({ first: "up", ranLastBy, heldHere: true, note: false, result: false, filesSaved: true, endedMsAgo: WARM_CLOSE_HOLD_MS + 1_000,
+          closeHere: async () => { if (++closes === 1) throw new Error("the sandbox does not answer"); } });
+        await staysUp(f.first, f.ranLast);
+        return { f, closes: () => closes };
+      };
+
+      it.each(["a third", "the first"] as const)("does not stop the sandbox in the same pass in which its first close failed (the row names %s)", async ranLastBy => {
+        const { f } = await firstCloseFails(ranLastBy);
+        await bothSweeps(f);
+        await f.expectLeftAlone();
+        expect((await f.leaseNow()).metadata).not.toHaveProperty("sandboxStopAndRetain");
+        expect(warmNativeSessionHeldOnSandbox({ environmentId: f.lease.environmentId!, providerLeaseId: f.providerLeaseId })).toBe(true);
+      });
+
+      it.each(["a third", "the first"] as const)("closes it at the next try, and stops and keeps the sandbox then (the row names %s)", async ranLastBy => {
+        const { f, closes } = await firstCloseFails(ranLastBy);
+        await bothSweeps(f);
+        expect(closes()).toBe(1);
+        expect((await f.leaseNow()).metadata).toMatchObject({ [WARM_CLOSE_OWED_KEY]: { failedCloses: 1 }, [ENVIRONMENT_LEASE_CONTROLLER_KEY]: { bootId: f.here } });
+        expect(f.looks.length).toBeGreaterThan(0);
+        f.passTime(31_000);
+        await bothSweeps(f);
+        expect(closes()).toBe(2);
+        await f.expectStoppedAndKept();
+      });
+
+      it("the ownership pass leaves the sandbox alone as well, also before any release, and a look at the end of the wait closes and stops", async () => {
+        let closes = 0;
+        const f = await endedTurn({ first: "stopped in good order", ranLastBy: "this", heldHere: true, note: false, result: false, filesSaved: true, closeHere: async () => { closes++; } });
+        registerControllerInstanceDb(db);
+        const report = vi.fn();
+        const pass = workers(coordinator => registerOwnershipReconciliationWork(db, coordinator, () => true, { onReport: report }));
+        await expect.poll(() => report.mock.calls.length, { timeout: 20_000 }).toBeGreaterThan(0);
+        await pass.stop();
+        await bothSweeps(f);
+        expect(f.looks).toEqual([f.now + WARM_CLOSE_HOLD_MS]);
+        await f.expectLeftAlone();
+        expect(closes).toBe(0);
+        f.passTime(WARM_CLOSE_HOLD_MS);
+        await bothSweeps(f);
+        expect(closes).toBe(1);
+        await f.expectStoppedAndKept();
+      });
+    });
+
+    it.each([["a third server that is up", "a third", "up"], ["a third server that is gone", "a third", "stopped in good order"], ["this server", "this", undefined]] as const)(
+      "18: the server whose release marked the sandbox is still closing, and every way here waits for it, the run's row naming %s", async (_name, ranLastBy, third) => {
+      const f = await endedTurn({ first: "up", ranLastBy, third, result: false, filesSaved: true });
+      await staysUp(f.first);
+      await bothSweeps(f);
+      for (const disposition of ["stop_and_retain", "destroy", undefined] as const) await f.release(disposition);
+      await f.finishTask();
+      await bothSweeps(f);
+      await f.expectLeftAlone();
+      f.passTime(WARM_CLOSE_HOLD_MS);
+      await bothSweeps(f);
+      await f.expectStoppedAndKept();
+    });
+
+    // A failed turn of a Runner whose session is in no save: its sandbox can't be removed, only stopped and kept.
+    const unsaved = async () => {
+      const f = await endedTurn({ first: "up", ranLastBy: "a third", note: false, result: false, filesSaved: true, runnerLease: true });
+      await staysUp(f.first, f.ranLast);
+      return f;
+    };
+    const times = <T,>(count: number, value: T): T[] => Array.from({ length: count }, () => value);
+    it.each([["to remove it, eight times, then to stop and keep it", [...times(8, "destroy" as const), "stop_and_retain" as const]],
+      ["nothing in particular, eight times, then to stop and keep it", [...times(8, undefined), "stop_and_retain" as const]],
+      ["to stop and keep it, then to remove it, eight times", ["stop_and_retain" as const, ...times(8, "destroy" as const)]],
+      ["only to remove it", times(8, "destroy" as const)], ["nothing in particular", times(8, undefined)]] as const)(
+      "19: after the wait the sandbox is stopped and kept, once, whatever the releases that waited had asked: %s", async (_name, asked) => {
+      const f = await unsaved();
+      for (const [n, disposition] of asked.entries()) {
+        f.passTime(n * 31_000);
+        await f.release(disposition);
+      }
+      await f.expectLeftAlone();
+      for (const later of [1, 31_000, 95_000, 3_300_000]) {
+        f.passTime(WARM_CLOSE_HOLD_MS + later);
+        await bothSweeps(f);
+        await f.expectStoppedAndKept();
+      }
+    });
+
+    it.each([["earlier", 30_000], ["later", 3_600_000]] as const)("19: a release that waited leaves the %s hour of the two, and takes nothing back that was noted about tries", async (_which, inMs) => {
+      const f = await unsaved();
+      const noted = { reason: "warm_session_busy", attempts: 7, retryAt: new Date(f.now + inMs).toISOString(), failingSince: new Date(f.now).toISOString(),
+        triggers: [], attemptedByBootIds: [f.ranLast, f.here], providerResourceDisposition: "destroy" };
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ [LEASE_RELEASE_DEFERRAL_KEY]: noted })}::jsonb` }).where(eq(environmentLeases.id, f.lease.id));
+      f.passTime(0);
+      await f.release("stop_and_retain");
+      const { [LEASE_RELEASE_DEFERRAL_KEY]: putOff } = (await f.leaseNow()).metadata!;
+      expect(putOff).toMatchObject({ attempts: 7, attemptedByBootIds: [f.ranLast, f.here], failingSince: noted.failingSince, providerResourceDisposition: "stop_and_retain",
+        retryAt: new Date(f.now + Math.min(inMs, WARM_CLOSE_HOLD_MS)).toISOString() });
+    });
+
+    it("19: a release that tries to remove the sandbox after the wait, and can't, does not take back that it is to be stopped and kept", async () => {
+      const f = await unsaved();
+      await f.release();
+      f.passTime(WARM_CLOSE_HOLD_MS);
+      await f.release("destroy");
+      expect((await f.leaseNow()).metadata).toMatchObject({ [LEASE_RELEASE_DEFERRAL_KEY]: { attempts: 1, providerResourceDisposition: "stop_and_retain" } });
+      await f.expectLeftAlone();
+      f.passTime(WARM_CLOSE_HOLD_MS + 31_000);
+      await bothSweeps(f);
+      await f.expectStoppedAndKept();
+    });
+
+    describe("20: the server that had the turn last goes down shortly before the wait is over, and only the sweep had looked", () => {
+      it("the next look leaves a last one for the end of the wait, which stops and keeps the sandbox", async () => {
+        const f = await endedTurn({ first: "up", ranLastBy: "a third", note: false, result: false, filesSaved: true, endedMsAgo: WARM_CLOSE_HOLD_MS - 35_000 });
+        await staysUp(f.first, f.ranLast);
+        f.passTime(0);
+        await f.sweep();
+        expect(f.looks).toEqual([f.now + 30_000]);
+        await goesDown(f.ranLast);
+        f.passTime(30_000);
+        await f.sweep();
+        expect(f.looks).toEqual([f.now + 35_000]);
+        await f.expectLeftAlone();
+        f.passTime(35_000);
+        await bothSweeps(f);
+        await f.expectStoppedAndKept();
+      });
+
+      it("the worker comes back by itself at the end of the wait", async () => {
+        const f = await endedTurn({ first: "up", ranLastBy: "a third", third: "stopped in good order", note: false, result: false, filesSaved: true, endedMsAgo: WARM_CLOSE_HOLD_MS - 5_000 });
+        await staysUp(f.first);
+        const coordinator = workers(() => {});
+        await f.heartbeat.registerResidualRecoveryWork(coordinator, () => true).ready;
+        await f.expectLeftAlone();
+        await expect.poll(async () => (await f.leaseNow()).status, { timeout: 20_000 }).toBe("released");
+        expect(Date.now()).toBeGreaterThanOrEqual(f.now + 5_000);
+        await f.expectStoppedAndKept();
+      });
     });
   });
 

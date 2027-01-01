@@ -1,5 +1,5 @@
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { controllerInstances, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
@@ -243,10 +243,24 @@ async function writeWarmExpiryRecheck(db: Db, lease: typeof environmentLeases.$i
 
 /** Fork: the server that ran the lease's run last, and so holds its session. After a hand-over the lease's stamp can still
  * name the first one (see also recovery-run-ownership.ts). */
-export async function warmSessionServer(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<string | null> {
+async function warmSessionServer(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<string | null> {
   const [native] = lease.heartbeatRunId ? await db.select({ bootId: nativeRunFinalizations.controllerBootId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.runId, lease.heartbeatRunId), eq(nativeRunFinalizations.companyId, lease.companyId))) : [];
   return native?.bootId ?? readEnvironmentLeaseController(lease.metadata)?.bootId ?? null;
+}
+
+/** Fork: every server that can be closing the session. The one whose release marked the lease put its own name there with the mark, and it
+ * only does that for a session it holds, whatever server the run's row names. */
+async function warmClosingServers(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<string[]> {
+  const marked = readWarmCloseOwed(lease) ? readEnvironmentLeaseController(lease.metadata)?.bootId : null;
+  return [...new Set([await warmSessionServer(db, lease), marked])].filter(bootId => bootId != null);
+}
+
+/** Fork: this server itself holds a session in the sandbox. */
+async function warmSessionHeldHere(lease: typeof environmentLeases.$inferSelect, whose: { ownerRunId?: string; exceptRunId?: string } = {}): Promise<boolean> {
+  if (!lease.environmentId || !lease.providerLeaseId) return false;
+  const executor = await import("./native-runtime/native-session-executor.js");
+  return executor.warmNativeSessionHeldOnSandbox({ environmentId: lease.environmentId, providerLeaseId: lease.providerLeaseId, ...whose });
 }
 
 /**
@@ -255,10 +269,10 @@ export async function warmSessionServer(db: Db, lease: typeof environmentLeases.
  */
 async function peerOwesWarmClose(db: Db, lease: typeof environmentLeases.$inferSelect,
   options: { closing?: boolean } = {}): Promise<boolean> {
-  const owner = await warmSessionServer(db, lease);
-  if (!owner || owner === currentControllerBootId()) return false;
+  const peers = (await warmClosingServers(db, lease)).filter(bootId => bootId !== currentControllerBootId());
+  if (peers.length === 0) return false;
   const [peer] = await db.select({ bootId: controllerInstances.bootId }).from(controllerInstances)
-    .where(and(eq(controllerInstances.bootId, owner), isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt),
+    .where(and(inArray(controllerInstances.bootId, peers), isNull(controllerInstances.stoppedAt), isNull(controllerInstances.fencedAt),
       sql`${controllerInstances.leaseExpiresAt} > now()`)).limit(1);
   if (!peer) return false;
   const { warmSessionBackupOwed } = await import("./environment-runtime.js");
@@ -290,25 +304,45 @@ export async function peerWarmCloseHoldEnds(db: Db, lease: typeof environmentLea
     if (waited && !waited.stillUsedBy) return null;
     return owed.borrowedCloseBootId === currentControllerBootId() || await borrowedOwnerDone(db, lease, owed.borrowedCloseBootId) ? null : ends;
   }
-  const executor = await import("./native-runtime/native-session-executor.js");
-  if (lease.environmentId && executor.warmNativeSessionHeldOnSandbox({ environmentId: lease.environmentId,
-    providerLeaseId: lease.providerLeaseId, ownerRunId: lease.heartbeatRunId })) return null;
+  if (await warmSessionHeldHere(lease, { ownerRunId: lease.heartbeatRunId })) return null;
   return await peerOwesWarmClose(db, lease, { closing: true }) ? ends : null;
 }
 
 /**
- * Fork: the wait for the run's own server is over, and that server can't be counted on to come back to the sandbox: it is up and
- * never put its release off, or it went down after a hand-over while the lease still names the first server, which holds nothing.
+ * Fork: a finished run's sandbox isn't taken from a server that can still be closing a session there: another one that is up
+ * (peerWarmCloseHoldEnds), or this one, which holds a session there or marked the lease for its own release. For the same five minutes,
+ * and a Stop cuts short only its own run's close.
  */
-export async function warmCloseOverdue(db: Db, lease: typeof environmentLeases.$inferSelect, now = Date.now()): Promise<boolean> {
-  if (lease.status !== "active" || !lease.heartbeatRunId || readWarmCloseOwed(lease)?.borrowedCloseBootId) return false;
+export async function warmClosePending(db: Db, lease: typeof environmentLeases.$inferSelect, now: number): Promise<boolean> {
+  if (await peerWarmCloseHoldEnds(db, lease, now) !== null) return true;
+  const owed = readWarmCloseOwed(lease), here = currentControllerBootId();
+  const [run] = lease.heartbeatRunId ? await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId))) : [];
+  const since = owed?.since ?? run?.finishedAt, stopped = run?.status === "cancelled";
+  if (!since || new Date(since).getTime() + WARM_CLOSE_HOLD_MS <= now) return false;
+  if (owed?.borrowedCloseBootId) return owed.borrowedCloseBootId === here;
+  if (await warmSessionHeldHere(lease, stopped ? { exceptRunId: lease.heartbeatRunId! } : {})) return true;
+  if (!owed || stopped) return false;
+  // The mark of a server that is gone holds up nobody.
+  const servers = await warmClosingServers(db, lease);
+  return servers.length === 0 || servers.includes(here);
+}
+
+/**
+ * Fork: when to stop a finished run's sandbox although nobody put its release off: at the end of the wait for the run's own server, if
+ * that one can't be counted on to come back. It is up and never released; or a hand-over left the first server's name on the lease, so
+ * that no proof about that one frees the sandbox once the last one goes down; or this server still holds the session.
+ */
+export async function warmCloseOverdueAt(db: Db, lease: typeof environmentLeases.$inferSelect): Promise<number | null> {
+  const owed = readWarmCloseOwed(lease);
+  if (lease.status !== "active" || !lease.heartbeatRunId || owed?.borrowedCloseBootId) return null;
   const [run] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
-  const since = readWarmCloseOwed(lease)?.since ?? run?.finishedAt;
-  if (!run || run.status === "cancelled" || !since || new Date(since).getTime() + WARM_CLOSE_HOLD_MS > now) return false;
+  const since = owed?.since ?? run?.finishedAt;
+  if (!run || run.status === "cancelled" || !since) return null;
   const server = await warmSessionServer(db, lease);
-  if (!server || server === currentControllerBootId()) return false;
-  return server !== readEnvironmentLeaseController(lease.metadata)?.bootId || await peerWarmCloseHoldEnds(db, lease, 0) !== null;
+  return server && server !== readEnvironmentLeaseController(lease.metadata)?.bootId || await warmSessionHeldHere(lease)
+    ? new Date(since).getTime() + WARM_CLOSE_HOLD_MS : await peerWarmCloseHoldEnds(db, lease, 0);
 }
 
 export async function stopWarmSandboxesPastWindowWhenDue(db: Db, now = new Date()): Promise<{ stopping: number }> {
