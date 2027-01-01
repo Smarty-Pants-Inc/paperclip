@@ -247,12 +247,13 @@ export async function blockedAfterContinuation(tx: Db, issue: Pick<typeof issues
   // back on the board. That block is not another completion of the same dependency.
   const [refusal] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-    eq(issueRecoveryActions.ownerType, "board"), inArray(issueRecoveryActions.status, ["active", "escalated"]),
-    sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,statusVersion}' = ${String(issue.statusVersion)}`,
-    sql`exists (select 1 from issue_recovery_actions prior
-      where prior.company_id = ${issue.companyId} and prior.source_issue_id = ${issue.id}
-        and prior.evidence#>'{freshContinuation,awaitedTasksDone}' = 'true'::jsonb and prior.evidence ? 'crashSession'
-        and prior.evidence->>'continuationRunId' = ${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}')`)).limit(1);
+    or(sql`${issueRecoveryActions.evidence}->>'stoppedWaitingVersion' = ${String(issue.statusVersion)}`,
+      and(eq(issueRecoveryActions.ownerType, "board"), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,statusVersion}' = ${String(issue.statusVersion)}`,
+        sql`exists (select 1 from issue_recovery_actions prior
+          where prior.company_id = ${issue.companyId} and prior.source_issue_id = ${issue.id}
+            and prior.evidence#>'{freshContinuation,awaitedTasksDone}' = 'true'::jsonb and prior.evidence ? 'crashSession'
+            and prior.evidence->>'continuationRunId' = ${issueRecoveryActions.evidence}#>>'{nativeFailureBlock,runId}')`)))).limit(1);
   if (refusal) return true;
   if (!issue.unblockDescriptor || !issue.blockedTransitionAt) return false;
   const recordedAt = sql`(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}')::timestamptz`;
@@ -1426,6 +1427,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // waiting input, can carry the proof that this comment fell before its first turn.
   // If the dependency ended during opening, its deferred receipt is this same wake, not separate input.
   const waitingComment = newWork && !heldCrash && input.delivery !== "caller_owns"
+    && (!issue.responsibleUserId || issue.responsibleUserId === run.responsibleUserId)
     && (!savedInput || savedWakes.every(wake => object(wake.payload?.dependencyWait).runId === run.id
       && object(wake.payload?.[DEFERRED_WAKE_CONTEXT_KEY]).wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON))
     && run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && await commentsOfFallenOpening(tx, run, issue.id);

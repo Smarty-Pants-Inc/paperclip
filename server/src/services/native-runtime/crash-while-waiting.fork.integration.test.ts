@@ -42,6 +42,28 @@ describeEmbeddedPostgres("Pi crashes opening a comment while another task is out
     await s.lastGoodSaveStands([WORDS]);
   }, LIMIT);
 
+  boxIt("Stop on the failed opening stands when the dependency ends", async () => {
+    const s = await crashScene(await open()), finish = await waits(s);
+    const comment = await s.crashes(() => s.says(WORDS));
+    s.ok(await s.stops((await s.fallen()).id));
+    await finish();
+    await s.goesOn(40);
+    expect(await s.nextRuns(), await s.story()).toHaveLength(0);
+    expect(await s.heard(comment, WORDS)).toBe(0);
+    expect((await s.task()).status).toBe("blocked");
+  }, LIMIT);
+
+  const repeats = Array.from({ length: Number(process.env.CASE_RUNS ?? 1) }, (_, i) => i + 1);
+  boxIt.each(repeats)("a changed task owner starts fresh, still for the comment writer (%i)", async () => {
+    const s = await crashScene(await open()), finish = await waits(s);
+    const comment = await s.crashes(() => s.says(WORDS));
+    await s.goesToAnotherPerson();
+    await finish();
+    await s.goesOn(12);
+    await heardOnce(s, comment, "latestRequest", "a new one", s.first);
+    await s.lastGoodSaveStands();
+  }, LIMIT);
+
   boxIt("another provider starts a new conversation without altering the last save", async () => {
     const s = await crashScene(await open()), finish = await waits(s);
     const comment = await s.crashes(() => s.says(WORDS));

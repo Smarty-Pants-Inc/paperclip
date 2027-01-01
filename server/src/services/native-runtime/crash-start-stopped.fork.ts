@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type 
 import { COMMENT_AGAIN_KEY } from "../../lib/queued-comment-context.js";
 import { returnQueuedStopInput, returnWakeComments } from "../person-stop-before-turn.js";
 import { returnOthersInputOfStoppedFall } from "./crash-start-returned.fork.js";
+import { runFellOpeningConversation } from "./fallen-start.fork.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-terminal-hold.js";
 
 /** Ends that start for good and gives the person's own unread messages back to them, as a Stop of a run that is opening does. Another
@@ -16,13 +17,21 @@ export async function stopCrashStart(db: Db, stopped: { id: string; companyId: s
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, stopped.id)));
     if (!named?.issueId) return false;
     const issueId = named.issueId;
-    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
+    const [task] = await tx.select({ status: issues.status, version: issues.statusVersion }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
+    // On a waiting task the queue recorded the failed opening as a reconciliation.
+    // Stop that start, not the separate record that saves its files.
+    const waiting = task?.status === "blocked" && await runFellOpeningConversation(tx, { companyId, runId: stopped.id });
     const now = new Date();
     const ended = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "cancelled", resolvedAt: now, updatedAt: now,
       resolutionNote: "Stopped by a person.", evidence: sql`${issueRecoveryActions.evidence}
-        || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"person_stop"}'::jsonb` })
+        || ${JSON.stringify({ continuationDelivery: "invalidated", continuationInvalidatedReason: "person_stop",
+          ...(waiting ? { stoppedWaitingVersion: task.version } : {}) })}::jsonb` })
       .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
-        or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb`), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), sql`${issueRecoveryActions.evidence}->'beginsAnew' = 'true'::jsonb`,
+          waiting ? and(eq(issueRecoveryActions.fingerprint, `native-continuation:${stopped.id}`),
+            sql`${issueRecoveryActions.evidence}->>'originalFailureCode' = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE}`) : undefined),
         eq(issueRecoveryActions.ownerType, "system"), sql`${issueRecoveryActions.evidence}->>'runId' = ${stopped.id}`,
         or(eq(issueRecoveryActions.status, "active"), and(eq(issueRecoveryActions.status, "resolved"),
           // Also while the fallen run's comment waits to go its way once more (comment-after-crash.fork.ts).
