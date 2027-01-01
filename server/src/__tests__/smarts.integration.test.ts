@@ -70,9 +70,10 @@ describe("two people in one document", () => {
     await b.type("Ben calls the printer");
     await a.sees("Ben calls the printer");
 
-    process.kill(server.process()!.pid, "SIGKILL");
+    const { pid } = server.process()!;
+    process.kill(pid, "SIGKILL");
     await a.gone();
-    await server.smartsAre("ready");
+    await server.readyAfter(pid);
     const again = await ben.open(id);
     expect(again.text()).toBe("We launch on Tuesday\nBen calls the printer\n");
     await again.type("Written after the crash");
@@ -643,10 +644,11 @@ describe("when something is in the way", () => {
     const id = await newSmart("Taken over");
     const w = await ada.open(id);
     await w.type("Before");
+    const { pid } = server.process()!;
     await sql((db) => db.query("update smart_writer set holder = gen_random_uuid(), fence = fence + 1, expires_at = clock_timestamp() + interval '2 seconds'"));
     expect((await w.type("Too late")).t).not.toBe("ack");
     await w.gone();
-    await server.smartsAre("ready");
+    await server.readyAfter(pid);
     expect((await ada.open(id)).text()).toBe("Before\n");
   }, 60_000);
 

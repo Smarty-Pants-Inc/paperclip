@@ -61,9 +61,9 @@ async function sql(query: string, values: unknown[] = []) {
 }
 /** The process ends without a word, and another one takes over. */
 async function crash() {
-  process.kill(server.process()!.pid, "SIGKILL");
-  await until("another process", () => server.process());
-  await server.smartsAre("ready");
+  const { pid } = server.process()!;
+  process.kill(pid, "SIGKILL");
+  await server.readyAfter(pid);
 }
 
 beforeAll(async () => {
@@ -243,13 +243,14 @@ describe("a document is locked, and what was typed last can't be finished just t
     const { id, key } = await newSmart("Too early");
     const a = await ada.open(id);
     await line(a, "Saved, but not finished");
-    process.kill(server.process()!.pid, "SIGKILL");
+    const { pid } = server.process()!;
+    process.kill(pid, "SIGKILL");
     await a.gone();
     const early = await lock(key);
     expect([early.status, early.body]).toEqual([503, { code: "not-finished", error: "This document isn't locked yet: what was typed last isn't finished. Try again in a moment." }]);
     expect(early.headers.get("retry-after")).toBe("2");
     expect([(await doc(key)).lockedAt, (await agentReads(key)).body]).toEqual([null, ""]);
-    await server.smartsAre("ready");
+    await server.readyAfter(pid);
     expect((await lock(key)).status).toBe(200);
     expect([typeof (await doc(key)).lockedAt, (await agentReads(key)).body]).toEqual(["string", "Saved, but not finished\n"]);
   }, 90_000);
@@ -260,11 +261,12 @@ describe("a document is locked, and what was typed last can't be finished just t
     await line(a, "Everything is in here");
     await go(a);
     await reads(key, "Everything is in here\n");
-    process.kill(server.process()!.pid, "SIGKILL");
+    const { pid } = server.process()!;
+    process.kill(pid, "SIGKILL");
     await until("it has ended", () => server.process() === null);
     expect((await lock(key)).status).toBe(200);
     expect((await agentReads(key)).body).toBe("Everything is in here\n");
-    await server.smartsAre("ready");
+    await server.readyAfter(pid);
   }, 90_000);
 
   it("somebody goes on typing: it is locked, with every word that was confirmed, and without any that wasn't", async () => {

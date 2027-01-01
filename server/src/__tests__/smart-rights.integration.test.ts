@@ -504,10 +504,11 @@ describe("the signal breaks", () => {
 
   it("the process is killed, and somebody is removed meanwhile: their page is closed, and doesn't open again", async () => {
     const { p, w, id, remove } = await quietPage();
-    process.kill(second.process()!.pid, "SIGKILL");
+    const { pid } = second.process()!;
+    process.kill(pid, "SIGKILL");
     await w.gone();
     await remove();
-    await second.smartsAre("ready");
+    await second.readyAfter(pid);
     expect(await p.open(id).then(() => "opened", (err) => (err instanceof Refused ? err.status : err))).toBe(404);
   }, 60_000);
 
