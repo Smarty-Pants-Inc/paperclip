@@ -795,7 +795,9 @@ function buildAllowRows(
         degraded: Boolean(connection && (connection.status !== "active" || connection.healthStatus === "error")),
         connectionId: tool.connectionId,
       };
-    });
+    })
+    // The catalog comes with the latest update first, which puts tools of one refresh in any order.
+    .sort((a, b) => a.app.localeCompare(b.app) || a.tool.localeCompare(b.tool));
 }
 
 function entryMatchesTool(entry: ToolProfileEntry, tool: ToolCatalogEntry): boolean {

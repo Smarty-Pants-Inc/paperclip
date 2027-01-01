@@ -265,7 +265,7 @@ export function ProfileWizard({
 
         {step === 3 ? (
           <StepAssign
-            agents={(agents.data ?? []).map((a) => ({ id: a.id, name: a.name, title: a.title, icon: a.icon }))}
+            agents={(agents.data ?? []).map((a) => ({ id: a.id, name: a.name, title: a.title, icon: a.icon, appearance: a.appearance }))}
             projects={(data.projects.data ?? []).map((p) => ({ id: p.id, name: p.name }))}
             routines={(data.routines.data ?? []).map((r) => ({ id: r.id, name: r.title }))}
             profiles={allProfiles}
