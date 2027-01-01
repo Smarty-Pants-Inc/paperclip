@@ -5,22 +5,13 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { deferredInteractionCondition } from "./issue-question-context.js";
 import { confirmedNativePersonStopSql } from "./stopped-accepted-confirmation.js";
 
-/**
- * Ours: the server ends an agent's turn when its card goes up, on purpose, and writes that turn's report itself. Without these words the report reads
- * as if the agent had finished what it could: later steps were cut off, and nobody heard of it.
- */
-export const CARD_ENDED_TURN = "Paperclip ended this turn because a card waits for an answer. Later steps may not have been done; check them before going on.";
+/** A run log message, not part of the original wait result. */
+const CARD_ENDED_TURN = "Paperclip ended this turn because a card waits for an answer. Later steps may not have been done; check them before going on.";
 /** The server's own record on that run, with the card's id. No text decides whether a turn was ended at a card. */
 const TURN_ENDED_AT_CARD = "interaction.ended_turn";
 /** The report's key for the card it waits for (nativeGovernedWaitResult). A wait for new tools or after a tool-call loop has another. */
 const CARD_KEY = "interaction-response:";
 const cardOf = (result: PrpStructuredRunResult | undefined) => result?.continuation?.idempotencyKey.startsWith(CARD_KEY) ? result.continuation.idempotencyKey.slice(CARD_KEY.length) : null;
-
-/** The server's report for a turn that it ended itself. The summary stays: in an outside chat it can be sent to the person as it is. */
-export function endedAtCard(result: PrpStructuredRunResult): PrpStructuredRunResult {
-  if (!cardOf(result)) return result;
-  return { ...result, completionClaim: { ...result.completionClaim, remainingWork: [...result.completionClaim.remainingWork, { description: CARD_ENDED_TURN, blocksCompletion: true }] } };
-}
 
 /** The Runner saves this wait exactly when it ends the turn at it, and saves it again with each later checkpoint of the same turn. */
 export async function recordTurnEndedAtCard(db: Db, run: { companyId: string; agentId: string; runId: string }, wait: PersistedNativeSession["governedWait"]): Promise<void> {
@@ -28,7 +19,8 @@ export async function recordTurnEndedAtCard(db: Db, run: { companyId: string; ag
   if (!interactionId || wait?.sourceEvent.runId !== run.runId) return;
   const [known] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
     eq(heartbeatRunEvents.runId, run.runId), eq(heartbeatRunEvents.eventType, TURN_ENDED_AT_CARD))).limit(1);
-  if (!known) await appendHeartbeatRunEvent(db, { companyId: run.companyId, agentId: run.agentId, runId: run.runId, eventType: TURN_ENDED_AT_CARD, stream: "system", level: "info", payload: { interactionId } });
+  if (!known) await appendHeartbeatRunEvent(db, { companyId: run.companyId, agentId: run.agentId, runId: run.runId, eventType: TURN_ENDED_AT_CARD,
+    stream: "system", level: "info", message: CARD_ENDED_TURN, payload: { interactionId } });
 }
 
 /**

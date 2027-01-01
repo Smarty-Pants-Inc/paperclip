@@ -161,7 +161,7 @@ import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./n
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
 import { awaitAcceptanceLeftOpen, provesNotTaken } from "../open-steering-acceptance.fork.js";
 import { asAgentCall, errorForLog, takenOverRunAttached } from "../takeover-preparation.fork.js";
-import { endedAtCard, recordTurnEndedAtCard } from "../card-ended-turn.fork.js";
+import { recordTurnEndedAtCard } from "../card-ended-turn.fork.js";
 import {
   coldAdmissionTimeoutMs,
   nativeRunAttachReservedBytes,
@@ -20266,11 +20266,9 @@ async function executePaperclipNativeSessionAttempt(
             controlPlane,
             runnerInstanceId: effectiveRunnerInstanceId,
             controlPlaneInstanceId,
-            resolveGovernedWait: ({ event, endsTurn }) => {
+            resolveGovernedWait: ({ event }) => {
               assertControllerActive();
-              const waiting = governedWaitObservation.consume(event);
-              // Ours: a turn that is ended at a card says so in its report.
-              const result = waiting && endsTurn ? endedAtCard(waiting) : waiting;
+              const result = governedWaitObservation.consume(event);
               if (result) {
                 const startup = nativeSessionStartups.get(input.execution.binding.runId);
                 if (startup) startup.governedWait = true;

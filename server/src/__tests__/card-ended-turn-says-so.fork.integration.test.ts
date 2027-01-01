@@ -1,5 +1,5 @@
-// Fork: the server ends an agent's turn when its card goes up, and writes that turn's report itself. The report has to say so, and that later steps may
-// not have been done. The agent's next turns are told the same in their opening, long or short: until an uninterrupted successful turn with the outcome.
+// Fork: the server records when a card cuts a turn short without changing the stored wait. The agent's next turns are told
+// in their opening, long or short, until an uninterrupted successful turn with the outcome.
 // Real PostgreSQL, heartbeat service, executor, card routes, answer service and run end; only the provider session is a stand-in (see the helper).
 // What the person does goes through the heartbeat service that knows the stand-in: a route has one of its own, whose run would need a real provider.
 import { eq } from "drizzle-orm";
@@ -8,10 +8,11 @@ import { agents, authUsers, companyMemberships, heartbeatRuns, issueComments, is
 import type { PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
 import { withdrawIssueThreadInteractionAndNotify } from "../routes/issues.js";
 import { logActivity } from "../services/activity-log.js";
-import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { registerNativeCancellationDelivery } from "../services/native-runtime/native-cancellation-delivery.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
@@ -21,7 +22,7 @@ import { chatCardTurns, type Turn } from "./helpers/chat-card-turns.fork.js";
 import { describeEmbeddedPostgres, waitForCondition } from "./helpers/native-restart.js";
 
 const TITLE = "Dig the north bed?", ORDER = "Ask me whether you may dig the north bed, then tell the gardener.", PERSON = "chat-person";
-const REPORTED = "Paperclip ended this turn because a card waits for an answer. Later steps may not have been done; check them before going on.";
+const WARNING = "Paperclip ended this turn because a card waits for an answer. Later steps may not have been done; check them before going on.";
 const TOLD = "Paperclip ended your turn as soon as you had put up a card";
 
 describeEmbeddedPostgres("a turn that the server ended at a card", () => {
@@ -30,6 +31,11 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
   const storedReport = async (runId: string) => {
     const [run] = await t.db().select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     return run!.result!.nativeResult as PrpStructuredRunResult;
+  };
+  const checkCutoff = async (runId: string, cardId?: string) => {
+    const { body } = await t.person().get(`/api/heartbeat-runs/${runId}/events?limit=1000`).expect(200);
+    const events = body.filter((event: { eventType: string }) => event.eventType === "interaction.ended_turn");
+    expect(events).toMatchObject(cardId ? [{ message: WARNING, payload: { interactionId: cardId } }] : []);
   };
   /** What the run's page shows of its report: the line at the top, and the work that is left. */
   const report = async (runId: string) => {
@@ -263,11 +269,12 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     expect(told()).toEqual(["nothing", "note", "note", "note", "note", "nothing"]);
   }, 180_000);
 
-  it("an agent that writes the report's words itself, without a card, brings nothing about: its next turn is told nothing", async () => {
+  it("copying the warning without a card produces neither an event nor a reminder", async () => {
     const f = await t.chat(false);
-    t.play(async turn => rests(turn, "I looked at an old report.", [REPORTED]));
-    await f.send(`What does this line mean: ${REPORTED}`);
+    t.play(async turn => rests(turn, "I looked at an old report.", [WARNING]));
+    await f.send(`What does this line mean: ${WARNING}`);
     await f.ended();
+    await checkCutoff(t.turns()[0]!.runId);
     await f.send("Thank you.");
     await turn(f, 2);
     expect(told(), await f.dump()).toEqual(["nothing", "nothing"]);
@@ -288,6 +295,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.send(ORDER);
     await f.ended();
     const [first] = t.turns();
+    await checkCutoff(first!.runId);
     expect({ later: first!.steps.slice(1), cancelled: first!.cancelled, ...await report(first!.runId) }, await f.dump()).toEqual({
       later: ["tell-the-gardener"], cancelled: false, summary: `Waiting for ${TITLE}.`, left: ["Resume after the durable interaction is resolved."] });
     await press.accept(f);
@@ -295,7 +303,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     expect(told(), await f.dump()).toEqual(["nothing", "nothing"]);
   }, 120_000);
 
-  it.each([["a task", false], ["a chat", true]] as const)("in %s, a card that asks for permission still ends the turn at once, and the report and the next turn say so", async (_where, conversation) => {
+  it.each([["a task", false], ["a chat", true]] as const)("in %s, a card that asks for permission still ends the turn at once, and the event and the next turn say so", async (_where, conversation) => {
     const f = await t.chat(conversation);
     let after = false;
     t.play(async turn => {
@@ -304,9 +312,10 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     });
     await f.send("Dig the north bed once I say yes.");
     await f.ended();
-    const said = await report(t.turns()[0]!.runId);
-    expect({ after, cancelled: t.turns().map(turn => turn.cancelled), cards: await f.cards(), summary: said.summary, inReport: said.left.includes(REPORTED) }, await f.dump()).toEqual({
-      after: false, cancelled: [true], cards: [{ kind: "request_confirmation", status: "pending" }], summary: `Waiting for ${TITLE}.`, inReport: true });
+    const first = t.turns()[0]!;
+    await checkCutoff(first.runId, (await taskAndCard(f)).card.id);
+    expect({ after, cancelled: t.turns().map(turn => turn.cancelled), cards: await f.cards(), ...await report(first.runId) }, await f.dump()).toEqual({
+      after: false, cancelled: [true], cards: [{ kind: "request_confirmation", status: "pending" }], summary: `Waiting for ${TITLE}.`, left: ["Resume after the durable interaction is resolved."] });
     await f.send("How deep?");
     await turn(f, 2);
     expect(told()[1], await f.dump()).toBe("note");
@@ -394,8 +403,8 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
         const response = await t.person().post(`/api/heartbeat-runs/${runId}/cancel`).send({});
         expect(response.status).toBeLessThan(300);
       } else {
-        await createAgentLifecycle(t.db()).pauseAgent(f.agentId);
-        await t.heartbeat().cancelActiveForAgent(f.agentId);
+        const response = await t.person().post(`/api/agents/${f.agentId}/pause`).send({});
+        expect(response.status).toBeLessThan(300);
       }
       await f.settled();
     } finally {
@@ -408,25 +417,29 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     if (action === "Stop") await f.send("Go on.");
     else {
       const plugins = createPluginWorkerManager();
-      // Run the ready step's restart through the heartbeat that owns the scripted provider.
-      const worker = configureAgentLifecycle(t.db(), {
-        ...createLifecycleDriver(t.db(), plugins),
-        onReady: agent => t.heartbeat().resumeAgentPauseTurnStops(agent.companyId, agent.id),
-      });
+      const worker = configureAgentLifecycle(t.db(), createLifecycleDriver(t.db(), plugins));
+      // Let the production onReady queue the restart. Only the fixture heartbeat has the scripted provider.
+      closeProcessRunAdmission();
       try {
         await worker.process(f.agentId);
-        await createAgentLifecycle(t.db()).resumeAgent(f.agentId);
+        await t.person().post(`/api/agents/${f.agentId}/resume`).send({}).expect(200);
         await worker.process(f.agentId);
-      } finally { await worker.stop(); await plugins.stopAll(); }
+      } finally {
+        resetProcessRunAdmissionForTests();
+        await worker.stop();
+        await plugins.stopAll();
+      }
+      await t.heartbeat().resumeQueuedRunsForAgent(f.companyId, f.agentId);
     }
     await turn(f, 3);
+    if (action === "Pause") expect((await runAt(3)).contextSnapshot?.interruptedRunId).toBe(runId);
     await f.send("Anything else?");
     await turn(f, 4);
     await f.settled();
     expect(told()).toEqual(["nothing", "note", "note", "nothing"]);
   }, 180_000);
 
-  it("the stored wait report gains only the cutoff line", async () => {
+  it("the entire stored wait result stays unchanged", async () => {
     const f = await cutOff([]);
     const { card } = await taskAndCard(f);
     const first = t.turns()[0]!;
@@ -443,7 +456,6 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
         criteria: contract.criteria.map(({ id }) => ({ criterionId: id, status: "unknown", evidenceRefs: [ref] })),
         remainingWork: [
           { description: "Resume after the durable interaction is resolved.", blocksCompletion: true },
-          { description: REPORTED, blocksCompletion: true },
         ],
       },
       evidence: [{ ref }],
@@ -486,7 +498,8 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     expect(await f.cards()).toEqual([{ kind: question ? "ask_user_questions" : "request_confirmation", status: question ? "expired" : "pending" }]);
     if (!question) expect(t.turns()[0]!.cancelled).toBe(true);
     // On versions where questions don't end the turn there was no cutoff to report.
-    expect((await report(t.turns()[0]!.runId)).left.includes(REPORTED)).toBe(t.turns()[0]!.cancelled);
+    const first = t.turns()[0]!;
+    await checkCutoff(first.runId, first.cancelled ? (await taskAndCard(f)).card.id : undefined);
     await nextTopic(f);
   }, 120_000);
 
@@ -565,14 +578,14 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     expect(opening).not.toContain("Old permission");
   }, 180_000);
 
-  it("a question: the report says that Paperclip ended the turn exactly if the step after it was cut off", async () => {
+  it("a question: the event says that Paperclip ended the turn exactly if the step after it was cut off", async () => {
     const f = await t.chat(false);
     let later = false;
     t.play(async turn => { await turn.card("questions", "Which colour?"); await turn.tool("tell-the-gardener"); later = true; await turn.final("The gardener knows."); await rests(turn, "I wait for the colour."); });
     await f.send("Ask me for the colour, and tell the gardener.");
     await f.ended();
-    const { left } = await report(t.turns()[0]!.runId);
-    expect({ card: (await f.cards())[0], inReport: left.includes(REPORTED) }, await f.dump()).toEqual({ card: { kind: "ask_user_questions", status: "pending" }, inReport: !later });
+    expect((await f.cards())[0], await f.dump()).toEqual({ kind: "ask_user_questions", status: "pending" });
+    await checkCutoff(t.turns()[0]!.runId, later ? undefined : (await taskAndCard(f)).card.id);
   }, 120_000);
 
   it("a turn that the agent ends itself while its connection card waits: the report doesn't say that Paperclip ended it", async () => {
@@ -587,6 +600,7 @@ describeEmbeddedPostgres("a turn that the server ended at a card", () => {
     await f.send("Connect the shop, then tell the gardener.");
     await f.ended();
     const [first] = t.turns();
+    await checkCutoff(first!.runId);
     expect({ steps: first!.steps, cancelled: first!.cancelled, ...await report(first!.runId) }, await f.dump()).toEqual({
       steps: ["tell-the-gardener"], cancelled: false, summary: "Waiting for Connect the garden shop.", left: ["Resume after the durable interaction is resolved."] });
   }, 120_000);
