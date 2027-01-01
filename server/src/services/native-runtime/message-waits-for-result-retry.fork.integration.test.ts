@@ -55,7 +55,7 @@ describeEmbeddedPostgres("a message right after a turn whose result could not be
     await t.say("Check March.");
     await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(1);
     const first = (await t.runs())[0]!.id;
-    await t.otherServer();
+    await t.otherServer({ sharesWork: true });
     startTaskDrain();
     // The sequence advances although the refused transaction rolls back.
     await t.db.execute(sql`create sequence if not exists result_writes`);
@@ -102,7 +102,7 @@ describeEmbeddedPostgres("a message right after a turn whose result could not be
     await t.say("Check March.");
     await expect.poll(async () => (await t.turns()).length, { timeout: 60_000 }).toBe(1);
     const first = (await t.runs())[0]!.id;
-    await t.otherServer();
+    await t.otherServer({ sharesWork: true });
     startTaskDrain();
     await t.releaseAnswer();
     await t.heartbeat.drainActiveRunExecutions();
