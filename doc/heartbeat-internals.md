@@ -538,6 +538,11 @@ seconds, not for as long as it stays stopped. The sweep waits 2 s for a
 workspace that somebody else is working on. After that it goes on with the next
 one and comes back to the busy one five minutes later.
 
+`PAPERCLIP_ATTENTION_RETENTION_SCAN_LEASE=true` puts the 90-day archiving of
+attention items on such a scan, too. It is off by default, and a change takes
+effect at the next start. Another controller ignores ordinary notices for this
+queue. When it takes over, it reads every item again.
+
 With `PAPERCLIP_CROSS_PROCESS_WORK=true`, both API and controller processes
 reconcile their local plugin workers after registry and company config changes.
 Each process coalesces incoming hints and reads the current registry. A hint

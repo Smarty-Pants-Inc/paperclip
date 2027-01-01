@@ -5,6 +5,7 @@ import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { HUMAN_RECOVERY_OWNER_TYPES, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, listFailedRunsWithNewerRun, loadNewestSettledConfirmationAt, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { decisionRetentionService, DEFAULT_DECISION_ARCHIVE_DAYS } from "./decision-retention.js";
+import { createRecoverableScanLease, SCAN_ROW_IDLE_MS, ScanMovedError, sharedAttentionRetentionEnabled, type RecoverableScanLease } from "./instance-scan-lease.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
@@ -14,6 +15,7 @@ import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 import type { AttentionRetentionScope } from "./retention-work-notifications.js";
+import { limitTransaction } from "./transaction-limits.js";
 
 const archiveDelay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
 const kinds = ["decision", "issue_thread_interaction", "recovery_action", "blocker_attention", "review",
@@ -154,6 +156,7 @@ export async function listAttentionRetentionCandidates(database: Db, scope: Scop
 export function attentionRetentionService(db: Db) {
   const cursors = new Map<string, Cursor>();
   const candidates = listAttentionRetentionCandidates;
+  const scanLease = sharedAttentionRetentionEnabled() ? createRecoverableScanLease(db, "attention_retention") : undefined;
 
   async function visibleIssue(database: Db, companyId: string, issueId: string, conversations = false) {
     const [row] = await database.select(pageIssueColumns).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId),
@@ -375,9 +378,10 @@ export function attentionRetentionService(db: Db) {
     return { rows: entries, complete: rows.length < CANDIDATE_PAGE_SIZE };
   }
 
-  async function check(entry: Entry) {
+  async function check(entry: Entry, _signal?: AbortSignal, scan?: ReturnType<RecoverableScanLease["pageGuard"]>) {
     return db.transaction(async transaction => {
       const database = transaction as unknown as Db;
+      if (scan) await limitTransaction(database, { idleMs: SCAN_ROW_IDLE_MS, lockMs: 2_000 });
       await database.execute(sql`select id from ${sourceTables[entry.sourceKind]}
         where company_id = ${entry.companyId}::uuid and id = ${entry.rootId}::uuid for update`);
       const [candidate] = await candidates(database, { companyId: entry.companyId, sourceKind: entry.sourceKind }, undefined, entry.rootId);
@@ -389,16 +393,20 @@ export function attentionRetentionService(db: Db) {
       const state = (await retention.syncItems(current.companyId, [item])).get(`${current.sourceKind}:${current.sourceId}`)!;
       await retention.autoArchive({ companyId: current.companyId, items: [{ ...item,
         keep: state.keep, archivedAt: state.archivedAt?.toISOString() ?? null, retentionVersion: state.version }] });
+      // This process may have been paused since its grant. Then the item belongs to the controller that has the scan now.
+      await scan?.confirm(database);
       return null;
-    });
+    }).catch(error => { if (error instanceof ScanMovedError) return entry; throw error; });
   }
-  return { load, check };
+  return { load, check, scanLease, resetScan: () => cursors.clear() };
 }
 
 export function registerAttentionRetentionWork(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   service: ReturnType<typeof attentionRetentionService>, canRun: () => boolean) {
   return registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.attentionRetention,
+    scanLease: service.scanLease,
+    resetScan: service.resetScan,
     decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as Scope,
     matches: (entry, scope) => (!scope?.companyId || scope.companyId === entry.companyId)
       && (!scope?.sourceKind || scope.sourceKind === entry.sourceKind)

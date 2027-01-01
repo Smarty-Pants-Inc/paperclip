@@ -1,6 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { controllerInstances, type Db } from "@paperclipai/db";
 import { controllerInstanceDispatchExpirySql, holdOwnControllerInstanceForClaim } from "./controller-instance-lease.js";
+import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { readRunControllerReadiness, subscribeRunControllerReadiness, type ScanOwners } from "./run-start-handover.js";
 import { limitTransaction } from "./transaction-limits.js";
@@ -8,8 +9,13 @@ import { postgresErrorCode } from "./transient-lock-contention.js";
 
 /** The instance-wide scans that run on one controller at a time, each with its own lease row. */
 export const INSTANCE_SCAN_KINDS = ["accounting", "environment_cleanup", "terminal_workspaces", "ownership_report"] as const;
-export type InstanceScanKind = (typeof INSTANCE_SCAN_KINDS)[number];
+export type InstanceScanKind = (typeof INSTANCE_SCAN_KINDS)[number] | "attention_retention";
 const scanTermKey = (kind: InstanceScanKind) => `generation:${kind}`;
+
+/** Off by default: every controller then puts old attention items away by itself, as before. */
+export function sharedAttentionRetentionEnabled() {
+  return crossProcessWorkEnabled() && process.env.PAPERCLIP_ATTENTION_RETENTION_SCAN_LEASE === "true";
+}
 
 /**
  * How long an admission check waits for the scan row's lock. The waiting check holds this boot's own
@@ -31,7 +37,8 @@ export async function provisionInstanceScanLease(db: Pick<Db, "transaction">): P
       holder_boot_id text,
       expires_at timestamptz
     )`);
-    for (const kind of INSTANCE_SCAN_KINDS) {
+    const kinds = sharedAttentionRetentionEnabled() ? [...INSTANCE_SCAN_KINDS, "attention_retention"] : INSTANCE_SCAN_KINDS;
+    for (const kind of kinds) {
       await tx.execute(sql`insert into instance_scan_leases (kind) values (${kind}) on conflict do nothing`);
     }
   }, { isolationLevel: "read committed" });
@@ -185,7 +192,7 @@ export function createInstanceScanLease(db: Db, kind: InstanceScanKind, ttlMs: n
 // A peer disappearance wakes a parked worker even if no producer writes.
 // Readiness can keep a standby quiet, never admit it: only the database
 // decides whether the previous holder's lease has actually lapsed.
-export function createRecoverableScanLease(db: Db, kind: "terminal_workspaces" | "ownership_report") {
+export function createRecoverableScanLease(db: Db, kind: "terminal_workspaces" | "ownership_report" | "attention_retention") {
   const ttlMs = 30_000;
   const lease = createInstanceScanLease(db, kind, ttlMs);
   let continueUntil = 0;

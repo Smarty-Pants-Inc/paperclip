@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it } from "vitest";
-import { companies, createDb, executionWorkspaces, issues } from "@paperclipai/db";
+import { agents, companies, createDb, executionWorkspaces, issues } from "@paperclipai/db";
 import { enableDatabaseWorkNotifications } from "@paperclipai/db/work-signals";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPostgresProtocolObserver } from "./helpers/maintenance/postgres-proxy.js";
@@ -325,3 +325,62 @@ it("goes on past a busy workspace and comes back to it after five minutes withou
     finally { await pg.cleanup(); }
   }
 }, 240_000);
+
+// The old owner's page is on its way while the scan changes hands, or its archive has locked the scan and not committed.
+it.each(["page", "archive"])("leaves overdue attention items to the successor when the old owner's %s is late", async late => {
+  await prepareMaintenanceRuntime();
+  const pg = await startEmbeddedPostgresTestDatabase(`attention-late-${late}-`, { localOnly: true });
+  const db = createDb(pg.connectionString, { maxConnections: 2 });
+  const gates: Awaited<ReturnType<typeof pageGate>>[] = [];
+  const controllers: Controller[] = [];
+  const boot = async (holds: (sql: string) => boolean) => {
+    const gate = await pageGate(pg.connectionString, holds);
+    gates.push(gate);
+    const server = await startMaintenanceServer(gate.url, { serverRole: "controller",
+      childEntry: new URL("./helpers/maintenance/attention-controller.fork.ts", import.meta.url) });
+    controllers.push(server);
+    return { server, gate };
+  };
+  const page = (sql: string) => sql.includes("with source_candidates(");
+  const owner = async () => (await db.$client`select c.pid from instance_scan_leases l
+    join controller_instances c on c.boot_id = l.holder_boot_id where l.kind = 'attention_retention'
+      and greatest(l.expires_at, c.dispatch_lease_expires_at) > clock_timestamp()`)[0]?.pid;
+  const archives = (server: Controller) => server.proxy.queries.filter(({ sql }) =>
+    sql.includes('update "decision_retention"') && sql.includes("archive_version")).length;
+  try {
+    const [company] = await db.insert(companies).values({ name: "Late attention page" }).returning();
+    const companyId = company!.id;
+    const old = new Date(Date.now() - 91 * 86_400_000);
+    await db.insert(agents).values(Array.from({ length: 4 }, (_, i) =>
+      ({ companyId, name: `Fixture ${i}`, status: "error", createdAt: old, updatedAt: old })));
+    const versions = async () => (await db.$client`select archive_version from decision_retention
+      where company_id = ${companyId} and archived_reason = 'idle_ttl'`).map(row => row.archive_version);
+    const a = await boot(late === "page" ? page : sql => sql.includes("instance_scan_leases") && sql.includes(" as held"));
+    await expect.poll(a.gate.paused, { timeout: 75_000 }).toBe(true);
+    expect(await owner()).toBe(a.server.pid);
+    process.kill(a.server.pid!, "SIGSTOP");
+    // Hold the successor's first page as well, so only the old owner could put anything away.
+    const b = await boot(page);
+    await expect.poll(b.gate.paused, { timeout: 90_000 }).toBe(true);
+    expect(await owner()).toBe(b.server.pid);
+    const at = renewals(a.server);
+    process.kill(a.server.pid!, "SIGCONT");
+    a.gate.release();
+    await expect.poll(() => renewals(a.server), { timeout: 30_000 }).toBeGreaterThanOrEqual(at + 3);
+    expect(await versions()).toEqual([]);
+    b.gate.release();
+    await expect.poll(versions, { timeout: 30_000 }).toEqual([1, 1, 1, 1]);
+    // The old owner may still try one before it notices. PostgreSQL undid that, so the successor made all four.
+    expect(archives(b.server)).toBe(4);
+    expect(controllers.map(server => [server.exitCode, server.signalCode])).toEqual([[null, null], [null, null]]);
+  } finally {
+    for (const gate of gates) gate.release();
+    const a = controllers[0];
+    if (a?.pid && a.exitCode === null && !a.signalCode) process.kill(a.pid, "SIGCONT");
+    try { await Promise.all(controllers.map(server => server.stop())); }
+    finally {
+      await Promise.all(gates.map(gate => gate.close()));
+      await pg.cleanup();
+    }
+  }
+}, 420_000);
