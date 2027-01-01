@@ -4,18 +4,24 @@ import { randomUUID } from "node:crypto";
 import { and, eq, max } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companyMemberships, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues,
-  nativeRunnerCheckpoints, nativeRunFinalizations,
+  agents, agentWakeupRequests, authUsers, chatConversations, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, companyMemberships, createDb,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunnerCheckpoints, nativeRunFinalizations, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
+import { createChatInboundAuthority } from "../chat-channels/inbound/authorization.js";
+import { stopActiveConversationWork } from "../chat-channels/inbound/stop.js";
+import { telegramInboundControls } from "../chat-channels/telegram/commands.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
-import { filterZombieCoalesceTarget } from "../heartbeat.js";
+import { filterZombieCoalesceTarget, heartbeatService } from "../heartbeat.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../heartbeat/queue.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../heartbeat/run-state.js";
+import { recoveryService } from "../recovery/service.js";
+import { buildImmediateExecutionPathRecoveryNoticeSeed } from "../recovery/stranded-notice.js";
+import { recordedUserStop } from "../run-cancellation.js";
 import { registerNativeCleanupReleaseWake } from "./native-cleanup-release-wake.js";
 
 const first = "Please check April.";
@@ -37,22 +43,46 @@ describe("messages after a stopped start in a kept conversation", () => {
     return task!.status;
   }
 
+  /** A first turn is done and its conversation is kept. The next message is starting in it, and no turn has begun. */
+  async function startingInKeptConversation(prepare?: (t: Task) => Promise<unknown>) {
+    expect(boxSupported, "Run preflight and enable Linux sandbox support").toBe(true);
+    const t = active = await refusingSandboxTask(fixture);
+    await prepare?.(t);
+    const [previous] = await t.wake();
+    expect(previous!.status, previous!.error ?? "first turn").toBe("succeeded");
+    // The journal of the kept Runner changes when this start asks it to attach.
+    const checkpoint = async () => (await t.db.select({ at: max(nativeRunnerCheckpoints.updatedAt) }).from(nativeRunnerCheckpoints)
+      .where(eq(nativeRunnerCheckpoints.runId, previous!.id)))[0]!.at;
+    const before = await checkpoint();
+    await t.say(first);
+    await t.heartbeat.resumeQueuedRuns();
+    await expect.poll(checkpoint, { timeout: 30_000, interval: 5 }).not.toEqual(before);
+    const start = (await t.runs())[1]!;
+    expect(start).toMatchObject({ status: "running", nativePhase: "observed" });
+    expect(start.runnerProfileJson?.inheritedProcessIdentityRunId).toBeTruthy();
+    return { t, start };
+  }
+
+  /** The server's own workers, which start what is due. */
+  async function withWorkers(t: Task, go: () => Promise<unknown>) {
+    const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: console.error });
+    const unsubscribe = registerNativeCleanupReleaseWake(t.db, console.error);
+    try {
+      await Promise.all([
+        t.heartbeat.registerRetainedNativeSessionCleanupWork(work, () => true).ready,
+        t.heartbeat.registerRunDispatchWork(work, () => true).ready,
+      ]);
+      await go();
+    } finally {
+      unsubscribe();
+      await work.stop();
+    }
+    await t.heartbeat.drainActiveRunExecutions();
+  }
+
   it.each(["another message", "no more input", "immediate recovery suppressed", "question withdrawn"])(
     "answers once without a hold: %s", async how => {
-      expect(boxSupported, "Run preflight and enable Linux sandbox support").toBe(true);
-      const t = active = await refusingSandboxTask(fixture);
-      const [previous] = await t.wake();
-      expect(previous!.status, previous!.error ?? "first turn").toBe("succeeded");
-      // The journal of the kept Runner changes when this start asks it to attach.
-      const checkpoint = async () => (await t.db.select({ at: max(nativeRunnerCheckpoints.updatedAt) }).from(nativeRunnerCheckpoints)
-        .where(eq(nativeRunnerCheckpoints.runId, previous!.id)))[0]!.at;
-      const before = await checkpoint();
-      await t.say(first);
-      await t.heartbeat.resumeQueuedRuns();
-      await expect.poll(checkpoint, { timeout: 30_000, interval: 5 }).not.toEqual(before);
-      const start = (await t.runs())[1]!;
-      expect(start).toMatchObject({ status: "running", nativePhase: "observed" });
-      expect(start.runnerProfileJson?.inheritedProcessIdentityRunId).toBeTruthy();
+      const { t, start } = await startingInKeptConversation();
       const quiet = how === "immediate recovery suppressed";
       if (how === "question withdrawn") {
         await t.heartbeat.cancelRun(start.id, "Question withdrawn while waiting for operator input", {
@@ -77,22 +107,10 @@ describe("messages after a stopped start in a kept conversation", () => {
       if (!silent) await t.say(next);
       // Dispatch can initially be gated by the stopped owner still settling locally.
       // Let the server's dispatch worker process that wake before draining the executor.
-      const work = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: console.error });
-      const unsubscribe = registerNativeCleanupReleaseWake(t.db, console.error);
-      try {
-        await Promise.all([
-          t.heartbeat.registerRetainedNativeSessionCleanupWork(work, () => true).ready,
-          t.heartbeat.registerRunDispatchWork(work, () => true).ready,
-        ]);
-        await expect.poll(async () => {
-          const answer = (await t.runs())[2];
-          return answer ? !!answer.finishedAt : await status(t) === "blocked";
-        }, { timeout: 45_000 }).toBe(true);
-      } finally {
-        unsubscribe();
-        await work.stop();
-      }
-      await t.heartbeat.drainActiveRunExecutions();
+      await withWorkers(t, () => expect.poll(async () => {
+        const answer = (await t.runs())[2];
+        return answer ? !!answer.finishedAt : await status(t) === "blocked";
+      }, { timeout: 45_000 }).toBe(true));
       const completed = await t.runs();
       const turns = await t.turns();
       const answers = await t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId),
@@ -104,6 +122,57 @@ describe("messages after a stopped start in a kept conversation", () => {
       }).toEqual({ runs: ["succeeded", "cancelled", "succeeded"], deliveries: 1, conversations: 1,
         turns: 2, answers: 2, holds: [], blocked: false });
     }, 150_000);
+
+  // A person's Stop also reaches the server as a cancellation of its own making: the chat's. It ends the request, it doesn't postpone it.
+  it("starts nothing after a linked person typed /stop in a chat, and answers the next message in the same conversation", async () => {
+    const chat = { endpointId: randomUUID(), conversationId: randomUUID(), principalId: randomUUID() };
+    const { t, start } = await startingInKeptConversation(async ({ db, companyId, agentId, issueId, owner }) => {
+      const applicationId = randomUUID(), connectionId = randomUUID(), { endpointId } = chat;
+      await db.insert(toolApplications).values({ id: applicationId, companyId, name: "Telegram", type: "rest_api" });
+      await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Telegram", uid: connectionId,
+        connectionPurpose: "channel", transport: "chat_sdk" });
+      await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, assignedAgentId: agentId, provider: "telegram",
+        publicId: endpointId, status: "active" });
+      await db.insert(chatConversations).values({ id: chat.conversationId, companyId, endpointId, issueId, externalConversationId: "1",
+        externalThreadId: "telegram:1", externalLabel: "Direct message", isDirectMessage: true, state: "active" });
+      await db.insert(chatExternalPrincipals).values({ id: chat.principalId, companyId, provider: "telegram", providerAccountId: "1", externalId: "1", kind: "user" });
+      await db.insert(chatIdentityLinks).values({ companyId, endpointId, principalId: chat.principalId, paperclipUserId: owner, status: "linked" });
+    });
+    const [endpoint] = await t.db.select().from(chatEndpoints).where(eq(chatEndpoints.id, chat.endpointId));
+    expect(telegramInboundControls("/stop", "direct_message").controlCommand).toBe("stop");
+    const authority = createChatInboundAuthority(t.db, {
+      voiceStore: { authorizePrincipal: async () => { throw new Error("Not a voice endpoint"); } },
+      runtimeCallbackEndpoint: async () => { throw new Error("No provider calls back here"); },
+    });
+    await expect(stopActiveConversationWork(t.db, { endpoint: endpoint!, conversationId: chat.conversationId, issueId: t.issueId,
+      principalId: chat.principalId, lockCurrentPrincipalAuthorization: authority.lockCurrentPrincipalAuthorization, heartbeat: t.heartbeat,
+    })).resolves.toMatchObject({ authorized: true, stoppedRuns: 1 });
+    await t.heartbeat.drainActiveRunExecutions();
+    const stopped = (await t.runs())[1]!;
+    expect(stopped).toMatchObject({ id: start.id, status: "cancelled" });
+    expect(stopped.resultJson?.nativeCancellation).toMatchObject({ beforeProviderTurn: true, dispatched: true });
+
+    // Everything that starts or repairs work by itself gets its turn, and leaves the stopped request alone.
+    await withWorkers(t, async () => {
+      for (let pass = 0; pass < 3; pass++) {
+        await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+        await t.heartbeat.reconcileStrandedAssignedIssues({ companyId: t.companyId });
+        await t.heartbeat.resumeQueuedRuns();
+        await t.heartbeat.drainActiveRunExecutions();
+      }
+    });
+    expect.soft({ runs: (await t.runs()).map(r => r.errorCode ?? r.status), heard: await t.heard(first), blocked: (await status(t)) === "blocked",
+      holds: (await t.holds()).map(h => h.cause), stoppedBy: recordedUserStop(stopped)?.initiator })
+      .toEqual({ runs: ["succeeded", "cancelled"], heard: 0, blocked: false, holds: [], stoppedBy: { type: "user", id: t.owner } });
+
+    await t.say(next);
+    await withWorkers(t, () => expect.poll(async () => !!(await t.runs()).at(-1)!.finishedAt && (await t.runs()).length > 2
+      || await status(t) === "blocked", { timeout: 45_000 }).toBe(true));
+    const turns = await t.turns();
+    expect({ runs: (await t.runs()).map(r => r.errorCode ?? r.status), heard: await t.heard(next), turns: turns.length,
+      conversations: new Set(turns.map(turn => turn.thread)).size, blocked: (await status(t)) === "blocked" })
+      .toEqual({ runs: ["succeeded", "cancelled", "succeeded"], heard: 1, turns: 2, conversations: 1, blocked: false });
+  }, 200_000);
 
   // Persisted release boundaries. A deferred wake makes a stale release that proceeds observable.
   it.each(["after dispatch", "no pre-turn proof", "unconfirmed", "not delivered", "unexpected", "person", "manager", "newer review", "pause", "reassignment",
@@ -151,7 +220,11 @@ describe("messages after a stopped start in a kept conversation", () => {
       payload: { issueId, _paperclipWakeContext: { taskId: issueId, issueId, wakeReason: "issue_assigned" } } });
 
     const prep = createHeartbeatRunPreparation(db), state = createHeartbeatRunState(db);
-    const unexpected = async (): Promise<never> => { throw new Error("Unexpected escalation during release"); };
+    const recovery = recoveryService(db, { enqueueWakeup: heartbeatService(db).wakeup });
+    const rows = async (latestRunId: string) => ({
+      issue: (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!,
+      latestRun: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRunId)))[0]!,
+    });
     const release = await createWakeQueue(db, {
       resolveResponsibleUserId: (input, reader) => prep.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue,
         routineEnvContext: input.routineEnvContext as Awaited<ReturnType<typeof prep.getRoutineEnvForExecutionIssue>>,
@@ -163,7 +236,12 @@ describe("messages after a stopped start in a kept conversation", () => {
       },
       wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot,
         shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
-      recovery: { escalateStrandedAssignedIssue: unexpected, escalateStrandedRecoveryIssueInPlace: unexpected },
+      recovery: {
+        escalateStrandedAssignedIssue: async input => { await recovery.escalateStrandedAssignedIssue({ ...await rows(input.latestRun.id),
+          previousStatus: input.previousStatus, notice: buildImmediateExecutionPathRecoveryNoticeSeed({ status: "in_progress" }) }); },
+        escalateStrandedRecoveryIssueInPlace: async input => { await recovery.escalateStrandedRecoveryIssueInPlace({
+          ...await rows(input.latestRun.id), previousStatus: input.previousStatus }); },
+      },
     }).releaseIssueExecution({ companyId, runId, now: new Date() });
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));

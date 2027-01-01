@@ -386,6 +386,7 @@ pgSuite("stopActiveConversationWork message ordering and privacy (Postgres)", ()
     expect(cancelRun).toHaveBeenCalledTimes(1);
     expect(cancelRun).toHaveBeenCalledWith(runBeforeId, "Stopped from iMessage", {
       errorCode: "cancelled",
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: "user-owner" },
     });
 
     const [aBefore] = await db.select().from(chatActions).where(eq(chatActions.id, actionBeforeId));
