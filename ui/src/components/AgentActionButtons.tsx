@@ -454,7 +454,7 @@ export function AgentActionButtons({
         {persistentProviderTrace ? (
           <span
             className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
-            title="Exact provider traffic will be captured for future runs and retained for up to 24 hours."
+            title="Exact provider traffic will be captured for future runs. Traces do not expire."
           >
             <Bug className="h-3.5 w-3.5" />
             Raw tracing on
@@ -595,7 +595,7 @@ export function AgentActionButtons({
       {persistentProviderTrace ? (
         <span
           className="hidden items-center gap-1 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary lg:inline-flex"
-          title="Exact provider traffic will be captured for future runs and retained for up to 24 hours."
+          title="Exact provider traffic will be captured for future runs. Traces do not expire."
         >
           <Bug className="h-3.5 w-3.5" />
           Raw tracing on
