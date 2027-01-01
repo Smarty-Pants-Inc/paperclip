@@ -521,10 +521,16 @@ function decision(
 
 /** The text holds every line of `part`, as whole lines in order (spacing ignored). A short answer such as
  * "42" is not held by "Checking ticket 142": a part inside another word or line does not count. */
-export function holdsWholeLines(text: string, part: string): boolean {
+function holdsWholeLines(text: string, part: string): boolean {
   const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
   const whole = lines(part);
   return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
+}
+
+/** Fork: the text holds the closing message on lines of its own, or begins with it as a whole sentence. */
+export function holdsClosingMessage(text: string, closing: string): boolean {
+  const flat = (value: string) => value.replace(/\s+/g, " ").trim();
+  return holdsWholeLines(text, closing) || (/[.!?:…。！？]$/.test(flat(closing)) && flat(text).startsWith(`${flat(closing)} `));
 }
 
 /**
@@ -798,7 +804,7 @@ function chooseHeartbeatRunResponse(input: {
   if (input.waitingTurnFinished && explicitProviderFinal && finalAgentText &&
     !isStructuredSemanticResultText(finalAgentText) &&
     !input.runComments?.some(comment => [finalAgentText, input.finalTextAsSaved ?? finalAgentText].some(text =>
-      holdsWholeLines(readCommentText(comment.body) ?? "", text)))) {
+      holdsClosingMessage(readCommentText(comment.body) ?? "", text)))) {
     return resolveCompletedUpstreamResponse()!;
   }
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
