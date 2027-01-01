@@ -746,8 +746,15 @@ along, so the comparison costs no further request. Another name means that the b
 written again since. Then the server reads the base once: if they are the same, as after a move
 to another store, the row gets the new name and the base stays in use. If they aren't, the base
 counts as lost, although its length is right. A save without a mark, written before this, goes
-by the length alone. A byte that goes bad inside the store without a new name isn't noticed
-here; only a start or a comparison reads all of a base.
+by the length alone.
+
+**Damage inside the store,** with the same length and the same name, goes past this. A save
+only notices it in the base's list of files, which each delta is checked against. In a file's
+bytes, the first to read all of the base notices it: a start in a new sandbox, or somebody who
+opens the task's files. That start stops with `remote_workspace_snapshot_base_invalid` and
+never begins without the files. While the task goes on in its old sandbox, nobody notices. The
+next whole save ends it, because nothing newer needs the damaged base then. It comes after
+`_MAX_SAVES` deltas, or with the first save after `_MAX_HOURS`.
 
 **Nothing has changed** goes by the list's digest when the last save is a delta, and only
 while the store has its base. The list holds every file's hash.
