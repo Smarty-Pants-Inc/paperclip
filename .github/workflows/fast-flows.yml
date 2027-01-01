@@ -12,7 +12,7 @@ on:
   push:
     branches: [future-line]
   pull_request:
-    types: [ready_for_review, labeled, synchronize]
+    types: [opened, reopened, ready_for_review, labeled, synchronize]
     branches: [future-line]
 
 permissions:
@@ -33,11 +33,14 @@ env:
 jobs:
   scope:
     name: Which flows to run
-    # Same start events as count-start.yml, including an update that the merge queue keeps ready.
+    # In addition to Count start, test the queue's draft against the line before it lands.
     if: >-
       github.repository == 'Smarty-Pants-Inc/paperclip' &&
       (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository &&
-      ((github.event.action == 'labeled' && github.event.label.name == 'count-again') ||
+      ((github.event.pull_request.draft && github.event.sender.login == 'mergify[bot]' &&
+      startsWith(github.head_ref, 'mergify/merge-queue/') &&
+      (github.event.action == 'opened' || github.event.action == 'reopened' || github.event.action == 'synchronize')) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'count-again') ||
       (!github.event.pull_request.draft && (github.event.action == 'ready_for_review' ||
       (github.event.action == 'synchronize' && github.event.sender.login == 'mergify[bot]'))))))
     runs-on: ubuntu-latest
@@ -49,7 +52,8 @@ jobs:
       - name: One report per ready head unless explicitly requested again
         id: earlier
         continue-on-error: true
-        if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+        # Queue heads need their own verdict, never an earlier plan.
+        if: github.event_name == 'pull_request' && github.event.action != 'labeled' && !startsWith(github.head_ref, 'mergify/merge-queue/')
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
