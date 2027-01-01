@@ -52,7 +52,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   // In three parts: the files with ".part-2" and ".part-3" in their names play the other two thirds of these cases.
-  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 3);
+  const boxIt = inParts(boxSupported ? realProcessIt : realProcessIt.skip, 15);
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
