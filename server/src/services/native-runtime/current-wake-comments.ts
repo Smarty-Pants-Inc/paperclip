@@ -12,7 +12,7 @@ import {
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
@@ -570,11 +570,7 @@ async function currentWakeCommentsSnapshot(
         : (attachmentsByCommentId.get(commentId) ?? []),
     };
   });
-  const comments = await createRunSecretRedactionRegistry(db).redactForIssue(
-    binding.companyId,
-    binding.issueId,
-    unredacted,
-  );
+  const comments = (await providerInputRedactor(db, binding))(unredacted);
   return {
     comments,
     snapshotDigest: sha256({

@@ -633,6 +633,7 @@ export interface AssignedMcpTools {
   readonly hasCustomByteBudget?: boolean;
   readonly directToolNames?: readonly string[];
   readonly catalogDigest?: string;
+  catalogParts?(): Record<string, string>;
   readonly reservedDefinitions?: readonly ToolDefinition[];
   deferDirectTools?(): void;
   discoverDirectTools?(): Promise<void>;

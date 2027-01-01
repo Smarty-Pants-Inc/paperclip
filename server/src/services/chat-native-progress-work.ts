@@ -6,7 +6,7 @@ import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 import { allowsAutomaticRunPublication, type ChatRunProjectionScope } from "./chat-run-publication-policy.js";
 import { loadNativeChatProgressScopes, reconcileNativeChatProgress } from "./chat-native-progress.js";
 
-type Entry = { id: string; companyId: string; issueId: string; dueAt: number };
+type Entry = { id: string; companyId: string; issueId: string; dueAt: number; revisit?: boolean };
 const batchSize = 100;
 const SERVICE_MEMORY_MS = 60_000;
 
@@ -43,6 +43,7 @@ export function nativeChatProgressWork(db: Db) {
   }
   async function check(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
     if (!await hasService(entry.companyId)) return null;
+    if (entry.revisit) entry = { ...entry, revisit: false };
     const result = await reconcileNativeChatProgress(db, {
       scope: { companyId: entry.companyId, issueId: entry.issueId }, limit: batchSize, signal,
     });
@@ -56,7 +57,17 @@ export function nativeChatProgressWork(db: Db) {
       decodeScope: (hint: string): ChatRunProjectionScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
       matches: (entry: Entry, scope?: ChatRunProjectionScope) => !scope ||
         (entry.companyId === scope.companyId && (!scope.issueId || entry.issueId === scope.issueId)),
-      load, check,
+      load,
+      check: (entry, signal) => {
+        // The direct check answers "nothing now". The queue must also keep a hint
+        // that only a remembered negative would dismiss. Reuse its one deadline
+        // per task; a fresh negative at expiry is final, not a periodic poll.
+        const known = services.get(entry.companyId);
+        if (!entry.revisit && known && !known.any && known.until > Date.now()) {
+          return Promise.resolve({ ...entry, dueAt: known.until, revisit: true });
+        }
+        return check(entry, signal);
+      },
     }, canRun);
   }
   return { load, check, register };

@@ -10,6 +10,7 @@ import { setTaskMonitorInputSchema } from "../protocol-actions/set-task-monitor.
 import { listProjectsDescription, listProjectsInputSchema } from "../protocol-actions/list-projects.js";
 import { setTaskTitleAction } from "../protocol-actions/set-task-title.js";
 import { sendChatMessageAction } from "../protocol-actions/send-chat-message.js";
+import { createTaskAction } from "../protocol-actions/create-task.js";
 import { reassignTaskAction } from "../protocol-actions/reassign-task.js";
 import { listRoutinesAction } from "../protocol-actions/list-routines.js";
 import { updateRoutineAction } from "../protocol-actions/update-routine.js";
@@ -660,7 +661,10 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
       },
       ["idempotencyKey", "title"],
     ),
-    outputSchema: operationReceipt,
+    outputSchema: {
+      ...operationReceipt,
+      properties: createTaskAction.live.descriptor.outputSchema.properties,
+    },
   }),
   descriptor({
     operationId: "request_approval",

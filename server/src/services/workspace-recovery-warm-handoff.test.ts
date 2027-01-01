@@ -5,7 +5,9 @@ import { environmentService } from "./environments.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import * as nativeWorkspaceSync from "./native-runtime/native-workspace-sync.js";
 import { nativeWorkspaceSyncStateRoot, prepareNativeWorkspaceSync, resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
-import { readSystemRecovery, createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
+import { WARM_CLOSE_HOLD_MS, WARM_CLOSE_OWED_KEY } from "./warm-close-owed.js";
+import { WARM_SANDBOX_IDLE_TIMEOUT_KEY } from "./warm-sandbox-expiry.js";
+import { type SystemRecoveryState, readSystemRecovery, createSystemRecovery, failSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { adoptSystemRecovery } from "./system-recovery.js";
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { requestTaskRetry } from "./task-retry.js";
@@ -17,7 +19,7 @@ import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, applyPendingMigrations, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, agentWakeupRequests, executionWorkspaces } from "@paperclipai/db";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -45,6 +47,217 @@ vi.mock("./environment-execution-target.js", async importOriginal => {
 
 describe("automatic retained workspace recovery", () => {
   useWorkspaceRecoveryFixture(targets);
+
+  describe("conversation save before file recovery", () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    const mark = (leaseId: string, since: number, borrowed = false) => ({
+      [WARM_CLOSE_OWED_KEY]: { leaseId, since: new Date(since).toISOString(), failedCloses: 0,
+        ...(borrowed ? { borrowedCloseBootId: randomUUID() } : {}) },
+    });
+
+    async function turn(options: {
+      marked?: boolean; borrowed?: boolean; saved?: boolean; cancelled?: boolean; neverStarted?: boolean; old?: boolean;
+      recovery?: Partial<SystemRecoveryState>;
+    } = {}) {
+      const start = Date.now();
+      const f = await failedWarmSource(true);
+      // Move only the clock. The worker, PostgreSQL, export and host files are real.
+      vi.useFakeTimers({ toFake: ["Date"], now: start });
+      const now = Date.now(), finishedAt = new Date(now - (options.old ? WARM_CLOSE_HOLD_MS : 0));
+      await db.update(heartbeatRuns).set({ startedAt: new Date(+finishedAt - 60_000), finishedAt,
+        processPid: options.neverStarted ? null : 4_194_303, ...(options.cancelled ? { status: "cancelled" } : {}) })
+        .where(eq(heartbeatRuns.id, f.runId));
+      const metadata = { [WARM_SANDBOX_IDLE_TIMEOUT_KEY]: 300_000,
+        ...(options.marked ? mark(f.lease.id, now, options.borrowed) : {}),
+        ...(options.saved ? { nativeHarnessBackup: { completedAt: finishedAt.toISOString() } } : {}) };
+      await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null,
+        metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination') || ${JSON.stringify(metadata)}::jsonb` })
+        .where(eq(environmentLeases.id, f.lease.id));
+      const amendLease = (patch: object) => db.update(environmentLeases).set({
+        metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(patch)}::jsonb`,
+      }).where(eq(environmentLeases.id, f.lease.id));
+      const initial = { ...createSystemRecovery(f.runId, randomUUID()), ...options.recovery };
+      const { evidence } = await action(f.actionId);
+      await db.update(issueRecoveryActions).set({ ownerType: "system",
+        evidence: { ...evidence, systemRecovery: initial, workspaceRecovery: { ...readWorkspaceRecovery(evidence)!,
+          status: initial.state === "running" ? "recovering" : "queued", attempt: initial.attempts } } })
+        .where(eq(issueRecoveryActions.id, f.actionId));
+      const state = async () => readSystemRecovery((await action(f.actionId)).evidence)!;
+      const stops = f.runtime.retryPendingSandboxTeardown;
+      const recover = () => recoverRetainedWorkspace(f.input);
+      async function wait(until = Date.now() + 15_000) {
+        const before = await state();
+        await recover();
+        expect(stops).not.toHaveBeenCalled();
+        const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id));
+        expect(lease?.status).toBe("active");
+        const after = await state();
+        expect(after.revision).toBe(before.revision + 1);
+        expect(after).toEqual({ ...before, revision: after.revision, nextAttemptAt: until });
+      }
+      async function save(attempts = 1) {
+        await recover();
+        expect(stops).toHaveBeenCalled();
+        expect(await state()).toMatchObject({ state: "complete", attempts, retriesUsed: attempts - 1 });
+        expect(await readFile(path.join(f.host, "saved.txt"), "utf8")).toBe("finished work\n");
+      }
+      return { ...f, now, initial, amendLease, state, stops, recover, wait, save };
+    }
+
+    it("1: checks a marked release every 15 seconds without spending a try, then saves", async () => {
+      const f = await turn({ marked: true });
+      for (let time = f.now; time < f.now + WARM_CLOSE_HOLD_MS; time += 15_000) {
+        vi.setSystemTime(time);
+        await f.wait();
+        const waiting = await f.state();
+        await f.recover();
+        expect(await f.state()).toEqual(waiting);
+      }
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.save();
+    });
+
+    it("2: waits before the mark and resumes as soon as the backup arrives", async () => {
+      const f = await turn();
+      await f.wait();
+      await f.amendLease({ nativeHarnessBackup: { completedAt: new Date().toISOString() } });
+      vi.setSystemTime(f.now + 15_000);
+      await f.save();
+    });
+
+    const retry = { attempts: 2, retriesUsed: 1, firstFailureAt: Date.now() - 60_000,
+      failure: { code: "agent_stop_unconfirmed", retryClass: "recheck_evidence", evidenceFingerprint: "prior" } } as const;
+
+    it.each([3, 6])("3: resumes interrupted attempt %i by its original id", async attempts => {
+      const attemptId = randomUUID();
+      const f = await turn({ marked: true, recovery: { ...retry, attempts, retriesUsed: attempts - 1, attemptId,
+        state: "running", deadlineAt: Date.now() + 600_000 } });
+      await f.wait();
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.save(attempts);
+      expect((await f.state()).attemptId).toBe(attemptId);
+    });
+
+    it.each([10_000, 60_000])("4: still saves if the deadline passes %i ms into the hold, even after missed checks", async remaining => {
+      const f = await turn({ marked: true, recovery: { ...retry, state: "awaiting_evidence", deadlineAt: Date.now() + remaining } });
+      await f.wait();
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.save(3);
+      expect((await f.state()).deadlineAt).toBe(f.initial.deadlineAt);
+    });
+
+    it("4: a Retry during the hold does not erase the save due before the deadline", async () => {
+      const f = await turn({ marked: true, recovery: { ...retry, deadlineAt: Date.now() + 10_000 } });
+      await f.wait();
+      await requestWorkspaceRecovery({ ...f.input, idempotencyKey: randomUUID(), actorId: "board" });
+      vi.setSystemTime(f.now + 15_000);
+      await f.wait();
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.save(3);
+    });
+
+    it("4: a real failure after the deadline exhausts the deferred try", async () => {
+      const f = await turn({ marked: true, recovery: { ...retry, deadlineAt: Date.now() + 60_000 } });
+      await f.wait();
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.amendLease({ pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 60_000 });
+      await f.recover();
+      expect(await f.state()).toMatchObject({ state: "exhausted", attempts: 3, nextAttemptAt: null });
+    });
+
+    it("4: does not revive a retry already expired before any wait", async () => {
+      const f = await turn({ marked: true, recovery: { ...retry, deadlineAt: Date.now() - 1 } });
+      await f.recover();
+      expect(await f.state()).toMatchObject({ state: "exhausted", attempts: 2 });
+      expect(f.stops).not.toHaveBeenCalled();
+    });
+
+    // Pin the interleaving to real writes, not to the speed of either client.
+    async function duringClaim(f: Awaited<ReturnType<typeof turn>>, at: "ownership" | "reservation", change: string) {
+      const [table, when] = at === "ownership"
+        ? ["heartbeat_runs", `new.id = '${f.runId}' and new.runner_profile_json ? 'nativeWorkspaceFinalizationOwner'`]
+        : ["issue_recovery_actions", `new.id = '${f.actionId}' and old.evidence #>> '{systemRecovery,state}' <> 'running'
+            and new.evidence #>> '{systemRecovery,state}' = 'running'`];
+      await db.execute(sql.raw(`create or replace function change_during_recovery() returns trigger language plpgsql as $$
+        begin ${change}; return new; end $$`));
+      await db.execute(sql.raw(`create trigger during_claim after update on ${table} for each row
+        when (${when}) execute function change_during_recovery()`));
+      try { await f.recover(); }
+      finally { await db.execute(sql.raw(`drop trigger during_claim on ${table}`)); }
+    }
+
+    it("5: honors a mark committed after reservation and returns the last try unused", async () => {
+      const f = await turn({ old: true, recovery: { ...retry, state: "awaiting_evidence", attempts: 5, retriesUsed: 4,
+        deadlineAt: Date.now() + 60_000 } });
+      await duringClaim(f, "reservation", `update environment_leases set metadata = metadata ||
+        '${JSON.stringify(mark(f.lease.id, f.now))}'::jsonb where id = '${f.lease.id}' and status = 'active'`);
+      expect(f.stops).not.toHaveBeenCalled();
+      const after = await f.state();
+      expect(after.revision).toBeGreaterThan(f.initial.revision);
+      expect(after).toEqual({ ...f.initial, revision: after.revision, nextAttemptAt: f.now + 15_000 });
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.save(6);
+    });
+
+    it("6: a mark four minutes later gets its own five minutes, including the last second", async () => {
+      const f = await turn();
+      await f.wait();
+      const late = f.now + 240_000, end = late + WARM_CLOSE_HOLD_MS;
+      vi.setSystemTime(late);
+      await f.amendLease(mark(f.lease.id, late));
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.wait();
+      vi.setSystemTime(end - 1_000);
+      await f.wait(end);
+      vi.setSystemTime(end);
+      await f.save();
+    });
+
+    for (const at of ["ownership", "reservation"] as const) {
+      it.each(["complete", "exhausted", "future"] as const)(`7: leaves the %s action alone at ${at}`, async change => {
+        const f = await turn({ marked: at === "ownership", old: at === "reservation" });
+        const other = { ...f.initial, revision: 12, state: change === "future" ? "scheduled" : change,
+          deadlineAt: change === "complete" ? f.now - 1 : null, nextAttemptAt: change === "future" ? f.now + 90_000 : null };
+        await duringClaim(f, at, `update issue_recovery_actions set owner_type = 'system',
+          evidence = jsonb_set(evidence, '{systemRecovery}', '${JSON.stringify(other)}'::jsonb) where id = '${f.actionId}'`);
+        expect(await f.state()).toEqual(other);
+        expect((await action(f.actionId)).ownerType).toBe("system");
+        expect(f.stops).not.toHaveBeenCalled();
+      });
+    }
+
+    it.each([
+      ["saved", { saved: true }], ["never started", { neverStarted: true }],
+      ["cancelled", { cancelled: true, marked: true }], ["old without a mark", { old: true }],
+    ] as const)("8: does not wait: %s", async (_name, options) => {
+      await (await turn(options)).save();
+    });
+
+    it("9: a cancelled borrower does not cut off the other conversation", async () => {
+      const f = await turn({ cancelled: true, neverStarted: true, marked: true, borrowed: true });
+      await f.wait();
+      vi.setSystemTime(f.now + WARM_CLOSE_HOLD_MS);
+      await f.save();
+    });
+
+    it.each(["conversation", "backoff"])("E: the older hold stops asking for work during the newer hold's %s", async reason => {
+      const f = await turn({ marked: reason === "conversation", old: true,
+        recovery: reason === "backoff" ? { ...retry, nextAttemptAt: Date.now() + 60_000 } : {} });
+      const row = await action(f.actionId), older = randomUUID();
+      await db.insert(issueRecoveryActions).values({ ...row, id: older, fingerprint: randomUUID(), status: "resolved",
+        outcome: "blocked", resolvedAt: new Date(), createdAt: new Date(+row.createdAt - 60_000),
+        evidence: { ...row.evidence, systemRecovery: createSystemRecovery(f.runId, randomUUID()) } });
+      expect((await retainedWorkspaceCandidates(db)).map(item => item.action.id)).toContain(older);
+      const sweep = {};
+      for (let i = 0; i < 2; i++)
+        await Promise.all(await reconcileRetainedWorkspaces(db, f.environmentRuntime, async () => {}, true, undefined, sweep) ?? []);
+      expect((await retainedWorkspaceCandidates(db)).filter(item => item.run.id === f.runId)).toHaveLength(0);
+      expect(f.stops).not.toHaveBeenCalled();
+      vi.setSystemTime(f.now + 15_000);
+      expect((await retainedWorkspaceCandidates(db)).map(item => item.action.id)).toContain(older);
+    });
+  });
 
   describe("verified warm allocation handoffs", () => {
     let original: { db: typeof db; root: string; connectionString: string; home: string | undefined };

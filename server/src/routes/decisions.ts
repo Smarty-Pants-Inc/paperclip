@@ -20,6 +20,7 @@ import { canReadDecisionSource } from "../services/decision-queues.js";
 import { hashAttentionArchiveManifest } from "../services/decision-retention.js";
 import { forbidden, unprocessable } from "../errors.js";
 import { assertMayAnswerDecision } from "./primary-agent-gates.js";
+import { readableTasks } from "./task-reader-gate.fork.js";
 
 const createSchema = z.object({
   title: z.string().trim().min(1).max(500),
@@ -158,7 +159,7 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const companyId = req.params.companyId as string; assertBoard(req); assertCompanyAccess(req, companyId);
     const query = listQuerySchema.safeParse(req.query);
     if (!query.success) { res.status(400).json({ error: "Invalid decision filters", details: query.error.flatten() }); return; }
-    res.json(await svc.list(companyId, query.data));
+    res.json(await svc.list(companyId, { ...query.data, readCondition: await readableTasks(db, req) })); // Fork: as the feed shows them.
   });
   /**
    * Gardener telemetry contract:

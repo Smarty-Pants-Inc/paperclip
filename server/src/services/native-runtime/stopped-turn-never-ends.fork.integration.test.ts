@@ -51,7 +51,7 @@ describeEmbeddedPostgres("a turn that never ends after the provider confirmed a 
     ["several servers, pressed on another one, somebody else's message has waited, and the person then sets the task to blocked", true, true, "somebody else, before", "blocked"],
     ["several servers, pressed on another one, somebody else's message has waited, and the person then moves the task to the backlog", true, true, "somebody else, before", "backlog"],
   ] as [string, boolean, boolean, "later" | "at once" | "somebody else, before", ("blocked" | "backlog")?][])("ends its run without going on, and answers what waits: %s", async (_name, several, elsewhere, says, decides) => {
-    Object.assign(process.env, { PAPERCLIP_CROSS_PROCESS_WORK: String(several), PAPERCLIP_SERVER_ROLE: several ? "controller" : "all", HEARTBEAT_SCHEDULER_ENABLED: "true", TEST_CONFIRMED_STOP_ENDS_WITHIN_MS: "20000" });
+    Object.assign(process.env, { PAPERCLIP_CROSS_PROCESS_WORK: String(several), PAPERCLIP_SERVER_ROLE: several ? "controller" : "all", HEARTBEAT_SCHEDULER_ENABLED: "true", TEST_CONFIRMED_STOP_ENDS_WITHIN_MS: "5000" });
     const other = says === "somebody else, before", words = other ? "And what about May?" : "Check April too.", colleague = randomUUID();
     // Otherwise what somebody else writes goes straight into the running turn, and nothing waits.
     if (other) process.env.PAPERCLIP_AGENT_CHAT_STEERING = "false"; else delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
@@ -106,7 +106,7 @@ describeEmbeddedPostgres("a turn that never ends after the provider confirmed a 
     expect((await runs())[1], await seen()).toMatchObject({ id: stoppedRun, status: "cancelled", resultJson: { cancelledByActorType: "user" } });
     // As of the press, not of its confirmation: what was written in between came after the Stop.
     const { personStop, turnStoppedAt } = (await runs())[1]!.resultJson as { personStop: { requestedAt: string }; turnStoppedAt: string };
-    expect(turnStoppedAt).toBe(personStop.requestedAt);
+    expect(Date.parse(turnStoppedAt)).toBe(Date.parse(personStop.requestedAt));
     if (says === "later") {
       // Nobody writes: nothing goes on by itself. A next try would come 30 seconds later.
       for (const endedAt = Date.now(); Date.now() - endedAt < 45_000;) await pass();

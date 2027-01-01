@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   coordinationDependencyEdges,
@@ -28,6 +29,7 @@ import { HttpError } from "../../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { type DbOrTx } from "../records/common.js";
+import { isTransientLockContention } from "../transient-lock-contention.js";
 import {
   CollectionBudgetDeferredError,
   CollectionFootprintExceededError,
@@ -129,7 +131,7 @@ export async function evaluateRecordRequirementLiveInTx(params: {
   now?: Date;
   batchCtx?: EvaluationBatchContext;
   /** Fork: requirements evaluated just before this one whose result isn't saved yet. */
-  unsaved?: ReadonlyMap<string, RecordRequirementRow>;
+  unsaved?: Pick<ReadonlyMap<string, RecordRequirementRow>, "get">;
 }): Promise<LiveEvaluatedRequirementState> {
   const { tx, companyId, recordRequirement, requirement } = params;
   const now = params.now ?? new Date();
@@ -395,7 +397,7 @@ export async function refreshRecordRequirementCacheInTx(params: {
   subjectView?: CanonicalRecordView;
   now?: Date;
   batchCtx?: EvaluationBatchContext;
-  /** Fork: the evaluation, made before this transaction. It's saved only if nobody has written the row since it was read. */
+  /** Fork: evaluated before this transaction, which has locked the row and found it as it was then. */
   evaluated?: LiveEvaluatedRequirementState;
 }): Promise<{
   previousOutcome: RequirementOutcome;
@@ -423,8 +425,7 @@ export async function refreshRecordRequirementCacheInTx(params: {
   const [updatedRow] = await tx
     .update(recordRequirements)
     .set(evaluatedCacheColumns(recordRequirement, evaluated, now))
-    .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, recordRequirement.id),
-      params.evaluated ? sql`date_trunc('milliseconds', ${recordRequirements.updatedAt}) = ${recordRequirement.updatedAt.toISOString()}::timestamptz` : undefined))
+    .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, recordRequirement.id)))
     .returning();
 
   if (!wasStale && evaluated.isStaleReview && (updatedRow || !params.evaluated)) {
@@ -462,37 +463,114 @@ export async function refreshRecordRequirementCacheInTx(params: {
   return { previousOutcome, evaluated, updatedRow: updatedRow ?? recordRequirement };
 }
 
-/** Fork: refreshes many requirements for a reader. They are evaluated in a READ ONLY transaction, each seeing the results
- * before it, and saved after it in a short one. The evaluation can take long, and inside a live run's own server call a
- * transaction that can write locks the row of that run's lease until its commit. A row that someone has written since it
- * was read keeps what they wrote; the reader still gets its own evaluation. */
-export async function refreshRecordRequirementCaches(db: Db, params: {
+// Which tuple a row is, for the lifetime of one refresh: every write makes a new one, even of the very same values.
+const tupleVersion = sql<string>`${recordRequirements}.xmin::text || ':' || ${recordRequirements}.ctid::text`;
+// What the row and its definition say, without the stamps that every evaluation moves.
+const rowSays = sql<string>`md5((to_jsonb(${recordRequirements}) - 'updated_at' - 'last_evaluated_at')::text
+  || (to_jsonb(${requirements}) - 'updated_at')::text)`;
+/** The end of a refresh: it evaluates once, and once more only if a result has been overtaken before it was saved. */
+const MAX_REFRESH_EVALUATIONS = 2;
+
+type RefreshPair = { rr: RecordRequirementRow; req: RequirementRow };
+
+/** Fork: evaluates the pairs in one READ ONLY snapshot, each seeing the results before it. Rows and definitions are read
+ * in it too, so all of it is right for that one moment. What was removed or archived since the caller's list is left out. */
+function evaluateInOneSnapshot<T extends RefreshPair>(db: Db, companyId: string, pairs: readonly T[], batchCtx?: EvaluationBatchContext) {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DbOrTx;
+    const rows = await tx
+      .select({ rr: recordRequirements, req: requirements, version: tupleVersion, says: rowSays })
+      .from(recordRequirements)
+      .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+      .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, pairs.map((p) => p.rr.id)), isNull(requirements.archivedAt)));
+    const now = new Date();
+    const rowById = new Map(rows.map((row) => [row.rr.id, row]));
+    const views = await loadCanonicalRecordViewsBatchInTx(tx, companyId, rows.map((row) => row.rr.recordId), { includeArchived: true });
+    const results = new Map<string, (typeof rows)[number] & {
+      pair: T; subjectView?: CanonicalRecordView; evaluated: LiveEvaluatedRequirementState; after: RecordRequirementRow;
+      unchanged: boolean; builtOn: Set<string>;
+    }>();
+    for (const pair of pairs) {
+      const row = rowById.get(pair.rr.id);
+      if (!row) continue;
+      const subjectView = views.get(row.rr.recordId)?.view;
+      const builtOn = new Set<string>();
+      const unsaved = { get: (id: string) => results.has(id) ? (builtOn.add(id), results.get(id)!.after) : undefined };
+      const evaluated = await evaluateRecordRequirementLiveInTx({
+        tx, companyId, recordRequirement: row.rr, requirement: row.req, subjectView, now, batchCtx, unsaved,
+      });
+      const after = { ...row.rr, ...evaluatedCacheColumns(row.rr, evaluated, now) };
+      const unchanged = isDeepStrictEqual(after, { ...row.rr, lastEvaluatedAt: now, updatedAt: now });
+      results.set(row.rr.id, { ...row, pair, subjectView, evaluated, after, unchanged, builtOn });
+    }
+    return { now, results: [...results.values()] };
+  }, { accessMode: "read only", isolationLevel: "repeatable read" });
+}
+
+/** Fork: saves the results that nobody has overtaken. Inside a live run's own server call this transaction locks the row of
+ * the run's lease, so it evaluates nothing and waits for no requirement: one that somebody else holds is theirs to write.
+ * Only a review event can wait, for its trigger, and gives up before PostgreSQL would look for a deadlock.
+ * False: a row or a definition says something else by now, or somebody has evaluated a row since and disagrees. Then nothing
+ * was saved, unless this is the `last` evaluation: that one saves the rest. */
+function saveWhereNotOvertaken(db: Db, companyId: string, { now, results }: Awaited<ReturnType<typeof evaluateInOneSnapshot>>, last: boolean) {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as DbOrTx;
+    const scope = and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, results.map((r) => r.rr.id)));
+    await tx.execute(sql`set local lock_timeout = '500ms'`);
+    const lockedRows = await tx.select({ id: recordRequirements.id }).from(recordRequirements).where(scope).for("no key update", { skipLocked: true });
+    const locked = new Set(lockedRows.map((row) => row.id));
+    // Read after the locks, so a locked row is what it stays until the commit.
+    const storedRows = await tx
+      .select({ id: recordRequirements.id, version: tupleVersion, says: rowSays })
+      .from(recordRequirements)
+      .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
+      .where(scope);
+    const stored = new Map(storedRows.map((row) => [row.id, row]));
+    const saysTheSame = (r: (typeof results)[number]) => stored.get(r.rr.id)?.says === r.says;
+    const isAsRead = (r: (typeof results)[number]) => saysTheSame(r) && stored.get(r.rr.id)?.version === r.version;
+    if (!last && results.some((r) => r.unchanged ? !saysTheSame(r) : !isAsRead(r))) return false;
+
+    // A result goes in only over the very tuple it was made from, and only if all that it was built on stands: it's stored
+    // already, whoever stamped it last, or it goes in now.
+    const standing = new Set<string>();
+    const mine = results.filter((r) => {
+      const goesIn = locked.has(r.rr.id) && isAsRead(r) && [...r.builtOn].every((id) => standing.has(id));
+      if (goesIn || (r.unchanged && saysTheSame(r))) standing.add(r.rr.id);
+      return goesIn;
+    });
+    // One statement for all that came out as before. They are stamped too: an older evaluation has to see this one.
+    const unchanged = mine.filter((r) => r.unchanged);
+    if (unchanged.some((r) => r.evaluated.nextEvalAt)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
+    if (unchanged.length > 0) {
+      await tx.update(recordRequirements).set({ lastEvaluatedAt: now, updatedAt: now }).where(inArray(recordRequirements.id, unchanged.map((r) => r.rr.id)));
+    }
+    for (const { rr, req, subjectView, evaluated } of mine.filter((r) => !r.unchanged)) {
+      await refreshRecordRequirementCacheInTx({ tx, companyId, recordRequirement: rr, requirement: req, subjectView, now, evaluated });
+    }
+    return true;
+  }).catch((error: unknown) => {
+    // Rolled back, so nothing is saved. The answer is as right as it was, and the next reader saves it.
+    if (isTransientLockContention(error)) return true;
+    throw error;
+  });
+}
+
+/** Fork: refreshes many requirements for a reader, who always gets an answer that is whole and right for one moment, also
+ * when others write the same rows all the time. Then it may be unsaved: a newer result is never replaced by an older one. */
+export async function refreshRecordRequirementCaches<T extends RefreshPair>(db: Db, params: {
   companyId: string;
-  pairs: ReadonlyArray<{ rr: RecordRequirementRow; req: RequirementRow }>;
+  pairs: readonly T[];
   createBatchCtx?: () => EvaluationBatchContext;
-}): Promise<RecordRequirementRow[]> {
+}): Promise<T[]> {
   const { companyId, pairs } = params;
   if (pairs.length === 0) return [];
-  const unsaved = new Map<string, RecordRequirementRow>();
-  const evaluations = await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
-    const batchCtx = params.createBatchCtx?.();
-    const done: Array<{ rr: RecordRequirementRow; req: RequirementRow; evaluated: LiveEvaluatedRequirementState; now: Date }> = [];
-    for (const { rr, req } of pairs) {
-      const now = new Date();
-      const evaluated = await evaluateRecordRequirementLiveInTx({ tx, companyId, recordRequirement: rr, requirement: req, now, batchCtx, unsaved });
-      unsaved.set(rr.id, { ...rr, ...evaluatedCacheColumns(rr, evaluated, now) });
-      done.push({ rr, req, evaluated, now });
+  for (let evaluation = 1; ; evaluation += 1) {
+    const last = evaluation === MAX_REFRESH_EVALUATIONS;
+    const batch = await evaluateInOneSnapshot(db, companyId, pairs, params.createBatchCtx?.());
+    if (await saveWhereNotOvertaken(db, companyId, batch, last) || last) {
+      return batch.results.map(({ pair, req, after }) => ({ ...pair, req, rr: after }));
     }
-    return done;
-  }, { accessMode: "read only" });
-  await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as DbOrTx;
-    for (const { rr, req, evaluated, now } of evaluations) {
-      await refreshRecordRequirementCacheInTx({ tx, companyId, recordRequirement: rr, requirement: req, evaluated, now });
-    }
-  });
-  return pairs.map(({ rr }) => unsaved.get(rr.id)!);
+  }
 }
 
 export async function assertRecordMutationAllowedByRequirementsInTx(params: {

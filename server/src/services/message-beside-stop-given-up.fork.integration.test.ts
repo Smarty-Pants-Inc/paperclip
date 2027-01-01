@@ -373,7 +373,7 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
   it("retires the delayed look after reassignment and lets the new assignee's own message resume", async () => {
     const agentId = randomUUID();
     let next: string | undefined;
-    const { after, starts } = await stopped({ chat: false, shared: process.env.PAPERCLIP_CROSS_PROCESS_WORK ?? "", left: "open", dies: true,
+    const { f, after, starts, comments, look } = await stopped({ chat: false, shared: process.env.PAPERCLIP_CROSS_PROCESS_WORK ?? "", left: "open", dies: true,
       messages: ["after"], beforeLook: async (f, write) => {
         expect((await readFacts(f)).hold.evidence).toHaveProperty("stoppedRunInputWaits", true);
         await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: "Editor", adapterType: "paperclip_runner", status: "paused" });
@@ -387,13 +387,25 @@ describe.skipIf(!support.supported)("a message beside a Stop whose files are giv
         await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
         next = await boardMessage(f, agentId);
         const saved = await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 31_000) }).where(eq(agentWakeupRequests.agentId, agentId)).returning();
-        expect(saved).toMatchObject([{ status: "deferred_issue_execution", runId: null, payload: { executionWait: { reason: "agent.not_invokable" } } }]);
+        const [earlier] = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)).orderBy(issueComments.createdAt).limit(1);
+        // The message from before the hand-over has gone along with the task. It waits for a turn of its own.
+        expect(saved.sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime())).toMatchObject([
+          { status: "deferred_issue_execution", runId: null, payload: { commentId: earlier!.id, handedOnFor: "board-user" } },
+          { status: "deferred_issue_execution", runId: null, payload: { commentId: next, executionWait: { reason: "agent.not_invokable" } } }]);
         await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
       } });
     expect(await starts()).toEqual([]);
     expect(after.hold.evidence).not.toHaveProperty("stoppedRunInputWaits");
-    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
-    expect(runs.map(words)).toEqual([[next]]);
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(heartbeatRuns.createdAt);
+    expect((await runs()).map(words)).toEqual([[next]]);
+    // Once that turn is over, the new assignee hears the earlier message as well, once.
+    const [first] = await runs();
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, first!.id));
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
+    await look();
+    expect((await runs()).map(words)).toEqual([[next], [comments[0]]]);
+    expect(await starts()).toEqual([]);
   }, 60_000);
 
   it("keeps the block and the way on while the agent is paused", async () => {

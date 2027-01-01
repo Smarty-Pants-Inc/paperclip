@@ -227,8 +227,8 @@ suite.each([["one process", false], ["work shared across processes", true]])("a 
 
   it("gives the task to another agent whom the same request names", async () => {
     const { t, id, waiting, task } = await play(dependency, (t, id) => block(t, id, { assigneeAgentId: t.otherAgentId }));
-    // The agent that had the task is busy, so the other one's wake ends the waiting run: nobody waits for that agent.
-    expect([waiting.status, waiting.errorCode]).toEqual(["cancelled", "lock_released_on_reassignment"]);
+    // The hand-over itself ends the waiting run, before the other agent's wake: nobody waits for the agent that had the task.
+    expect([waiting.status, waiting.errorCode]).toEqual(["cancelled", "issue_reassigned"]);
     expect(task.assigneeAgentId).toBe(t.otherAgentId);
     const next = async () => (await runsOf(id)).find(run => run.agentId === t.otherAgentId);
     await expect.poll(async () => Boolean(await next()), { timeout: 15_000 }).toBe(true);

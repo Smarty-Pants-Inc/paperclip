@@ -198,11 +198,12 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
   };
 
   /** EXPLAIN ANALYZE of the statement as a prepared statement, by default under a forced generic plan. */
-  async function genericPlanChatActions(statement: Captured, planCacheMode = "force_generic_plan") {
+  async function genericPlanChatActions(statement: Captured, planCacheMode = "force_generic_plan", smallMemory = false) {
     const name = `wake_notice_${randomUUID().replace(/-/g, "_")}`;
     const args = statement.params.length ? `(${statement.params.map(literal).join(", ")})` : "";
     const [row] = await db.$client.begin(async (tx) => {
       await tx.unsafe(`SET LOCAL plan_cache_mode = ${planCacheMode}`);
+      if (smallMemory) await tx.unsafe("set local work_mem = '128kB'");
       await tx.unsafe(`PREPARE ${name} AS ${statement.sql}`);
       const plan = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ${name}${args}`);
       await tx.unsafe(`DEALLOCATE ${name}`);
@@ -223,7 +224,7 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       for (const child of (node.Plans as PlanNode[] | undefined) ?? []) walk(child);
     };
     walk(plan);
-    return { scans, blocks, totalBlocks, rows };
+    return { scans, blocks, totalBlocks, rows, tempWrites: Number(plan["Temp Written Blocks"]) };
   }
 
   // Soft, so one run reports every statement that misses its index.
@@ -385,6 +386,10 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     await capture("one company", () => notices.loadInboundWakeNoticeScopes({ companyId }));
     await capture("a page", () => notices.enqueueInboundWakeupPublications(200));
 
+    // At this scale the matched notices fit in memory but a spool of all historical wakes does not.
+    const discovery = await genericPlanChatActions(statements["one company"]!, "force_custom_plan", true);
+    expect(discovery.tempWrites).toBe(0);
+
     // An index by conversation changes which joins look cheap. The work may not depend on it, nor on the kind of plan.
     for (const index of [false, true]) {
       if (index) {
@@ -405,8 +410,8 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
 
     // Reading the wakes first is only an order of work: the same statement on the table itself returns the same rows.
     for (const [name, statement] of Object.entries(statements)) {
-      const direct = statement.sql.replace(/\(\s*with settled_wakes as materialized [\s\S]*? from settled_wakes\) "chat_actions"/, '"chat_actions"');
-      expect.soft(direct, name).not.toContain("settled_wakes");
+      const direct = statement.sql.replace(/\(\s*select \* from "chat_actions"[\s\S]*? offset 0\) "chat_actions"/, '"chat_actions"');
+      expect.soft(direct, name).not.toBe(statement.sql);
       const rows = async (text: string) => db.$client.begin(async (tx) => {
         await tx.unsafe("set local enable_nestloop = off");
         // The narrower inner read repeats the company, so its parameters are written out.

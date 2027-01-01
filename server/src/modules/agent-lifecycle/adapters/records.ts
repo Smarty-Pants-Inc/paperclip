@@ -1,4 +1,5 @@
 import { preserveAgentInteractionPermissions } from "../../../lib/agent-interaction-permissions.js";
+import { lockAgentChange } from "../../../lib/agent-start-gate.js";
 import type { LifecycleEffects } from "./effects.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, notInArray, sql } from "drizzle-orm";
@@ -16,6 +17,8 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       if (Object.keys(data).some(key => key.startsWith("lifecycle"))) throw conflict("Lifecycle fields belong to the lifecycle module");
       return effects.transaction(db, companyId, async (txDb, publications) => {
         const tx = txDb;
+        // Fork: a write to a task locks the task before its agent, so the tasks of a draft come before every agent here.
+        if (options?.setupAgentId) await effects.lockDraftTasks(txDb, companyId, options.setupAgentId);
         // The hire's membership and grant inserts fire the connector-runtime trigger, which locks every live agent
         // of the company in id order (paperclip_invalidate_connector_company). Take those locks first, in that
         // order: locking our own setup row before them deadlocked two concurrent hires in one company (40P01, 500).
@@ -115,6 +118,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       }
 
       const updated = await effects.transaction(db, existing.companyId, async tx => {
+        await lockAgentChange(tx, id);
         const [current] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState })
           .from(agents).where(and(eq(agents.id, id), eq(agents.companyId, existing.companyId))).for("no key update");
         if (current?.status !== "error" || current.lifecycleState !== "ready") {
