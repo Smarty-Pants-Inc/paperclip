@@ -117,6 +117,8 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
     and (held.created_at, held.id) > (source.created_at, source.id) and ${cancelledAtDispatch("held")}`;
   // Fork: a Retry bound to a saved chat request asks for that request, which has its own admission and stop proof. It is
   // no order to continue beside a run that may still be alive.
+  // A turn that broke ends only when the server notices it. What a person wrote meanwhile waits unheard as well, so it counts from
+  // the turn's start. After a Stop only a later message is a new order.
   const personAsked = source(sql`(exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = source.company_id
       and retry.status = 'deferred_issue_execution' and retry.reason = 'task_retry' and retry.requested_by_actor_type = 'user'
       and not (coalesce(retry.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
@@ -125,7 +127,8 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
       and held.context_snapshot->>'wakeReason' = 'task_retry' and held.finished_at > ${since})
     or exists (select 1 from ${agentWakeupRequests} person_wake where person_wake.company_id = source.company_id
       and person_wake.status = 'deferred_issue_execution' and person_wake.payload->>'issueId' = ${input.issueId}::text
-      and person_wake.requested_at > source.finished_at
+      and person_wake.requested_at > case when source.status = 'cancelled' then source.finished_at
+        else coalesce(source.started_at, source.created_at) end
       and not (coalesce(person_wake.payload->'taskRetry', '{}'::jsonb) ? 'queuedChatRequestId')
       and ${isPersonOwnWakeSql({ id: sql`person_wake.id`, companyId: sql`person_wake.company_id`,
         requestedByActorType: sql`person_wake.requested_by_actor_type`, payload: sql`person_wake.payload`,
