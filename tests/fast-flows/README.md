@@ -46,8 +46,10 @@ On readiness, **Which flows to run** uses the base revision's rules. If only doc
 changed, **Fast flows** passes with a reason. Uncertain changes run everything. A new head stops the previous run.
 Each landing gets its own full run with 50 workers.
 
-A ready head with results already in hand gets a fresh verdict from those results and the current list, not another
-browser run. To start again, apply the `count-again` label, even on a draft. If still present, remove it first.
+A ready head can reuse its browser results on the same target branch. The plan records the head and base commits.
+If the base moved, every intervening landing must be outside the app and flow runner. Missing history or an
+uncertain comparison means a new run. The verdict always uses the current base's scorer and list.
+To start again, apply the `count-again` label, even on a draft. If still present, remove it first.
 This also starts Count. Use it for **NOT RUN** (exit 2): a worker never got its package, so the check fails and there
 is no complete result to reuse.
 
