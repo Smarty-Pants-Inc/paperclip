@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, agentTaskSessions, authUsers, companyMemberships, chatCompletionDeliveries, chatTaskHandoffs, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues,
-  nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+  approvals, issueApprovals, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
 import { nativeSha256 } from "./canonical.js";
@@ -103,7 +103,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     } as never);
   }
 
+  const CLOSING = "Should I send the report?";
   async function chatRun(input: { disposition: "done" | "yielded"; ownCard: boolean; steered?: boolean; setting?: string;
+    approvalPosts?: string[]; summaryOnly?: boolean; earlierQuestion?: "pending" | "answered" | "absent";
     parked?: boolean; cardAfterFinal?: boolean; commentary?: string[]; replay?: boolean; ackedSteer?: "read" | "unread"; delivery?: boolean; cardAnswered?: boolean; cardAsksAbout?: "opening" | "steer"; finalThenSteer?: "before" | "after"; cardClosed?: "cancelled" | "expired" | "dismissed"; steerEnteredAfterCard?: boolean; cardLeftPending?: boolean; cardCallUnrecorded?: boolean; parkedCardRecorded?: boolean; cardKind?: "request_confirmation"; cardPolicy?: string; cardUnbound?: boolean; progressNote?: boolean; drain?: boolean;
     aroundRelease?: (chat: Chat & { cardId: string; userId: string; release: () => Promise<unknown> }) => Promise<void> }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID(), turnId = randomUUID(), sessionId = randomUUID(), userId = `user-${randomUUID()}`;
@@ -253,7 +255,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       }
       await event(seq++, `${turnId}:tool:card`, { kind: "dynamicToolCall", text: "" });
       await event(seq, `${turnId}:interrupt:1`, { kind: "interrupt_acknowledgement" });
-    } else {
+    } else if (!input.summaryOnly) {
       await event(1, `${turnId}:m2:b1`, { kind: "agentMessage", channel: "final", text: FINAL });
     }
     if (input.cardAnswered && cardId) {
@@ -284,8 +286,27 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test",
       risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { revision: "test", criteria: [] },
       canonicalSha256: randomUUID(), createdByActorType: "system", createdByActorId: "test" });
+    if (input.approvalPosts) {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+        payload: { title: "Approve move" } }).returning();
+      await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval!.id });
+      for (const body of input.approvalPosts) {
+        await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: runId, body });
+      }
+    }
+    if (input.earlierQuestion && input.earlierQuestion !== "absent") {
+      const prior = randomUUID(), createdAt = new Date(Date.now() - 120_000);
+      await db.insert(heartbeatRuns).values({ id: prior, companyId, agentId, nativeIssueId: issueId,
+        status: "succeeded", createdAt, finishedAt: createdAt });
+      await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId: prior, createdByAgentId: agentId,
+        kind: "ask_user_questions", title: "Title", status: "pending", createdAt, continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "title", prompt: "Which title?", selectionMode: "single",
+          options: [{ id: "short", label: "Short" }, { id: "long", label: "Long" }] }] } });
+    }
+    const waitForReply = input.approvalPosts || input.earlierQuestion;
     const resultJson = {
-      result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: input.disposition, summary: FINAL,
+      result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: input.disposition, summary: waitForReply ? CLOSING : FINAL,
+        ...(waitForReply && { continuation: { kind: "response_wake", idempotencyKey: runId, summary: "Wait for input." } }),
         completionClaim: { contractRevision: "test", objectiveSatisfied: input.disposition === "done", criteria: [], remainingWork: [] },
         evidence: [], verification: [], attentionRequests: [], artifacts: [] },
       terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: input.disposition },
@@ -296,8 +317,16 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId, turnId, serverFingerprint, canonicalSha256,
       schemaStatus: "accepted", resultJson, createdAt: new Date(Date.now() - 5_000) });
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", resultId });
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded",
+      skipNativeResponsePresentation: !!input.earlierQuestion });
+    if (input.earlierQuestion === "answered") {
+      await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() }).where(chatCards(chat));
+    }
     await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+    if (input.earlierQuestion) {
+      const rows = await db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions).where(chatCards(chat));
+      expect(rows).toEqual(input.earlierQuestion === "absent" ? [] : [{ status: input.earlierQuestion }]);
+    }
     if (input.replay) await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
     if (input.ownCard) {
       const cards = await db.select({ status: issueThreadInteractions.status }).from(issueThreadInteractions).where(chatCards(chat));
@@ -376,6 +405,43 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   it("a run that makes its own pending card and ends done still puts its final text in the chat", async () => {
     const settled = await chatRun({ disposition: "done", ownCard: true });
     expect(settled.bodies).toEqual([FINAL]);
+  }, 60_000);
+
+  it.each([
+    { earlierQuestion: "pending", summaryOnly: false },
+    { earlierQuestion: "answered", summaryOnly: false },
+    { earlierQuestion: "pending", summaryOnly: true },
+    { earlierQuestion: "absent", summaryOnly: false },
+  ] as const)("recovers the closing question beside an earlier chat card: %j", async input => {
+    const result = await chatRun({ ...input, disposition: "yielded", ownCard: false, setting: "0", replay: true });
+    expect(result.bodies).toEqual([input.summaryOnly ? CLOSING :
+      input.earlierQuestion === "absent" ? FINAL : FINAL + "\n\n" + CLOSING]);
+    expect(result.chat.state).toBe("waiting");
+  }, 60_000);
+
+  it.each([[], [FINAL], [FINAL, CLOSING]].map(approvalPosts => ({ approvalPosts })))(
+    "recovers a held chat without a separate final item: %j", async input => {
+      const result = await chatRun({ ...input, disposition: "yielded", ownCard: false, summaryOnly: true, replay: true });
+      expect(result.bodies).toEqual(input.approvalPosts.length ? [FINAL, CLOSING] : [CLOSING]);
+      expect(result.chat.state).toBe("waiting");
+      expect(result.released).toEqual([]);
+    }, 60_000);
+
+  it.each([
+    { steered: false, approvalPosts: [FINAL, CLOSING] },
+    { steered: false, approvalPosts: [FINAL + "\n\n" + CLOSING] },
+    { steered: true, approvalPosts: [FINAL] },
+    { steered: true, approvalPosts: [CLOSING] },
+    { steered: true, approvalPosts: [FINAL, CLOSING] },
+  ])("settles an approval-held chat after recovering only the missing parts: %j", async input => {
+    const result = await chatRun({ ...input, disposition: "yielded", ownCard: false, replay: true });
+    const feed = result.bodies.join("\n");
+    for (const part of [FINAL, CLOSING, ...(input.steered ? ["I started on the move."] : [])]) {
+      expect(feed.split(part)).toHaveLength(2);
+    }
+    expect(result.chat.state).toBe("waiting");
+    expect(result.released).toEqual([]);
+    expect(result.owed).toBe(false);
   }, 60_000);
 
   it("control: a steered message answered by a final, with no card, posts both replies", async () => {
