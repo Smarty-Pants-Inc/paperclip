@@ -3,8 +3,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { activityLog, agentTaskSessions, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -256,8 +256,7 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
     expect(told(turns[2]!.text, CUT)).toBe(1);
   }, 300_000);
 
-  boxIt.each([["the server", "beside its copy"], ["the person", "beside its copy"], ["the person", "with the copy only in the store"]])(
-  "%s resumes the same two turns and delivers each message once, %s", async (who, copy) => {
+  boxIt.each(["the server", "the person"])("%s resumes the same two turns and delivers each message once", async who => {
     const t = await fallenOpening(), { db, saved, fallen, cut } = t;
     const current = await t.current();
     expect(current.runId, "the opening did not replace its source").toBe(saved.id);
@@ -266,12 +265,6 @@ describeEmbeddedPostgres("opening the last saved turn a second time", () => {
       await db.update(nativeHarnessBackups).set({ status: "superseded", updatedAt: new Date() }).where(eq(nativeHarnessBackups.id, current.id));
       await db.update(nativeHarnessBackups).set({ status: "current", runId: fallen.id }).where(eq(nativeHarnessBackups.id, t.shorter.id));
       expect((await t.current()).runId).toBe(fallen.id);
-      if (copy !== "beside its copy") {
-        const sessions = process.env.PAPERCLIP_RUNNER_STATE_DIR!;
-        const copies = (await readdir(sessions, { recursive: true })).filter(path => basename(path) === "failover-backups");
-        expect(copies).toHaveLength(1);
-        await rm(join(sessions, copies[0]!), { recursive: true });
-      }
       await t.say(NEXT);
     }
     const runs = await t.afterCrash(fallen.id, who), next = runs.at(-1)!;

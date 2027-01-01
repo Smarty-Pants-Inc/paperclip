@@ -1,4 +1,4 @@
-import { placeRestoredNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -6,7 +6,6 @@ import { join } from "node:path";
 import os from "node:os";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
-import { setTimeout as delay } from "node:timers/promises";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notExists, notInArray, or, sql } from "drizzle-orm";
@@ -17,7 +16,6 @@ import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provid
 import type { StorageService } from "../../storage/types.js";
 import { lockNativeRunnerCheckpointOwner, validateNativeRunnerCheckpointOwner, type NativeRunnerCheckpointFenceOwner } from "./native-runner-checkpoint.js";
 import { loadConfig } from "../../config.js";
-import { logger } from "../../middleware/logger.js";
 import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
@@ -516,11 +514,6 @@ export const NATIVE_HARNESS_PERSIST_MAX_MS = 30 * 60_000;
 export const NATIVE_HARNESS_DOWNLOAD_STALLED = "native_harness_storage_download_stalled";
 export const NATIVE_HARNESS_UPLOAD_STALLED = "native_harness_storage_upload_stalled";
 export const NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED = "native_harness_storage_restore_deadline_exceeded";
-/** Fork: a newer save landed during each of the tries of one restore. */
-export const NATIVE_HARNESS_RESTORE_OVERTAKEN = "native_harness_storage_restore_overtaken";
-const NATIVE_HARNESS_RESTORE_TRIES = 3;
-/** Fork: the pause between two tries to get the lock under which a save becomes current. A save holds it for milliseconds. */
-const PUBLICATION_LOCK_RETRY_MS = 50;
 export const NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED = "native_harness_storage_persist_deadline_exceeded";
 
 async function withDownloadProgressDeadline<T>(
@@ -628,47 +621,15 @@ export async function restoreDurableNativeHarnessBackup(input: {
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
-  return withDownloadProgressDeadline(input, async (storage, signal) => {
-    // Fork: only a newer save that landed during a try leads to another one. The one deadline covers them all.
-    for (let tries = 1; ; tries++) {
-      signal?.throwIfAborted();
-      const restored = await restoreCurrentNativeHarnessBackup({ ...input, storage, signal });
-      if (restored !== "overtaken") return restored;
-      if (tries === NATIVE_HARNESS_RESTORE_TRIES) throw new Error(NATIVE_HARNESS_RESTORE_OVERTAKEN);
-      logger.warn({ companyId: input.companyId, scopeDigest: input.scopeDigest },
-        "A newer save of this session landed while an older one was downloading; restoring the newer one");
-    }
-  });
-}
-
-/**
- * Fork: runs `work` under the lock under which a save of this session becomes current. While another one holds the lock,
- * this waits without a database connection. A Stop or the deadline ends that wait; without either, the longest restore does.
- */
-async function underPublicationLock(input: { db: Db; companyId: string; scopeDigest: string; signal?: AbortSignal },
-  work: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<void>): Promise<void> {
-  const { signal } = input, giveUpAt = performance.now() + NATIVE_HARNESS_RESTORE_MAX_MS;
-  for (;;) {
-    const taken = await input.db.transaction(async tx => {
-      signal?.throwIfAborted();
-      const [lock] = await tx.execute<{ taken: boolean }>(
-        sql`select pg_try_advisory_xact_lock(hashtextextended(${`${input.companyId}:${input.scopeDigest}`}, 0)) as taken`);
-      if (lock?.taken) await work(tx);
-      return lock?.taken;
-    });
-    if (taken) return;
-    if (performance.now() > giveUpAt) throw new Error(NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED);
-    await delay(PUBLICATION_LOCK_RETRY_MS, undefined, { signal }).catch(error => { signal?.throwIfAborted(); throw error; });
-  }
+  return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
 }
 
 async function restoreCurrentNativeHarnessBackup(input: {
   reopen?: ReopenSave;
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
-}): Promise<boolean | "overtaken"> {
-  const [tip] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
-  let row = tip;
+}): Promise<boolean> {
+  let [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
   // A failed opening may have displaced the selected writer. Read only that exact archive, without changing the store's tip.
   const { reopen } = input;
   if (reopen) {
@@ -727,18 +688,8 @@ async function restoreCurrentNativeHarnessBackup(input: {
       await cp(restored, pending, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
       // A deadline or Stop that fired during the local copy must not publish.
       input.signal?.throwIfAborted();
-      // Fork: the download can take minutes, and a save that landed meanwhile is newer than these files. A save becomes
-      // current under this lock, so none can do so between this look at the row and the renames. The look is at the save
-      // that was current at the start: a step back reads an older one on purpose.
-      const placed = await placeRestoredNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
-        backupRoot: input.backupRoot, pendingRoot: pending, ifStillNewest: swap => underPublicationLock(input, async tx => {
-          const [still] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
-            .where(and(eq(nativeHarnessBackups.id, tip.id), eq(nativeHarnessBackups.status, "current")));
-          if (!still) return;
-          input.signal?.throwIfAborted();
-          swap();
-        }) });
-      if (!placed) return "overtaken";
+      await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
+        backupRoot: input.backupRoot, pendingRoot: pending });
     } finally { await removeNativeHarnessBackup(pending); }
     input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
     return true;

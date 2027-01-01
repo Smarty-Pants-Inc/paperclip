@@ -213,13 +213,7 @@ type Box = Awaited<ReturnType<typeof startBox>>;
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
  * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
 export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
-  let atNextRead: ((key: string) => Promise<unknown>) | undefined;
-  const storage = createMaintenanceS3Boundary({ beforeGet: async key => {
-    if (!key.includes("/native-harness-backups/")) return;
-    const during = atNextRead;
-    atNextRead = undefined;
-    await during?.(key);
-  } });
+  const storage = createMaintenanceS3Boundary();
   beforeAll(async () => {
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
     const address = storage.server.address();
@@ -234,11 +228,6 @@ export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) 
     await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
     expect(storage.snapshot().errors).toEqual([]);
   });
-  /** This happens while the next download of a saved conversation waits for its first byte. It is told which object that is. */
-  return { duringNextRead: (happens: (key: string) => Promise<unknown>) => { atNextRead = happens; },
-    /** The saved conversations that the store has now: the digest of each object under its name. */
-    saves: () => Object.fromEntries(storage.snapshot().objects.filter(({ key }) => key.includes("/native-harness-backups/"))
-      .map(({ key, sha256 }) => [key, sha256])) };
 }
 
 /** How long this provider keeps a stopped box's machine: until then a wake brings its programs back as they were. */
@@ -420,7 +409,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), stop: () => ask("stop"), pause: () => ask("pause"), serveWithRecovery: () => ask("serveWithRecovery"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"), serveWithRecovery: () => ask("serveWithRecovery"),
       serve: () => ask("serve"), standBy: on => ask("standBy", on), look: () => ask("look"), caughtUp: () => ask("caughtUp"), request: (method, path, body, key) => ask("request", method, path, body, key),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
@@ -431,8 +420,6 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number; at: number }) : [];
   return { db, companyId, agentId, issueId, owner, environmentId, startController, sleep, layToSleep, wakeUp, now,
-    /** Where the server process that was started as this one (0 is the first) keeps its sessions. */
-    sessions: (server: number) => join(root, `controller-${server}`, "sessions"),
     box: (id: string) => boxes.get(id)!, boxIds: () => [...boxes.keys()],
     /** From now on each turn stays open, and its model leaves a program of its own at work in the box. */
     holdTurns: (on: boolean) => on ? writeFile(join(shared, "hold-turns"), "") : rm(join(shared, "hold-turns"), { force: true }),
