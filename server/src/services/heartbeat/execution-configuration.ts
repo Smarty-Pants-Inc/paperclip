@@ -1232,12 +1232,15 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // Fork: GitHub may restore an installation or recover from an outage before the next turn.
   const recheckInstallation = preparedInstructions.value.installationDeferred ||
     preparedInstructions.value.unavailable.some(omission => omission.recheckInstallation);
+  // A skill that could not be prepared may be back a moment later: a setup without it is never kept for the next turn.
+  const missesSkill = runtimeSkillEntries.some((entry) => entry.sourceStatus === "missing");
   const canStoreWarmCache = Boolean(
     effectiveWarmEligible &&
     !prewarmSignal?.aborted &&
     !recheckInstallation &&
     !hasStoredVersions &&
     !holdsOnePasswordValue &&
+    !missesSkill &&
     warmCacheKey &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
@@ -1396,7 +1399,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
         ? "github_installation_unavailable"
         : hasStoredVersions
           ? "stored_skill_versions"
-          : "missing_pre_ai_snapshot";
+          : missesSkill
+            ? "skill_missing"
+            : "missing_pre_ai_snapshot";
     nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: nowMs, endedAtMs: nowMs,
