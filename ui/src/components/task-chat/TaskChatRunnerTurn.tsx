@@ -225,7 +225,7 @@ export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderPr
   // Standalone startup feedback is not an identity or a reserved header box.
   if (!props.hasContent) return feedback;
   return <TaskChatAnswerIdentity>
-    {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
+    {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} at={props.startedAtMs} /> : null}
     {feedback}
   </TaskChatAnswerIdentity>;
 }

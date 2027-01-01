@@ -299,6 +299,8 @@ import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
 import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescriptionBubble";
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { isFloat } from "../float/float";
+import { TaskDetails, useTaskDetails } from "../float/TaskDetails";
 import { workModeMetaFor } from "../lib/work-mode-meta";
 import { isImageAttachment, isVideoAttachment } from "../lib/issue-attachments";
 import {
@@ -1769,7 +1771,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ? "Checking access to this chat…"
     : chatViewer === "other"
       ? viewedPrimaryConversation
-        ? `${ownerLabel(viewedPrimaryConversation.userName)}. You can read, not write.`
+        ? isFloat() && viewedPrimaryConversation.userName ? `Only ${viewedPrimaryConversation.userName} writes here. You can read along.`
+          : `${ownerLabel(viewedPrimaryConversation.userName)}. You can read, not write.`
         : `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
       : null;
   const welcome = useContext(OnboardingWelcomeContext);
@@ -1800,7 +1803,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ? LazyIssueChatThread
     : TaskChatThread;
   // On another person's Smarty conversation the line sits at the top of the thread; the classic thread keeps it where the composer would be.
-  const readOnlyLine = viewedPrimaryConversation && !classicTaskInterfaceEnabled && conversationReadOnlyNotice
+  const readOnlyLine = viewedPrimaryConversation && !classicTaskInterfaceEnabled && !isFloat() && conversationReadOnlyNotice
     ? <p role="note" className="flex items-center gap-1.5 py-2 text-sm text-muted-foreground">
         <Eye className="size-3.5 shrink-0" aria-hidden />{conversationReadOnlyNotice}
       </p>
@@ -7554,15 +7557,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     breadcrumbStatusEditable,
   ]);
 
+  // Fork: in the Float look a task's Details stand beside the conversation; the side panel holds the full list.
+  const floatDetails = useTaskDetails({
+    chat: isConversationMode, phone: isMobile, panelOpen: panelVisible && !suppressPanelUntilPlan, sheetOpen: mobilePropsOpen, togglePanel: toggleTaskSidePanel,
+  });
   useEffect(() => {
-    if ((!streamlinedTaskDetailEnabled && !isAgentChatRoute) || !taskChatShellEnabled || !issue?.id) {
+    if ((!streamlinedTaskDetailEnabled && !isAgentChatRoute) || !taskChatShellEnabled || !issue?.id || floatDetails.onCard) {
       setBreadcrumbPanelControl(null);
       return;
     }
 
     setBreadcrumbPanelControl({
-      open: isMobile ? mobilePropsOpen : panelVisible && !suppressPanelUntilPlan,
-      onToggle: toggleTaskSidePanel,
+      open: isMobile ? mobilePropsOpen : floatDetails.open,
+      onToggle: floatDetails.toggle,
     });
 
     return () => setBreadcrumbPanelControl(null);
@@ -7571,6 +7578,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     isMobile,
     issue?.id,
     mobilePropsOpen,
+    floatDetails.onCard,
+    floatDetails.open,
+    floatDetails.toggle,
     panelVisible,
     setBreadcrumbPanelControl,
     streamlinedTaskDetailEnabled,
@@ -9994,6 +10004,19 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           {(taskChatShellEnabled || (!isMobile && resolvedDetailTab === "chat")) && (
             <TaskDocumentViewport mobile={isMobile} />
           )}
+          {floatDetails.here && taskChatShellEnabled ? (
+            <TaskDetails
+              issue={issue} hidden={panelVisible && !suppressPanelUntilPlan}
+              status={breadcrumbPresentation ? <StatusIcon {...breadcrumbPresentation} size="sm" showLabel onChange={breadcrumbStatusEditable ? handleBreadcrumbStatusChange : undefined} /> : null}
+              who={issue.assigneeAgentId
+                ? { name: agentMap.get(issue.assigneeAgentId)?.name ?? "Agent", agent: agentMap.get(issue.assigneeAgentId) }
+                : issue.assigneeUserId ? { name: userLabelMap?.get(issue.assigneeUserId) ?? "Somebody" } : null}
+              steps={childIssues}
+              attachments={attachments ?? []}
+              onOpenAttachment={handleOpenTextAttachment}
+              onMore={openTaskSidePanel}
+            />
+          ) : null}
           {error && coreIssueQuery.data && !isTransientError(error) ? (
             <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
               Some task details could not be loaded.
@@ -10882,7 +10905,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   pendingFocusDecisionOnSheetCloseRef.current = false;
                   event.preventDefault();
                   executionStageDecisionNoteRef.current?.focus();
-                }
+                } else floatDetails.giveBack(event);
               }}
               className={cn(
                 taskChatShellEnabled

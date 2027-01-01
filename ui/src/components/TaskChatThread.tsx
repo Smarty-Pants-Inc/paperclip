@@ -6,6 +6,7 @@ import {
   presentationDecisionCommentId,
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
+import { TalkEmpty } from "@/float/TalkEmpty";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { matchRunAnswers, type RunFinalOccurrence, type RunSavedComment } from "@/lib/run-answer-matching";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
@@ -7508,7 +7509,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             history has settled, a new task's reads (a fresh chat's first
                             send) keep the empty state until the message itself arrives. */}
                         <div role={historyPending && !historySettled ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending && !historySettled ? "Loading task history…" : emptyMessage}
+                          {historyPending && !historySettled ? "Loading task history…" : <TalkEmpty chat={Boolean(conversationMode)} otherwise={emptyMessage}
+                            agent={currentAssigneeValue?.startsWith("agent:") ? agentMap?.get(currentAssigneeValue.slice(6)) : null} />}
                         </div>
                         {bottomBlockerLinks ? (
                           <div

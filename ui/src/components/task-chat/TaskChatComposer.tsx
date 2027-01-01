@@ -1,3 +1,4 @@
+import { isFloat } from "@/float/float";
 import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
@@ -344,7 +345,7 @@ function modePlaceholder(mode: IssueWorkMode, agentName: string, mobile: boolean
     case "ask":
       return `Ask ${agentName} a question — read-only, nothing runs…`;
     default:
-      return `Work with ${agentName}`;
+      return `${isFloat() ? "Message" : "Work with"} ${agentName}`;
   }
 }
 
