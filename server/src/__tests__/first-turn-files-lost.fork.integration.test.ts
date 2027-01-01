@@ -478,6 +478,27 @@ const support = await getEmbeddedPostgresTestSupport();
     return { ...f, next, receipts, heartbeat: heartbeatService(db) };
   }
 
+  it.each(["read", "edited", "returned", "current", "new provider", "failed"])(
+    "a retained task marks only earlier reads, not new instructions: %s", async state => {
+      const f = await finishedTaskTurn(state !== "returned");
+      const { companyId, taskId: issueId, agentId, first: runId, messageId } = f;
+      await releaseUncoveredSteeredWakes(db, { companyId, runId });
+      const session = randomUUID(), provider = randomUUID();
+      const prior = { executionContinuation: { messages: [], coverage: { nativeSessionId: session, providerSessionId: provider } } };
+      await db.update(heartbeatRuns).set({ nativeSessionId: session, status: state === "failed" ? "failed" : "succeeded",
+        contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify(prior)}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+      if (state === "edited") await db.update(issueComments).set({ body: "Use a different month.", updatedAt: new Date(Date.now() + 1000) })
+        .where(eq(issueComments.id, messageId));
+      const latest = randomUUID();
+      await db.insert(issueComments).values({ id: latest, companyId, issueId, authorType: "user", authorUserId: "sam", body: "One more thing." });
+      const envelope = await buildExecutionContinuation({ db, companyId, issueId, agentId, previousContextRunId: runId,
+        nativeSessionId: session, nativeProviderSessionId: state === "new provider" ? randomUUID() : provider,
+        context: { issueId, wakeReason: "issue_reopened_via_comment", wakeCommentIds: state === "current" ? [messageId, latest] : [latest] },
+        summary: null, exposeLowTrustRaw: false });
+      expect(envelope.resumeDelta?.messages.map(message => message.id)).toEqual(expect.arrayContaining([messageId, latest]));
+      expect(envelope.resumeDelta?.readByEarlierTurnIds ?? []).toEqual(state === "read" ? [messageId] : []);
+    });
+
   function board(companyId: string) {
     const app = express();
     app.use(express.json());

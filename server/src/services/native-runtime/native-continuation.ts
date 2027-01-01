@@ -140,11 +140,13 @@ export function buildNativeContinuationPrompt(input: {
     // a resumed turn sees the current selection as well as the new comment.
     ...(typeof rawWake.mcpAppContext === "string" && rawWake.mcpAppContext.trim() ? { appContext: rawWake.mcpAppContext.trim() } : {}),
   };
-  const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
-    && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
-  if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
-  // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
   const carried = new Set(events.messages.map((message) => message.id));
+  const earlierRead = new Set(wake.comments.filter(comment => comment.readByEarlierTurn && comment.id
+    && carried.has(comment.id)).map(comment => comment.id!));
+  // Steers read during the previous turn are in the delta, not the new wake's comment batch.
+  for (const id of delta.readByEarlierTurnIds ?? []) if (carried.has(id) && !wake.commentIds.includes(id)) earlierRead.add(id);
+  if (earlierRead.size) Object.assign(events, { readByEarlierTurn: { messageIds: [...earlierRead], note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
+  // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
   const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id));
   if (notCarried.length > 0 || wake.missingCount > 0) {
     Object.assign(events, { commentsNotInThisTurn: {

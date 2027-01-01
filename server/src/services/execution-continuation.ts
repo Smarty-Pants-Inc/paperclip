@@ -494,10 +494,22 @@ export async function buildExecutionContinuation(input: {
         ? { freshSessionMarker: true as const } : {}),
     };
   });
+  // A task steer arrives after the opening snapshot. Keep its words in history,
+  // but distinguish a retained turn's acknowledged reads from this wake's orders.
+  // Read only the selected run's receipts; never infer a read from an answer's position.
+  const taskSteers = !issue.conversationAgentId && issue.originKind !== "chat_channel" &&
+    input.nativeSessionId && input.nativeProviderSessionId
+    ? sql<Record<string, unknown> | null>`case when ${heartbeatRuns.status} = 'succeeded'
+        and ${heartbeatRuns.resultJson} ? 'queuedSteeringAcknowledgements'
+        and not (${heartbeatRuns.resultJson} ?| array['steeredWakeReleasePending', 'personStop'])
+        then jsonb_build_object('reads', ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements',
+          'returned', ${heartbeatRuns.resultJson}->'steeredWakeReleases') end`
+    : sql<null>`null`;
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
+          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson,
+            createdAt: heartbeatRuns.createdAt, taskSteers })
           .from(heartbeatRuns)
           .where(
             and(
@@ -620,6 +632,7 @@ export async function buildExecutionContinuation(input: {
   // The run whose accepted turn delivered `readEnvelope`, with its context (its first-turn receipt).
   let readRun: { id: string; context: unknown } | null = readEnvelope && taskOpening && input.previousContextRunId
     ? { id: input.previousContextRunId, context: previousRun?.context } : null;
+  let retainedSteers = readRun ? previousRun?.taskSteers : null;
   let foundByReceipt = false;
   if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId
     && (!savingSessionId || savingSessionId === input.nativeSessionId)) {
@@ -633,7 +646,7 @@ export async function buildExecutionContinuation(input: {
     // later replacement, else the provider sealed into its cut coverage.
     // Never look beyond the predecessor.
     const [lastAccepted] = await db.select({ id: heartbeatRuns.id, envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
-      firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'`,
+      taskSteers, firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'`,
       profile: heartbeatRuns.runnerProfileJson,
       eventOrCoverage: sql<boolean>`coalesce((select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
           from ${heartbeatRunEvents} generation
@@ -672,6 +685,7 @@ export async function buildExecutionContinuation(input: {
             then ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId' end) = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
+    retainedSteers = lastAccepted?.taskSteers;
     readRun = lastAccepted ? { id: lastAccepted.id, context: { [FIRST_TURN_QUEUED_INPUT_KEY]: lastAccepted.firstTurnQueuedInput } } : null;
     // The run found delivered what its own receipt proves, as on the direct path: under its read state always, under an
     // event or its coverage when it recorded one.
@@ -726,7 +740,7 @@ export async function buildExecutionContinuation(input: {
   // Fork: a conversation that goes on may have such a message without its note. The message itself didn't change, so say it once.
   const owesNote = (message: ExecutionContinuationEnvelope["messages"][number]) => takenBack.has(message.id)
     && !(readMessages ?? deliveredMessages)?.some(prior => prior.id === message.id && sameStoredBody(readEnvelope ?? priorEnvelope, prior, message));
-  const resumeDelta =
+  const resumeDelta: ExecutionContinuationEnvelope["resumeDelta"] =
     deliveredMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
@@ -749,6 +763,17 @@ export async function buildExecutionContinuation(input: {
           ),
         }
       : undefined;
+  if (resumeDelta && retainedSteers) {
+    const reads = object(retainedSteers.reads), returned = object(retainedSteers.returned);
+    const earlier = resumeDelta.messages.filter(message => {
+      if (message.authorType !== "user" || message.deleted || message.createdByRunId ||
+          originCommentIds.includes(message.id) || takenBack.has(message.id) || Object.hasOwn(returned, message.id)) return false;
+      const ack = object(reads[message.id]);
+      return ack.status === "acknowledged" && !!string(ack.turnId) &&
+        Date.parse(message.updatedAt) <= Date.parse(string(ack.acknowledgedAt) ?? "");
+    });
+    if (earlier.length) resumeDelta.readByEarlierTurnIds = earlier.map(message => message.id);
+  }
   const latestRequest = messages.find((row) => row.id === currentRequest?.id);
   const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
   const objectiveSource = latestRequest

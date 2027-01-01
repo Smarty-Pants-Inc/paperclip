@@ -374,14 +374,27 @@ describe("a message with a file while the agent works, on the real server (fork)
     await t.say(sam, "Start from this picture.", [first]);
     await until("the turn her picture opened", () => t.turns("Start from this picture.").length && t.opened(first), 90_000);
     const before = (await t.runs()).length, words = ["Rather this one.", "Second, a text.", "Third, a text."];
-    for (const [i, text] of words.entries()) await t.say(sam, text, i === 0 ? [second] : []);
+    const joined: string[] = [];
+    for (const [i, text] of words.entries()) joined.push(await t.say(sam, text, i === 0 ? [second] : []));
     await until("all three in the running turn", () => words.every(text => t.steers(text).length) && t.opened(second), 60_000);
     expect(t.mine().filter(entry => entry.event === "steer").map(entry => words.findIndex(text => entry.text!.includes(text)))).toEqual([0, 1, 2]);
     expect(await t.ends()).toHaveLength(before);
     for (const text of ["Now something else.", "And one more thing."]) {
-      await t.say(sam, text);
+      const current = await t.say(sam, text);
       await until("its own turn", () => t.turns(text).length, 90_000);
       await t.ends();
+      // Inspect the actual compact turn/start, not just file installations or the queue.
+      const events = JSON.parse(JSON.parse(t.turns(text)[0]!.text!).events);
+      const people = events.messages.filter((m: { authorType: string }) => m.authorType === "user").map((m: { id: string }) => m.id);
+      const history: string[] = events.readByEarlierTurn?.messageIds ?? [];
+      console.log("OBS task history", JSON.stringify({ users: people.length, history: history.length, current: people.includes(current) }));
+      expect(people.filter((id: string) => !history.includes(id))).toEqual([current]);
+      if (text === "Now something else.") {
+        expect(events.wake.reason).toBe("issue_reopened_via_comment");
+        expect(people).toEqual([...joined, current]);
+        expect(history).toEqual(joined);
+        expect(events.readByEarlierTurn.note).toContain("do not repeat");
+      }
     }
     expect([t.opened(first), t.opened(second)]).toEqual([1, 1]);
     for (const text of words) expect(t.steers(text)).toHaveLength(1);
