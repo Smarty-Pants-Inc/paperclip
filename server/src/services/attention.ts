@@ -1704,7 +1704,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const includeJoins = !options.excludeSources?.includes("join_request");
 
       const signInNoticesPromise = signInNoticeItems(readDb, companyId, prefix, options.userId);
-      void signInNoticesPromise.catch(() => undefined);
       const {
         pre: {
           recoveryRows,

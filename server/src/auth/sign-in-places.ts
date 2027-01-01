@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import type { Request, Response } from "express";
-import { and, eq, lt, min, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lt, min, or, sql } from "drizzle-orm";
 import { authSessions, signInNotices, signInPlaces, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 
@@ -11,6 +11,8 @@ const BROWSER_COOKIE = "known_browser";
 const BROWSER_MARK = /^[A-Za-z0-9_-]{43}$/;
 // 400 days, the longest a browser keeps a cookie. Each sign-in starts it anew.
 const BROWSER_COOKIE_MAX_AGE = 400 * 24 * 60 * 60;
+// A session lasts a week, so a browser that had one is back by then or signs in anew.
+const OLDER_BROWSER_COUNTS_FOR = 30 * 24 * 60 * 60 * 1_000;
 const FORWARDING_HEADERS = ["x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip", "true-client-ip"];
 
 const LOOPBACK = new BlockList();
@@ -68,12 +70,19 @@ export function browserLabel(userAgent: string | null | undefined): string {
 }
 
 const markHash = (mark: string) => createHash("sha256").update(mark).digest("hex");
+const userAgentHash = (userAgent: string | null | undefined) => createHash("md5").update(userAgent ?? "").digest("hex");
+const STATEMENT_TIMEOUT = sql`set local statement_timeout = 500`;
 
-async function remember(db: Pick<Db, "insert">, userId: string, browser: string, place: string | null) {
+/**
+ * The browser has its mark from here on. Many people share one user agent, so the saved one of an older session lets one browser in
+ * quietly and goes: a second browser of the same version is a new one.
+ */
+async function remember(db: Pick<Db, "insert" | "delete">, userId: string, browser: string, place: string | null, userAgent: string | null | undefined) {
   await db.insert(signInPlaces).values([
     { userId, kind: "browser" as const, value: browser },
     ...(place ? [{ userId, kind: "address" as const, value: place }] : []),
   ]).onConflictDoNothing();
+  await db.delete(signInPlaces).where(and(eq(signInPlaces.userId, userId), eq(signInPlaces.kind, "user_agent"), eq(signInPlaces.value, userAgentHash(userAgent))));
 }
 
 type SignInContext = {
@@ -99,19 +108,27 @@ export async function noteSignIn(db: Db, session: { userId: string; userAgent?: 
     const address = plainAddress(ctx.headers?.get(CLIENT_ADDRESS_HEADER));
     const place = address && addressPlace(address);
     const browser = markHash(mark);
-    const userAgent = createHash("md5").update(session.userAgent ?? "").digest("hex");
+    const userAgent = userAgentHash(session.userAgent);
     await db.transaction(async tx => {
       // The sign-in waits for this, so a locked table may hold it up for a moment only.
-      await tx.execute(sql`set local statement_timeout = 1500`);
-      const known = await tx.select({ kind: signInPlaces.kind, value: signInPlaces.value }).from(signInPlaces).where(eq(signInPlaces.userId, session.userId));
+      await tx.execute(STATEMENT_TIMEOUT);
+      const known = await tx.select({ kind: signInPlaces.kind, value: signInPlaces.value, createdAt: signInPlaces.createdAt }).from(signInPlaces)
+        .where(and(eq(signInPlaces.userId, session.userId), or(eq(signInPlaces.kind, "address"), inArray(signInPlaces.value, [browser, userAgent]))));
       const knows = known.some(row => row.kind === "browser" ? row.value === browser
-        : row.kind === "user_agent" ? Boolean(session.userAgent) && row.value === userAgent
+        : row.kind === "user_agent" ? Boolean(session.userAgent) && row.value === userAgent && Date.now() - row.createdAt.getTime() < OLDER_BROWSER_COUNTS_FOR
           : place !== null && plainAddress(row.value.replace(/\/64$/, "")) !== null && addressPlace(row.value.replace(/\/64$/, "")) === place);
       // The first sign-in of an account has nothing to compare with. Changing the password renews the session of somebody already signed in.
-      if (known.length > 0 && !knows && ctx.path !== "/change-password") {
-        await tx.insert(signInNotices).values({ userId: session.userId, address, browser: browserLabel(session.userAgent) });
+      const isFirst = async () => known.length === 0 && (await tx.select({ id: signInPlaces.id }).from(signInPlaces).where(eq(signInPlaces.userId, session.userId)).limit(1)).length === 0;
+      if (!knows && ctx.path !== "/change-password" && !await isFirst()) {
+        const label = browserLabel(session.userAgent);
+        // Without an address, a program that keeps no cookies is new at every sign-in. One notice a day for its kind says it.
+        const [said] = address ? [] : await tx.select({ id: signInNotices.id }).from(signInNotices).where(and(
+          eq(signInNotices.userId, session.userId), isNull(signInNotices.address), eq(signInNotices.browser, label),
+          gt(signInNotices.createdAt, sql`now() - interval '1 day'`),
+        )).limit(1);
+        if (!said) await tx.insert(signInNotices).values({ userId: session.userId, address, browser: label });
       }
-      await remember(tx, session.userId, browser, place);
+      await remember(tx, session.userId, browser, place, session.userAgent);
     });
   } catch (err) {
     logger.error({ err, userId: session.userId }, "could not check whether a sign-in came from a new place");
@@ -131,12 +148,12 @@ export async function rememberOlderSession(db: Db, req: Request, res: Response, 
     const mark = randomBytes(32).toString("base64url");
     const address = visitorAddress(req);
     const learned = await db.transaction(async tx => {
-      await tx.execute(sql`set local statement_timeout = 1500`);
+      await tx.execute(STATEMENT_TIMEOUT);
       const [older] = await tx.select({ id: authSessions.id }).from(authSessions).where(and(
         eq(authSessions.id, session.id), eq(authSessions.userId, session.userId),
         lt(authSessions.createdAt, tx.select({ first: min(signInPlaces.createdAt) }).from(signInPlaces)),
       ));
-      if (older) await remember(tx, session.userId, markHash(mark), address && addressPlace(address));
+      if (older) await remember(tx, session.userId, markHash(mark), address && addressPlace(address), req.headers["user-agent"]);
       return Boolean(older);
     });
     if (!learned) return;

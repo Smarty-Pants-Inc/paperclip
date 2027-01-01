@@ -20,8 +20,9 @@ ALTER TABLE "sign_in_places" ADD CONSTRAINT "sign_in_places_user_id_user_id_fk" 
 CREATE INDEX "sign_in_notices_user_created_idx" ON "sign_in_notices" USING btree ("user_id","created_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "sign_in_places_user_kind_value_uq" ON "sign_in_places" USING btree ("user_id","kind","value");--> statement-breakpoint
 -- The addresses and browsers of the sessions that already exist count as known, so nobody gets a notice for a place they used before.
+-- An index entry holds 2704 bytes at most. An account whose id alone comes near that starts with no known place instead.
 INSERT INTO "sign_in_places" ("user_id", "kind", "value")
-SELECT DISTINCT "user_id", 'address', left("ip_address", 64) FROM "session" WHERE "ip_address" <> ''
+SELECT DISTINCT "user_id", 'address', left("ip_address", 64) FROM "session" WHERE "ip_address" <> '' AND octet_length("user_id") <= 1024
 UNION ALL
-SELECT DISTINCT "user_id", 'user_agent', md5("user_agent") FROM "session" WHERE "user_agent" <> ''
+SELECT DISTINCT "user_id", 'user_agent', md5("user_agent") FROM "session" WHERE "user_agent" <> '' AND octet_length("user_id") <= 1024
 ON CONFLICT DO NOTHING;

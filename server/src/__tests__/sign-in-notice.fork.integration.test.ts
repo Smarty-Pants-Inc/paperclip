@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { hashPassword } from "better-auth/crypto";
 import { eq, sql } from "drizzle-orm";
@@ -70,6 +70,19 @@ describe.skipIf(!support.supported)("a sign-in from a new place", () => {
     return ((await response.json()) as { items: AttentionItem[] }).items.filter(item => item.sourceKind === "sign_in_notice");
   }
 
+  /** Locks tables as a long maintenance step would, until the returned function is called. */
+  async function hold(tables: string) {
+    let release!: () => void, locked!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; }), ready = new Promise<void>(resolve => { locked = resolve; });
+    const lock = server.db.transaction(async tx => {
+      await tx.execute(sql.raw(`lock table ${tables} in access exclusive mode`));
+      locked();
+      await held;
+    });
+    await ready;
+    return async () => { release(); await lock; };
+  }
+
   it("rings only when the address and the browser are both new, and tells the person, the owner and the admin", async () => {
     const [ada, owner, admin, member] = [await person("member", "Ada"), await person("owner", "Olga"), await person("admin", "Adam"), await person("member", "Max")];
     const [ownerAt, adminAt, memberAt] = [await signIn(owner, browser(), "198.51.100.1"), await signIn(admin, browser(), "198.51.100.2"), await signIn(member, browser(), "198.51.100.3")];
@@ -131,8 +144,46 @@ describe.skipIf(!support.supported)("a sign-in from a new place", () => {
     await signIn(old, browser("curl/8"), "2001:db8:9:9::77");
     await signIn(old, browser(CHROME_MAC), "192.0.2.1");
     expect(await server.db.select().from(signInNotices).where(eq(signInNotices.userId, old.id))).toEqual([]);
+    // That browser has its own mark now. Another one of the same version is somebody else's until it's known.
+    const same = await signIn(old, browser(CHROME_MAC), "192.0.2.3");
+    expect((await notices(same)).map(item => item.subject.metadata?.address)).toEqual(["192.0.2.3"]);
     const at = await signIn(old, browser("curl/8"), "192.0.2.2");
-    expect((await notices(at)).map(item => item.subject.metadata?.browser)).toEqual(["An unknown browser"]);
+    expect((await notices(at)).map(item => item.subject.metadata?.browser)).toEqual(["An unknown browser", "Chrome on macOS"]);
+
+    // The longest account id an older database accepts doesn't stop the update.
+    const id = randomBytes(2_004).toString("base64"), now = new Date();
+    expect(id).toHaveLength(2_672);
+    await server.db.insert(authUsers).values({ id, name: "Long id", email: `${randomUUID()}@fixture.invalid`, emailVerified: true, createdAt: now, updatedAt: now });
+    await server.db.insert(authSessions).values({ ...session("203.0.113.41", CHROME_MAC), userId: id });
+    await server.db.execute(sql.raw(copy));
+  }, 60_000);
+
+  it("keeps a notice in sight however many others there are, and the Inbox open when they can't be read", async () => {
+    const [quiet, busy, owner] = [await person("member", "Quiet"), await person("member", "Busy"), await person("owner", "Otto")];
+    const at = await signIn(owner, browser(), "198.51.100.9");
+    await server.db.insert(signInNotices).values([
+      { userId: quiet.id, address: "192.0.2.50", browser: "Chrome on macOS", createdAt: new Date(Date.now() - 3_600_000) },
+      ...Array.from({ length: 130 }, () => ({ userId: busy.id, address: "192.0.2.51", browser: "Chrome on macOS" })),
+    ]);
+    const counts = async () => (await (await send(at, "GET", `/api/companies/${companyId}/attention/summary?view=mine`)).json()) as { countsBySourceKind: Record<string, number> };
+    const summary = await counts();
+    const seen: AttentionItem[] = [];
+    for (let cursor: string | null = null, page = 0; page < 20; page += 1) {
+      const feed = (await (await send(at, "GET", `/api/companies/${companyId}/attention?view=mine&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`)).json()) as { items: AttentionItem[]; nextCursor: string | null };
+      seen.push(...feed.items.filter(item => item.sourceKind === "sign_in_notice"));
+      cursor = feed.nextCursor;
+      if (!cursor) break;
+    }
+    const of = (who: { id: string }) => seen.filter(item => item.subject.metadata?.userId === who.id).length;
+    expect([of(quiet), of(busy)]).toEqual([1, 100]);
+    expect(summary.countsBySourceKind.sign_in_notice).toBe(seen.length);
+
+    const release = await hold("sign_in_notices");
+    try {
+      const began = Date.now();
+      expect(await notices(at)).toEqual([]);
+      expect(Date.now() - began).toBeLessThan(4_000);
+    } finally { await release(); }
   }, 60_000);
 
   it("learns where a session from before is used, so signing in again there is no news", async () => {
@@ -153,33 +204,23 @@ describe.skipIf(!support.supported)("a sign-in from a new place", () => {
     // A session that began after that was looked at when it began. It teaches nothing.
     expect([...newer.cookies.keys()].filter(name => name.endsWith("known_browser"))).toEqual([]);
 
+    await server.db.insert(signInPlaces).values({ userId: ida.id, kind: "user_agent", value: createHash("md5").update(CHROME_MAC).digest("hex") });
     await signIn(ida, open, "203.0.113.61");
+    expect((await server.db.select().from(signInPlaces).where(eq(signInPlaces.userId, ida.id))).filter(row => row.kind === "user_agent")).toEqual([]);
     await signIn(ida, browser(FIREFOX_WINDOWS), "203.0.113.60");
     expect(await server.db.select().from(signInNotices).where(eq(signInNotices.userId, ida.id))).toEqual([]);
   }, 60_000);
 
   it("lets a sign-in and an open page go on when its own tables are locked", async () => {
     const lea = await person("member", "Lea");
-    let release!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    let locked!: () => void;
-    const ready = new Promise<void>(resolve => { locked = resolve; });
-    const lock = server.db.transaction(async tx => {
-      await tx.execute(sql`lock table sign_in_places, sign_in_notices in access exclusive mode`);
-      locked();
-      await held;
-    });
-    await ready;
+    const release = await hold("sign_in_places, sign_in_notices");
     const began = Date.now();
     try {
       const from = await signIn(lea, browser(), "203.0.113.80");
       for (const name of from.cookies.keys()) if (name.endsWith("known_browser")) from.cookies.delete(name);
       expect((await send(from, "GET", "/api/auth/get-session", { address: "203.0.113.80" })).status).toBe(200);
-      expect(Date.now() - began).toBeLessThan(10_000);
-    } finally {
-      release();
-      await lock;
-    }
+      expect(Date.now() - began).toBeLessThan(4_000);
+    } finally { await release(); }
   }, 60_000);
 
   it("goes by the browser alone, and says so, when the server can't see the visitor's address", async () => {
@@ -193,5 +234,12 @@ describe.skipIf(!support.supported)("a sign-in from a new place", () => {
     expect(more).toEqual([]);
     expect(notice!.whyNow).toContain("With Firefox on Windows, which hasn't been used with the account before. This server can't see the address it came from.");
     expect((await blind.db.select().from(signInPlaces).where(eq(signInPlaces.userId, kim.id))).map(row => row.kind)).toEqual(["browser", "browser"]);
+
+    // A program that keeps no cookies signs in again and again: one notice a day for its kind.
+    for (let time = 0; time < 5; time += 1) await signIn(kim, browser("curl/8"), "203.0.113.1", { on: blind });
+    expect((await notices(known, "mine", blind, company)).map(item => item.subject.metadata?.browser)).toEqual(["An unknown browser", "Firefox on Windows"]);
+    await blind.db.update(signInNotices).set({ createdAt: new Date(Date.now() - 90_000_000) }).where(eq(signInNotices.userId, kim.id));
+    await signIn(kim, browser("curl/8"), "203.0.113.1", { on: blind });
+    expect(await notices(known, "mine", blind, company)).toHaveLength(3);
   }, 60_000);
 });
