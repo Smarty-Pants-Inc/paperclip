@@ -242,7 +242,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
     await db.insert(storedObjectDeletions).values({ companyId: goneCompanyId, kind: "asset", objectKey: legacy });
 
     const after = await report();
-    expect(after).toMatchObject({ connectionContentDeletion: "off", limitBytes: LIMIT, limitFrom: "setting" });
+    expect(after).toMatchObject({ ready: true, connectionContentDeletion: "off", limitBytes: LIMIT, limitFrom: "setting" });
     expect(after.keptRows - before.keptRows).toBe(1);
     expect(after.keptBytes).toBe(before.keptBytes);
     expect(after.keptRowsWithoutSize - before.keptRowsWithoutSize).toBe(1);
@@ -373,9 +373,9 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const issueId = await task(companyId);
       const saved = await attachment(companyId, issueId, "saved_response", 5);
       const path = `/attachments/${saved.attachmentId}`;
-      for (const [method, route] of [["GET", "/instance/kept-storage"], ["DELETE", path]] as const) {
-        expect(await server.api(method, route)).toMatchObject({ status: 503, body: { code: "kept_storage_not_ready" } });
-      }
+      // The report answers that it is not ready, with no figure of the partial sum.
+      expect(await server.api("GET", "/instance/kept-storage")).toEqual({ status: 200, body: { ready: false } });
+      expect(await server.api("DELETE", path)).toMatchObject({ status: 503, body: { code: "kept_storage_not_ready" } });
       expect(await exists(saved.objectKey)).toBe(true);
       await whileCountWaits("lock table kept_storage_usage in row exclusive mode", async (second, release) => {
         expect(await second.api("DELETE", path)).toMatchObject({ status: 503, body: { code: "kept_storage_not_ready" } });
@@ -595,8 +595,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
       expect(await second.startupCount()).toBe("failed: Kept-storage repair failed (SQLSTATE or driver code CONNECTION_CLOSED); "
         + "fix the cause and restart before checked removals");
       const read = await second.api("GET", "/instance/kept-storage");
-      expect(read.status, JSON.stringify(read.body)).toBe(503);
-      expect(read.body.code).toBe("kept_storage_not_ready");
+      expect(read.status, JSON.stringify(read.body)).toBe(200);
+      expect(read.body).toEqual({ ready: false });
     });
   }, 240_000);
 

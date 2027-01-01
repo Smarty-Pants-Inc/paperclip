@@ -16,7 +16,6 @@ import {
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
-import { reconcileKeptStorageUsage } from "../services/tool-access/connections/kept-storage.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -148,8 +147,6 @@ describePostgres("every GET route and a Paperclip support session", () => {
     }) as unknown as express.Express;
     recording.mockRestore();
     await app.locals.bundledPluginsStartup;
-    // Fork: index.ts does this at startup, and until then the kept-storage report answers 503.
-    await reconcileKeptStorageUsage(db);
     server = app.listen(0, "127.0.0.1");
     await new Promise((resolve) => server.once("listening", resolve));
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

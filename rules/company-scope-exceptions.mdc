@@ -59,7 +59,7 @@ company scope here.
   then recomputes each owner's kept bytes and largest reservation by that ID
   to repair stale or missing usage after restore. It logs instance totals only.
   Every server starts this work independently of requests, in the background
-  at startup. Until it commits, checked removals and the report return 503;
+  at startup. Until it commits, checked removals return 503 and the report says only that it is not ready;
   after a failure, fix the cause and restart that server. The standalone demo
   reseed (`scripts/seed-needs-you-demo.ts`) waits for the same maintenance
   before claiming companies.

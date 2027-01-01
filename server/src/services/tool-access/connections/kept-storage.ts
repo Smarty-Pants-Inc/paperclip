@@ -160,12 +160,15 @@ async function reconcileKeptStorageUsageIn(tx: Pick<Db, "execute">) {
 /**
  * The instance's count of what is kept, by kind, and of queued files that ordinary cleanup still deletes. While
  * deletion is on, the same rows are not kept: they wait for the stored-object worker, which deletes them.
+ * Until the startup count has committed, or after a charge is lost, it says only that it is not ready: no figure,
+ * since a partial one would mislead. That is a state to report, not a failed read; removals still answer 503.
  */
 export async function keptStorageReport(db: Pick<Db, "transaction">) {
-  requireUsage(db);
+  if (!ready.has(db)) return { ready: false as const };
   // One snapshot for every read below (REPEATABLE READ), so the kinds, the files and the reservations agree.
   return db.transaction(async (tx) => {
-    const usage = await keptUsage(tx);
+    const { ready: counted, totals: usage } = await readTotals(tx);
+    if (!counted) return { ready: false as const };
     // Usage includes owners already deleted. Only a
     // company's counts, bytes and date range feed the outer aggregation. A legacy
     // "file" can be a trace, so keep the classification separate from the kind.
@@ -188,6 +191,7 @@ export async function keptStorageReport(db: Pick<Db, "transaction">) {
     const keptRows = byKind.reduce((sum, row) => sum + Number(row.rows), 0);
     const keptBytes = byKind.reduce((sum, row) => sum + Number(row.bytes), 0);
     return {
+      ready: true as const,
       connectionContentDeletion: connectionContentDeletionDisabled() ? "off" as const : "on" as const,
       limitBytes: limit.bytes,
       limitFrom: limit.from,
