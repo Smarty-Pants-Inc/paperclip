@@ -125,6 +125,15 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
     if (!saved) return;
     if (saved.state !== "superseded") await recordInstructionSave(saved);
   };
+  // Fork: the session was let go without the close that collects the agent's files. This reads and writes the database only.
+  const filesLeftInSandbox = async () => {
+    const saved = await instructionCopies.get(agent.companyId, readRun().id);
+    if (!saved || !["warm_saved", "unchanged_turn", "pending_collection"].includes(saved.state)) return;
+    await asAttempt(() => appendRunEvent(readRun(), { eventType: "instruction_save", stream: "system", level: "warn",
+      message: "The agent's files were last saved at the end of the turn. If the agent changed them after that, the changes were not "
+        + "collected. They are still in the sandbox.",
+      payload: { state: "unavailable", code: "AGENT_FILES_LEFT_IN_SANDBOX", entryFile: saved.entryFile } }));
+  };
   const nativeInstructionWorkingCopy = () => instructionCopy ? {
     ...(isAgentDirectoryCopy(instructionCopy) ? { runId: readRun().id, preparationKey: instructionPreparationKey } : {}),
     root: instructionCopy.executionRoot,
@@ -134,7 +143,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
       return saved?.state === "warm_saved" && saved.errorCode === null;
     } } : {}),
     hasChanges: () => instructionCopies.hasChanges({ companyId: agent.companyId, runId: readRun().id, target: executionTarget }),
-    collectStopped: collectStoppedInstructions,
+    collectStopped: collectStoppedInstructions, leftInSandbox: filesLeftInSandbox,
     retirementFailed: async () => { await instructionCopies.reportRetirementUnconfirmed(agent.companyId, readRun().id); },
   } : undefined;
 
@@ -222,7 +231,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           onNotice: async message => { await appendRunEvent(readRun(), { eventType: "lifecycle", stream: "system", level: "warn", message }); },
           onWarmHandoff: copy => {
             instructionCopy = copy;
-            nativeInstructionReservation?.adopt(copy.executionRoot, collectStoppedInstructions);
+            nativeInstructionReservation?.adopt(copy.executionRoot, collectStoppedInstructions, filesLeftInSandbox);
           },
         });
         try {

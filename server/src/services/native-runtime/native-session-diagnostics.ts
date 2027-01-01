@@ -146,6 +146,12 @@ export class NativeSessionDiagnostics {
     this.sessionOver();
   }
 
+  private retiredWriterFailure?: Error;
+  failedCloseWriterRetired(failure: Error): void { this.retiredWriterFailure = failure; }
+  writerRetiredFor(failure: unknown): boolean {
+    return this.retiredWriterFailure !== undefined && this.retiredWriterFailure === failure;
+  }
+
   private over: true | (() => void) | undefined;
 
   /** Fork: this session has ended. Its transport gave the receipt above, or found the Runner's process gone (onRunnerGone). */
@@ -158,6 +164,7 @@ export class NativeSessionDiagnostics {
   /** Fork: a session is open here. What was told of a transport given up while it opened speaks for no session. */
   sessionOpened(): void {
     this.over = undefined;
+    this.retiredWriterFailure = undefined;
   }
 
   /** Fork: calls `tell` once, now or later, when the session that is open here has ended. */
