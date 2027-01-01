@@ -340,6 +340,18 @@ export function findReusableSandboxProviderLeaseId(input: {
  */
 export const RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS: readonly string[] = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease"];
 
+/** Fork: how long the provider lets a sandbox live without a renewal. */
+export const SANDBOX_LIFETIME_CONFIG_KEY = "ttlSeconds";
+
+/**
+ * Fork: whether this provider sets the current lifetime again each time it resumes or takes over a sandbox. Then another
+ * lifetime needs no other sandbox. Boat's plug-in sends it with every resume and every renewal. Of no other provider is that
+ * known, so there a new lifetime still means a new sandbox.
+ */
+export function resumeRenewsSandboxLifetime(provider: string): boolean {
+  return provider === "boat";
+}
+
 function metadataMatchesPluginSandboxConfig(
   config: SandboxEnvironmentConfig,
   metadata: Record<string, unknown>,
@@ -347,6 +359,7 @@ function metadataMatchesPluginSandboxConfig(
   if (metadata.reuseLease !== true) return false;
   for (const [key, value] of Object.entries(config)) {
     if (key === "provider" || RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS.includes(key)) continue;
+    if (key === SANDBOX_LIFETIME_CONFIG_KEY && resumeRenewsSandboxLifetime(config.provider)) continue;
     // The lease metadata never stores this key (updateLeaseMetadata strips it), so a config that
     // carries it must still match the lease it created.
     if (key === LEASE_READ_STATE_KEY) continue;

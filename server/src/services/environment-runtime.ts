@@ -151,7 +151,9 @@ import {
   getSandboxProvider as getBuiltinSandboxProvider,
   isBuiltinSandboxProvider,
   releaseSandboxProviderLease,
+  resumeRenewsSandboxLifetime,
   RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS,
+  SANDBOX_LIFETIME_CONFIG_KEY,
   sandboxConfigFromLeaseMetadata,
   sandboxConfigFromLeaseMetadataLoose,
 } from "./sandbox-provider-runtime.js";
@@ -1097,7 +1099,7 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
 const PROVIDER_ACCESS_KEY_CONFIG_KEY = "apiKey";
 
 /** A lease fingerprint, and the one a lease saved before the Runner lifecycle keys left it carries. */
-type ReusableSandboxLeaseFingerprint = EffectiveRunConfigFingerprint & {
+type ReusableSandboxLeaseFingerprintForms = EffectiveRunConfigFingerprint & {
   legacyFingerprint: string;
   /**
    * Fork: the same without the version of the provider's access key. It decides for a lease that has it. The fingerprint with
@@ -1106,6 +1108,14 @@ type ReusableSandboxLeaseFingerprint = EffectiveRunConfigFingerprint & {
   anyKeyVersion: string;
   /** Fork: both older forms, as they were with another version of the same access key. Null without such a key. */
   withKeyVersion: ((version: Pick<EffectiveRunConfigSecretVersionMetadata, "version" | "providerVersionRef">) => string[]) | null;
+};
+
+type ReusableSandboxLeaseFingerprint = ReusableSandboxLeaseFingerprintForms & {
+  /**
+   * Fork: the same with the sandbox lifetime this lease was saved with, for a provider that gives a resumed sandbox the new one.
+   * What a lease saves stays as it was, so leases from before this rule count too, and an older server still knows them all.
+   */
+  withLifetimeOf: ((lease: Pick<EnvironmentLease, "metadata">) => ReusableSandboxLeaseFingerprintForms) | null;
   /** Fork: the candidate leases without `anyKeyVersion` that differ in the version of the access key alone. */
   leasesOfAnotherKeyVersion?: ReadonlySet<string>;
 };
@@ -1143,8 +1153,6 @@ async function buildReusableSandboxLeaseFingerprint(input: {
         ? readNativeWorkspaceMigration(input.db, { companyId: input.companyId, id: input.executionWorkspaceId })
         : Promise.resolve(null),
   ]);
-  const lifecycleFree = { ...input.providerConfig };
-  for (const key of RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS) delete lifecycleFree[key];
   const fingerprint = (providerConfig: Record<string, unknown>, secrets = secretMetadata) => createEffectiveRunConfigFingerprints({
     lease: {
       companyId: input.companyId,
@@ -1169,13 +1177,34 @@ async function buildReusableSandboxLeaseFingerprint(input: {
     config,
     secretMetadata.map(secret => secret === accessKey ? { ...secret, outcome: "success", ...change } : secret),
   ).fingerprint;
-  const asBefore = fingerprint(lifecycleFree);
-  return {
-    ...asBefore,
-    legacyFingerprint: fingerprint(input.providerConfig).fingerprint,
-    anyKeyVersion: accessKey ? withKey(lifecycleFree, { version: "any", providerVersionRef: null }) : asBefore.fingerprint,
-    withKeyVersion: accessKey ? version => [lifecycleFree, input.providerConfig].map(config => withKey(config, version)) : null,
+  const forms = (providerConfig: Record<string, unknown>): ReusableSandboxLeaseFingerprintForms => {
+    const lifecycleFree = { ...providerConfig };
+    for (const key of RUNNER_LIFECYCLE_LEASE_CONFIG_KEYS) delete lifecycleFree[key];
+    const asBefore = fingerprint(lifecycleFree);
+    return {
+      ...asBefore,
+      legacyFingerprint: fingerprint(providerConfig).fingerprint,
+      anyKeyVersion: accessKey ? withKey(lifecycleFree, { version: "any", providerVersionRef: null }) : asBefore.fingerprint,
+      withKeyVersion: accessKey ? version => [lifecycleFree, providerConfig].map(config => withKey(config, version)) : null,
+    };
   };
+  const { [SANDBOX_LIFETIME_CONFIG_KEY]: _lifetime, ...withoutLifetime } = input.providerConfig;
+  return {
+    ...forms(input.providerConfig),
+    withLifetimeOf: resumeRenewsSandboxLifetime(input.provider)
+      ? (lease) => {
+          const saved = lease.metadata?.[SANDBOX_LIFETIME_CONFIG_KEY];
+          return forms(saved === undefined ? withoutLifetime : { ...withoutLifetime, [SANDBOX_LIFETIME_CONFIG_KEY]: saved });
+        }
+      : null,
+  };
+}
+
+/** Fork: the fingerprints this lease may carry: with the lifetime set now, and with the one it was saved with. */
+function leaseFingerprintForms(
+  leaseFingerprint: ReusableSandboxLeaseFingerprint, lease: Pick<EnvironmentLease, "metadata">,
+): ReusableSandboxLeaseFingerprintForms[] {
+  return [leaseFingerprint, ...(leaseFingerprint.withLifetimeOf ? [leaseFingerprint.withLifetimeOf(lease)] : [])];
 }
 
 /**
@@ -1186,20 +1215,23 @@ async function buildReusableSandboxLeaseFingerprint(input: {
 async function leasesOfAnotherKeyVersion(db: Db, input: {
   companyId: string; accessKey: unknown; leases: readonly EnvironmentLease[]; leaseFingerprint: ReusableSandboxLeaseFingerprint;
 }): Promise<ReadonlySet<string>> {
-  const { fingerprint, legacyFingerprint, withKeyVersion } = input.leaseFingerprint, { accessKey } = input;
+  const { accessKey } = input;
   const secretId = parseSecretRefBindingObject(accessKey)?.secretId
     ?? (typeof accessKey === "string" && isUuidSecretRef(accessKey.trim()) ? accessKey.trim() : null);
-  if (!secretId || !withKeyVersion) return new Set();
+  if (!secretId || !input.leaseFingerprint.withKeyVersion) return new Set();
   const asked = input.leases.flatMap((lease) => {
     const scope = lease.metadata?.reusableSandboxLease;
     const saved = isRecord(scope) && !scope.leaseFingerprintOfAnyKeyVersion ? readLeaseFingerprint(scope.leaseFingerprint) : null;
-    return saved && saved !== fingerprint && saved !== legacyFingerprint ? [{ id: lease.id, saved }] : [];
+    const forms = leaseFingerprintForms(input.leaseFingerprint, lease);
+    return saved && !forms.some(form => saved === form.fingerprint || saved === form.legacyFingerprint)
+      ? [{ id: lease.id, saved, forms }] : [];
   });
   if (asked.length === 0) return new Set();
   const versions = await db.select({ version: companySecretVersions.version, providerVersionRef: companySecretVersions.providerVersionRef })
     .from(companySecretVersions).innerJoin(companySecrets, eq(companySecrets.id, companySecretVersions.secretId))
     .where(and(eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, secretId))).orderBy(desc(companySecretVersions.version));
-  return new Set(asked.filter(({ saved }) => versions.some(version => withKeyVersion(version).includes(saved))).map(({ id }) => id));
+  return new Set(asked.filter(({ saved, forms }) => versions.some(version =>
+    forms.some(form => form.withKeyVersion?.(version).includes(saved)))).map(({ id }) => id));
 }
 
 function buildReusableSandboxLeaseScope(input: {
@@ -1273,16 +1305,15 @@ function reusableSandboxLeaseScopeMatches(input: {
     scope.provider === input.provider;
   if (!baseScopeMatches) return false;
 
-  const expectedLeaseFingerprint = input.leaseFingerprint?.fingerprint ?? null;
-  if (expectedLeaseFingerprint) {
+  if (input.leaseFingerprint) {
+    const forms = leaseFingerprintForms(input.leaseFingerprint, input.lease);
     if (scope.leaseFingerprintOfAnyKeyVersion) {
-      return scope.leaseFingerprintOfAnyKeyVersion === input.leaseFingerprint?.anyKeyVersion;
+      return forms.some(form => scope.leaseFingerprintOfAnyKeyVersion === form.anyKeyVersion);
     }
     const storedLeaseFingerprint = readLeaseFingerprint(scope.leaseFingerprint);
     if (storedLeaseFingerprint) {
-      return storedLeaseFingerprint === expectedLeaseFingerprint
-        || storedLeaseFingerprint === input.leaseFingerprint?.legacyFingerprint
-        || input.leaseFingerprint?.leasesOfAnotherKeyVersion?.has(input.lease.id) === true;
+      return forms.some(form => storedLeaseFingerprint === form.fingerprint || storedLeaseFingerprint === form.legacyFingerprint)
+        || input.leaseFingerprint.leasesOfAnotherKeyVersion?.has(input.lease.id) === true;
     }
     if (!input.allowLegacyRuntimeFingerprint) return false;
   }
@@ -2827,7 +2858,7 @@ function createSandboxEnvironmentDriver(
           pluginKey: pluginProvider.resolved.plugin.pluginKey,
           sandboxProviderPlugin: true,
           ...sandboxConfigForLeaseMetadata(storedConfig),
-          ...withoutRunnerLifetimeSettings(sanitizedProviderMetadata),
+          ...withoutLifetimeSettings(sanitizedProviderMetadata, parsed.config.provider),
           // A reused allocation carries its successfully handled process-loss
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
@@ -4357,10 +4388,12 @@ function sandboxConfigForLeaseMetadata(config: SandboxEnvironmentConfig): Record
 
 /**
  * Fork: a provider may answer a resume with the lease's earlier metadata (CreateOS does). How long a Runner stays is this
- * server's own setting, so an old value from there must not replace the one that is saved with the lease now.
+ * server's own setting, and so is the lifetime that a resume renews. An old value from there must not replace the one that is
+ * saved with the lease now.
  */
-function withoutRunnerLifetimeSettings(metadata: Record<string, unknown>): Record<string, unknown> {
+function withoutLifetimeSettings(metadata: Record<string, unknown>, provider: string): Record<string, unknown> {
   const { runnerLifecycleMode: _mode, runnerIdleTimeoutMs: _idle, ...rest } = metadata;
+  if (resumeRenewsSandboxLifetime(provider)) delete rest[SANDBOX_LIFETIME_CONFIG_KEY];
   return rest;
 }
 
