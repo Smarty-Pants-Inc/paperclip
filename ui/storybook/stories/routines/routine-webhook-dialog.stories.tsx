@@ -62,6 +62,8 @@ export const KeyRejected: Story = {
   args: { trigger: webhookTrigger({ label: "Sentry", lastWebhookDelivery: { status: "rejected", receivedAt, test: false } }) },
 };
 export const KeyReplaced: Story = { args: { trigger: webhookTrigger({ label: "Sentry" }), secret: DEMO_WEBHOOK_KEY } };
+/** An agent added it and left its setup open. It is off, so it offers Resume and asks for no test event. */
+export const SetupWhilePaused: Story = { args: { trigger: webhookTrigger({ label: "Shop", enabled: false, setupPending: true, lastWebhookDelivery: null }), testing: true } };
 export const TestingWaiting: Story = { args: { trigger: webhookTrigger({ label: "Sentry", setupPending: true, lastWebhookDelivery: null }), testing: true } };
 export const TestingEventReceived: Story = {
   args: {

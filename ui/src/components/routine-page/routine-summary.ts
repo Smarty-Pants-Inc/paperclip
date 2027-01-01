@@ -95,8 +95,9 @@ export function webhookRetesting(trigger: Pick<RoutineTrigger, "setupPending" | 
 }
 
 export function webhookHealth(trigger: RoutineTrigger): WebhookHealth {
-  if (trigger.setupPending) return webhookRetesting(trigger) ? "testing" : "setup";
+  // A webhook that is off refuses test events too, so it is paused even while its setup or a test is open.
   if (!trigger.enabled) return "paused";
+  if (trigger.setupPending) return webhookRetesting(trigger) ? "testing" : "setup";
   if (trigger.lastWebhookDelivery?.status === "rejected") return "rejected";
   if (trigger.lastWebhookDelivery?.status === "received" && !trigger.lastWebhookDelivery.test) return "receiving";
   return "waiting";
@@ -125,7 +126,7 @@ export function webhookStatusKey(
 ): WebhookStatusKey {
   const health = webhookHealth(trigger);
   // Only test deliveries count: a webhook put back into test mode still carries its last real delivery.
-  const testDelivery = trigger.setupPending && trigger.lastWebhookDelivery?.test ? trigger.lastWebhookDelivery : null;
+  const testDelivery = trigger.enabled && trigger.setupPending && trigger.lastWebhookDelivery?.test ? trigger.lastWebhookDelivery : null;
   if (testDelivery?.status === "received") return "test_received";
   if (testDelivery?.status === "rejected") return "test_rejected";
   if (!routineActive && health !== "setup" && health !== "testing") return "ignored_while_paused";
