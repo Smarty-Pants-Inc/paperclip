@@ -51,6 +51,7 @@ function compactionUsageCondition(runId: string) {
  * Successful document writes retain a body-free boundary for saved Plan cards.
  * Keep request lifecycles so a cold open cannot hide a question or approval.
  * Keep MCP startup failures so a settled run still explains missing tools.
+ * Keep each turn's start (fork): a page opened in the middle of a reply says by it that the agent works. It is not drawn.
  * Keep final turn errors so a settled run still explains why it stopped (the same notices
  * ui task-chat isStatusNoticePayload draws as a fatal error: category and severity "error",
  * not recoverable, turn scope), for example a usage limit or an extension that blocked the request.
@@ -64,7 +65,7 @@ export function conversationEventCondition(runId: string) {
     or (
       ${planWriteCondition(runId)}
     )
-    or ${heartbeatRunEvents.eventType} in ('run.result.accepted', 'run.terminal', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted')
+    or ${heartbeatRunEvents.eventType} in ('run.result.accepted', 'run.terminal', 'turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted')
     or (
       ${heartbeatRunEvents.eventType} = 'provider.notice.recorded'
       and ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,category}' = 'mcp_server_startup_failed'

@@ -534,7 +534,8 @@ export async function claimNativeSessionResumptions(input: {
       // in this process, and its owned writes name the old generation. The coordinator row is locked above.
       const controllerGeneration = crossProcessWorkEnabled() ? row.coordinator.controllerGeneration + 1 : undefined;
       const resumeClaim = sameRunResumeClaimEntry({ at: now, controllerBootId: stamp.bootId,
-        providerAttempt: row.coordinator.attempt, failureDetail: row.coordinator.failureDetail, controllerGeneration });
+        providerAttempt: row.coordinator.attempt, failureDetail: row.coordinator.failureDetail, controllerGeneration,
+        eventSeq: row.run.nextEventSeq - 1 });
       const retainedRunnerIngressSignIn = readRunnerIngressSignInProgress({
         signInProgress: record(row.coordinator.failureDetail).runnerIngressSignIn,
       });

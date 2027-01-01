@@ -24,6 +24,7 @@ import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-recovery-wait-codes.js";
+import { SAME_RUN_RESUME_DISPOSITION } from "./native-runtime/same-run-resume-disposition.js";
 import { workspaceSaveProgressSql, workspaceSaveRuns, type WorkspaceSaveProgress } from "./native-runtime/workspace-save-progress.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
@@ -61,7 +62,17 @@ type Coordinator = Pick<
   | "failureDetail"
   | "controlDeadlineAt"
   | "nextAttemptAt"
-> & Pick<ExecutionProjection, "turnStart"> & { workspaceSave?: WorkspaceSaveProgress };
+> & Pick<ExecutionProjection, "turnStart" | "attemptStart"> & { workspaceSave?: WorkspaceSaveProgress };
+// A run that is taken up again with a new Runner keeps its receipts, but its earlier turn is over. Each such claim records the run's
+// position in its log; one made by a server before this version names only its time. A server that reattaches to a living Runner keeps
+// the turn, unless that Runner was already told to stop.
+const attemptStartSql = sql<ExecutionProjection["attemptStart"]>`(select nullif(jsonb_strip_nulls(jsonb_build_object(
+    'seq', coalesce(entry->'eventSeq', entry->'progressWatermarkSeq'), 'at', entry->'at')), '{}'::jsonb)
+  from jsonb_array_elements(case when jsonb_typeof(native_run_finalizations.recovery_history) = 'array'
+    then native_run_finalizations.recovery_history else '[]'::jsonb end) with ordinality as claims(entry, place)
+  where entry->>'disposition' in (${SAME_RUN_RESUME_DISPOSITION}, 'resume_dead_runner', 'bootstrap_incomplete')
+    or (entry->>'disposition' = 'reattach_remote_runner' and entry ? 'retiredRunnerCommandId')
+  order by place desc limit 1)`;
 const coordinatorColumns = {
   runId: nativeRunFinalizations.runId,
   issueId: nativeRunFinalizations.issueId,
@@ -78,10 +89,12 @@ const coordinatorColumns = {
   turnStart: sql<ExecutionProjection["turnStart"]>`case when phase = 'observed' or failure_code = ${NATIVE_RETAINED_OWNER_WAIT} then
     (select case when e.event_type = 'turn.started' or (e.event_type = 'native.runner_connection'
         and e.payload->>'state' in ('saving_last_turn', 'restored', 'save_not_finished'))
-      then json_build_object('seq', e.seq, 'saving', e.event_type = 'native.runner_connection' and e.payload->>'state' = 'saving_last_turn') end
+      then json_build_object('seq', e.seq, 'saving', e.event_type = 'native.runner_connection' and e.payload->>'state' = 'saving_last_turn',
+          'began', e.event_type = 'turn.started') end
       from heartbeat_run_events e where e.run_id = native_run_finalizations.run_id and e.company_id = native_run_finalizations.company_id
         and (e.event_type = 'native.runner_connection' or e.payload ? 'prpEvent')
       order by e.seq desc limit 1) end`,
+  attemptStart: attemptStartSql,
   workspaceSave: workspaceSaveProgressSql,
 };
 
@@ -747,6 +760,7 @@ export function projectExecution(
   if (run.status === "running" && run.runtimeMode === "native" && coordinator) {
     const ownerWait = coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT;
     if (coordinator.turnStart && (ownerWait || coordinator.phase === "observed")) projection.turnStart = coordinator.turnStart;
+    if (coordinator.attemptStart && (ownerWait || coordinator.phase === "observed")) projection.attemptStart = coordinator.attemptStart;
     if (ownerWait) return Object.assign(set("working",
       coordinator.turnStart?.saving ? "Waiting until your last turn is saved…" : "Starting"), { cause: null });
   }
