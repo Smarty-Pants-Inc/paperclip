@@ -477,7 +477,8 @@ export function AgentBasicsDialog({
         const existing = (await agentsApi.list(companyId)).filter(
           (item) => item.id !== setupId.current,
         );
-        const leader = existing.find((item) => item.role === "ceo" && item.status !== "terminated");
+        const leader = existing.find((item) => item.role === "ceo" && item.status !== "terminated"
+          && item.orgChainHealth?.status !== "invalid_org_chain");
         const provisionalAdapter = adapters?.some(
           (item) => item.type === "process" && item.disabled,
         )

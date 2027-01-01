@@ -32,6 +32,7 @@ import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
 import { lockAgentWork } from "./hiring-manager.js";
+import { assertSoundReportingLine } from "./agent-assignability.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   // A new manager only: a write that keeps reportsTo (a rollback, for example) adds no report.
@@ -76,6 +77,11 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   if (data.reportsTo !== undefined) {
     if (data.reportsTo) {
       await ensureManager(existing.companyId, data.reportsTo);
+      // Before the cycle check, which does not end on a loop that is already in the manager's line.
+      if (data.reportsTo !== existing.reportsTo) {
+        await assertSoundReportingLine(db, { id, companyId: existing.companyId, name: data.name ?? existing.name,
+          status: existing.status, reportsTo: data.reportsTo }, { cycleCheckFollows: true });
+      }
     }
     await assertNoCycle(id, data.reportsTo);
     // A new manager can make this agent's reports invokable again (or not)

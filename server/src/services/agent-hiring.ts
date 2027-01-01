@@ -22,6 +22,7 @@ import { initializePrimaryAgent } from "./primary-agent.js";
 import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { lockAgentWork } from "./hiring-manager.js";
+import { assertSoundReportingLine } from "./agent-assignability.js";
 import { accessService } from "./access.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 
@@ -56,6 +57,10 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     .from(agents)
     .where(eq(agents.companyId, companyId));
   const uniqueName = deduplicateAgentName(data.name, existingAgents.filter(agent => agent.id !== options?.setupAgentId));
+  if (data.reportsTo) {
+    await assertSoundReportingLine(db, { id: options?.setupAgentId ?? "", companyId, name: uniqueName,
+      status: data.status ?? "idle", reportsTo: data.reportsTo });
+  }
 
   const role = data.role ?? "general";
   // Only the permissions control records a CEO hiring restriction.
@@ -161,9 +166,14 @@ export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireReco
   // Fork: any member can file and approve a proposal for a waiting agent, so its reserved places stay as they are.
   if (patch.runtimeConfig) patch.runtimeConfig = withSavedReservedRuns(patch.runtimeConfig, existing.runtimeConfig);
   // The approved hire becomes a live report: serialize with a manager's retirement and refuse a retired manager.
-  const managerId = patch.reportsTo !== undefined ? patch.reportsTo
-    : (await txDb.select({ reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, existing.id)))[0]?.reportsTo;
-  if (managerId) await lockAgentWork(txDb, existing.companyId, managerId);
+  const [saved] = await txDb.select({ name: agents.name, reportsTo: agents.reportsTo }).from(agents).where(eq(agents.id, existing.id));
+  const managerId = patch.reportsTo !== undefined ? patch.reportsTo : saved?.reportsTo;
+  if (managerId) {
+    await lockAgentWork(txDb, existing.companyId, managerId);
+    // The line can break while the hire waits for its approval.
+    await assertSoundReportingLine(txDb, { id: existing.id, companyId: existing.companyId, name: patch.name ?? saved!.name,
+      status: existing.status, reportsTo: managerId });
+  }
   const hasApprovedAdapterConfig = Object.prototype.hasOwnProperty.call(patch, "adapterConfig") && isPlainRecord(patch.adapterConfig);
   if (
     Object.prototype.hasOwnProperty.call(patch, "adapterConfig") &&
