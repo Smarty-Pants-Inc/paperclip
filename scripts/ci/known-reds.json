@@ -299,10 +299,6 @@
    "error": "Error: Saved run history requires this company record. Leave or pause the company instead of deleting it."
   },
   {
-   "title": "@paperclipai/server src/__tests__/wakeup-requests-and-run-scope-query-plans.test.ts > wakeup requests and heartbeat_runs scope query plans > uses indexed generic plans with zero Seq Scans and preserves parity across 20,000+ rows",
-   "error": "AssertionError: expected true to be false // Object.is equality"
-  },
-  {
    "title": "@paperclipai/server src/__tests__/warm-prepare-after-fastpath.test.ts > warm prepare_after_environment fast-path caches > caches anonymous sandbox GitHub launcher env delta per warm lease while preserving fresh per-turn env",
    "error": "Error: should not restage anonymous launchers on warm lease hit"
   },

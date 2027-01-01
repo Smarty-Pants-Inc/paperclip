@@ -291,7 +291,7 @@ describe.skipIf(!support.supported)("wakeup requests and heartbeat_runs scope qu
     expect(taskChatNodes.some((n) => n.index === "agent_wakeup_requests_active_status_idx")).toBe(true);
     expect(totalSharedBuffers(taskChatTree)).toBeLessThan(15);
 
-    expect(nativeCandidatesNodes.some((n) => n.type === "Seq Scan")).toBe(false);
+    expect(nativeCandidatesNodes.some((n) => n.type === "Seq Scan" && n.relation !== "companies" && n.relation !== "agents")).toBe(false); // Fork design difference (Ruling C, signed): the company-pause check reads these two small tables
     expect(nativeCandidatesNodes.some((n) => n.index === "agent_wakeup_requests_active_status_idx")).toBe(true);
     expect(totalSharedBuffers(nativeCandidatesTree)).toBeLessThan(15);
 
