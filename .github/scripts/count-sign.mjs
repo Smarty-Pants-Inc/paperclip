@@ -37,6 +37,22 @@ function planContext(run, pull, paths) {
   return { base: base.sha, head: head.sha, files: paths, fullCi: pull.labels.some(label => label.name === 'full-ci') };
 }
 
+// These are the restores: true rows in native-session-executor.test.ts.
+// The same failure can hide a skipped restore. Match the case, not a line
+// number or error, until the test can distinguish those paths.
+const restartTitle = 'restores the saved session after a restart';
+function restoreCase({ file, title }) {
+  if (!file.endsWith('/native-session-executor.test.ts') || !title.includes(restartTitle)) return false;
+  const [, left, backup] = /\(left: (.+), claimed: true, backup: (.+)\)$/.exec(title) ?? [];
+  if (backup === 'damaged') return left === 'nothing';
+  if (backup === 'stored remotely') return left === 'nothing' || left === 'half the provider directory';
+  return backup === 'matching' && (
+    ['nothing', 'staged files', 'a cut-off Runner state', 'a cut-off provider state',
+      'only the Runner directory', 'half the provider directory'].includes(left) ||
+    left.startsWith('half the provider directory, before the') // Vitest can shorten this title.
+  );
+}
+
 export function count({ jobs, files, conclusion, run, pull }, { counter, known, dirs }) {
   const paths = files.filter(file => file.status !== 'removed').map(file => file.filename);
   const ownTests = paths.filter(counter.holdsTests);
@@ -55,6 +71,17 @@ export function count({ jobs, files, conclusion, run, pull }, { counter, known, 
     return { ...job, name, logError };
   });
   const verdict = counter.judge({ jobs: suite, known, ownTests, dirs, ...(pr && { pr }) });
+  const restoreFailures = new Set();
+  if (files.some(file => [file.filename, file.previous_filename].some(path =>
+    path?.startsWith('server/src/services/native-runtime/')))) {
+    for (const job of suite) {
+      if (!job.log?.includes(restartTitle)) continue;
+      for (const failure of counter.readFailures(job.log, dirs)) {
+        if (restoreCase(failure)) restoreFailures.add(failure.title);
+      }
+    }
+    for (const title of restoreFailures) verdict.unread.push(`Review the session restore by hand: ${title}`);
+  }
   if (!jobs.some(job => job.name.startsWith('suite / ') && finished(job) &&
       !known.summaryJobs.includes(job.name.slice('suite / '.length)))) {
     verdict.unread.push('No test suite ran.');
@@ -75,7 +102,8 @@ export function count({ jobs, files, conclusion, run, pull }, { counter, known, 
   const missing = verdict.unread.length + verdict.notRun.length;
   const fresh = verdict.own.length;
   const state = fresh ? 'failure' : missing || verdict.state !== 'success' ? 'error' : 'success';
-  const description = state === 'success' ? 'No new failures. All required results are present.'
+  const description = restoreFailures.size ? 'Native runtime changed. Review the failed session restores by hand in the job summary.'
+    : state === 'success' ? 'No new failures. All required results are present.'
     : `${fresh} new or changed failures, ${missing} missing or unverified results. Read the job summary.`;
   return { state, description, verdict, report: counter.report(verdict, description) };
 }
