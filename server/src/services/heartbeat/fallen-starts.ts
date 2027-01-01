@@ -7,13 +7,17 @@ export const fellBeforeWorkSql = (alias: string) => sql.raw(`case when ${alias}.
 /** A run that waits, or one that has begun: then all of this is as it was when it began. */
 export type NextRun = { companyId: SQLWrapper; agentId: SQLWrapper; createdAt: SQLWrapper; startedAt: SQLWrapper };
 
+/** The same for what `run` goes on with, as it was when `run` began: a start that was still on its way then had not fallen yet. */
+const fellByThenSql = (alias: string, run: Pick<NextRun, "startedAt">) => sql`(${fellBeforeWorkSql(alias)}
+  and coalesce(${sql.raw(alias)}.finished_at, '-infinity') <= coalesce(${run.startedAt}, 'infinity'))`;
+
 /** Among how many of its agent's runs on the task, the last ones made, the starts before a run are looked for. */
 const LAST_MADE = 8;
 
 /** The agent's starts on this task before `run` began, by when they began: a younger run can go first. The agent's condition is
  * written so that no index serves it: the runs are found by the task, which has few. Going back through all runs of an agent
  * takes long when this task has none. */
-export const startsBeforeSql = (run: Omit<NextRun, "createdAt">, issueId: SQLWrapper) => sql`(select before.id, before.created_at, before.started_at, ${fellBeforeWorkSql("before")} as fell
+export const startsBeforeSql = (run: Omit<NextRun, "createdAt">, issueId: SQLWrapper) => sql`(select before.id, before.created_at, before.started_at, ${fellByThenSql("before", run)} as fell
   from heartbeat_runs before where before.company_id = ${run.companyId} and before.issue_id = ${issueId}
     and (before.agent_id = ${run.agentId}) is true and before.started_at < coalesce(${run.startedAt}, 'infinity')
   order by before.created_at desc limit ${LAST_MADE})`;
@@ -24,7 +28,7 @@ export const startsBeforeSql = (run: Omit<NextRun, "createdAt">, issueId: SQLWra
 export const nobodyWorkedSinceSql = (start: string, run: NextRun, issueId: SQLWrapper, except: SQL = sql.empty()) => sql`not exists (select 1 from heartbeat_runs work
   where work.company_id = ${run.companyId} and work.issue_id = ${issueId} and work.id <> ${sql.raw(start)}.id ${except}
     and work.started_at >= ${sql.raw(start)}.started_at and work.started_at < case when work.agent_id = ${run.agentId}
-      then coalesce(${run.startedAt}, 'infinity') else ${run.createdAt} end and not (${fellBeforeWorkSql("work")}))`;
+      then coalesce(${run.startedAt}, 'infinity') else ${run.createdAt} end and not ${fellByThenSql("work", run)})`;
 
 /** The starts that `run` goes on with, at most `most`: its agent's last ones on the task, as far back as each fell before the
  * agent could begin and nobody has worked on the task since. However the run came about counts for nothing: a retry, the

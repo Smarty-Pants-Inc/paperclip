@@ -328,11 +328,12 @@ describe("since when a run counts as waiting", () => {
   }, 60_000);
 
   // The sweep asks long after the starts, so it has to see the line as it was at each of them, down to its last rule. Five went
-  // before a run that has waited 200 minutes; it gets a new one only when none of the five stood before it.
+  // before a run that has waited 200 minutes; it gets a new one only when none of the five stood before it, by the line's order or
+  // by the longest wait, which every tenth place goes to.
   type Waits = Awaited<ReturnType<typeof waits>>;
   const OWN_ID = "80000000-0000-4000-8000-000000000000", NO_COMPUTER = { errorCode: "environment_provider_unavailable" };
   const first = () => `0${randomUUID().slice(1)}`, last = () => `f${randomUUID().slice(1)}`;
-  it.each<[string, number, (n: number, at: (minutes: number, ms?: number) => Date) => Promise<Waits>, ((run: Waits, n: number, waiting: Waits) => Promise<unknown>)?]>([
+  it.each<[string, number, (n: number, at: (minutes: number, ms?: number) => Date, waiting: Waits) => Promise<Waits>, ((run: Waits, n: number, waiting: Waits) => Promise<unknown>)?]>([
     ["with the time of a start that fell, all have waited exactly as long, and their IDs come first", 5, (n, at) => cameBackAt(n, at, 0, first())],
     ["one has waited exactly as long, and its ID comes first", 1, (n, at) => n < 4 ? isNew(at) : cameBackAt(n, at, 0, first())],
     ["one has waited exactly as long, and its ID comes last", 0, (n, at) => n < 4 ? isNew(at) : cameBackAt(n, at, 0, last())],
@@ -350,13 +351,28 @@ describe("since when a run counts as waiting", () => {
       await earlier(run, 600 - n, 300);
       return run;
     }, (_run, n, waiting) => n ? Promise.resolve() : earlier(waiting, 65, 2, NO_COMPUTER)],
+    ["all have waited longer, but are less important", 5, async n => {
+      const run = await waits(db, company, 100, { agentId: busy, priority: "low" });
+      await earlier(run, 600 - n, 300);
+      return run;
+    }],
+    ["all are more important, and a person's start of its own task falls only later", 5, () => waits(db, company, 100, { agentId: busy, priority: "high" }),
+      async (_run, n, waiting) => n ? undefined : earlier(waiting, 66, 1, { wakeupRequestId: await request(waiting, { requestedByActorType: "user", requestedByActorId: PERSON }, 66) })],
+    ["all have waited longer, while a start of its own task is still on its way, and falls only later", 5, async (n, _at, waiting) => {
+      if (n === 0) await earlier(waiting, 300, 220, { status: "running", finishedAt: null, errorCode: null, resultJson: null });
+      const run = await waits(db, company, 100, { agentId: busy });
+      await earlier(run, 400 - n, 150);
+      return run;
+    }, (_run, n, waiting) => n ? Promise.resolve() : db.update(heartbeatRuns).set({ ...FELL, finishedAt: ago(60) })
+      .where(sql`${heartbeatRuns.issueId} = ${waiting.issueId} and ${heartbeatRuns.status} = 'running'`)],
   ])("sees the line as it was when five went before a waiting run: %s", async (_what, before, comes, later) => {
     const now = Date.now(), at = (minutes: number, ms = 0) => new Date(now - 60_000 * minutes + ms);
     const waiting = await waits(db, company, 200, { agentId: busy, runId: OWN_ID, run: { createdAt: at(200) } }), five: Waits[] = [], sweep = await sweeps(waiting);
     // What its agent has at work began before all this, so only the five count.
     await db.update(heartbeatRuns).set({ startedAt: at(300) }).where(eq(heartbeatRuns.status, "running"));
-    for (let n = 0; n < 5; n++) five.push(await comes(n, at));
-    expect((await line()).findIndex(run => run.id === waiting.runId)).toBe(before);
+    for (let n = 0; n < 5; n++) five.push(await comes(n, at, waiting));
+    const order = await line(), its = order.find(run => run.id === waiting.runId)!;
+    expect(five.filter(({ runId }) => order.some((run, place) => run.id === runId && (place < order.indexOf(its) || run.age < its.age)))).toHaveLength(before);
     for (const [n, run] of five.entries()) await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: at(75 - n), finishedAt: at(75 - n) })
       .where(eq(heartbeatRuns.id, run.runId));
     for (const [n, run] of five.entries()) await later?.(run, n, waiting);

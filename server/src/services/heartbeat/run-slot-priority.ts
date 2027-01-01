@@ -68,12 +68,13 @@ const cutOffCodes = sql.join([...RESTART_CLASS_FAILURE_CODES, NATIVE_PROVIDER_PR
   .map(code => sql`${code}`), sql`, `);
 
 /** Whether the agent's last run of this task had its place and lost it to a lost machine, a lost Runner or this server,
- * not to anything the agent or a person did. Null when the task has not run yet. With `earlier`, as it was when `run` started. */
-export const cutOffSql = (run: Record<"id" | "companyId" | "agentId", SQLWrapper> = heartbeatRuns, issueId: SQLWrapper = issues.id, earlier: SQLWrapper = sql.empty()) => sql<boolean | null>`(select (array_agg(last.cut order by last.created_at desc))[1] and not (count(*) = ${CUT_OFF_IN_A_ROW} and bool_and(last.cut))
+ * not to anything the agent or a person did. Null when the task has not run yet. For a run that has begun: as it was then. */
+export const cutOffSql = (run: NextRun & { id: SQLWrapper }, issueId: SQLWrapper) => sql<boolean | null>`(select (array_agg(last.cut order by last.created_at desc))[1] and not (count(*) = ${CUT_OFF_IN_A_ROW} and bool_and(last.cut))
   from (select before.created_at, before.status in ('failed', 'timed_out', 'interrupted') and before.error_code is not null
-      and (before.error_code in (${cutOffCodes}) or coalesce(before.result_json ? 'nativeRunnerLost', false)) as cut
+      and (before.error_code in (${cutOffCodes}) or coalesce(before.result_json ? 'nativeRunnerLost', false))
+      and coalesce(before.finished_at, '-infinity') <= coalesce(${run.startedAt}, 'infinity') as cut
     from heartbeat_runs before where before.company_id = ${run.companyId} and before.issue_id = ${issueId}
-      and before.agent_id = ${run.agentId} and before.started_at is not null and before.id <> ${run.id} ${earlier}
+      and before.agent_id = ${run.agentId} and before.started_at < coalesce(${run.startedAt}, 'infinity') and before.id <> ${run.id}
     order by before.created_at desc limit ${CUT_OFF_IN_A_ROW}) last)`;
 
 /** Since when a run counts as waiting: it goes on with the time that the starts before it had waited which fell before the agent
@@ -106,7 +107,7 @@ export async function readRunsWaitingForSlot(db: Db, { reserved = false, cutoff 
     agentRoom: sql<number>`(case when ${agents.lifecycleState} = 'ready'
         and ${agents.status} not in ('paused', 'terminated', 'pending_approval') then
       case when ${personStartSql()} then 1 else ${maxConcurrentRunsSql()} - coalesce(${work.runs}, 0) end else 0 end)::int`,
-    cutOff: cutOffSql(),
+    cutOff: cutOffSql(r, i.id),
   }).from(r)
     .innerJoin(companies, eq(companies.id, r.companyId))
     .innerJoin(agents, and(eq(agents.id, r.agentId), eq(agents.companyId, r.companyId)))
