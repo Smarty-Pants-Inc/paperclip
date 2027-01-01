@@ -11,6 +11,7 @@ import { providerInputRedactor } from "../services/provider-input-redaction.js";
 import { agentVisibleInteractions, agentVisibleQueue } from "../services/withheld-answers.js";
 import { withholdHeldAnswers } from "../services/held-answer-reads.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
+import { refuseAgentShellErrorText, refuseShellErrorText } from "../services/shell-error-text.fork.js";
 import { issueAttentionVisibilityService } from "../services/issue-attention-visibility.js";
 import {
   isCloudSupportSession,
@@ -13763,6 +13764,7 @@ export function issueRoutes(
   router.put(
     "/issues/:id/documents/:key",
     validate(upsertIssueDocumentSchema),
+    refuseAgentShellErrorText("body"),
     async (req, res) => {
       const id = req.params.id as string;
       const issue = await getAccessibleResource(
@@ -15276,6 +15278,7 @@ export function issueRoutes(
     "/companies/:companyId/issues",
     applyCreateIssueStatusDefault,
     validateIssueMutationBody(createIssueSchema),
+    refuseAgentShellErrorText("description"),
     async (req, res) => {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
@@ -15950,6 +15953,7 @@ export function issueRoutes(
     "/issues/:id/children",
     applyCreateIssueStatusDefault,
     validateIssueMutationBody(createChildIssueSchema),
+    refuseAgentShellErrorText("description"),
     async (req, res) => {
       const parentId = req.params.id as string;
       const parent = await getAccessibleResource(
@@ -17135,6 +17139,10 @@ export function issueRoutes(
       next();
     },
     async (req, res) => {
+      if (req.actor.type === "agent") {
+        refuseShellErrorText(req.body.comment ?? req.body.summary);
+        refuseShellErrorText(req.body.description);
+      }
       // Snapshot-guarded writes are policy-only. Do not admit task-control
       // actions that can stop execution before the service takes its row lock.
       if (req.body.expectedExecutionPolicy !== undefined && (
@@ -23244,6 +23252,7 @@ export function issueRoutes(
     "/issues/:id/comments",
     // A /swarm request without a request text gets the route's documented refusal; a literalBody (board composer) is stored as sent.
     (req, res, next) => validate(req.body?.nativeCommand === ANTIGRAVITY_SWARM_COMMAND ? addIssueSwarmCommentSchema : req.body?.literalBody === true ? addIssueCommentRouteSchema.extend({ body: z.string().min(1) }) : addIssueCommentRouteSchema)(req, res, next),
+    refuseAgentShellErrorText("body"),
     async (req, res) => {
       // Report-only chat ingress timing: splits Send -> saved into server phases.
       const routeEnteredAtMs = Date.now();

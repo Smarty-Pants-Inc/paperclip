@@ -218,6 +218,7 @@ import {
 } from "../queued-comment-delivery.js";
 import { recordChildTaskRead } from "./native-child-completion-delivery.js";
 import { assertSchemaExists } from "../headless-schemas.js";
+import { refuseShellErrorText } from "../shell-error-text.fork.js";
 import {
   authorizeRunnerTaskChannel,
   buildRunnerChannelActor,
@@ -3621,6 +3622,7 @@ export class PaperclipRunnerToolAuthority {
       idempotencyKey,
       input,
       async (tx, context) => {
+        refuseShellErrorText(body);
         const validatedBlocks = await collectAndValidateProgressSchemaBlocks(
           tx,
           this.binding.companyId,
@@ -3684,6 +3686,7 @@ export class PaperclipRunnerToolAuthority {
     const idempotencyKey = requiredString(input.idempotencyKey);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("write_document", idempotencyKey, input, async (tx, context) => {
+      refuseShellErrorText(input.body);
       // execute() checks the work mode before dispatch. A recovered write
       // applies later, so it checks the mode it locked; a saved receipt
       // still replays without this check because its effect already applied.
@@ -3912,6 +3915,7 @@ export class PaperclipRunnerToolAuthority {
     };
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
     const result = await this.#withMutationReceipt("create_task", idempotencyKey, input, async (tx, context) => {
+      refuseShellErrorText(input.description);
       const {
         projectId,
         explicitProjectId,

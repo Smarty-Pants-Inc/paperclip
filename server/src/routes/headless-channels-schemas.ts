@@ -107,6 +107,7 @@ import {
   tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { refuseShellErrorText } from "../services/shell-error-text.fork.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
@@ -715,6 +716,7 @@ export function headlessChannelsSchemasRoutes(
           });
         }
       }
+      if (req.actor.type === "agent") refuseShellErrorText(bodyText);
 
       const afterCursor =
         typeof b.afterCommentId === "string"
@@ -1000,6 +1002,7 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
+      if (req.actor.type === "agent") refuseShellErrorText(b.description);
       if (b.visibility === "private") assertNewPrivateRootAllowed("task");
       let labelPatch: Record<string, string> | undefined;
       if (b.labels !== undefined || b.kvLabels !== undefined) {
