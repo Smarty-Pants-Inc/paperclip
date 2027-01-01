@@ -1019,7 +1019,7 @@ export async function recordNativeFinalizationFailure(input: {
 }
 
 
-async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db = db) {
+async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db, publications: ActivityPublication[]) {
   const [run] = await dbOrTx
     .select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       nativeIssueId: heartbeatRuns.nativeIssueId, resultJson: heartbeatRuns.resultJson })
@@ -1063,6 +1063,14 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     dbOrTx,
   );
   await persistValidFencedSchemaBlocksOnComment(dbOrTx, run.companyId, comment.id, summary);
+  // Nothing else tells the task's open page about this reply. Saved with it, published after the commit, and with
+  // no text of the reply: the activity list is read more widely than the task.
+  await logActivity(dbOrTx, {
+    companyId: run.companyId, actorType: "agent", actorId: run.agentId, agentId: run.agentId, runId,
+    issueId: run.nativeIssueId, action: "issue.comment_added", entityType: "issue", entityId: run.nativeIssueId,
+    details: { commentId: comment.id, authorizationReason: "allow_chat_run_presentation",
+      source: "run_presentation_resolver", presentationSource: "semantic_result_summary" },
+  }, publications);
   return run;
 }
 
@@ -1073,7 +1081,9 @@ function publishNativeReviewResponse(run: Pick<typeof heartbeatRuns.$inferSelect
 
 async function materializeCommittedReviewResponse(db: Db, runId: string) {
   try {
-    const run = await materializeNativeReviewResponse(db, runId);
+    const publications: ActivityPublication[] = [];
+    const run = await db.transaction(tx => materializeNativeReviewResponse(db, runId, tx as unknown as Db, publications));
+    for (const publication of publications) publishActivity(publication);
     if (run) publishNativeReviewResponse(run);
   } catch (error) {
     logger.warn({ runId, error }, "Committed chat review response is awaiting presentation retry");
@@ -1815,6 +1825,7 @@ export async function recoverCommittedNativeReviewResponse(db: Db, input: {
   companyId: string; issueId: string; runId: string; decisionId: string;
   resultId: string; assessmentId: string; onlyWhenDue?: boolean;
 }): Promise<boolean> {
+  const publications: ActivityPublication[] = [];
   const materialized = await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
 
@@ -1827,8 +1838,9 @@ export async function recoverCommittedNativeReviewResponse(db: Db, input: {
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
     if (!issue || await hasMaterializedNativeReviewResponse(tx, input)) return null;
     if (!await restoreNativeChatReviewPresentationInTransaction(tx, input)) return null;
-    return materializeNativeReviewResponse(db, input.runId, tx);
+    return materializeNativeReviewResponse(db, input.runId, tx, publications);
   });
+  for (const publication of publications) publishActivity(publication);
   if (materialized) publishNativeReviewResponse(materialized);
   return materialized !== null;
 }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, authUsers, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals,
+  activityLog, agents, authUsers, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals,
   chatIdentityLinks, chatMessageLinks, chatPublications, companies, companyMemberships, completionContracts, createDb,
   heartbeatRuns, issueComments, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolApplications,
   toolConnections,
@@ -16,7 +16,8 @@ import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { nativeSha256 } from "./canonical.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON } from "../heartbeat-run-summary.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { finalizeNativeRun, recoverCommittedNativeChatResponse, recoverCommittedNativeReviewResponse } from "./native-run-finalizer.js";
+import { finalizeNativeRun, recoverCommittedNativeChatResponse, recoverCommittedNativeReviewResponse,
+  repairCommittedNativeReviewResponse } from "./native-run-finalizer.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const REGISTERED = "synthetic-registered-tool-value-7c2a";
@@ -461,6 +462,12 @@ suite("governed review response from a masked native result", () => {
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, fixture.runId));
     expect(comments).toHaveLength(1);
+    // The task's open page hears of the reply once, from an entry that holds none of its text.
+    const announced = await db.select().from(activityLog).where(eq(activityLog.runId, fixture.runId));
+    expect(announced.filter(entry => entry.action === "issue.comment_added").map(entry => entry.details)).toEqual([
+      { commentId: comments[0]!.id, authorizationReason: "allow_chat_run_presentation",
+        source: "run_presentation_resolver", presentationSource: "semantic_result_summary" },
+    ]);
     const reviewPublications = await db.select().from(chatPublications).where(eq(chatPublications.commentId, comments[0]!.id));
     expect(reviewPublications).toHaveLength(1);
     // What the chat receives: no copy of either secret, and the summary's end.
@@ -480,6 +487,23 @@ suite("governed review response from a masked native result", () => {
     // The run's copy is bounded: it keeps its end and marks what it left out of the middle.
     expect(stored).toContain("[content omitted]");
     expect(stored.endsWith(ending)).toBe(true);
+  }, 120_000);
+
+  it("announces the reply the reconciler's repair saves, once", async () => {
+    const fixture = await seedWaitTurn("Prepared the photo. I will wait for your next message.");
+    await seedPriorCompletionReview(fixture);
+    await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, fixture.runId));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
+    const input = { companyId: fixture.companyId, issueId: fixture.issueId, runId: fixture.runId,
+      decisionId: coordinator!.decisionId!, resultId: coordinator!.resultId!, assessmentId: coordinator!.assessmentId! };
+    await repairCommittedNativeReviewResponse(db, input);
+    await repairCommittedNativeReviewResponse(db, input);
+    const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, fixture.runId));
+    expect(comments).toHaveLength(1);
+    const announced = await db.select().from(activityLog).where(eq(activityLog.runId, fixture.runId));
+    expect(announced.filter(entry => entry.action === "issue.comment_added").map(entry => entry.details?.commentId))
+      .toEqual([comments[0]!.id]);
   }, 120_000);
 
   // A chat-bound task's continuation summary reaches the chat once. The agent may already have posted a note with
