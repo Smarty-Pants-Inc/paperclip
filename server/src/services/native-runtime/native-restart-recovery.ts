@@ -1,5 +1,6 @@
 import { cameAfter } from "./native-run-order.fork.js";
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
+import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { endStoppedNativeRetry, isStoppedNativeRetry, stoppedRetryLeaseLive } from "./stopped-retry-end.fork.js";
 import { hasAcknowledgedNativeRunStopReceipt, hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
@@ -2672,14 +2673,27 @@ export async function claimNativeRestartRecoveries(input: {
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;
       }
-      // Fork: only a saved remote Runner may still be reached, and that claim gives it a Stop that is still pending. A confirmed one is given to
-      // nobody again, so its run ends here. A local Runner that lives is waited for.
-      if (stoppedRetry && !admission.exhausted && classification.claimKind
-        && !(classification.claimKind === "reattach_remote_runner" && await readPendingNativeRunStop(tx as unknown as Db, row.run))) {
-        if (classification.claimKind === "reattach_existing_runner") return { kind: "awaiting_evidence", runId: row.run.id,
-          reason: "native_stopped_runner_alive", retryAt: new Date(now.getTime() + 30_000) } as const;
-        await endStoppedNativeRetry(tx as unknown as Db, row.run, row.coordinator);
-        return { kind: "blocked", runId: row.run.id, reason: "native_retry_stopped", transitionUnchanged: true } as const;
+      // A valid pending Stop can use the existing remote session. An undeliverable
+      // request (including an acknowledgement without dispatch) is not proof of exit.
+      const waitForRemoteStop = () => ({ kind: "awaiting_evidence", runId: row.run.id,
+        reason: "native_stopped_remote_exit_unconfirmed", retryAt: new Date(now.getTime() + 30_000) } as const);
+      if (stoppedRetry) {
+        const remoteGone = remoteProcess && (remoteRunnerNeverLaunched || remoteRunnerExitedBeforeProviderWork
+          || remoteFollowUpNeverAttached || remoteBootstrapRestartDeferredBeforeLaunch
+          || await remoteExecutionHasStopped(tx as unknown as Db, row.run.companyId, row.run.id));
+        if (remoteProcess && !remoteGone) {
+          if (classification.claimKind !== "reattach_remote_runner" || !await readPendingNativeRunStop(tx as unknown as Db, row.run)) {
+            return waitForRemoteStop();
+          }
+        } else if (remoteGone || (classification.claimKind && !admission.exhausted)) {
+          if (classification.claimKind === "reattach_existing_runner") return { kind: "awaiting_evidence", runId: row.run.id,
+            reason: "native_stopped_runner_alive", retryAt: new Date(now.getTime() + 30_000) } as const;
+          const recorded = await endStoppedNativeRetry(tx as unknown as Db, row.run, row.coordinator, {
+            restartKind: input.restartKind, controllerBootId: controller.bootId, recoveryRequestId: input.recoveryRequestId ?? null,
+            remoteGone,
+          });
+          return { kind: "blocked", runId: row.run.id, reason: "native_retry_stopped", transitionUnchanged: !recorded } as const;
+        }
       }
       // A completion review runs as the reviewer and holds the task's lock;
       // the task stays assigned to the worker. Such a run owns its task while
@@ -2713,6 +2727,8 @@ export async function claimNativeRestartRecoveries(input: {
       const hold = admission.exhausted;
       const preserveExecutionBinding = hold !== null;
       const claimKind = hold || ownershipChanged || exhaustedRemoteRetry || exhaustedUnstartedBootstrap || interruptionExpired ? null : classification.claimKind;
+      // A denied reattach still leaves the saved session unaccounted for.
+      if (stoppedRetry && remoteProcess && !claimKind) return waitForRemoteStop();
       const reason = hold?.reason ?? (ownershipChanged
         ? "task_ownership_or_status_changed"
         : (exhaustedRemoteRetry || exhaustedUnstartedBootstrap) ? "execution_recovery_budget_exhausted"
@@ -3177,6 +3193,7 @@ const SELF_RESOLVING_WAITS = [
   // A verified live Runner or unexpired lease is evidence, not a missing-evidence timeout.
   "native_stopped_runner_alive",
   "native_stopped_retry_leased",
+  "native_stopped_remote_exit_unconfirmed",
   "current_controller_preparing",
   "recovery_rows_busy",
   "predecessor_warm_owner_still_alive",

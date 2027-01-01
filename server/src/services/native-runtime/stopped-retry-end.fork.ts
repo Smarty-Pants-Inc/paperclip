@@ -33,10 +33,28 @@ export async function stoppedRetryLeaseLive(tx: Db, coordinator: Coordinator): P
   return lease?.live !== false;
 }
 
+/** A deadline left by an older controller is not a remote exit decision. */
+export function stoppedRemoteExitRecorded(run: Run, coordinator: Coordinator): boolean {
+  const decision = coordinator.recoveryHistory.at(-1);
+  return decision?.reason === "native_retry_stopped" && decision.remoteGone === true
+    && decision.controllerGeneration === coordinator.controllerGeneration && decision.providerAttempt === coordinator.attempt
+    && decision.runnerInstanceId === run.runnerInstanceId;
+}
+
 /** Under task, coordinator and run locks, after excluding live owners, use the existing deadline's block, hold and card. */
-export async function endStoppedNativeRetry(tx: Db, run: Run, coordinator: Coordinator): Promise<void> {
-  if (coordinator.controlDeadlineAt) return;
-  await tx.update(nativeRunFinalizations).set({ controlDeadlineAt: sql`clock_timestamp()` })
-    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)));
+export async function endStoppedNativeRetry(tx: Db, run: Run, coordinator: Coordinator,
+  restart?: { restartKind: string; controllerBootId: string; recoveryRequestId: string | null; remoteGone: boolean }): Promise<boolean> {
+  if (coordinator.controlDeadlineAt && (!restart?.remoteGone || stoppedRemoteExitRecorded(run, coordinator))) return false;
+  // There can be only one such decision. Append it without trimming the original failure.
+  const decision = { ...restart, disposition: "blocked", reason: "native_retry_stopped",
+    stateRootAction: "preserve_fail_closed", runnerInstanceId: run.runnerInstanceId,
+    controllerGeneration: coordinator.controllerGeneration, providerAttempt: coordinator.attempt };
+  await tx.update(nativeRunFinalizations).set({
+    controlDeadlineAt: coordinator.controlDeadlineAt ?? sql`clock_timestamp()`,
+    recoveryHistory: sql`${nativeRunFinalizations.recoveryHistory} || jsonb_build_array(
+      jsonb_build_object('at', clock_timestamp()) || ${JSON.stringify(decision)}::jsonb)`,
+  }).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, coordinator.issueId),
+    eq(nativeRunFinalizations.runId, run.id)));
   await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+  return true;
 }

@@ -9,6 +9,7 @@ import { claimNativeSessionResumptions } from "../services/native-runtime/native
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "../services/native-runtime/native-restart-recovery.js";
 import { registerNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
 import { isClaimedNativeStopRecovery } from "../services/native-runtime/native-cancellation-request.js";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { remotePreparedWorkspace } from "./helpers/native-restart.js";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
@@ -114,7 +115,7 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
     const { db } = h;
     const f = await seed({ actor: "user" });
     const ofRun = eq(heartbeatRuns.id, f.runId), ofOwner = eq(nativeRunFinalizations.runId, f.runId);
-    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), executionControlDeadlineAt: null }).where(ofRun);
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "native_start_failed", error: "Start failed", executionControlDeadlineAt: null }).where(ofRun);
     await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", nextAttemptAt: new Date() }).where(ofOwner);
     const owner = async () => (await db.select().from(nativeRunFinalizations).where(ofOwner))[0]!;
     const run = async () => (await db.select().from(heartbeatRuns).where(ofRun))[0]!;
@@ -128,16 +129,32 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
 
   it("a local stopped retry releases the task once with one block and one card", async () => {
     const f = await stoppedRetry();
+    const { resultJson, error, errorCode, finishedAt } = await f.run();
     await f.retry();
     await f.retry();
     expect(await f.holder()).toBeNull();
+    expect(await f.run()).toMatchObject({ resultJson, error, errorCode, finishedAt });
+    expect((await f.run()).resultJson).toEqual(resultJson);
     await settleUnrecoverableExecutions(h.db, new Date());
     expect(await snapshot(f)).toMatchObject({ status: "blocked",
       holds: [{ status: "resolved", outcome: "blocked", cause: EXECUTION_FINALIZATION_DEADLINE_EXCEEDED }],
       cards: [{ sourceKind: "blocker_attention", audience: { kind: "user", userId: f.presser } }] });
   });
 
-  it("ordinary retry leaves a saved remote Runner for its pending Stop", async () => {
+  it("restart records the stopped retry decision once even if the deadline worker has not run", async () => {
+    const f = await stoppedRetry();
+    const restart = () => claimNativeRestartRecoveries({ db: h.db, restartKind: "hard", runIds: [f.runId] });
+    const [first] = await restart();
+    expect(first).toMatchObject({ kind: "blocked", reason: "native_retry_stopped" });
+    expect(first).not.toHaveProperty("transitionUnchanged", true);
+    expect(await restart()).toMatchObject([{ kind: "blocked", transitionUnchanged: true }]);
+    await reconcileAbandonedExecutionControl(h.db);
+    expect((await f.owner()).recoveryHistory).toMatchObject([{ disposition: "blocked", reason: "native_retry_stopped" }]);
+    expect(await f.holder()).toBeNull();
+  });
+
+  it.each(["pending Stop", "missing audit", "issue Stop", "undispatched acknowledgement"] as const)(
+    "ordinary retry leaves a saved remote Runner for its %s", async variant => {
     const { db } = h;
     const f = await stoppedRetry();
     const { companyId, issueId, runId } = f;
@@ -147,8 +164,15 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
       expectedRunnerDigest: `sha256:${"a".repeat(64)}`, identity: { runnerInstanceId: (await f.run()).runnerInstanceId!,
         environmentLeaseId: "lease", runId, normalizedSessionId: sessionId, turnId: `turn-${runId}`, itemId: `item-${runId}` } });
     try {
-      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId, runnerProfileJson: {
-        nativeWorkspaceSync: remotePreparedWorkspace(), sessionCheckpoint: {
+      const workspace = remotePreparedWorkspace();
+      const result = (await f.run()).resultJson!;
+      const stop = result.nativeCancellation as Record<string, unknown>;
+      const change = variant === "missing audit" ? { intentAuditId: randomUUID() }
+        : variant === "issue Stop" ? { scope: "issue" }
+        : variant === "undispatched acknowledgement" ? { dispatchState: "acknowledged" } : {};
+      await db.update(heartbeatRuns).set({ nativeSessionId: sessionId,
+        resultJson: { ...result, nativeCancellation: { ...stop, ...change } }, runnerProfileJson: {
+        nativeWorkspaceSync: workspace, sessionCheckpoint: {
           identity: { companyId, issueId, runId, agentId: f.workerId, sessionId }, providerSessionId: "saved-session" },
       } }).where(f.ofRun);
       await db.update(nativeRunFinalizations).set({ controllerBootId: controller.bootId, leaseOwner: "earlier",
@@ -159,8 +183,26 @@ describeAttentionEmbeddedPostgres("a person's unacknowledged Stop when the contr
       await f.retry();
       expect(await f.holder()).toBe(runId);
       expect(await f.owner()).toMatchObject({ phase: "retryable_failure", controlDeadlineAt: null });
-      const [claim] = await claimNativeRestartRecoveries({ db, controller: { ...controller, bootId: randomUUID() },
+      const restart = () => claimNativeRestartRecoveries({ db, controller: { ...controller, bootId: randomUUID() },
         restartKind: "hard", runIds: [runId] });
+      const [claim] = await restart();
+      if (variant !== "pending Stop") {
+        expect(claim).toMatchObject({ kind: "awaiting_evidence", runId });
+        // An older server may already have armed the deadline without remote proof.
+        await db.update(nativeRunFinalizations).set({ controlDeadlineAt: new Date() }).where(f.ofOwner);
+        await reconcileAbandonedExecutionControl(db);
+        expect(await f.holder()).toBe(runId);
+        expect(await f.owner()).toMatchObject({ phase: "retryable_failure", controlDeadlineAt: null });
+        const [environment] = await db.insert(environments).values({ name: `sandbox-${runId}`, driver: "sandbox" }).returning();
+        const lease = { id: workspace.leaseId, companyId, issueId, heartbeatRunId: runId, environmentId: environment!.id,
+          provider: "sandbox-test", providerLeaseId: workspace.providerLeaseId };
+        await db.insert(environmentLeases).values({ ...lease, status: "released", releasedAt: new Date(), cleanupStatus: "success",
+          metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
+        expect(await restart()).toMatchObject([{ kind: "blocked", reason: "native_retry_stopped" }]);
+        await reconcileAbandonedExecutionControl(db);
+        expect(await f.holder()).toBeNull();
+        return;
+      }
       expect(claim).toMatchObject({ kind: "reattach_remote_runner", runId });
       const owner = await f.owner();
       expect(isClaimedNativeStopRecovery(await f.run(), owner, owner.leaseOwner!)).toBe(true);

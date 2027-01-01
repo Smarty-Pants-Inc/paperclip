@@ -4,7 +4,8 @@ import { existsSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFile
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { activityLog, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { remoteExecutionHasStopped, remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import { activityLog, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { notifyExecutionRunWork } from "../services/execution-control-notifications.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../services/execution-control-deadline.js";
 import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
@@ -56,6 +57,9 @@ describe("a stopped run whose Runner never signed in, on the real server (fork)"
   let server: Server | null = null;
   const alive: ReturnType<typeof spawn>[] = [];
   const started = new Map<Name, Started>();
+  const originalFailures = new Map<string, unknown>();
+  const failure = ({ errorCode, error, resultJson, finishedAt }: typeof heartbeatRuns.$inferSelect) =>
+    ({ errorCode, error, resultJson, finishedAt });
 
   const runsOf = async (taskId: string) => await server!.avery<Array<{ runId: string; status: string }>>("list task runs", "GET", `/api/issues/${taskId}/runs`);
   const readRun = (id: string) => server!.avery("read run", "GET", `/api/heartbeat-runs/${id}`);
@@ -100,6 +104,7 @@ describe("a stopped run whose Runner never signed in, on the real server (fork)"
     const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(failed, t.name).toMatchObject({ status: "failed", resultJson: { nativeCancellation: { scope: "run", dispatchState: "pending" } } });
     expect((await taskOf(taskId)).executionRunId, t.name).toBe(runId);
+    if (t.name === "a Stop") originalFailures.set(runId, failure(failed!));
     if (t.retry) t.retried = await avery("press Retry", "POST", `/api/issues/${taskId}/retry`, { idempotencyKey: randomUUID(), observedRunId: runId })
       .then(() => 200, error => Number(String(error.message).slice(-3)));
     if (t.written || t.deadline || t.mayWork || t.later) await write(t, failed!);
@@ -144,7 +149,9 @@ describe("a stopped run whose Runner never signed in, on the real server (fork)"
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, t.taskId)).orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
     const cards = async (who: typeof avery) => ((await who("read the inbox", "GET", `/api/companies/${companyId}/attention?view=mine`)).items as any[])
       .filter(item => item.subject?.id === t.taskId || item.relatedIssue?.id === t.taskId).map(item => [item.sourceKind, item.whyNow, item.audience?.kind]);
-    return { task: (await taskOf(t.taskId)).status, run: [run!.status, run!.errorCode, run!.error], coordinator: (await coordinatorOf(t.runId))!.phase,
+    const owner = (await coordinatorOf(t.runId))!;
+    if (originalFailures.has(t.runId)) expect(failure(run!)).toEqual(originalFailures.get(t.runId));
+    return { task: (await taskOf(t.taskId)).status, run: [run!.status, owner.failureCode, owner.failureDetail?.nextAction], coordinator: owner.phase,
       hold: [hold!.cause, hold!.status, hold!.outcome, hold!.ownerType, hold!.nextAction], cards: { avery: await cards(avery), blake: await cards(blake) } };
   }
 
@@ -229,20 +236,39 @@ describe("a stopped run whose Runner never signed in, on the real server (fork)"
     const { db, companyId, providerDir } = server!, t = of("an acknowledged Stop, saved remote Runner"), { runId, taskId, agentId } = t;
     const binding = { companyId, issueId: taskId, runId }, ofRun = eq(heartbeatRuns.id, runId), ofCoordinator = eq(nativeRunFinalizations.runId, runId);
     const [run] = await db.select().from(heartbeatRuns).where(ofRun), controller = await currentNativeControllerIdentity(), sessionId = run!.nativeSessionId!;
+    const [environment] = await db.insert(environments).values({ name: "Saved remote", driver: "sandbox" }).returning();
+    // Convert the local fixture's lease with the run. An extra unrelated lease
+    // would (correctly) leave remoteExecutionHasStopped without proof for every lease.
+    const leases = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
+    expect(leases).toHaveLength(1);
+    const lease = { id: leases[0]!.id, companyId, issueId: taskId, heartbeatRunId: runId, environmentId: environment!.id,
+      provider: "sandbox-test", providerLeaseId: "sandbox" };
+    const ofLease = and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, lease.id));
+    await db.update(environmentLeases).set({ provider: lease.provider, providerLeaseId: lease.providerLeaseId,
+      environmentId: lease.environmentId, status: "active", releasedAt: null, cleanupStatus: null }).where(ofLease);
     const authority = new DurablePrpControlPlane({ stateDirectory: path.join(providerDir, "remote-control-plane"), expectedRunnerVersion: "fixture",
-      expectedRunnerDigest: `sha256:${"a".repeat(64)}`, identity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: "lease", runId,
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`, identity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: lease.id, runId,
         normalizedSessionId: sessionId, turnId: `turn-${runId}`, itemId: `item-${runId}` } });
     try {
       await db.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null, runnerProfileJson: { ...run!.runnerProfileJson,
         nativeWorkspaceSync: { schema: "paperclip.native-workspace-sync/v1", state: "prepared", descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64),
-          workspaceId: randomUUID(), leaseId: randomUUID(), providerLeaseId: "sandbox", remoteCwd: "/workspace" },
+          workspaceId: randomUUID(), leaseId: lease.id, providerLeaseId: lease.providerLeaseId, remoteCwd: "/workspace" },
         sessionCheckpoint: { identity: { ...binding, agentId, sessionId }, providerSessionId: "remote-provider" } } }).where(ofRun);
       await db.update(nativeRunFinalizations).set({ controllerBootId: controller.bootId, leaseOwner: "earlier", leaseExpiresAt: new Date(Date.now() + 60_000) }).where(ofCoordinator);
       await registerNativeRunnerCheckpoint({ db, binding, bootId: controller.bootId, authority });
       await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(ofCoordinator);
+      // The acknowledgement alone cannot release this session. A provider receipt can.
+      const [waiting] = await claimNativeRestartRecoveries({ db, controller: { ...controller, bootId: randomUUID() },
+        restartKind: "hard", runIds: [runId], now: new Date(Date.now() + 2 * 3_600_000) });
+      expect(waiting).toMatchObject({ kind: "awaiting_evidence", reason: "native_stopped_remote_exit_unconfirmed" });
+      expect(await holdsTask(t.name)).toBe(true);
+      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
+        metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } }).where(ofLease);
+      expect(await remoteExecutionHasStopped(db, companyId, runId)).toBe(true);
       const [decided] = await claimNativeRestartRecoveries({ db, controller: { ...controller, bootId: randomUUID() }, restartKind: "hard", runIds: [runId],
         now: new Date(Date.now() + 2 * 3_600_000) });
-      expect(decided).toMatchObject({ kind: "blocked", runId });
+      expect(decided).toMatchObject({ kind: "blocked", reason: "native_retry_stopped", runId });
       await until("the end", async () => { await reconcileAbandonedExecutionControl(db, new Date(Date.now() + 2 * 3_600_000)); return !await holdsTask(t.name); }, 60_000);
       expect((await coordinatorOf(runId))!.phase).toBe("terminal_failure");
     } finally { await authority.stop(); }
