@@ -311,8 +311,8 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         for (const id of [fullId.slice(0, 8), "not-a-uuid", ` ${fullId}`, `${fullId}\n`, `{${fullId}\n}`]) {
           for (const pending of routineResourceRequests(app, id)) {
             const response = await pending;
-            expect(response.status, JSON.stringify(response.body)).toBe(404);
-            expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
+            expect(response.status, JSON.stringify(response.body)).toBe(actor.type === "none" ? 401 : 404);
+            expect(response.body).toEqual({ error: actor.type === "none" ? "Unauthorized" : pending.url.includes("/routine-triggers/")
               ? "Routine trigger not found" : "Routine not found" });
           }
         }
@@ -340,8 +340,8 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       for (const [id, tid] of [[routineId, triggerId], [routineId.toUpperCase(), `{${triggerId}}`], [randomUUID(), randomUUID()]]) {
         for (const pending of routineResourceRequests(app, id!, tid!)) {
           const response = await pending;
-          expect(response.status, JSON.stringify(response.body)).toBe(404);
-          expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
+          expect(response.status, JSON.stringify(response.body)).toBe(actor.type === "none" ? 401 : 404);
+          expect(response.body).toEqual({ error: actor.type === "none" ? "Unauthorized" : pending.url.includes("/routine-triggers/")
             ? "Routine trigger not found" : "Routine not found" });
         }
       }

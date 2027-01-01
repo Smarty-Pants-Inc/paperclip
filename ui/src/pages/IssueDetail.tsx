@@ -6401,6 +6401,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
   const chatDraftKey = conversationAgent && issue ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : null;
+  const pushCommentFailure = (err: unknown) => {
+    // A comment that is not known to be saved stays in the composer and
+    // resends with the same request ID; its notice replaces this toast.
+    const signedOut = errorStatus(err) === 401;
+    if (!signedOut && classifySendFailure(err) === "pending") return;
+    const { title, body } = signedOut
+      ? { title: "You're signed out", body: "Your message is kept until you sign in again." }
+      : describeError(err, { action: "post the comment" });
+    pushToast({ title, body, tone: "error" });
+  };
+
   const addComment = useAccountBoundMutation({
     mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery, bodyFormat }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
@@ -6603,11 +6614,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           context.previousIssue,
         );
       }
-      // A comment that is not known to be saved stays in the composer and
-      // resends with the same request ID; its notice replaces this toast.
-      if (classifySendFailure(err) === "pending") return;
-      const { title, body } = describeError(err, { action: "post the comment" });
-      pushToast({ title, body, tone: "error" });
+      pushCommentFailure(err);
     },
     onFinished: (_variables, context) => {
       if (context?.optimisticCommentId) setOptimisticComments(current =>
@@ -7106,11 +7113,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           context.previousIssue,
         );
       }
-      // A comment that is not known to be saved stays in the composer and
-      // resends with the same request ID; its notice replaces this toast.
-      if (classifySendFailure(err) === "pending") return;
-      const { title, body } = describeError(err, { action: "post the comment" });
-      pushToast({ title, body, tone: "error" });
+      pushCommentFailure(err);
     },
     onSettled: (_result, _error, variables) => {
       if (_error) void queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state"] });
