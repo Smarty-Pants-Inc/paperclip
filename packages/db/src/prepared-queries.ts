@@ -278,7 +278,9 @@ export function installPreparedQueries(client: unknown, state: PreparedQueryStat
           if (current.retry !== "restart" || !tracked.execution.first || current.counts.created !== current.counts.executed) return reject(error);
           state.stats.restartedTransactions++;
           const run = (sql: string, ...rest: unknown[]) => Reflect.apply(unsafe, this, [sql, ...rest]) as PendingQuery;
-          const steps = [run("rollback"), run(`begin ${current.begin ?? ""}`.trim()), ...current.counts.setup.map(setup => run(setup))];
+          // One message, so that the connection is never idle in between. Where the pool sends one statement at a time, the
+          // driver gives an idle connection back after the rollback, and a begin of its own would wait for good.
+          const steps = [run(`rollback; begin ${current.begin ?? ""}`.trim()), ...current.counts.setup.map(setup => run(setup))];
           const retry = run(text, params, unprepared);
           retry.isRaw = query.isRaw;
           Promise.all([...steps, retry]).then(results => query.resolve(results[results.length - 1]), reject);
