@@ -374,10 +374,18 @@ describe("an uncertain runner API call across a retry", () => {
       }
       relay.letThrough();
       expect(await late).toMatchObject({ ok: false, status: null, outcome: "unknown" });
+      if (state === "finished") {
+        // Run authentication now rejects the call before the receipt middleware or the route.
+        expect(relay.answer()).toMatch(/^HTTP\/1\.1 401 [\s\S]*"error":"Agent run is no longer active/);
+        expect(await activity(fixture.runId, "runner.api_received", "late-comment")).toHaveLength(0);
+        expect(await activity(fixture.runId, "runner.api_completed", "late-comment")).toHaveLength(0);
+        expect(await commentsOn(retry.authority, fixture.issueId)).toEqual([]);
+        return;
+      }
       expect(relay.answer()).toMatch(/^HTTP\/1\.1 409 [\s\S]*"code":"runner_call_run_finished"/);
       // The request arrived (its marker is there), and the server recorded the refusal, not a route's result.
       expect(await activity(fixture.runId, "runner.api_received", "late-comment")).toHaveLength(1);
-      if (state === "released") {
+      {
         // The release was decided while the call had not arrived; it arrived after the release and was refused.
         const at = async (action: string) => (await server.db.select({ createdAt: activityLog.createdAt }).from(activityLog).where(and(
           eq(activityLog.runId, fixture.runId), eq(activityLog.action, action), sql`${activityLog.details}->>'callKey' = ${callKey("late-comment")}`)))[0]!.createdAt;
@@ -385,7 +393,7 @@ describe("an uncertain runner API call across a retry", () => {
       }
       await vi.waitFor(async () => expect(await activity(fixture.runId, "runner.api_completed", "late-comment"))
         .toEqual([{ details: { callKey: callKey("late-comment"), status: 409 } }]), { timeout: 10_000, interval: 25 });
-      expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(state === "released" ? ["Late note."] : []);
+      expect(await commentsOn(retry.authority, fixture.issueId)).toEqual(["Late note."]);
     } finally { await relay.close(); }
   });
 
