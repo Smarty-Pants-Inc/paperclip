@@ -9,8 +9,10 @@ import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaceSnapshots as snapshots, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
+import { loadWorkspaceDeltaSaves } from "../storage/config.js";
 
-export type Pair = { companyId: string; workspaceId: string; saveId: string; besideId: string };
+/** `bytes`: the size of the three objects together, as the store has them. */
+export type Pair = { companyId: string; workspaceId: string; saveId: string; besideId: string; bytes: number };
 /** `not_compared`: the base or one of the two is gone, or the comparison itself failed. `left_out`: by lot, because too many were waiting. */
 export type Comparison = { result: "equal" | "different" | "not_compared" | "left_out"; reason?: string; seconds?: number; entries?: number;
   bytes?: { whole: number; delta: number; base: number } };
@@ -30,7 +32,14 @@ export function compareLater(db: Db, pair: Pair) {
 
 async function work() {
   working = true;
-  for (let next = waiting.shift(); next; next = waiting.shift()) await record(next.db, next.pair, await compareInOwnProcess(next.pair));
+  for (let next = waiting.shift(); next; next = waiting.shift()) {
+    const began = performance.now();
+    await record(next.db, next.pair, await compareInOwnProcess(next.pair));
+    // Each object is written twice, encrypted and not, to the disk that the saves of this server need too. So the next pair waits until
+    // that much is fair, also when this one broke off. The wait keeps no server from ending.
+    const rest = 2 * next.pair.bytes / loadWorkspaceDeltaSaves().compareBytesPerSecond * 1_000 - (performance.now() - began);
+    if (rest > 0) await new Promise(resolve => { setTimeout(resolve, rest).unref(); });
+  }
   working = false;
 }
 
